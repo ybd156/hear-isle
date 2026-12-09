@@ -1,0 +1,3 @@
+# musicdl sidecar 依赖
+# musicdl 已锁定当时可用版本；升级前请先跑 README 里的自测步骤。
+musicdl==2.14.2

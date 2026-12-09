@@ -1,0 +1,31 @@
+﻿import { spawn } from "node:child_process";
+import { join } from "node:path"; import { tmpdir } from "node:os";
+const BASE=process.argv[2]; const PASS=process.env.SY_PASS;
+const CHROME="C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"; const PORT=9242;
+const chrome=spawn(CHROME,["--headless=new",`--remote-debugging-port=${PORT}`,"--user-data-dir="+join(tmpdir(),"ty-c-"+Date.now()),"--no-first-run","--disable-gpu","--mute-audio","--window-size=1440,900","about:blank"],{stdio:"ignore"});
+const sleep=(ms)=>new Promise(r=>setTimeout(r,ms));
+for(let i=0;i<80;i++){try{const r=await fetch(`http://127.0.0.1:${PORT}/json/version`);if(r.ok)break;}catch{}await sleep(200);}
+const t=await(await fetch(`http://127.0.0.1:${PORT}/json/new?about:blank`,{method:"PUT"})).json();
+const ws=new WebSocket(t.webSocketDebuggerUrl); await new Promise(r=>ws.addEventListener("open",r));
+let id=0; const pend=new Map();
+ws.addEventListener("message",e=>{const m=JSON.parse(e.data); if(m.id&&pend.has(m.id)){const p=pend.get(m.id);pend.delete(m.id);m.error?p.reject(new Error(m.error.message)):p.resolve(m.result);}});
+const send=(method,params={})=>new Promise((res,rej)=>{const mid=++id;pend.set(mid,{resolve:res,reject:rej});ws.send(JSON.stringify({id:mid,method,params}));});
+const ev=async(e)=>{const r=await send("Runtime.evaluate",{expression:e,awaitPromise:true,returnByValue:true}); if(r.exceptionDetails) throw new Error(r.exceptionDetails.text); return r.result.value;};
+const clickAt=async(x,y)=>{await send("Input.dispatchMouseEvent",{type:"mouseMoved",x,y});await send("Input.dispatchMouseEvent",{type:"mousePressed",x,y,button:"left",buttons:1,clickCount:1});await send("Input.dispatchMouseEvent",{type:"mouseReleased",x,y,button:"left",buttons:1,clickCount:1});};
+await send("Page.enable"); await send("Runtime.enable");
+await send("Page.navigate",{url:BASE+"/"}); await sleep(1500);
+await ev(`(()=>{const e=document.querySelector('#pw'); e.value=${JSON.stringify(PASS)}; document.querySelector('#loginForm').requestSubmit();})()`);
+await sleep(2500);
+// 用坐标点导航（和真实用户一样）
+const nb = await ev(`(()=>{const e=document.querySelector('.nav-item[data-route="#/albums"]'); const r=e.getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
+await clickAt(nb.x, nb.y); await sleep(1800);
+console.log('hash after nav:', await ev('location.hash'), 'cards:', await ev(`document.querySelectorAll('#view .card').length`));
+const r = await ev(`(()=>{const e=document.querySelector('#view .card .t'); e.scrollIntoView({block:'center'}); const b=e.getBoundingClientRect(); return {x:b.x+b.width/2,y:b.y+b.height/2,top:b.top,left:b.left};})()`);
+console.log('t rect:', r);
+console.log('elementFromPoint:', await ev(`(()=>{const e=document.elementFromPoint(${r.x},${r.y}); return e? e.tagName+'.'+e.className : 'null';})()`));
+await clickAt(r.x, r.y);
+await sleep(300);
+console.log('hash immediately:', await ev('location.hash'));
+await sleep(1500);
+console.log('hash after 1.8s:', await ev('location.hash'), 'rows:', await ev(`document.querySelectorAll('#view tr[data-id]').length`));
+chrome.kill(); process.exit(0);

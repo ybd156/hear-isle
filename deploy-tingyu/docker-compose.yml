@@ -1,0 +1,75 @@
+# 首次部署（1Panel / 裸 docker 都一样）：
+#   1. 复制 .env.example 成 .env，把 SY_ADMIN_PASS / ONLINE_API_TOKEN 换成自己的值
+#      （不设这两个变量 compose 会直接拒绝启动，避免把默认口令带上线）
+#   2. 把 tingyu-linux-amd64 换成当前源码交叉编译出来的二进制：
+#        GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o deploy-tingyu/tingyu-linux-amd64 .
+#   3. 准备数据目录并交给容器用户（uid 10001），否则 bind mount 会让它写不了索引和日志：
+#        mkdir -p data && chown -R 10001:10001 data
+#   4. docker compose up -d --build
+services:
+  tingyu:
+    build: .
+    image: tingyu:local
+    container_name: tingyu
+    restart: unless-stopped
+    ports:
+      # 默认只绑本机回环：反代和 tingyu 在同一台机器上时，52100 不该对公网开放。
+      # 反代在别的机器/容器、必须走宿主网卡时，在 .env 里设 TINGYU_BIND=0.0.0.0。
+      - "${TINGYU_BIND:-127.0.0.1}:52100:52100"
+      # 如果不想走反向代理、要在容器里直接提供 HTTPS，再放开 52101 并挂证书：
+      # - "52101:52101"
+    environment:
+      SY_LIBRARY: /music
+      SY_DATA: /data
+      SY_ADMIN_USER: admin
+      # 必填（至少 8 位）。用 ${VAR:?} 而不是写死默认值：
+      # 变量没设时 compose 直接报错退出，而不是悄悄用一个人人都知道的密码起服务。
+      SY_ADMIN_PASS: "${SY_ADMIN_PASS:?请先在 deploy-tingyu/.env 里设置 SY_ADMIN_PASS（至少 8 位）}"
+      SY_SCAN_INTERVAL: 30m
+      # sidecar 是独立容器，这里用服务名而不是 127.0.0.1；
+      # 主程序只在 URL 指向本机时才自动拉 sidecar，所以不会重复启动。
+      SY_ONLINE_URL: http://online:53000
+      SY_ONLINE_AUTOSTART: "0"
+      # sidecar 共享密钥：online 容器只认带这个 token 的请求。
+      # 不设的话 sidecar 是全开放的（同网段谁都能调 /download 往曲库写文件）。
+      SY_ONLINE_TOKEN: "${ONLINE_API_TOKEN:?请先在 deploy-tingyu/.env 里设置 ONLINE_API_TOKEN}"
+      # 部署在 nginx / 1Panel 反向代理后面时打开：否则 X-Forwarded-Proto 不被采信，
+      # 页面里的播放地址会退化成 http。
+      SY_TRUST_PROXY: "1"
+      # 反代不在私有网段时才需要显式列出来，例如 "172.18.0.0/16,10.0.0.5"
+      # SY_TRUSTED_CIDRS: ""
+      # 挂在反代子路径下时填前缀，如 /tingyu；根路径留空
+      # SY_BASE_PATH: ""
+      # 容器里通常让 1Panel/nginx 终结 TLS，容器自身不开 HTTPS
+      # SY_TLS_CERT: /data/tls/cert.pem
+      # SY_TLS_KEY: /data/tls/key.pem
+      TZ: Asia/Shanghai
+    volumes:
+      # 曲库只读；在线下载落在 /opt/music/在线（由 online 容器写）
+      - /opt/music:/music:ro
+      - ./data:/data
+    depends_on:
+      - online
+
+  # musicdl sidecar：搜全网 + 下载入库
+  online:
+    build: ./online
+    image: tingyu-online:local
+    container_name: tingyu-online
+    restart: unless-stopped
+    environment:
+      DOWNLOAD_DIR: /downloads
+      SOURCES: netease,kuwo,migu,qq
+      LIMIT_DEFAULT: "20"
+      PORT: "53000"
+      HTTP_TIMEOUT: "20"
+      MAX_CONCURRENCY: "3"
+      TZ: Asia/Shanghai
+      # 监听 0.0.0.0 才能被 tingyu 容器访问；service.py 默认已是 0.0.0.0
+      LISTEN_HOST: 0.0.0.0
+      # 与 tingyu 侧的 SY_ONLINE_TOKEN 必须一致；留空则 sidecar 不校验任何凭据。
+      API_TOKEN: "${ONLINE_API_TOKEN:?请先在 deploy-tingyu/.env 里设置 ONLINE_API_TOKEN}"
+    volumes:
+      - /opt/music/在线:/downloads
+    expose:
+      - "53000"

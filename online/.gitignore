@@ -1,0 +1,9 @@
+# 本地测试环境与产物
+.venv/
+downloads/
+_test_downloads/
+_smoke_dl/
+_tmp/
+_src/
+__pycache__/
+*.pyc

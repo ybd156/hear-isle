@@ -1,0 +1,26 @@
+# 行尾统一 LF：本机检出为 CRLF、远端存 LF 时，整文件会被判成改写（历史踩过一次）。
+# 这里显式声明，配合仓库配置 core.autocrlf=false、core.eol=lf。
+* text=auto eol=lf
+
+# 这些必须是二进制，不能被当成文本做行尾归一
+*.exe binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.zip binary
+*.mp3 binary
+*.flac binary
+*.m4a binary
+*.aac binary
+*.wav binary
+*.ogg binary
+*.mp4 binary
+*.mkv binary
+*.pem binary
+*.key binary

@@ -1,0 +1,15 @@
+{
+  "name": "tingyu",
+  "version": "1.2.8",
+  "private": true,
+  "description": "听屿（tingyu）自建音乐服务端：Go 单文件二进制 + 内嵌前端，前端门禁与验收脚本用 node 跑",
+  "scripts": {
+    "gates": "node tools/gates/run.mjs",
+    "check:js": "node --check web/app.js",
+    "test:go": "go test -count=1 ./...",
+    "test": "npm run gates && npm run check:js && npm run test:go"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

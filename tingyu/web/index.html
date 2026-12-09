@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#EDF1F1">
+<title>听屿 · 私人曲库</title>
+<script>
+/* 主题必须在首帧之前定下来，否则深色用户会先看到一屏白再闪黑。
+   取值：auto（跟系统）/ dark / light，存在 localStorage。 */
+(function () {
+  try {
+    var mode = localStorage.getItem('ty_theme') || 'auto';
+    var dark = mode === 'dark' ||
+      (mode === 'auto' && window.matchMedia &&
+       window.matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.classList.toggle('dark', dark);
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    var m = document.querySelector('meta[name="theme-color"]');
+    if (m) m.setAttribute('content', dark ? '#12161A' : '#EDF1F1');
+  } catch (e) { /* 隐私模式下 localStorage 会抛，退回浅色即可 */ }
+})();
+</script>
+  <link rel="stylesheet" href="style.css?v=__ASSET_V__">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/favicon.svg">
+</head>
+<body>
+<div id="login" class="login hidden">
+  <form class="login-card" id="loginForm">
+    <div class="brand big">
+      <span class="brand-dot"><svg viewBox="0 0 64 64" aria-hidden="true"><path d="M26 44V22l18-4v20" fill="none" stroke="#04120f" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="21" cy="45" r="6" fill="#04120f"/><circle cx="39" cy="41" r="6" fill="#04120f"/></svg></span>
+      <span>听屿<em>私人曲库</em></span>
+    </div>
+    <label>用户名<input id="username" value="admin" autocomplete="username"></label>
+    <label>密码<input id="pw" value="admin" autocomplete="off"></label>
+    <button class="btn primary" type="submit">进入曲库</button>
+    <p class="hint" id="loginHint">首次启动默认 admin / admin，请尽快修改。</p>
+  </form>
+</div>
+
+<div id="app" class="app hidden">
+  <aside class="sidebar">
+    <div class="brand"><span class="brand-dot"><svg viewBox="0 0 64 64" aria-hidden="true"><path d="M26 44V22l18-4v20" fill="none" stroke="#04120f" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="21" cy="45" r="6" fill="#04120f"/><circle cx="39" cy="41" r="6" fill="#04120f"/></svg></span><span>听屿</span></div>
+    <nav class="nav" id="nav" aria-label="主导航">
+      <a href="#/home" data-route="#/home" class="nav-item"><i aria-hidden="true">◆</i>首页</a>
+      <a href="#/favorites" data-route="#/favorites" class="nav-item"><i aria-hidden="true">♥</i>收藏</a>
+      <a href="#/history" data-route="#/history" class="nav-item"><i aria-hidden="true">◷</i>最近播放</a>
+      <a href="#/albums" data-route="#/albums" class="nav-item"><i aria-hidden="true">▦</i>专辑</a>
+      <a href="#/artists" data-route="#/artists" class="nav-item"><i aria-hidden="true">☺</i>歌手</a>
+      <a href="#/genres" data-route="#/genres" class="nav-item"><i aria-hidden="true">◈</i>风格</a>
+      <a href="#/tracks" data-route="#/tracks" class="nav-item"><i aria-hidden="true">♪</i>音乐库</a>
+      <a href="#/folders" data-route="#/folders" class="nav-item"><i aria-hidden="true">▤</i>文件夹</a>
+      <a href="#/online" data-route="#/online" class="nav-item"><i aria-hidden="true">☁</i>在线搜歌</a>
+      <a href="#/settings" data-route="#/settings" class="nav-item"><i aria-hidden="true">⚙</i>设置</a>
+    </nav>
+    <div class="side-title">歌单 <button class="mini" id="newPlaylist" type="button" title="新建歌单" aria-label="新建歌单">＋</button></div>
+    <div class="playlists" id="sidePlaylists"></div>
+    <div class="side-foot" id="scanState">扫描：空闲</div>
+    <button class="side-collapse" id="sideCollapse" type="button" aria-label="收起侧栏" title="收起侧栏"
+      onclick="document.getElementById('app').classList.toggle('side-collapsed')">‹ 收起</button>
+  </aside>
+
+  <button class="side-expand" id="sideExpand" type="button" aria-label="展开导航" title="展开导航"
+    onclick="document.getElementById('app').classList.remove('side-collapsed')">☰</button>
+
+  <main class="main">
+    <header class="topbar">
+      <button class="icon-btn only-mobile" id="menuBtn" type="button" title="菜单" aria-label="打开导航">☰</button>
+      <div class="search" role="search">
+        <input id="searchInput" type="search" placeholder="搜索歌曲/歌手/专辑/歌单" autocomplete="off" spellcheck="false" enterkeyhint="search" aria-label="搜索歌曲、歌手、专辑或歌单">
+        <button class="icon-btn" id="searchBtn" type="button" title="搜索" aria-label="搜索">⌕</button>
+      </div>
+      <div class="top-actions">
+        <button class="btn ghost" id="rootsBtn" type="button">目录</button>
+        <button class="btn ghost" id="scanBtn" type="button">扫描曲库</button>
+        <button class="btn ghost" id="themeBtn" type="button" title="切换深色 / 浅色" aria-label="切换深色或浅色">◐ 深色</button>
+        <button class="btn ghost" id="logoutBtn" type="button">退出</button>
+      </div>
+    </header>
+    <div class="warnbar hidden" id="weakPwBar" role="alert">
+      <span>管理员口令仍是默认值或弱口令，能连到这台机器的人都能进曲库。</span>
+      <a class="btn small" href="#/settings/account">去改密码</a>
+      <button class="icon-btn" id="weakPwClose" type="button" aria-label="关闭这条提示" title="本次先不提醒">✕</button>
+    </div>
+    <section id="view" class="view" aria-label="内容"></section>
+  </main>
+
+  <div class="player" id="player">
+    <div class="p-left">
+      <div class="p-cover" id="pCover"></div>
+      <div class="p-meta">
+        <div class="p-title" id="pTitle">未在播放</div>
+        <div class="p-sub" id="pSub">选择一首歌开始</div>
+      </div>
+    </div>
+    <div class="p-lyric" id="pLyric" title="点击查看完整歌词">
+      <span></span><span></span><span></span>
+    </div>
+    <div class="p-center">
+      <div class="p-controls">
+        <button class="icon-btn" id="prevBtn" type="button" title="上一首" aria-label="上一首">⏮</button>
+        <button class="play-btn" id="playBtn" type="button" title="播放" aria-label="播放">▶</button>
+        <button class="icon-btn" id="nextBtn" type="button" title="下一首" aria-label="下一首">⏭</button>
+        <button class="icon-btn" id="modeBtn" type="button" title="播放模式" aria-label="播放模式">↻</button>
+      </div>
+      <div class="p-progress">
+        <span id="curTime">0:00</span>
+        <input type="range" id="seek" min="0" max="1000" value="0" aria-label="播放进度">
+        <span id="durTime">0:00</span>
+      </div>
+    </div>
+    <div class="p-right">
+      <button class="icon-btn" id="favBtn" type="button" title="收藏" aria-label="收藏当前歌曲">♡</button>
+      <button class="icon-btn" id="lyricBtn" type="button" title="歌词" aria-label="歌词">词</button>
+      <button class="icon-btn" id="queueBtn" type="button" title="队列" aria-label="播放队列">☰</button>
+      <input type="range" id="volume" min="0" max="100" value="90" class="vol" aria-label="音量">
+    </div>
+  </div>
+  <audio id="audio" preload="metadata"></audio>
+
+  <div class="drawer" id="queueDrawer" role="dialog" aria-label="播放队列">
+    <div class="drawer-head"><b>播放队列</b><button class="icon-btn" data-close type="button" title="关闭" aria-label="关闭队列">×</button></div>
+    <div class="drawer-body" id="queueList"></div>
+  </div>
+  <div class="lypage" id="lyricsPage" role="dialog" aria-modal="true" aria-label="正在播放">
+    <div class="ly-bg" id="lyBg"></div>
+    <div class="ly-topbar">
+      <button class="ly-round" id="lyClose" type="button" title="收起播放页" aria-label="收起播放页">⌄</button>
+      <span class="ly-now">正在播放</span>
+      <button class="ly-round" id="lyExpand" type="button" title="全屏" aria-label="全屏显示">⛶</button>
+    </div>
+    <div class="ly-stage">
+      <section class="ly-left">
+        <div class="ly-art" id="lyCover"></div>
+        <div class="ly-meta">
+          <h1 class="ly-title" id="lyTitle">未在播放</h1>
+          <p class="ly-artist" id="lyArtist"></p>
+        </div>
+        <div class="ly-bar">
+          <span id="lyCur">0:00</span>
+          <input type="range" id="lySeek" min="0" max="1000" value="0" aria-label="播放进度">
+          <span id="lyDur">0:00</span>
+          <span class="ly-fmt" id="lyFmt" hidden></span>
+        </div>
+        <div class="ly-ctrl">
+          <button class="ly-skip" id="lyPrev" type="button" title="上一首" aria-label="上一首">⏮</button>
+          <button class="ly-play" id="lyPlay" type="button" title="播放" aria-label="播放">▶</button>
+          <button class="ly-skip" id="lyNext" type="button" title="下一首" aria-label="下一首">⏭</button>
+        </div>
+      </section>
+      <section class="ly-body" id="lyBody" tabindex="0" aria-label="歌词">
+        <div class="ly-lines" id="lyLines"></div>
+      </section>
+    </div>
+  </div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <div class="modal hidden" id="rootsModal" role="dialog" aria-modal="true" aria-labelledby="rootsTitle">
+    <div class="modal-card">
+      <div class="modal-head"><b id="rootsTitle">曲库目录</b><button class="icon-btn" id="rootsClose" type="button" title="关闭" aria-label="关闭">×</button></div>
+      <div class="modal-body" id="rootsList"></div>
+      <div class="modal-foot">
+        <input id="rootInput" placeholder="容器内绝对路径，例如 /music/经典" aria-label="曲库目录路径">
+        <button class="btn primary" id="rootAdd" type="button">添加并扫描</button>
+      </div>
+      <p class="hint">路径是服务端容器内的路径；新增目录需要先挂进容器。</p>
+    </div>
+  </div>
+  <div class="modal hidden" id="dlg" role="dialog" aria-modal="true" aria-labelledby="dlgTitle">
+    <div class="modal-card">
+      <div class="modal-head"><b id="dlgTitle">提示</b><button class="icon-btn" id="dlgClose" type="button" title="关闭" aria-label="关闭">×</button></div>
+      <div class="modal-body" id="dlgBody"></div>
+      <div class="modal-foot" style="justify-content:flex-end">
+        <button class="btn ghost" id="dlgCancel" type="button">取消</button>
+        <button class="btn primary" id="dlgOk" type="button">确定</button>
+      </div>
+    </div>
+  </div>
+  <div id="lyricsPanel" hidden></div>
+</div>
+  <script src="/app.js?v=__ASSET_V__"></script>
+</body>
+</html>
