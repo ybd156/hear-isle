@@ -2387,7 +2387,8 @@ async function viewSettings() {
 
   /* 7 组是固定的顶层结构。组切换只切 hidden，不重渲染：
      handler 只绑一次，切完永远有效；URL 用 replaceState 记住当前组，刷新能停在原处。 */
-  const GROUPS = [['server', '服务器'], ['lib', '曲库'], ['quality', '播放与音质'],
+  const GROUPS = [['server', '服务器'], ['lib', '曲库'], ['quality', '音质'],
+                  ['sources', '在线源'], ['play', '播放'],
                   ['ui', '界面'], ['connect', '连接'], ['account', '账户'], ['adv', '高级']];
   const cur = (() => {
     const m = String(location.hash || '').match(/^#\/settings(?:\/([a-z]+))?/);
@@ -2922,9 +2923,9 @@ async function viewSettings() {
           </div>
         </section>
 
-        <!-- 3 播放与音质 -->
+        <!-- 3 音质 -->
         <section class="set-group" id="sec-quality" ${paneAttr('quality')}>
-          <h2 class="set-group-title">播放与音质</h2>
+          <h2 class="set-group-title">音质</h2>
 
           <div class="set-card">
             <div class="set-sec-title">音质与转码</div>
@@ -2951,8 +2952,18 @@ async function viewSettings() {
             <p class="set-hint">浏览器放不了的格式（APE / WMA / DSF）会按这里的设置转码；${s.transcode ? 'ffmpeg 已就绪' : '当前未检测到 ffmpeg，这类文件只能下载'}。</p>
           </div>
 
+          <div class="set-save">
+            <button class="btn primary small" type="button" id="setSaveQuality">保存音质</button>
+            <span class="set-hint">改完点这里，下次播放生效</span>
+          </div>
+        </section>
+
+        <!-- 4 在线源 -->
+        <section class="set-group" id="sec-sources" ${paneAttr('sources')}>
+          <h2 class="set-group-title">在线源</h2>
+
           <div class="set-card">
-            <div class="set-sec-title">在线源</div>
+            <div class="set-sec-title">搜索源</div>
             <div class="chips">${ONLINE_SOURCES.slice(0, 6).map(([k, n]) =>
               `<span class="chip ${srcs.has(k) ? 'on' : ''}" data-setsrc="${k}">${n}</span>`).join('')}</div>
             <p class="set-hint">勾选参与搜索的源（酷狗 / QQ 不稳定，建议网易云 + 酷我 + 咪咕）。</p>
@@ -2999,7 +3010,7 @@ async function viewSettings() {
               <div class="co-list" id="setCrossOrder" role="list" aria-label="跨源兜底顺序，可点箭头上下移动，桌面端也可拖拽">
                 ${crossOrder.map((k, i) => crossChip(k, i, crossOrder.length)).join('')}
               </div>
-              <p class="set-hint">改完顺序点下面的「保存音质与源」；手机上拖拽不触发，用每张卡上的 ▲▼。</p>
+              <p class="set-hint">改完顺序点本页底部的「保存在线源」；手机上拖拽不触发，用每张卡上的 ▲▼。</p>
               <div class="field"><span>单源超时</span>
                 <select id="setSrcTimeout" title="单个源最长等多久，超时就换下一个源">
                   ${[3, 5, 8, 12, 15, 20].map(v =>
@@ -3026,6 +3037,16 @@ async function viewSettings() {
               </div>
             </details>
           </div>
+
+          <div class="set-save">
+            <button class="btn primary small" type="button" id="setSaveSources">保存在线源</button>
+            <span class="set-hint">勾选、兜底顺序、超时与歌词源改完点这里</span>
+          </div>
+        </section>
+
+        <!-- 5 播放 -->
+        <section class="set-group" id="sec-play" ${paneAttr('play')}>
+          <h2 class="set-group-title">播放</h2>
 
           <div class="set-card">
             <div class="set-sec-title">播放器
@@ -3085,10 +3106,7 @@ async function viewSettings() {
             </details>
           </div>
 
-          <div class="set-save">
-            <button class="btn primary small" type="button" id="setSaveQuality">保存音质与源</button>
-            <span class="set-hint">音量 / 播放模式 / 字号是即时生效，不用保存</span>
-          </div>
+          <p class="set-hint">这张卡即时生效：音量、播放模式、字号改完立刻起作用，不用保存。</p>
         </section>
 
         <!-- 4 界面 -->
@@ -3633,12 +3651,15 @@ async function viewSettings() {
           lyricPrefer: pick('#setLyricPrefer', 'auto'),
         },
       });
-      toast('音质与源已保存');
+      toast('已保存');
       viewSettings();
     } catch (e) { toast(e.message); }
   };
-  const saveQualityBtn = $('#setSaveQuality');
-  if (saveQualityBtn) saveQualityBtn.onclick = saveQualityExt;
+  // 「音质」与「在线源」现在是两个分组，但保存的是同一份设置，共用一个提交函数。
+  ['#setSaveQuality', '#setSaveSources'].forEach((sel) => {
+    const b = $(sel);
+    if (b) b.onclick = saveQualityExt;
+  });
 
   // ---- 删除与回收站 ----
   const paintTrash = (d) => {

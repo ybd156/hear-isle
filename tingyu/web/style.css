@@ -3388,8 +3388,21 @@ html.dark[data-accent="cyan"] {
   gap: var(--sp-3);
 }
 .field-row .field { margin: 0; }
+/* 一行三列时，标签在左会把 select 挤到几十像素（"192k" 显示成 "19"），改成标签在上、控件铺满 */
+.field-row .field {
+  grid-template-columns: 1fr;
+  align-items: stretch;
+  gap: 2px;
+  min-height: 0;
+  padding: 0;
+  border-bottom: 0;
+}
+.field-row .field > span { font-size: var(--fs-caption); color: var(--content-secondary); }
+.field-row .field select { width: 100%; min-width: 0; max-width: none; margin-left: 0; }
 @media (max-width: 720px) {
   .field-row { grid-template-columns: 1fr; gap: 0; }
+  .field-row .field { gap: 0; padding: var(--sp-2) 0; border-bottom: 1px solid var(--line); }
+  .field-row .field > span { font-size: var(--fs-body); color: var(--content); }
 }
 
 /* ---- 跨源兜底顺序 ---- */
