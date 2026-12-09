@@ -2928,33 +2928,40 @@ async function viewSettings() {
 
           <div class="set-card">
             <div class="set-sec-title">音质与转码</div>
-            <div class="field"><span>转码码率</span>
-              <select id="setBitrate">
-                ${['96k', '128k', '192k', '256k', '320k'].map(v =>
-                  `<option value="${v}" ${(st.transcodeBitrate || '192k') === v ? 'selected' : ''}>${v}</option>`).join('')}
-              </select>
-            </div>
-            <div class="field"><span>转码格式</span>
-              <select id="setFormat">
-                <option value="mp3" ${(st.transcodeFormat || 'mp3') === 'mp3' ? 'selected' : ''}>MP3（兼容性最好）</option>
-                <option value="aac" ${st.transcodeFormat === 'aac' ? 'selected' : ''}>AAC</option>
-              </select>
-            </div>
-            <div class="field"><span>下载音质偏好</span>
-              <select id="setPreferFormat">
-                ${[['flac', '无损 FLAC 优先'], ['mp3-320', 'MP3 高码率'], ['mp3-128', 'MP3 省流量'], ['any', '不限']].map(([v, n]) =>
-                  `<option value="${v}" ${(st.preferFormat || 'flac') === v ? 'selected' : ''}>${n}</option>`).join('')}
-              </select>
+            <div class="field-row">
+              <div class="field"><span>转码码率</span>
+                <select id="setBitrate">
+                  ${['96k', '128k', '192k', '256k', '320k'].map(v =>
+                    `<option value="${v}" ${(st.transcodeBitrate || '192k') === v ? 'selected' : ''}>${v}</option>`).join('')}
+                </select>
+              </div>
+              <div class="field"><span>转码格式</span>
+                <select id="setFormat">
+                  <option value="mp3" ${(st.transcodeFormat || 'mp3') === 'mp3' ? 'selected' : ''}>MP3（兼容性最好）</option>
+                  <option value="aac" ${st.transcodeFormat === 'aac' ? 'selected' : ''}>AAC</option>
+                </select>
+              </div>
+              <div class="field"><span>下载音质偏好</span>
+                <select id="setPreferFormat">
+                  ${[['flac', '无损 FLAC 优先'], ['mp3-320', 'MP3 高码率'], ['mp3-128', 'MP3 省流量'], ['any', '不限']].map(([v, n]) =>
+                    `<option value="${v}" ${(st.preferFormat || 'flac') === v ? 'selected' : ''}>${n}</option>`).join('')}
+                </select>
+              </div>
             </div>
             <p class="set-hint">浏览器放不了的格式（APE / WMA / DSF）会按这里的设置转码；${s.transcode ? 'ffmpeg 已就绪' : '当前未检测到 ffmpeg，这类文件只能下载'}。</p>
           </div>
 
           <div class="set-card">
             <div class="set-sec-title">在线源</div>
-            <div class="chips">${ONLINE_SOURCES.map(([k, n]) =>
+            <div class="chips">${ONLINE_SOURCES.slice(0, 6).map(([k, n]) =>
               `<span class="chip ${srcs.has(k) ? 'on' : ''}" data-setsrc="${k}">${n}</span>`).join('')}</div>
             <p class="set-hint">勾选参与搜索的源（酷狗 / QQ 不稳定，建议网易云 + 酷我 + 咪咕）。</p>
-            <div class="lx-card" id="lxCard">${lxCardInner(lxState)}</div>
+            <details class="set-more">
+              <summary>更多音源<span class="set-dim">${ONLINE_SOURCES.length - 6} 个冷门源</span></summary>
+              <div class="chips">${ONLINE_SOURCES.slice(6).map(([k, n]) =>
+                `<span class="chip ${srcs.has(k) ? 'on' : ''}" data-setsrc="${k}">${n}</span>`).join('')}</div>
+              <p class="set-hint">这些源命中率不高，勾了也不会拖慢搜索：Go 直连源并行查，慢的自动跳过。</p>
+            </details>
             <div class="field"><span>优先源</span>
               <select id="setPreferSource">
                 ${[['netease', '网易云'], ['kuwo', '酷我'], ['migu', '咪咕'], ['qq', 'QQ音乐'], ['kugou', '酷狗']].map(([v, n]) =>
@@ -2972,8 +2979,13 @@ async function viewSettings() {
               <input type="checkbox" id="setAutosave" ${autoSave ? 'checked' : ''}>
             </label>
 
-            <div class="set-sub">
-              <div class="set-sec-title">跨源兜底与取链</div>
+            <details class="set-more">
+              <summary>洛雪自定义源<span class="set-dim">脚本管理，一般不用动</span></summary>
+              <div class="lx-card" id="lxCard">${lxCardInner(lxState)}</div>
+            </details>
+
+            <details class="set-more">
+              <summary>跨源兜底与取链<span class="set-dim">默认按内置顺序，一般不用动</span></summary>
               <label class="set-toggle">
                 <span class="set-toggle-txt">跨源兜底
                   <small>本源拿不到直链时，按下面的顺序去别的源找同名可播版本；找不到就用试听片段</small></span>
@@ -3012,12 +3024,22 @@ async function viewSettings() {
                     `<option value="${v}" ${(st.lyricPrefer || 'auto') === v ? 'selected' : ''}>${n}</option>`).join('')}
                 </select>
               </div>
-            </div>
+            </details>
           </div>
 
           <div class="set-card">
-            <div class="set-sec-title">播放增强
+            <div class="set-sec-title">播放器
               <span class="badge mid set-inline-badge">只存在这台设备</span></div>
+            <div class="field"><span>默认音量</span>
+              <input type="range" id="setVol" min="0" max="100" value="${vol}">
+            </div>
+            <div class="field"><span>播放模式</span>
+              <select id="setMode">
+                <option value="loop" ${mode === 'loop' ? 'selected' : ''}>列表循环</option>
+                <option value="single" ${mode === 'single' ? 'selected' : ''}>单曲循环</option>
+                <option value="shuffle" ${mode === 'shuffle' ? 'selected' : ''}>随机播放</option>
+              </select>
+            </div>
             <div class="field"><span>播放速度</span>
               <select id="setRate">
                 ${['0.75', '1', '1.25', '1.5', '2'].map(v =>
@@ -3031,48 +3053,36 @@ async function viewSettings() {
               </select>
             </div>
             <div class="row"><div class="k">剩余时间</div><div class="v" id="setSleepRemain">${esc(sleepRemainText())}</div></div>
-            <div class="field"><span>试听片段阈值</span>
-              <select id="setShortClip">
-                ${[30, 45, 60, 90].map(v =>
-                  `<option value="${v}" ${shortClipLimit() === v ? 'selected' : ''}>${v} 秒</option>`).join('')}
-              </select>
-            </div>
-            <label class="set-toggle">
-              <span class="set-toggle-txt">跳过试听片段
-                <small>短于阈值的版本视为试听片段，自动换源；关掉后不再换源，直接播</small></span>
-              <input type="checkbox" id="setShortClipOff" ${shortClipOff() ? '' : 'checked'}>
-            </label>
-            <label class="set-toggle">
-              <span class="set-toggle-txt">桌面通知
-                <small>曲库扫描完成、在线下载完成、播放失败时弹系统通知；需要浏览器授权</small></span>
-              <input type="checkbox" id="setNotify" ${notifyOn() ? 'checked' : ''}>
-            </label>
-            <p class="set-hint">睡眠定时到点自动暂停；选「播完当前这首」时播放条会提示，播完就停。</p>
-          </div>
 
-          <div class="set-card">
-            <div class="set-sec-title">这个浏览器
-              <span class="badge mid set-inline-badge">只存在这台设备</span></div>
-            <div class="field"><span>默认音量</span>
-              <input type="range" id="setVol" min="0" max="100" value="${vol}">
-            </div>
-            <div class="field"><span>播放模式</span>
-              <select id="setMode">
-                <option value="loop" ${mode === 'loop' ? 'selected' : ''}>列表循环</option>
-                <option value="single" ${mode === 'single' ? 'selected' : ''}>单曲循环</option>
-                <option value="shuffle" ${mode === 'shuffle' ? 'selected' : ''}>随机播放</option>
-              </select>
-            </div>
-            <div class="field"><span>列表每页条数</span>
-              <select id="setPageSize">
-                ${[20, 30, 50, 100].map(v =>
-                  `<option value="${v}" ${pageSize() === v ? 'selected' : ''}>${v} 条</option>`).join('')}
-              </select>
-            </div>
-            <div class="field"><span>歌词字号 <em id="setLyFontVal">${lyFont()}px</em></span>
-              <input type="range" id="setLyFont" min="14" max="28" value="${lyFont()}">
-            </div>
-            <p class="set-hint">换设备不跟随：这些偏好只写在这台设备的浏览器里。</p>
+            <details class="set-more">
+              <summary>更多播放设置<span class="set-dim">试听阈值 / 通知 / 每页条数 / 歌词字号</span></summary>
+              <div class="field"><span>试听片段阈值</span>
+                <select id="setShortClip">
+                  ${[30, 45, 60, 90].map(v =>
+                    `<option value="${v}" ${shortClipLimit() === v ? 'selected' : ''}>${v} 秒</option>`).join('')}
+                </select>
+              </div>
+              <label class="set-toggle">
+                <span class="set-toggle-txt">跳过试听片段
+                  <small>短于阈值的版本视为试听片段，自动换源；关掉后不再换源，直接播</small></span>
+                <input type="checkbox" id="setShortClipOff" ${shortClipOff() ? '' : 'checked'}>
+              </label>
+              <label class="set-toggle">
+                <span class="set-toggle-txt">桌面通知
+                  <small>曲库扫描完成、在线下载完成、播放失败时弹系统通知；需要浏览器授权</small></span>
+                <input type="checkbox" id="setNotify" ${notifyOn() ? 'checked' : ''}>
+              </label>
+              <div class="field"><span>列表每页条数</span>
+                <select id="setPageSize">
+                  ${[20, 30, 50, 100].map(v =>
+                    `<option value="${v}" ${pageSize() === v ? 'selected' : ''}>${v} 条</option>`).join('')}
+                </select>
+              </div>
+              <div class="field"><span>歌词字号 <em id="setLyFontVal">${lyFont()}px</em></span>
+                <input type="range" id="setLyFont" min="14" max="28" value="${lyFont()}">
+              </div>
+              <p class="set-hint">睡眠定时到点自动暂停；选「播完当前这首」时播放条会提示，播完就停。</p>
+            </details>
           </div>
 
           <div class="set-save">

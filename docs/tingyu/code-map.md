@@ -5,7 +5,7 @@
 > **下面的数字由门禁维护，不要手改**：数字对不上时 `node tools/gates/check_docs_counts.mjs` 会红，跑 `node tools/gates/check_docs_counts.mjs --fix` 重算。
 
 <!-- counts:begin -->
-生产 Go 55 文件 / 20829 行；测试 16 文件 / 7379 行；web/app.js 5753 行、style.css 4064 行、index.html 184 行；online/service.py 2869 行；tools 下 .mjs 36 个。
+生产 Go 55 文件 / 20840 行；测试 16 文件 / 7420 行；web/app.js 5763 行、style.css 4109 行、index.html 184 行；online/service.py 2869 行；tools 下 .mjs 36 个。
 <!-- counts:end -->
 
 > 下表的「域 → 文件 → 行数」是 **2026-12-08 人工划分的快照**，只覆盖当时的主干文件；此后新增的 `netguard.go` `pathsafe.go` `gosafe.go` `secret.go` `password.go` `atomicfile.go` `restart.go` `assets_test.go` 等未重排域归属。要看当前真实文件与行数，以顶部计数块为准。

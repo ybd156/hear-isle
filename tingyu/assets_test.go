@@ -90,3 +90,44 @@ func firstN(s string, n int) string {
 	}
 	return s[:n] + "…"
 }
+
+// PWA 清单必须真的能取到：index.html 里 <link rel="manifest"> 指向它，
+// 取 404 时浏览器会静默忽略，安卓「添加到主屏幕」就拿不到名称与图标。
+func TestManifestServed(t *testing.T) {
+	env := newTestEnv(t)
+	res, err := http.Get(env.srv.URL + "/manifest.json")
+	if err != nil {
+		t.Fatalf("GET /manifest.json: %v", err)
+	}
+	raw, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("GET /manifest.json 状态码 %d body=%s", res.StatusCode, firstN(string(raw), 120))
+	}
+	if ct := res.Header.Get("Content-Type"); !strings.Contains(ct, "json") {
+		t.Fatalf("Content-Type 应含 json，实际 %q", ct)
+	}
+	body := string(raw)
+	for _, want := range []string{`"short_name"`, `"icons"`, `"start_url"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("清单缺字段 %s：%s", want, firstN(body, 200))
+		}
+	}
+}
+
+// 放行清单就是「网页入口白名单」，多放一个就会把 App 的 /music/*、/api/* 探针
+// 变成 200+HTML，客户端据此报「音乐应用版本过低」。所以两侧都要钉住。
+func TestIsWebPath(t *testing.T) {
+	for _, p := range []string{"/", "/index.html", "/favicon.ico", "/manifest.json",
+		"/app.js", "/style.css", "/favicon.svg"} {
+		if !isWebPath(p) {
+			t.Fatalf("isWebPath(%q) 应为 true", p)
+		}
+	}
+	for _, p := range []string{"/api/stats", "/music/rest/ping.view", "/some/unknown/route",
+		"/manifest.jsonx", "/api/manifest.json"} {
+		if isWebPath(p) {
+			t.Fatalf("isWebPath(%q) 应为 false", p)
+		}
+	}
+}

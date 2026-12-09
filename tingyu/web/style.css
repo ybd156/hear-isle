@@ -3347,6 +3347,51 @@ html.dark[data-accent="cyan"] {
 }
 .set-sub .set-sec-title { margin-bottom: var(--sp-2); }
 
+/* ---- 设置页：折叠的「更多」区块 ----
+   目的：把「一般不用动」的项收起来，卡片默认只留常用项，避免一屏几十个下拉。
+   用原生 <details>，不依赖 JS；summary 保留可点区域与键盘可操作性。 */
+.set-more {
+  margin-top: var(--sp-3);
+  padding-top: var(--sp-2);
+  border-top: 1px dashed var(--line);
+}
+.set-more > summary {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  padding: 6px 0;
+  font-size: var(--fs-sm);
+  color: var(--ink-2);
+  user-select: none;
+}
+.set-more > summary::-webkit-details-marker { display: none; }
+.set-more > summary::before {
+  content: "▸";
+  color: var(--ink-3);
+  transition: transform .15s ease;
+}
+.set-more[open] > summary::before { content: "▾"; }
+.set-more > summary:hover { color: var(--ink); }
+.set-more > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--r-sm);
+}
+.set-more .set-dim { margin-left: auto; }
+
+/* ---- 设置页：并排的紧凑字段（三个短下拉一行放完） ---- */
+.field-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--sp-3);
+}
+.field-row .field { margin: 0; }
+@media (max-width: 720px) {
+  .field-row { grid-template-columns: 1fr; gap: 0; }
+}
+
 /* ---- 跨源兜底顺序 ---- */
 .co-head {
   display: flex;

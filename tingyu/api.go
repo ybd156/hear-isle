@@ -246,7 +246,7 @@ func (a *API) Routes() http.Handler {
 	// 不需要服务端为子路径回落 index.html。
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if p == "/" || p == "/index.html" || p == "/favicon.ico" || isStaticPath(p) {
+		if isWebPath(p) {
 			a.web.ServeHTTP(w, r)
 			return
 		}
@@ -331,6 +331,17 @@ func isStaticPath(p string) bool {
 		return true
 	}
 	return false
+}
+
+// isWebPath 判断一个路径该交给内置网页，还是回 JSON 404。
+// 只有单页入口、站点图标、PWA 清单与真正的静态资源放行；其余路径（尤其
+// /music/* 与 /api/*）必须 404——200+HTML 会被官方 App 当成「服务端不支持」。
+func isWebPath(p string) bool {
+	switch p {
+	case "/", "/index.html", "/favicon.ico", "/manifest.json":
+		return true
+	}
+	return isStaticPath(p)
 }
 
 // redactQuery 把 query 里的 token/stoken 换成 ***，其余原样保留。
