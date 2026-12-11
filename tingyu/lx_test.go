@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,6 +16,55 @@ import (
 )
 
 // ===== merged from lx_client_test.go =====
+
+// TestLxLinkReachableRejectsDeadLink 直链可达性门：521/403 判死，206/200 判活。
+// 这条门必须逐脚本判，否则第一个脚本返回死链就整体回落，后面能用的脚本没机会被试。
+func TestLxLinkReachableRejectsDeadLink(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/live":
+			w.Header().Set("Content-Range", "bytes 0-0/100")
+			w.Header().Set("Content-Type", "audio/mpeg")
+			w.WriteHeader(http.StatusPartialContent)
+			w.Write([]byte("x"))
+		case "/200":
+			w.Header().Set("Content-Type", "audio/mpeg")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("x"))
+		// 「200 + JSON 错误体」：中转镜像对会员曲就这么回，必须判死。
+		case "/json200":
+			w.Header().Set("Content-Type", "application/json;charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`{"code":"200000","info":"暂不提供试听地址"}`))
+		case "/521":
+			w.WriteHeader(521)
+			w.Write([]byte("<html>origin down</html>"))
+		default:
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer srv.Close()
+	a := &API{}
+	for _, p := range []string{"/live", "/200"} {
+		if err := a.lxLinkReachable(ctx, srv.URL+p); err != nil {
+			t.Fatalf("%s 应判可用，实得 %v", p, err)
+		}
+	}
+	if err := a.lxLinkReachable(ctx, srv.URL+"/521"); err == nil || !strings.Contains(err.Error(), "521") {
+		t.Fatalf("HTTP 521 应判不可用并带状态码，实得 %v", err)
+	}
+	if err := a.lxLinkReachable(ctx, srv.URL+"/403"); err == nil {
+		t.Fatalf("HTTP 403 应判不可用")
+	}
+	err := a.lxLinkReachable(ctx, srv.URL+"/json200")
+	if err == nil || !strings.Contains(err.Error(), "不是音频") {
+		t.Fatalf("200 但回 JSON 应判不可用，实得 %v", err)
+	}
+	if err := a.lxLinkReachable(ctx, "   "); err == nil {
+		t.Fatalf("空直链应报错")
+	}
+}
 
 // 自定义源宿主客户端测试：
 //   - 纯函数（musicInfo / quality 归一）随时跑；
@@ -502,6 +553,26 @@ func TestLxSourceKey(t *testing.T) {
 	for in, want := range cases {
 		if got := lxSourceKey(in); got != want {
 			t.Errorf("lxSourceKey(%q) = %q，期望 %q", in, got, want)
+		}
+	}
+}
+
+// 死掉的中转域名要能改写到同家族活镜像，且不能把源标识写错（wy/kw/kg/qq/mg）。
+func TestLxMirrorURL(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"http://yinyue.haitangw.net/wy/wy.php?type=mp3&id=287398&level=exhigh",
+			"https://musicapi.haitangw.net/music/wy.php?id=287398&level=exhigh&type=mp3"},
+		{"http://yinyue.haitangw.net/kg/kg_song_kw.php?type=mp3&id=AAA&level=standard",
+			"https://musicapi.haitangw.net/music/kg.php?id=AAA&level=standard&type=mp3"},
+		{"http://yinyue.haitangw.net/qq/qq_kw.php?type=mp3&id=003&level=exhigh",
+			"https://musicapi.haitangw.net/music/qq.php?id=003&level=exhigh&type=mp3"},
+		{"https://musicapi.haitangw.net/music/wy.php?type=mp3&id=1", ""},
+		{"https://car-er.kuwo.cn/a.mp3", ""},
+		{"", ""},
+	}
+	for _, c := range cases {
+		if got := lxMirrorURL(c.in); got != c.want {
+			t.Errorf("lxMirrorURL(%q)=%q want %q", c.in, got, c.want)
 		}
 	}
 }

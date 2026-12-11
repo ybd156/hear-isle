@@ -35,6 +35,8 @@ type importJob struct {
 	Running     bool     `json:"running"`
 	PlaylistID  string   `json:"playlistId"`
 	Error       string   `json:"error"`
+	// Cover 是源歌单封面，导入完成后写进歌单，歌单卡片就有图了。
+	Cover string `json:"cover,omitempty"`
 }
 
 var (
@@ -178,15 +180,21 @@ func (a *API) handleOnlineSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	match := r.URL.Query().Get("match")
+	var goOut map[string]any
 	// Go 原生源优先：命中就不必再起 Python 侧车去回源那一跳；
 	// 只有 Go 源一条都没搜到（或用户勾的源 Go 没覆盖）才继续走下面的 sidecar。
 	if onlineGoEnabled() {
 		if names, ok := goSearchPlan(r.URL.Query().Get("sources")); ok {
 			if out, hit := a.goSearchAll(r.Context(), q, a.goSearchOpts(r), names); hit {
 				applyOnlineMatch(out, q, match)
+				normalizeItemDurations(out)
 				backfillCovers(r.Context(), out, 12, 6*time.Second)
 				writeJSON(w, 200, out)
 				return
+			} else if out != nil {
+				// 没搜到≠没发生：各源超时/报错的原文要带回前端，
+				// 否则界面只剩一句「没有结果」，看不出是源站挂了。
+				goOut = out
 			}
 		}
 	}
@@ -199,9 +207,20 @@ func (a *API) handleOnlineSearch(w http.ResponseWriter, r *http.Request) {
 		params.Set("limit", l)
 	}
 	var out map[string]any
-	if err := a.online.do(r.Context(), "GET", "/search", params, nil, &out); err != nil {
-		writeErr(w, 502, "搜索失败："+err.Error())
-		return
+	// 侧车只给一个短预算：它是「一次问十个源」的聚合服务，网络一慢就会拖满
+	// 整个请求。以前这里失败直接 502，界面上就是「搜歌手什么都没有」；
+	// 现在超时/失败都只记一条 errors，把 Go 源已经拿到的结果照常交出去。
+	sctx, cancelSide := context.WithTimeout(r.Context(), 4*time.Second)
+	defer cancelSide()
+	var sideErr string
+	if err := a.online.do(sctx, "GET", "/search", params, nil, &out); err != nil {
+		sideErr = err.Error()
+		if out == nil {
+			out = map[string]any{"items": []any{}, "errors": []any{}}
+		}
+		if errs, ok := out["errors"].([]any); ok {
+			out["errors"] = append(errs, map[string]any{"source": "sidecar", "error": sideErr})
+		}
 	}
 	// 部分源会把空字段写成字符串 "NULL"/"None"，统一抹平成空串，
 	// 否则界面上会出现一堆 NULL。
@@ -222,9 +241,213 @@ func (a *API) handleOnlineSearch(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if goOut != nil {
+		// 把 Go 源各自的失败原因并进来（同一份 errors 数组，前端只认这一处）。
+		goErrs, _ := goOut["errors"].([]any)
+		cur, _ := out["errors"].([]any)
+		out["errors"] = append(cur, goErrs...)
+	}
 	applyOnlineMatch(out, q, match)
+	// sidecar 的 duration 是文本（"3:51"），秒数在 duration_s：统一成数字再出去，
+	// 否则前端与「加入歌单 / 收藏」拿到的时长恒为 0。
+	normalizeItemDurations(out)
 	backfillCovers(r.Context(), out, 12, 6*time.Second)
 	writeJSON(w, 200, out)
+}
+
+// handleOnlineArtists 是「按歌手搜」的后端：源站普遍没有稳定的歌手检索接口
+// （酷狗有、网易云要 weapi 加密、咪咕改名频繁），所以这里不赌单一接口——
+// 拿一次歌曲搜索的结果按演唱者聚合成歌手条目，顺带回一张代表封面。
+// 前端点歌手名再用「歌曲」模式按这个名字搜一遍，等于自己拼出了歌手页。
+func (a *API) handleOnlineArtists(w http.ResponseWriter, r *http.Request) {
+	if !a.onlineOrFail(w) {
+		return
+	}
+	q := searchKeyword(r)
+	if q == "" {
+		writeErr(w, 400, "缺少搜索关键词")
+		return
+	}
+	// 聚合要比普通搜索看得多一点，否则小众歌手聚合不出条目。
+	opts := a.goSearchOpts(r)
+	if opts.Limit < 60 {
+		opts.Limit = 60
+	}
+	var raw []any
+	errs := make([]any, 0, 4)
+	if onlineGoEnabled() {
+		if names, ok := goSearchPlan(r.URL.Query().Get("sources")); ok {
+			if out, _ := a.goSearchAll(r.Context(), q, opts, names); out != nil {
+				if got, ok := out["items"].([]any); ok {
+					raw = append(raw, got...)
+				}
+				if e, ok := out["errors"].([]any); ok {
+					errs = append(errs, e...)
+				}
+			}
+		}
+	}
+	// 只有 Go 源几乎什么都没拿到才回头问 sidecar：它一次扇出十来个源，
+	// 慢的时候要 8–9 秒，以前按 <20 条就补问，等于让正常查询也去等它。
+	if a.online != nil && len(raw) < 5 {
+		params := url.Values{}
+		params.Set("q", q)
+		params.Set("limit", strconv.Itoa(opts.Limit))
+		var out map[string]any
+		// 9s：sidecar 一次搜索要扇出十来个源，4s 在冷启动/被限流时几乎必超，
+		// 用户看到的就是「偶现超时」。这里给足预算，超了也不当作失败（见下面的 errs 过滤）。
+		sctx, cancel := context.WithTimeout(r.Context(), 9*time.Second)
+		if err := a.online.do(sctx, "GET", "/search", params, nil, &out); err == nil {
+			if got, ok := out["items"].([]any); ok {
+				raw = append(raw, got...)
+			}
+		} else {
+			errs = append(errs, map[string]any{"source": "sidecar", "error": err.Error()})
+		}
+		cancel()
+	}
+
+	// 聚合：一个条目可能挂着「A、B」「A/B」「A & B」多个演唱者，先拆再计数。
+	type agg struct {
+		Name   string
+		Count  int
+		Cover  string
+		Source string
+		Sample string
+	}
+	byName := map[string]*agg{}
+	order := make([]*agg, 0, 16)
+	for _, v := range raw {
+		m, ok := v.(map[string]any)
+		if !ok {
+			continue
+		}
+		singer := strings.TrimSpace(asStr(m["singer"]))
+		if singer == "" || strings.EqualFold(singer, "null") {
+			continue
+		}
+		for _, one := range splitSingerField(singer) {
+			key := strings.ToLower(one)
+			it := byName[key]
+			if it == nil {
+				it = &agg{Name: one, Sample: asStr(m["name"])}
+				byName[key] = it
+				order = append(order, it)
+			}
+			it.Count++
+			if it.Cover == "" {
+				it.Cover = asStr(m["cover"])
+			}
+			if it.Source == "" {
+				it.Source = asStr(m["source"])
+			}
+		}
+	}
+	// 排序：查询词命中优先，其次出现次数，再按名字。
+	qNorm := strings.ToLower(strings.TrimSpace(q))
+	sort.SliceStable(order, func(i, j int) bool {
+		hi := strings.Contains(strings.ToLower(order[i].Name), qNorm)
+		hj := strings.Contains(strings.ToLower(order[j].Name), qNorm)
+		if hi != hj {
+			return hi
+		}
+		if order[i].Count != order[j].Count {
+			return order[i].Count > order[j].Count
+		}
+		return order[i].Name < order[j].Name
+	})
+	limit := 30
+	if v := strings.TrimSpace(r.URL.Query().Get("limit")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n < 100 {
+			limit = n
+		}
+	}
+	items := make([]any, 0, limit)
+	for _, it := range order {
+		if len(items) >= limit {
+			break
+		}
+		items = append(items, map[string]any{
+			"name":   it.Name,
+			"count":  it.Count,
+			"cover":  it.Cover,
+			"source": it.Source,
+			"sample": it.Sample,
+		})
+	}
+	// 有结果就别把「某一路超时」甩给用户：歌手页本来就是聚合，缺一路照样能用。
+	if len(items) > 0 {
+		kept := make([]any, 0, len(errs))
+		for _, e := range errs {
+			if m, ok := e.(map[string]any); ok && isTimeoutText(asStr(m["error"])) {
+				continue
+			}
+			kept = append(kept, e)
+		}
+		errs = kept
+	} else if len(errs) > 0 {
+		// 一条都没聚合出来、且确实有源超时：给一句人能看懂的，而不是原始 deadline 文本。
+		srcs := make([]string, 0, len(errs))
+		allTimeout := true
+		for _, e := range errs {
+			m, ok := e.(map[string]any)
+			if !ok {
+				allTimeout = false
+				continue
+			}
+			srcs = append(srcs, asStr(m["source"]))
+			if !isTimeoutText(asStr(m["error"])) {
+				allTimeout = false
+			}
+		}
+		if allTimeout {
+			errs = []any{map[string]any{"source": "sidecar", "error": "源站响应慢（超时），再点一次搜索通常就出来了"}}
+		}
+	}
+	writeJSON(w, 200, map[string]any{"items": items, "count": len(items), "errors": errs})
+}
+
+// isTimeoutText 判断错误文本是不是「等超时了」这一类（各源写法不统一，只能按关键词认）。
+func isTimeoutText(s string) bool {
+	l := strings.ToLower(s)
+	for _, k := range []string{"timeout", "timed out", "deadline exceeded", "超时", "etimedout"} {
+		if strings.Contains(l, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// splitSingerField 拆多演唱者：源站习惯用「、」「/」「&」「feat.」拼接。
+func splitSingerField(s string) []string {
+	// 有的源把 & 转义成字面量「\u0026」再塞进 JSON，先还原，否则拆不开。
+	s = strings.ReplaceAll(s, `\u0026`, "&")
+	f := func(r rune) bool {
+		return r == '、' || r == '/' || r == '&' || r == ',' || r == '，' || r == ';' || r == '；' || r == '|'
+	}
+	out := make([]string, 0, 4)
+	for _, part := range strings.FieldsFunc(s, f) {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		low := strings.ToLower(part)
+		if i := strings.Index(low, "feat."); i > 0 {
+			part = strings.TrimSpace(part[:i])
+			low = strings.ToLower(part)
+		}
+		if i := strings.Index(low, "ft."); i > 0 {
+			part = strings.TrimSpace(part[:i])
+		}
+		if part != "" {
+			// 个别源留下的转义残渣（「周杰伦\」这类）会污染聚合结果，直接削掉。
+			part = strings.Trim(part, "\\ \t")
+			if part != "" {
+				out = append(out, part)
+			}
+		}
+	}
+	return out
 }
 
 func (a *API) handleOnlineDownload(w http.ResponseWriter, r *http.Request) {
@@ -295,6 +518,16 @@ func (a *API) downloadOnline(ctx context.Context, meta downloadMeta, preferSourc
 		})
 		return nil, err
 	}
+	// sidecar 这条支路原来不核时长：源站把 11 秒的试听片段当整首歌发过来时，
+	// 它会照样回 saved=true，片段就进了曲库（酷我/咪咕会员曲常这样）。
+	// 落盘后拿 ffmpeg 读一次，偏短就删掉并把错误抛给调用方，让上层换源。
+	if p, _ := out["path"].(string); p != "" {
+		if short, dur := a.audioLooksTruncated(ctx, p, meta.Name, meta.Duration); short {
+			os.Remove(p)
+			out = nil
+			return nil, fmt.Errorf("%w: 源站只给了 %.0f 秒的试听片段", errShortClip, dur)
+		}
+	}
 	return out, nil
 }
 
@@ -359,6 +592,70 @@ func probeCachePut(res probeResult) {
 		}
 	}
 	probeMu.Unlock()
+}
+
+// ---- 直链短期缓存 ----
+//
+// 播放器一首歌会连发好几个 Range 请求（0- 探长度、拖动、卡了重连），
+// 每个请求都回源重解析一次要 1~20 秒，听感就是「一卡一卡」。
+// 解析出来的可播直链在这里存 15 分钟，后续 Range 直接打源站。
+const directCacheTTL = 15 * time.Minute
+
+type directEntry struct {
+	url  string
+	host string
+	at   time.Time
+}
+
+var (
+	directMu    sync.Mutex
+	directCache = map[string]directEntry{}
+)
+
+func directCacheKey(source, id string) string {
+	s, i := strings.ToLower(strings.TrimSpace(source)), strings.TrimSpace(id)
+	if s == "" || i == "" {
+		return ""
+	}
+	return s + ":" + i
+}
+
+func directCacheGet(key string) (directEntry, bool) {
+	if key == "" {
+		return directEntry{}, false
+	}
+	directMu.Lock()
+	defer directMu.Unlock()
+	e, ok := directCache[key]
+	if !ok || time.Since(e.at) > directCacheTTL {
+		return directEntry{}, false
+	}
+	return e, true
+}
+
+func directCachePut(key, url, host string) {
+	if key == "" || url == "" {
+		return
+	}
+	directMu.Lock()
+	directCache[key] = directEntry{url: url, host: host, at: time.Now()}
+	if len(directCache) > 500 {
+		for k, v := range directCache {
+			if time.Since(v.at) > directCacheTTL {
+				delete(directCache, k)
+			}
+		}
+	}
+	directMu.Unlock()
+}
+
+func directCacheDel(key string) {
+	if key == "" {
+		return
+	}
+	directMu.Lock()
+	delete(directCache, key)
+	directMu.Unlock()
 }
 
 // ---- 边听边存：试听解析出直链后自动入库 ----
@@ -636,9 +933,15 @@ func (a *API) handleOnlinePreview(w http.ResponseWriter, r *http.Request) {
 	}
 	// 试听音质上限：设置页选了 128k/320k 就让 sidecar 降到该档；auto 不传，
 	// 由源站自己给。Go 直链分支没法降质，忽略即可（不为此报错）。
-	if v := qualityParam(a.db.Settings().PreviewQuality); v != "" {
-		q.Set("quality", v)
+	// 在线听歌默认 128k：设置里的 auto 以前一路交白卷，脚本就按自己最高一档给
+	// （flac / flac24bit，一首 25~35MB），而中转镜像实测只有 40~100KB/s，
+	// 边下边播必然一卡一卡。128k 每秒只要 16KB，才留得住缓冲。
+	// 想听高音质在设置里显式选 320k / 无损即可。
+	streamQuality := qualityParam(a.db.Settings().PreviewQuality)
+	if streamQuality == "" {
+		streamQuality = "128k"
 	}
+	q.Set("quality", streamQuality)
 
 	// 直链模式：Go 源已经把可播 URL 解析好了，直接由本进程转发，
 	// 不再让 sidecar 拿着 (source,id) 重搜一遍（那一步在 sidecar 缺该源时必失败）。
@@ -653,6 +956,15 @@ func (a *API) handleOnlinePreview(w http.ResponseWriter, r *http.Request) {
 		directHost = host
 	}
 	direct := rawURL != ""
+	// 刚播过的同一首：直接拿上次解析出来的直链，跳过整条解析链。
+	// App 播放一首歌会连发很多次 Range（起播、拖动、卡顿重连），每次都重新解析
+	// 就是每次十几秒，表现就是「点了没反应 / 播不动」。
+	if !direct {
+		if e, ok := directCacheGet(directCacheKey(q.Get("source"), q.Get("id"))); ok {
+			rawURL, directHost, direct = e.url, e.host, true
+			logf("[preview] %s/%s 命中直链缓存", q.Get("source"), q.Get("id"))
+		}
+	}
 	if !direct && !a.onlineOrFail(w) {
 		return
 	}
@@ -672,15 +984,58 @@ func (a *API) handleOnlinePreview(w http.ResponseWriter, r *http.Request) {
 		Source: q.Get("source"), ID: q.Get("id"), Token: q.Get("token"),
 		Name: q.Get("name"), Singer: q.Get("singer"), Album: q.Get("album"),
 	}
+
+	// 网易云是唯一「id 有效但常常给不出直链」的源（VIP / 独家 / 已下架）：
+	// 点播放会停在 502。这里在请求 sidecar 的同时按歌名去别的源并行备一条直链，
+	// 只有后面三步（sidecar / 自定义源 / Go 源）全失败才用它——正常曲目零额外延迟。
+	var crossCh chan map[string]any
+	if strings.EqualFold(q.Get("source"), "netease") && strings.TrimSpace(q.Get("name")) != "" && onlineGoEnabled() {
+		if co := a.crossOptionsOf(); co.Enabled {
+			crossCh = make(chan map[string]any, 1)
+			crossName, crossSinger := q.Get("name"), q.Get("singer")
+			go func() {
+				defer func() {
+					if rec := recover(); rec != nil {
+						logPanic("preview-cross", rec)
+						crossCh <- nil
+					}
+				}()
+				// 跨源搜索要和「取链」并行跑完才有意义：sidecar 一步就要几秒，
+				// 后面的自定义源重试常常拖到 20 秒开外，跨源若按 8 秒/12 秒收手，
+				// 等真正需要它时结果早被自己的上下文取消了（表现为「明明别源有这首歌，
+				// 换源却永远不生效」）。这里放到 20 秒预算、45 秒上下文，够跑两轮搜索。
+				co2 := co
+				if co2.Budget > 20*time.Second {
+					co2.Budget = 20 * time.Second
+				}
+				cctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 45*time.Second)
+				defer cancel()
+				it, err := a.goResolveCrossSource(cctx, co2, crossName, crossSinger, "netease")
+				if err != nil {
+					logf("[preview-cross] %s/%s 跨源没找到：%v", crossName, crossSinger, err)
+					it = nil
+				}
+				crossCh <- it
+			}()
+		}
+	}
 	var plan *teePlan
 	if !proxyOnly {
 		plan = a.teePrepare(meta)
 	}
 
+	// dropDirect 直链不可用时清缓存并放开兜底。以前只有「假音频」这一种会清缓存，
+	// 而且 direct 一直保持 true，goRetry / lxRetry 两条兜底全被短路——
+	// 一条 403/404/超时的坏直链就能让这首歌在缓存 TTL（15 分钟）内稳定 502。
+	dropDirect := func() {
+		directCacheDel(directCacheKey(q.Get("source"), q.Get("id")))
+		direct, rawURL, directHost = false, "", ""
+	}
 	mk := func(rng string) (*http.Response, error) {
 		if direct {
 			req, err := http.NewRequestWithContext(r.Context(), "GET", rawURL, nil)
 			if err != nil {
+				dropDirect()
 				return nil, err
 			}
 			req.Header.Set("User-Agent", onlineGoUA)
@@ -690,7 +1045,36 @@ func (a *API) handleOnlinePreview(w http.ResponseWriter, r *http.Request) {
 			if rng != "" {
 				req.Header.Set("Range", rng)
 			}
-			return directClient.Do(req)
+			resp, err := directClient.Do(req)
+			if err != nil || resp == nil {
+				dropDirect()
+				if err == nil {
+					err = fmt.Errorf("没有响应")
+				}
+				return nil, fmt.Errorf("直链不可用：%v", err)
+			}
+			// 「200 + JSON 错误体」不是音频：既不能当成功回给播放器，更不能进缓存。
+			if !looksLikeAudioType(resp.Header.Get("Content-Type")) {
+				ct := resp.Header.Get("Content-Type")
+				resp.Body.Close()
+				// 坏链不能留在缓存里：否则后面每一次播放都要先撞一次这个 JSON。
+				dropDirect()
+				return nil, fmt.Errorf("取到的不是音频（%s）", ct)
+			}
+			if resp.StatusCode >= 400 {
+				// 403/404/5xx：缓存必须清掉，并把 direct 放开，让外层的
+				// goRetry / lxRetry 有机会换一条链（响应体留给外层读错误详情）。
+				dropDirect()
+				return resp, nil
+			}
+			// 成功拿到的直链存一份：同一首歌后续的 Range 请求（拖动、重连）
+			// 直接命中缓存，不再回源解析，否则每次都要等 1~20 秒。
+			directCachePut(directCacheKey(q.Get("source"), q.Get("id")), rawURL, directHost)
+			return resp, nil
+		}
+		if a.online == nil {
+			// 直链兜底把 direct 放开后才会走到这里：sidecar 没配就明确报错，别空指针。
+			return nil, errOnlineDisabled
 		}
 		req, err := http.NewRequestWithContext(r.Context(), "GET", a.online.base+"/preview?"+q.Encode(), nil)
 		if err != nil {
@@ -713,7 +1097,205 @@ func (a *API) handleOnlinePreview(w http.ResponseWriter, r *http.Request) {
 			rng = "bytes=" + strconv.FormatInt(plan.PartSize, 10) + "-"
 		}
 	}
-	resp, err := mk(rng)
+
+	// lxRetry：sidecar 拿不到直链（连不上、502/403/404）时，用洛雪自定义源再取一次，
+	// 拿到直链就改走本进程的直连代理。歌单/搜索条目全靠 sidecar 解析，会员曲在那边
+	// 常常直接 502——不兜这一次，用户点歌就只剩一句提示。
+	lxRetry := func() (*http.Response, error) {
+		if direct || a.lx == nil || q.Get("source") == "" {
+			return nil, fmt.Errorf("没有可用的自定义源")
+		}
+		src := lxSourceKey(q.Get("source"))
+		if src == "" {
+			return nil, fmt.Errorf("源 %s 不支持自定义源", q.Get("source"))
+		}
+		if _, _, on := a.lx.enabledFor(src); !on {
+			return nil, fmt.Errorf("源 %s 未启用自定义源脚本", src)
+		}
+		// 播放请求等不了脚本慢慢磨：自定义源脚本里最慢的一步是中转镜像探活，
+		// 三个脚本各给 20 秒，App 那边首字节还没出来就已经超时放弃了
+		// （日志里 track/stream -> 206 14177ms 就是这么来的）。播放只给 6 秒，
+		// 超过就交给后面的兜底，宁可换源也不要让播放器干等。
+		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+		item, lerr := a.lxResolveItem(ctx, lxResolveInput{
+			Source:  q.Get("source"),
+			ID:      q.Get("id"),
+			Name:    q.Get("name"),
+			Singer:  q.Get("singer"),
+			Album:   q.Get("album"),
+			Quality: q.Get("quality"),
+		})
+		cancel()
+		if lerr != nil {
+			return nil, lerr
+		}
+		u := strings.TrimSpace(asStr(item["url"]))
+		if u == "" {
+			return nil, fmt.Errorf("脚本没有给出直链")
+		}
+		host, herr := onlineDirectAllowed(u)
+		if herr != nil {
+			return nil, herr
+		}
+		logf("[lx] %s/%s 兜底取链成功（脚本 %v），改走直连代理", q.Get("source"), q.Get("id"), item["lx_script"])
+		direct, rawURL, directHost = true, u, host
+		if plan != nil {
+			plan.abort()
+			plan = a.teePrepare(meta)
+		}
+		r2 := clientRange
+		if plan != nil {
+			r2 = ""
+			if plan.PartSize > 0 {
+				r2 = "bytes=" + strconv.FormatInt(plan.PartSize, 10) + "-"
+			}
+		}
+		return mk(r2)
+	}
+
+	// goRetry：自定义源全挂之后的第二选择。搜索行的条目常常自带 url（Go 源已经解析好），
+	// 而歌单行的条目只有 sidecar 的 stoken——同一个播放动作于是走了两条完全不同的链路，
+	// 表现就是「歌单里的歌取源逻辑不一样」。这里把 Go 源补进 preview 的链路，
+	// 三条路顺序统一成：自定义源 → Go 源 → sidecar。
+	goRetry := func() (*http.Response, error) {
+		if direct || q.Get("source") == "" {
+			return nil, fmt.Errorf("没有可用的 Go 源")
+		}
+		// SY_ONLINE_GO=off 是文档里的总开关（排障时退回纯 sidecar）。
+		// 这里以前漏了这个判断：开关关掉了，preview 仍旧拿 Go 源去解析。
+		if !onlineGoEnabled() {
+			return nil, fmt.Errorf("Go 源已关闭")
+		}
+		// 注意别拿 lxSourceKey 的结果当 Go 源名：洛雪用 wy/kg/kw 这类缩写，
+		// Go 这边认的是 netease/kugou/kuwo，直接改名会得到「源 wy 没有 Go 解析器」。
+		src, ok := goSourceForAny(q.Get("source"))
+		if !ok {
+			return nil, fmt.Errorf("源 %s 没有 Go 解析器", q.Get("source"))
+		}
+		if q.Get("id") == "" && q.Get("name") == "" {
+			return nil, fmt.Errorf("缺少 id/name，Go 源无从解析")
+		}
+		// 网易云「id 有效但给不出直链」占多数（VIP/独家），Go 源往往要等到超时
+		// 才回「no downloadable url」。缩短它，把时间让给并行的跨源兜底。
+		budget := 12 * time.Second
+		if strings.EqualFold(src, "netease") {
+			budget = 5 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), budget)
+		item, gerr := a.goResolveItem(ctx, src, q.Get("id"), q.Get("name"), q.Get("singer"))
+		cancel()
+		if gerr != nil {
+			return nil, gerr
+		}
+		u := strings.TrimSpace(asStr(item["url"]))
+		if u == "" {
+			return nil, fmt.Errorf("Go 源没有给出直链")
+		}
+		host, herr := onlineDirectAllowed(u)
+		if herr != nil {
+			return nil, herr
+		}
+		logf("[preview] %s/%s 改用 Go 源直链", q.Get("source"), q.Get("id"))
+		direct, rawURL, directHost = true, u, host
+		if plan != nil {
+			plan.abort()
+			plan = a.teePrepare(meta)
+		}
+		r2 := clientRange
+		if plan != nil {
+			r2 = ""
+			if plan.PartSize > 0 {
+				r2 = "bytes=" + strconv.FormatInt(plan.PartSize, 10) + "-"
+			}
+		}
+		return mk(r2)
+	}
+
+	// 洛雪自定义源优先：启用脚本就先让脚本取链（sidecar 缺源/会员曲基本必 502）。
+	var lxErr error
+	var goErr error
+	var resp *http.Response
+	var err error
+	// 顺序：Go 原生源 → 自定义源 → sidecar。
+	// 自定义源脚本现在大多落在中转镜像上（实测 0~100KB/s，一首 25MB 的 flac
+	// 边下边播必然一卡一卡），而 Go 源给的是 CDN 直链（实测 300KB/s~6MB/s），
+	// 所以先跑 Go；脚本只做「原生源没有这首歌」时的兜底。
+	if r3, gerr := goRetry(); gerr == nil && r3.StatusCode < 400 {
+		resp, err = r3, nil
+	} else {
+		if gerr != nil {
+			goErr = gerr
+		} else if r3 != nil {
+			r3.Body.Close()
+		}
+		// 跨源并行那条通常更快：网易云 VIP 曲在别的源上多是 CDN 直链，
+		// 比等脚本的中转镜像（0~100KB/s）强得多，所以先给它 6 秒。
+		usedCross := false
+		if crossCh != nil {
+			select {
+			case it := <-crossCh:
+				crossCh = nil // 已经消费掉，后面的 select 不能再等它
+				if it != nil {
+					if u, _ := it["url"].(string); strings.TrimSpace(u) != "" {
+						if host, herr := onlineDirectAllowed(u); herr == nil {
+							rawURL, directHost, direct = u, host, true
+							if plan != nil {
+								plan.abort()
+							}
+							plan = a.teePrepare(meta)
+							usedCross = true
+						}
+					}
+				}
+			case <-time.After(8 * time.Second):
+			}
+		}
+		if usedCross {
+			resp, err = mk(clientRange)
+		} else if r2, lerr := lxRetry(); lerr == nil {
+			resp, err = r2, nil
+		} else {
+			lxErr = lerr
+			resp, err = mk(rng)
+		}
+	}
+	if err != nil {
+		// 前面几条路全灭时，跨源那条并行线可能才刚跑出结果（它要搜好几个源）。
+		// 这里再等它一小会儿，能救回一首总比直接给播放器 502 强。
+		if crossCh != nil {
+			select {
+			case it := <-crossCh:
+				crossCh = nil
+				if u, _ := it["url"].(string); strings.TrimSpace(u) != "" {
+					if host, herr := onlineDirectAllowed(u); herr == nil {
+						rawURL, directHost, direct = u, host, true
+						if plan != nil {
+							plan.abort()
+						}
+						plan = a.teePrepare(meta)
+						resp, err = mk(clientRange)
+					}
+				}
+			// 跨源现在还要在候选上跑自定义源脚本（每个 6 秒），比纯 Go 搜索慢；
+			// 8 秒是「还能救回来」和「别让播放器干等」的折中。
+			case <-time.After(8 * time.Second):
+			}
+		}
+	}
+	if err != nil {
+		// sidecar 连不上/超时：自定义源 → Go 源，都失败才把错误抛给播放器
+		r2, lerr := lxRetry()
+		if lerr == nil {
+			resp, err = r2, nil
+		} else {
+			r3, gerr := goRetry()
+			if gerr == nil {
+				resp, err = r3, nil
+			} else {
+				lxErr = fmt.Errorf("%v；Go 源：%v", lerr, gerr)
+			}
+		}
+	}
 	if err != nil {
 		if plan != nil {
 			plan.abort()
@@ -740,12 +1322,80 @@ func (a *API) handleOnlinePreview(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		if plan != nil {
-			plan.abort()
-		}
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		writeErr(w, 502, "源站返回 "+resp.Status+": "+strings.TrimSpace(string(b)))
-		return
+		// 上游明确报错（502/403/404）：按「Go 源 → 自定义源」再各取一次直链
+		down := func(rs *http.Response) bool {
+			if rs != nil {
+				rs.Body.Close()
+			}
+			return false
+		}
+		if g3, gerr := goRetry(); gerr == nil && g3.StatusCode < 400 {
+			resp.Body.Close()
+			resp = g3
+			defer resp.Body.Close() // 上面那条 defer 绑的是旧 body
+		} else {
+			_ = down(g3)
+			if gerr != nil {
+				goErr = gerr
+			}
+			if r2, lerr := lxRetry(); lerr == nil && r2.StatusCode < 400 {
+				resp.Body.Close()
+				resp = r2
+				defer resp.Body.Close()
+			} else {
+				_ = down(r2)
+				if lerr != nil {
+					lxErr = lerr
+				}
+			}
+		}
+		// 三步全挂时再等并行跨源结果：网易云 VIP 曲在别的源上一般都能播。
+		if resp.StatusCode >= 400 && crossCh != nil {
+			select {
+			case it := <-crossCh:
+				if it != nil {
+					if u, _ := it["url"].(string); strings.TrimSpace(u) != "" {
+						if host, herr := onlineDirectAllowed(u); herr == nil {
+							rawURL, directHost, direct = u, host, true
+							resp.Body.Close()
+							if plan != nil {
+								plan.abort()
+							}
+							plan = a.teePrepare(meta)
+							if r4, e4 := mk(""); e4 == nil && r4.StatusCode < 400 {
+								resp = r4
+								defer resp.Body.Close()
+								goErr = fmt.Errorf("已按歌名换源：%v", it["source"])
+								logf("[preview] %s/%s 换源命中 %v", q.Get("source"), q.Get("id"), it["source"])
+							}
+						}
+					}
+				}
+			case <-time.After(18 * time.Second):
+				// 跨源在 20 秒预算内都算有效：等 6 秒就收手会把「慢一点但有」的源判死。
+				logf("[preview-cross] %s/%s 等跨源超时（18s），按失败处理", q.Get("name"), q.Get("singer"))
+			}
+		}
+		if resp.StatusCode >= 400 {
+			if plan != nil {
+				plan.abort()
+			}
+			detail := []rune(redactBody(strings.TrimSpace(string(b))))
+			if len(detail) > 200 {
+				detail = detail[:200]
+			}
+			msg := "源站返回 " + resp.Status + ": " + string(detail)
+			if lxErr != nil {
+				msg += "；自定义源：" + lxErr.Error()
+			}
+			if goErr != nil {
+				msg += "；Go 源：" + goErr.Error()
+			}
+			logf("[preview] %s/%s 取链失败: %s", q.Get("source"), q.Get("id"), msg)
+			writeErr(w, 502, msg)
+			return
+		}
 	}
 
 	// 续传成功时上游给的是 206 + 后半段；客户端要的是「从头开始的完整流」，
@@ -1047,8 +1697,12 @@ func (a *API) handleOnlineResolve(w http.ResponseWriter, r *http.Request) {
 
 	// LX 自定义源优先：用户在「自定义源」里给这个 source 启用了脚本时，先用脚本取链。
 	// 脚本失败不阻断，记下原因继续走 Go 源 → 跨源 → sidecar，最终条目里带 lx_error。
+	//
+	// 注意这里**不能**按 q.Get("token") 是否为空来跳过：歌单/搜索条目普遍带着 sidecar
+	// 的 stoken 进来，早先带了 token 就不试脚本，于是「洛雪优先」在歌单里等于没生效，
+	// 一路落到 sidecar 拿到 502。stoken 只对 sidecar 有意义，跟脚本取链无关。
 	var lxErr error
-	if a.lx != nil && q.Get("token") == "" && exclude != q.Get("source") {
+	if a.lx != nil && exclude != q.Get("source") {
 		if src := lxSourceKey(q.Get("source")); src != "" {
 			if _, _, on := a.lx.enabledFor(src); on {
 				ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
@@ -1119,7 +1773,7 @@ func (a *API) handleOnlineResolve(w http.ResponseWriter, r *http.Request) {
 			// 浏览器可能提前断开，兜底解析不该被这个取消连带掐掉
 			cctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), crossOpt.Budget+5*time.Second)
 			defer cancel()
-			it, err := goResolveCrossSource(cctx, crossOpt, crossName, crossSinger, crossSource)
+			it, err := a.goResolveCrossSource(cctx, crossOpt, crossName, crossSinger, crossSource)
 			crossCh <- crossRes{item: it, err: err}
 		}()
 	}
@@ -1188,6 +1842,20 @@ func (a *API) handleOnlineResolve(w http.ResponseWriter, r *http.Request) {
 	}
 	// sidecar 有时只回 token 不回直链（源站要 VIP）：这种条目点下载能走 token 代理，
 	// 但试听要的是直链，前端会当成「没有可播版本」。这里用并行兜底顶上。
+	// 但先验一下「源站到底给的是不是这首」——VIP 拿不到直链时源站会按歌名重搜，
+	// 同名不同人的翻唱经常排在第一位，照单全收就会播成别人的版本。
+	if item, ok := out["item"].(map[string]any); ok && !resolveItemMatches(q, item) {
+		gotName, _ := item["name"].(string)
+		gotSinger, _ := item["singer"].(string)
+		logf("[online] resolve 版本对不上：要求 %s/%s，源站给 %s/%s", q.Get("name"), q.Get("singer"), gotName, gotSinger)
+		if alt, ok2 := waitCross(8*time.Second, "本源给的版本对不上，已换源"); ok2 {
+			writeCross(alt)
+			return
+		}
+		writeErr(w, 502, fmt.Sprintf("没找到可播的原版（源站只给了 %s 的版本）%s",
+			strings.TrimSpace(gotName+"/"+gotSinger), lxErrText(lxErr)))
+		return
+	}
 	if item, ok := out["item"].(map[string]any); ok {
 		if u, _ := item["url"].(string); strings.TrimSpace(u) == "" {
 			if alt, ok2 := waitCross(10*time.Second, "源站只给会员版，已换源"); ok2 {
@@ -1211,6 +1879,12 @@ type importTrack struct {
 	Name   string `json:"name"`
 	Singer string `json:"singer"`
 	Album  string `json:"album"`
+	// DurationS 是列表里标注的整首时长（秒）。下载完用它判「是不是只给了试听片段」，
+	// 偏短就当场删文件、换下一个源再试，免得把 11 秒的片段当整首歌存进曲库。
+	DurationS float64 `json:"duration_s"`
+	// Cover 是这条曲目在源站列表里带的封面地址：收藏/导入时存进 Track.OnlineCover，
+	// 歌单里的小封面才不是灰占位（虚拟曲目没有本地文件，取不到 CoverKey）。
+	Cover string `json:"cover"`
 }
 
 // handlePlaylistImport 把在线歌单整单搬进"我的歌单"：
@@ -1222,6 +1896,7 @@ func (a *API) handlePlaylistImport(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Name   string        `json:"name"`
 		Tracks []importTrack `json:"tracks"`
+		Cover  string        `json:"cover"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&in); err != nil {
 		writeErr(w, 400, "参数错误")
@@ -1239,7 +1914,7 @@ func (a *API) handlePlaylistImport(w http.ResponseWriter, r *http.Request) {
 		name = "在线歌单"
 	}
 	user, _ := r.Context().Value(userKey).(string)
-	job := &importJob{ID: randomHex(6), Name: name, Total: len(in.Tracks), Running: true}
+	job := &importJob{ID: randomHex(6), Name: name, Total: len(in.Tracks), Running: true, Cover: strings.TrimSpace(in.Cover)}
 	importMu.Lock()
 	importJobs[job.ID] = job
 	importMu.Unlock()
@@ -1277,43 +1952,78 @@ func (a *API) handlePlaylistImportStatus(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, 200, snapshot)
 }
 
+// importSourceChain 是「整单加入我的歌单」的取源顺序：先试条目本源，再按可下载性
+// 依次试其它源。netease 只在它本身就是本源时试一次——没有登录凭据时它给不出
+// 有效下载地址，排在链里只会白白拖慢每一首。
+func importSourceChain(origin string) []string {
+	origin = strings.ToLower(strings.TrimSpace(origin))
+	chain := make([]string, 0, 5)
+	if origin != "" {
+		chain = append(chain, origin)
+	}
+	for _, s := range []string{"kuwo", "kugou", "qq", "migu", "qianqian"} {
+		if s != origin {
+			chain = append(chain, s)
+		}
+	}
+	return chain
+}
+
+// importOne 用指定源解析并下载一首，返回实际使用的源、token、封面和 sidecar 结果。
+func (a *API) importOne(ctx context.Context, t importTrack, src string) (string, string, string, map[string]any, error) {
+	st := a.db.Settings()
+	// 这里刻意**不走 /resolve**：resolve 带跨源兜底，常在 1.5 秒内把条目改投到
+	// 别的源（netease 最常见），拿回来的 token 就不再属于我们要下载的那个源，
+	// sidecar 于是报「没有有效下载地址」。整单导入要的是「这个源能不能下」，
+	// 直接按 source+id 让 sidecar 自己去解析更准。
+	// 源站列表里带的封面要一路传下去：下载入库后靠它回填 Track.OnlineCover，
+	// 否则导入进来的在线曲目在歌单里全是灰占位。
+	token, cover, id := "", strings.TrimSpace(t.Cover), t.ID
+	body := map[string]any{
+		"source": src, "id": id, "token": token,
+		"name": t.Name, "singer": t.Singer, "album": t.Album, "cover": cover,
+		"prefer_source": src, "prefer_format": st.PreferFormat,
+	}
+	// 单个源最多等 90 秒：kugou/qq 在源站抽风时会一直不回响应头，
+	// 8 分钟的宽容会把整单导入拖成「看起来没反应」。超时就换下一个源。
+	dctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	var out map[string]any
+	if err := a.online.do(dctx, "POST", "/download", nil, body, &out); err != nil {
+		return src, token, cover, nil, err
+	}
+	return src, token, cover, out, nil
+}
+
 func (a *API) runPlaylistImport(job *importJob, tracks []importTrack, user string) {
 	ctx := context.Background()
 	paths := make([]string, 0, len(tracks))
 
 	for _, t := range tracks {
-		// 先解析出带 token 的可播条目（含跨源兜底），再交给 sidecar 下载
-		st := a.db.Settings()
-		q := url.Values{}
-		q.Set("source", t.Source)
-		q.Set("id", t.ID)
-		q.Set("name", t.Name)
-		q.Set("singer", t.Singer)
-		q.Set("prefer_source", st.PreferSource)
-		q.Set("prefer_format", st.PreferFormat)
-		var resolved map[string]any
-		token := ""
-		src := t.Source
-		cover := ""
-		if err := a.online.do(ctx, "GET", "/resolve", q, nil, &resolved); err == nil {
-			if item, ok := resolved["item"].(map[string]any); ok {
-				token, _ = item["token"].(string)
-				if s, ok := item["source"].(string); ok && s != "" {
-					src = s
-				}
-				cover, _ = item["cover"].(string)
+		// 逐源试下载：以前只问一次 /resolve，跨源兜底可能把条目改投到 netease，
+		// 而 netease 没登录时只能给「无有效下载地址」，整单就 0 首入库。
+		// 现在按「本源 → 其它能下的源」顺序各试一次，谁先成谁算。
+		var (
+			out   map[string]any
+			src   = t.Source
+			token string
+			cover string
+			err   error
+		)
+		for _, cand := range importSourceChain(t.Source) {
+			src, token, cover, out, err = a.importOne(ctx, t, cand)
+			if err != nil {
+				continue
 			}
+			if p, _ := out["path"].(string); p != "" {
+				if short, dur := a.audioLooksTruncated(ctx, p, t.Name, int(t.DurationS)); short {
+					os.Remove(p)
+					err = fmt.Errorf("%w: 源站只给了 %.0f 秒的试听片段", errShortClip, dur)
+					continue
+				}
+			}
+			break
 		}
-
-		body := map[string]any{
-			"source": src, "id": t.ID, "token": token,
-			"name": t.Name, "singer": t.Singer, "album": t.Album, "cover": cover,
-			"prefer_source": st.PreferSource, "prefer_format": st.PreferFormat,
-		}
-		dctx, cancel := context.WithTimeout(ctx, 8*time.Minute)
-		var out map[string]any
-		err := a.online.do(dctx, "POST", "/download", nil, body, &out)
-		cancel()
 
 		importMu.Lock()
 		job.Done++
@@ -1375,9 +2085,12 @@ func (a *API) runPlaylistImport(job *importJob, tracks []importTrack, user strin
 	}
 
 	pl := a.db.CreatePlaylist(name, user)
-	if len(ids) > 0 {
+	if len(ids) > 0 || job.Cover != "" {
 		a.db.UpdatePlaylist(pl.ID, func(p *Playlist) bool {
 			p.TrackIDs = append(p.TrackIDs, ids...)
+			if p.Cover == "" {
+				p.Cover = job.Cover
+			}
 			return true
 		})
 	}
@@ -1783,9 +2496,80 @@ func crossNameMatch(want string, cand sources.Song) bool {
 	return true
 }
 
+// singerTokens 把歌手串拆成可比较的片段：去掉括号里的补充说明，按常见分隔符切开，
+// 只留字母数字和汉字（"周杰伦&温岚" → ["周杰伦" "温岚"]）。
+func singerTokens(s string) []string {
+	s = strings.TrimSpace(strings.ToLower(s))
+	if i := strings.IndexAny(s, "(（["); i > 0 {
+		s = s[:i]
+	}
+	r := strings.NewReplacer("、", "/", "&", "/", "，", "/", ",", "/", ";", "/", "；", "/",
+		" feat. ", "/", " feat ", "/", " ft. ", "/", " ft ", "/", " x ", "/", "×", "/")
+	out := make([]string, 0, 4)
+	for _, part := range strings.Split(r.Replace(s), "/") {
+		t := normCrossText(part)
+		if t == "" || t == "群星" || t == "variousartists" || t == "unknown" {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+// crossSingerMatch 候选歌手与原始歌手是否算同一拨人：只要有一对片段互为子串就算。
+// 原歌手或候选歌手为空时放行——合辑条目的歌手字段普遍是空的，硬卡会把可用版本全挡掉。
+func crossSingerMatch(want string, cand sources.Song) bool {
+	w := singerTokens(want)
+	if len(w) == 0 {
+		return true
+	}
+	got := singerTokens(cand.Singer)
+	if len(got) == 0 {
+		return true
+	}
+	for _, g := range got {
+		for _, x := range w {
+			if strings.Contains(g, x) || strings.Contains(x, g) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// resolveItemMatches 判断源站回来的条目到底是不是用户点的那首。
+// 同源同 id 直接算命中；id 变了（换源兜底、源站按歌名重查）就退回比歌名主干和歌手。
+// 网易云这类「VIP 拿不到直链 → 源站按歌名重搜」的链路很容易搜到别人翻唱，
+// 以前是照单全收，播出来就是「点了这首放了那首」。
+func resolveItemMatches(q url.Values, item map[string]any) bool {
+	if item == nil {
+		return false
+	}
+	gotID, _ := item["id"].(string)
+	gotSrc, _ := item["source"].(string)
+	wantID, wantSrc := q.Get("id"), q.Get("source")
+	if gotID != "" && wantID != "" && gotID == wantID && (gotSrc == "" || wantSrc == "" || gotSrc == wantSrc) {
+		return true
+	}
+	gotName, _ := item["name"].(string)
+	if strings.TrimSpace(gotName) == "" {
+		return true // 字段缺失时不做判断，避免把正常结果误杀
+	}
+	core := crossNameCore(q.Get("name"))
+	if core != "" && !strings.Contains(normCrossText(gotName), core) {
+		return false
+	}
+	gotSinger, _ := item["singer"].(string)
+	return crossSingerMatch(q.Get("singer"), sources.Song{Singer: gotSinger})
+}
+
+// extraCrossSources 不在设置页里、但跨源兜底值得一问的源：twot58 是第三方站点
+// （HTML 抓取，慢一点），胜在曲库杂、DJ 版/翻唱版齐，网易云会员曲在那边常有完整版。
+var extraCrossSources = []string{"twot58"}
+
 // goResolveCrossSource 本源拿不到直链时（网易云 VIP/下架最常见），按歌名去别的源
 // 找一首同名可播版本。歌单条目只有元数据，缺的正是这一步。
-func goResolveCrossSource(ctx context.Context, opt crossOptions, name, singer, exclude string) (map[string]any, error) {
+func (a *API) goResolveCrossSource(ctx context.Context, opt crossOptions, name, singer, exclude string) (map[string]any, error) {
 	if !opt.Enabled {
 		return nil, errors.New("跨源兜底已在设置里关闭")
 	}
@@ -1802,25 +2586,82 @@ func goResolveCrossSource(ctx context.Context, opt crossOptions, name, singer, e
 	defer cancel()
 
 	var cands []sources.Song
-	for _, src := range opt.Order {
-		if exclude != "" && src == exclude {
-			continue
-		}
-		if len(cands) >= 8 {
+	nameOnly := 0 // 只对上歌名、歌手对不上的候选：有可播版本但不能自动顶上
+	// 先按「完整歌名 + 歌手」搜一遍；全落空再只按歌名主干重搜一次。
+	// 例：网易云的《游京 (奋斗进行曲)》在别的源上叫《游京》，带括注搜不到，
+	// 只搜主干立刻能找到同一个歌手的版本——不重搜这一遍，VIP 曲就只能干看着。
+	// 设置里可选的是「主流六源」，但第三方站点也有不少完整版（twot58 上连
+	// 《弱水三千 (0.8x|DJ苏熠鸣版)》原唱都在）。跨源兜底本来就只在别的源都失败时
+	// 才跑，顺手把这几个补进来，不为省一次搜索让用户白等一句「没找到」。
+	order := append(append([]string{}, opt.Order...), extraCrossSources...)
+	for round, query := range []string{kw, strings.TrimSpace(core + " " + singer)} {
+		// 第一轮拿到候选**不能**就此收手：先搜回来的往往是同一个源上的试听/付费
+		// 版本，真正有直链的同名版本要靠第二轮的主干名才搜得到。
+		if round == 1 && strings.TrimSpace(query) == strings.TrimSpace(kw) {
 			break
 		}
-		for _, s := range onlineGoSearch(cctx, kw, 5, src) {
-			if s.Source != src || !crossNameMatch(name, s) {
+		if err := cctx.Err(); err != nil {
+			break
+		}
+		// 各源并行搜：串行搜七个源，光搜索就要十几秒，播放器等不起；
+		// 并行之后整轮只花最慢那一个源的时间（twot58 是 HTML 抓取，最慢约 5 秒）。
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		for _, src := range order {
+			if exclude != "" && src == exclude {
 				continue
 			}
-			cands = append(cands, s)
+			wg.Add(1)
+			go func(src string) {
+				defer wg.Done()
+				for _, s := range onlineGoSearch(cctx, query, 8, src) {
+					if s.Source != src || !crossNameMatch(name, s) {
+						continue
+					}
+					// 同名不同人（翻唱、DJ 版挂别人名下）不能当原曲顶上。
+					if !crossSingerMatch(singer, s) {
+						mu.Lock()
+						nameOnly++
+						mu.Unlock()
+						continue
+					}
+					mu.Lock()
+					if len(cands) < 24 {
+						cands = append(cands, s)
+					}
+					mu.Unlock()
+				}
+			}(src)
 		}
+		wg.Wait()
 	}
 	if len(cands) == 0 {
+		if nameOnly > 0 {
+			return nil, fmt.Errorf("其他源只有别的歌手的同名曲（%d 个），没自动替换", nameOnly)
+		}
 		return nil, errors.New("其他源也没有这首歌")
 	}
+	// 候选按源优先级排队：twot58 这类「杂牌站」命中率最高（酷我/咪咕的候选常常
+	// 只有试听或干脆取不到链，白占 ResolveFirst 的前几个名额）。
+	prio := func(src string) int {
+		for i, s := range extraCrossSources {
+			if s == src {
+				return i
+			}
+		}
+		return len(extraCrossSources)
+	}
+	sort.SliceStable(cands, func(i, j int) bool { return prio(cands[i].Source) < prio(cands[j].Source) })
 	song, link, err := sources.ResolveFirst(cctx, dedupeCandidates(cands), 8)
 	if err != nil {
+		// Go 原生解析器只认自己的取链方式，酷狗/酷我上有不少曲目它拿不到
+		// （试听、付费、接口改了），但自定义源脚本能换出可播直链。
+		// 例：《弱水三千 (0.8x|DJ苏熠鸣版)》酷狗 Go 源报 no downloadable url，
+		// 脚本 fish_music 却给了酷我 CDN 的 flac。这里对排在前面的候选再走一趟脚本。
+		if item := a.lxResolveCandidates(ctx, dedupeCandidates(cands), 5); item != nil {
+			item["fallback"] = true
+			return item, nil
+		}
 		return nil, err
 	}
 	item := goSongItem(song)
@@ -1828,6 +2669,51 @@ func goResolveCrossSource(ctx context.Context, opt crossOptions, name, singer, e
 	item["direct"] = true
 	item["fallback"] = true
 	return item, nil
+}
+
+// lxResolveCandidates 对跨源候选逐个问自定义源脚本，返回第一条真能播的直链。
+// 只试前 limit 条、每条 6 秒：候选池是按「歌名+歌手」筛过的，前面的最可能是原唱。
+func (a *API) lxResolveCandidates(ctx context.Context, cands []sources.Song, limit int) map[string]any {
+	if a.lx == nil || len(cands) == 0 {
+		return nil
+	}
+	if limit > len(cands) {
+		limit = len(cands)
+	}
+	for _, s := range cands[:limit] {
+		if err := ctx.Err(); err != nil {
+			return nil
+		}
+		if _, _, on := a.lx.enabledFor(lxSourceKey(s.Source)); !on {
+			continue
+		}
+		cctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		item, err := a.lxResolveItem(cctx, lxResolveInput{
+			Source: s.Source,
+			ID:     s.ID,
+			Name:   s.Name,
+			Singer: s.Singer,
+		})
+		cancel()
+		if err != nil {
+			continue
+		}
+		u := strings.TrimSpace(asStr(item["url"]))
+		if u == "" {
+			continue
+		}
+		if _, herr := onlineDirectAllowed(u); herr != nil {
+			continue
+		}
+		if rerr := a.lxLinkReachable(ctx, u); rerr != nil {
+			continue
+		}
+		logf("[cross] %s 由脚本 %v 换出直链：%s", s.Name, item["lx_script"], u[:min(len(u), 60)])
+		item["url"] = u
+		item["direct"] = true
+		return item
+	}
+	return nil
 }
 
 // ---- merged from online_go.go ----
@@ -2312,6 +3198,36 @@ func goResolvable(source string) (string, bool) {
 	return name, true
 }
 
+// goSourceForAny 把「任何写法的源名」换算成 Go 源名。
+// 洛雪脚本用 wy/kg/kw/tx/mg 这类缩写，前端/在线条目也可能写 netease、网易云；
+// Go 源注册表认的是 netease/kugou/kuwo/migu/gdstudio/qianqian。
+// 不先过这一层，歌单里的歌就会得到「源 wy 没有 Go 解析器」而不去取链。
+func goSourceForAny(raw string) (string, bool) {
+	if s, ok := goResolvable(raw); ok {
+		return s, true
+	}
+	if k := lxSourceKey(raw); k != "" && k != raw {
+		if s, ok := goResolvable(k); ok {
+			return s, true
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "wy", "netease", "网易云", "网易":
+		return goResolvable("netease")
+	case "kw", "kuwo", "酷我":
+		return goResolvable("kuwo")
+	case "kg", "kugou", "酷狗":
+		return goResolvable("kugou")
+	case "tx", "qq", "qq音乐":
+		return goResolvable("gdstudio")
+	case "mg", "migu", "咪咕":
+		return goResolvable("migu")
+	case "bd", "qianqian", "千千":
+		return goResolvable("qianqian")
+	}
+	return "", false
+}
+
 // goResolveItem 用 Go 源把 (source,id) 或 (name,singer) 换成可直接播的条目。
 // 先按 id 直接解析（快），失败再按歌名重搜——歌单里的条目往往只剩元数据。
 func (a *API) goResolveItem(ctx context.Context, source, id, name, singer string) (map[string]any, error) {
@@ -2328,15 +3244,25 @@ func (a *API) goResolveItem(ctx context.Context, source, id, name, singer string
 		if kw != "" {
 			// 重搜时同一个源可能返回别的版本，所以只用本源的候选，别悄悄换源
 			for _, s := range onlineGoSearch(ctx, kw, 5, src) {
-				if s.Source == src {
-					cands = append(cands, s)
+				if s.Source != src {
+					continue
 				}
+				// 重搜结果要卡歌名+歌手：网易云里同名翻唱一大堆，
+				// 不卡就会把「我不难过/李荣浩」当成「我不难过/孙燕姿」播出去。
+				if !crossNameMatch(name, s) || !crossSingerMatch(singer, s) {
+					continue
+				}
+				cands = append(cands, s)
 			}
 		}
 	}
 	song, link, err := sources.ResolveFirstOpts(ctx, dedupeCandidates(cands), 6, a.goSourceTimeout())
 	if err != nil {
 		return nil, err
+	}
+	// 命中之后再过一遍：兜底候选里混进别人翻唱的，宁可报错也不播错的版本。
+	if name != "" && (!crossNameMatch(name, song) || !crossSingerMatch(singer, song)) {
+		return nil, fmt.Errorf("本源只找到别的版本（%s/%s）", song.Name, song.Singer)
 	}
 	// ResolveFirst 命中的可能只是「按 id 拼出来的空壳候选」（没封面没专辑），
 	// 用它覆盖前端条目会让播放条丢封面：从候选里补齐元数据再返回。
@@ -2534,6 +3460,35 @@ func itemNum(it map[string]any, key string) float64 {
 		return float64(v)
 	}
 	return 0
+}
+
+// normalizeItemDurations 把条目的 duration 统一成「秒数」。
+// sidecar 的搜索条目给的是文本时长（"3:51"），秒数另放在 duration_s；前端与
+// 「加入歌单 / 收藏」链路都按数字读，不归一的话时长恒为 0：登记出来的虚拟曲目
+// Duration=0，音质估算（体积÷时长）与试听片段识别一起失效。
+func normalizeItemDurations(out map[string]any) {
+	items, ok := out["items"].([]any)
+	if !ok {
+		return
+	}
+	for _, it := range items {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		if itemNum(m, "duration") > 0 {
+			continue
+		}
+		if secs := itemNum(m, "duration_s"); secs > 0 {
+			m["duration"] = secs
+			continue
+		}
+		if s, ok := m["duration"].(string); ok {
+			if secs := parseDurationText(s); secs > 0 {
+				m["duration"] = secs
+			}
+		}
+	}
 }
 
 func runeLen(s string) int { return len([]rune(s)) }
@@ -3014,7 +3969,9 @@ func (a *API) handleOnlineMeta(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	out := make([]metaResult, len(in.Items))
-	sem := make(chan struct{}, 3)
+	// 并发 6：榜单一次要补 30 行，3 并发时一批要 2.5–4 秒，翻倍后基本压到 1 秒级。
+	// 单项都有 18s 总预算兜着，调高并发只是让「批量」不被串行拖死。
+	sem := make(chan struct{}, 6)
 	var wg sync.WaitGroup
 	for i, it := range in.Items {
 		if strings.TrimSpace(it.Key) == "" {
@@ -3093,7 +4050,7 @@ func (a *API) crossMetaFallback(ctx context.Context, it metaItem) (metaResult, e
 	var item map[string]any
 	var err error
 	for _, nm := range names {
-		item, err = goResolveCrossSource(cctx, opt, nm, it.Singer, it.Source)
+		item, err = a.goResolveCrossSource(cctx, opt, nm, it.Singer, it.Source)
 		if err == nil && item != nil {
 			break
 		}
@@ -3132,8 +4089,40 @@ func (a *API) crossMetaFallback(ctx context.Context, it metaItem) (metaResult, e
 	return res, nil
 }
 
+// kugouMetaFast 用酷狗 playInfo 拿大小/格式/码率；失败返回 ok=false，
+// 让调用方走原来的「解析直链再 HEAD」链路。
+func kugouMetaFast(ctx context.Context, hash string) (metaResult, bool) {
+	u := "http://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=" + url.QueryEscape(hash)
+	b, err := lyricGet(ctx, u, map[string]string{"Referer": "http://m.kugou.com/"})
+	if err != nil {
+		return metaResult{}, false
+	}
+	var r struct {
+		Status   int    `json:"status"`
+		FileSize int64  `json:"fileSize"`
+		ExtName  string `json:"extName"`
+		BitRate  int    `json:"bitRate"`
+		Length   int    `json:"timeLength"`
+	}
+	if json.Unmarshal(b, &r) != nil || r.FileSize <= 0 {
+		return metaResult{}, false
+	}
+	q := ""
+	if r.BitRate > 0 {
+		q = fmt.Sprintf("%dk", r.BitRate)
+	}
+	return metaResult{Size: r.FileSize, Quality: q, Ext: r.ExtName, Duration: int64(r.Length)}, true
+}
+
 func (a *API) resolveMeta(ctx context.Context, it metaItem) metaResult {
 	res := metaResult{}
+	// 酷狗有现成的 playInfo：一次请求（~90ms）就带 fileSize/extName/bitRate，
+	// 没必要为了「大小」去解析直链再 HEAD —— 榜单几十行时那是几十秒的差别。
+	if it.Token == "" && strings.EqualFold(it.Source, "kugou") && strings.TrimSpace(it.ID) != "" {
+		if fast, ok := kugouMetaFast(ctx, it.ID); ok {
+			return fast
+		}
+	}
 	// 列表里本来就有时长，用它把「解析不出码率」的条目估个音质档，别让音质格空着。
 	estimate := func(item map[string]any) {
 		if strings.TrimSpace(asStr(item["quality"])) != "" {
@@ -3152,8 +4141,15 @@ func (a *API) resolveMeta(ctx context.Context, it metaItem) metaResult {
 	if strings.TrimSpace(it.Token) != "" {
 		// sidecar 条目：它自己的 /resolve 会给 size/quality
 		var out map[string]any
-		q := map[string]string{"token": it.Token, "source": it.Source, "id": it.ID, "name": it.Name, "singer": it.Singer}
-		if err := a.online.do(ctx, "POST", "/resolve", nil, q, &out); err != nil {
+		// sidecar 的 /resolve 只注册在 do_GET（do_POST 白名单只有 /download、/probe），
+		// 用 POST 打过去必然 404：这些行的 size/quality/ext 就永远是空的。
+		q := url.Values{}
+		q.Set("token", it.Token)
+		q.Set("source", it.Source)
+		q.Set("id", it.ID)
+		q.Set("name", it.Name)
+		q.Set("singer", it.Singer)
+		if err := a.online.do(ctx, "GET", "/resolve", q, nil, &out); err != nil {
 			res.Error = err.Error()
 			return res
 		}

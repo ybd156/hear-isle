@@ -39,11 +39,14 @@ var (
 	errTeeBusy       = errors.New("tee: 同一首歌正在落盘")
 )
 
-// teeEnabled 读 SY_TEE 开关：默认开启，"0"/"false"/"off"/"no" 关闭。
+// teeEnabled 读 SY_TEE 开关：默认关闭，只有显式 1/true/on/yes 才开启。
+// 早期默认开启（试听即边听边存整首），但试听只是「先听听」，
+// 在在线列表点两下就在库里多出整首歌和一张专辑，这是副作用不是功能；
+// 现在只有显式下载（/api/online/download）才落盘，需要边听边存的人设 SY_TEE=1。
 // 关闭时 /preview 与以前完全一致：纯代理，一个字节都不落盘。
 func teeEnabled() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("SY_TEE"))) {
-	case "0", "false", "off", "no", "disable", "disabled":
+	case "", "0", "false", "off", "no", "disable", "disabled":
 		return false
 	}
 	return true

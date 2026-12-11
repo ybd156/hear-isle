@@ -1073,9 +1073,13 @@ def do_download(payload: dict) -> dict:
         song = token_get(token)
         if song is None:
             raise ApiError(404, "token expired or unknown, retry with source+id")
-        class_name = str(getattr(song, "source", "") or "")
+        # SongInfo.source 是别名（"netease"），_REGISTERED 的键是类名
+        # （"NeteaseMusicClient"）。不归一化的话，凡是 a /search 下发的 token
+        # 都会假报 source not available，整条「导入歌单」通道全灭。
+        raw_src = str(getattr(song, "source", "") or "")
+        class_name = normalize_source(raw_src) or raw_src
         if class_name not in _REGISTERED:
-            raise ApiError(400, f"source not available: {class_name!r}")
+            raise ApiError(400, f"source not available: {alias_of(class_name)}")
         LOG.info("download by token %s... -> %s/%s", token[:8], alias_of(class_name), sid or "?")
     else:
         class_name = normalize_source(payload.get("source", ""))
@@ -1912,6 +1916,32 @@ def do_lyric(payload: dict) -> dict:
 
 
 
+def _pl_int(value) -> int:
+    """歌单接口的计数字段可能是 "177" 这种字符串，转不动就当 0。"""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        try:
+            return int(float(str(value)))
+        except (TypeError, ValueError):
+            return 0
+
+
+def _pl_text(value) -> str:
+    """歌单接口里的作者/名字字段有时是 dict、有时是空串，统一取成字符串。"""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        for key in ("nickname", "userName", "username", "name", "title"):
+            got = value.get(key)
+            if isinstance(got, str) and got:
+                return got
+        return ""
+    if value is None:
+        return ""
+    return str(value)
+
+
 def do_playlist_search(keyword: str, limit: int = 20, source: str = "netease") -> dict:
     """按关键词搜歌单，支持 netease / kuwo。"""
     import requests as _rq
@@ -1929,26 +1959,41 @@ def do_playlist_search(keyword: str, limit: int = 20, source: str = "netease") -
         return _kugou_playlist_search(kw, limit)
     if src != "NeteaseMusicClient":
         raise ApiError(400, f"playlist search not supported for {source}")
-    api = "https://music.163.com/api/search/get/web"
+    # /api/search/get/web 现在对 type=1000（歌单）会回一段字符串（风控页），
+    # 换成 cloudsearch/pc 的 POST 才稳定给结构化结果。
+    api = "https://music.163.com/api/cloudsearch/pc"
+    headers = {"User-Agent": _PREVIEW_UA, "Referer": "https://music.163.com/",
+               "Content-Type": "application/x-www-form-urlencoded"}
+    form = {"s": kw, "type": "1000", "limit": str(limit), "offset": "0", "total": "true"}
     try:
-        resp = _rq.get(api, params={"s": kw, "type": 1000, "limit": limit, "offset": 0},
-                       headers={"User-Agent": _PREVIEW_UA, "Referer": "https://music.163.com/"},
-                       timeout=(10, max(20, int(HTTP_TIMEOUT))))
+        resp = _rq.post(api, data=form, headers=headers,
+                        timeout=(10, max(20, int(HTTP_TIMEOUT))))
         data = resp.json()
     except Exception as err:  # noqa: BLE001
         raise ApiError(502, f"playlist search failed: {type(err).__name__}: {err}")
-    result = (data or {}).get("result") or {}
+    # 源站偶尔回一段字符串（风控页/限流提示），json 解析成功但不是对象：
+    # 直接 .get 会抛 AttributeError，前端只看到「internal error」。
+    if not isinstance(data, dict):
+        raise ApiError(502, "playlist search failed: 源站返回的不是 JSON 对象")
+    result = data.get("result")
+    if not isinstance(result, dict):
+        result = {}
     items = []
-    for pl in (result.get("playlists") or []):
+    raw_pls = result.get("playlists")
+    if isinstance(raw_pls, dict):
+        raw_pls = raw_pls.get("list") or []
+    if not isinstance(raw_pls, list):
+        raw_pls = []
+    for pl in raw_pls:
         if not isinstance(pl, dict):
             continue
-        creator = pl.get("creator") or {}
+        creator = _pl_text(pl.get("creator"))
         items.append({
             "id": str(pl.get("id") or ""),
-            "name": pl.get("name") or "",
-            "cover": pl.get("coverImgUrl") or "",
-            "track_count": int(pl.get("trackCount") or 0),
-            "creator": creator.get("nickname") or "",
+            "name": _pl_text(pl.get("name")),
+            "cover": _pl_text(pl.get("coverImgUrl")),
+            "track_count": _pl_int(pl.get("trackCount")),
+            "creator": creator,
         })
     return {"items": items, "count": len(items), "keyword": kw}
 
@@ -2488,6 +2533,8 @@ def _kuwo_playlist_search(keyword: str, limit: int) -> dict:
         data = _ast.literal_eval(resp.text)
     except Exception as err:  # noqa: BLE001
         raise ApiError(502, f"kuwo playlist search failed: {type(err).__name__}: {err}")
+    if not isinstance(data, dict):
+        raise ApiError(502, "kuwo playlist search failed: 源站返回的不是对象")
     items = []
     for pl in (data.get("abslist") or []):
         if not isinstance(pl, dict):
@@ -2497,12 +2544,12 @@ def _kuwo_playlist_search(keyword: str, limit: int) -> dict:
                                 or pl.get("songcount") or pl.get("count"))
         items.append({
             "id": str(pl.get("playlistid") or pl.get("DC_TARGETID") or pl.get("id") or ""),
-            "name": pl.get("name") or "",
-            "cover": pl.get("pic") or pl.get("hts_pic") or "",
+            "name": _pl_text(pl.get("name")),
+            "cover": _pl_text(pl.get("pic") or pl.get("hts_pic")),
             "track_count": track_count,
             # 前端读 track_count，这里同时给一个 count 别名，免得两边字段名对不上
             "count": track_count,
-            "creator": pl.get("nickname") or pl.get("userName") or "",
+            "creator": _pl_text(pl.get("nickname") or pl.get("userName")),
         })
     return {"items": items, "count": len(items),
             "total": _kuwo_int(data.get("TOTAL") or data.get("HIT")), "keyword": keyword}
@@ -2563,7 +2610,9 @@ def _kugou_playlist_search(keyword: str, limit: int) -> dict:
         data = resp.json()
     except Exception as err:  # noqa: BLE001
         raise ApiError(502, f"kugou playlist search failed: {type(err).__name__}: {err}")
-    body = (data or {}).get("data") or {}
+    body = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(body, dict):
+        body = {}
     items = []
     for pl in (body.get("info") or []):
         if not isinstance(pl, dict):
@@ -2571,17 +2620,17 @@ def _kugou_playlist_search(keyword: str, limit: int) -> dict:
         sid = str(pl.get("specialid") or "")
         if not sid:
             continue
-        count = int(pl.get("songcount") or 0)
+        count = _pl_int(pl.get("songcount"))
         items.append({
             "id": sid,
-            "name": pl.get("specialname") or "",
-            "cover": _kugou_pl_cover(pl.get("imgurl") or pl.get("img") or ""),
+            "name": _pl_text(pl.get("specialname")),
+            "cover": _kugou_pl_cover(_pl_text(pl.get("imgurl") or pl.get("img"))),
             "track_count": count,
             "count": count,
-            "creator": pl.get("nickname") or "",
-            "play_count": int(pl.get("playcount") or 0),
+            "creator": _pl_text(pl.get("nickname")),
+            "play_count": _pl_int(pl.get("playcount")),
         })
-    return {"items": items, "count": len(items), "total": int(body.get("total") or 0), "keyword": keyword}
+    return {"items": items, "count": len(items), "total": _pl_int(body.get("total")), "keyword": keyword}
 
 
 def _kugou_split_filename(name: str) -> tuple[str, str]:

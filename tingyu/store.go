@@ -116,12 +116,25 @@ func OpenDB(dir string) (*DB, error) {
 	}
 	// 老库升级：补 admin/createdAt，公共收藏/历史归到第一个管理员。见 migrateLocked。
 	db.migrate()
+	// 艺术家归一化放在索引之前：专辑/艺术家的 key 都按名字算，
+	// 先收敛再建索引，历史脏数据重启一次就干净（改动的曲目顺手落盘）。
+	if n := applyArtistRules(db.data.Tracks, filepath.Dir(db.path)); n > 0 {
+		log.Printf("[artist] 归一化了 %d 处艺术家名", n)
+		// 启动阶段没有并发，直接落盘：否则每次重启都要重算一遍，
+		// 而且界面上看到的「艺术家数」与 library.json 里存的对不上。
+		db.saveLocked()
+	}
 	db.reindexLocked()
 	log.Printf("[db] 已载入 %d 首 / %d 张专辑 / %d 位艺术家", len(db.data.Tracks), len(db.albums), len(db.artists))
 	return db, nil
 }
 
 // ---- 曲库根目录（支持多目录） ----
+
+// DataDir 返回库文件所在目录（artist-alias.json 等规则文件放这里）。
+func (db *DB) DataDir() string {
+	return filepath.Dir(db.path)
+}
 
 func (db *DB) Roots() []string {
 	db.mu.RLock()
@@ -274,6 +287,61 @@ func (db *DB) UpsertTrack(t *Track) {
 	db.mu.Unlock()
 }
 
+// AddOnlineTrack 登记一条「在线虚拟曲目」：没有本地文件，只有源站 source/id。
+// 必须单独写一个方法，因为 UpsertTrack 只改 data.Tracks，不动 byID 索引；
+// 而 UpdatePlaylist 收尾会拿 byID 过滤「曲目不存在的 id」——没进索引的歌
+// 会被当成脏数据当场删掉，表现就是「收藏成功但歌单是空的」。
+func (db *DB) AddOnlineTrack(t *Track) {
+	db.AddOnlineTracks([]*Track{t})
+}
+
+// AddOnlineTracks 批量登记在线虚拟曲目：整批只重建一次索引、只落盘一次。
+// 收藏一个 1000 首的在线歌单如果逐首走 AddOnlineTrack，就是 1000 次
+// 「O(n) 全表扫描 + reindexLocked 全量重建 + saveLocked 全库 marshal 写盘」，
+// 全程还持着 db.mu 写锁——单个请求能把整站卡死，磁盘上堆 1000 份全库快照。
+func (db *DB) AddOnlineTracks(ts []*Track) {
+	if len(ts) == 0 {
+		return
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	for _, t := range ts {
+		if t == nil {
+			continue
+		}
+		replaced := false
+		for i, old := range db.data.Tracks {
+			if old.ID == t.ID {
+				db.data.Tracks[i] = t
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			db.data.Tracks = append(db.data.Tracks, t)
+		}
+	}
+	// 收藏的歌也要立刻进专辑/艺术家索引，否则「艺术家」页永远是旧数字
+	// （byID 之外还有 byAlbum/byArtist，单写 byID 只会让歌单不空、首页不动）。
+	db.reindexLocked()
+	// 收藏歌单是低频人工操作，直接落盘，别等「攒够 200 条」。
+	db.saveLocked()
+}
+
+// RenormalizeArtists 按当前规则（含用户编辑过的 artist-alias.json）把整库
+// 曲目的艺术家名再过一遍，重建索引并落盘。返回被改动的处数。
+// 供 POST /api/artists/renormalize 调用：改规则不必重启进程。
+func (db *DB) RenormalizeArtists() int {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	n := applyArtistRules(db.data.Tracks, filepath.Dir(db.path))
+	db.reindexLocked()
+	if n > 0 {
+		db.saveLocked()
+	}
+	return n
+}
+
 // RemoveTrack 删一首并立刻落盘。以前只改内存，删除后要等到下一次
 // 「凑够 200 条改动」或进程退出才写库——重启后删掉的歌会原样回来。
 func (db *DB) RemoveTrack(id string) {
@@ -408,6 +476,23 @@ func (db *DB) AlbumCoverKey(albumID string) string {
 	return ""
 }
 
+// AlbumOnlineCover 返回这张专辑里第一首「在线虚拟曲目」的源站封面地址。
+// 虚拟曲目没有本地文件，AlbumCoverKey 永远是空，专辑页就只能画灰音符；
+// 有源站封面时前端走 /api/proxy/image 中转，跟歌单封面是同一条路。
+func (db *DB) AlbumOnlineCover(albumID string) string {
+	if albumID == "" {
+		return ""
+	}
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	for _, t := range db.byAlbum[albumID] {
+		if t.OnlineCover != "" {
+			return t.OnlineCover
+		}
+	}
+	return ""
+}
+
 // reindexLocked 从 tracks 重新推导专辑/艺术家索引。
 // 每次增删改后都整体重建，代价 O(n)，换来索引永不与曲目漂移。
 func (db *DB) reindexLocked() {
@@ -451,7 +536,14 @@ func (db *DB) reindexLocked() {
 		if aa == "" {
 			aa = t.Artist
 		}
-		albumID := albumGroupID(aa, t.Album)
+		// 专辑归属以源站/标签给的字段为准，不按歌名推断归并：源站说它是哪张专辑，
+		// 专辑页上就是哪张（单曲的专辑名等于歌名时，就是一张一张的单曲专辑）。
+		//
+		// 注意这里只算「展示用的专辑名」，**不回写 t.Album**：早先直接
+		// t.Album = displayAlbumName(...) 把展示名写进了库，一次并「单曲」就
+		// 把十首曲目的源专辑名永久改成「单曲」，源数据被自己的展示逻辑污染。
+		albumName := displayAlbumName(t.Album, t.Title)
+		albumID := albumGroupID(aa, albumName)
 		artistID := shortID(normKey(aa, ""))
 		t.AlbumID = albumID
 		t.ArtistID = artistID
@@ -461,7 +553,8 @@ func (db *DB) reindexLocked() {
 
 		al := albums[albumID]
 		if al == nil {
-			al = &Album{ID: albumID, Name: canonicalAlbumName(t.Album), Artist: fallback(aa, "未知艺术家"), Year: t.Year, Genre: t.Genre, AddedAt: t.AddedAt}
+			owner := fallback(aa, "未知艺术家")
+			al = &Album{ID: albumID, Name: albumName, Artist: owner, Year: t.Year, Genre: t.Genre, AddedAt: t.AddedAt}
 			albums[albumID] = al
 		}
 		al.TrackCount++
@@ -500,7 +593,6 @@ func (db *DB) reindexLocked() {
 			}
 		}
 	}
-	// 单曲专辑也计入艺术家专辑数
 	albumSet := map[string]map[string]bool{}
 	for _, al := range albums {
 		aid := shortID(normKey(al.Artist, ""))
@@ -949,6 +1041,56 @@ func (db *DB) FavoriteIDs() map[string]int64 {
 	return db.favoriteIDsLocked(db.defaultOwnerLocked())
 }
 
+// SetOnlineCover 补一条「在线虚拟曲目」的源站封面地址。
+// 早期收藏/导入没有记这个字段，库里那些曲目在歌单里都是灰占位；
+// 只往空值里写，已经有了就不覆盖。
+func (db *DB) SetOnlineCover(id, cover string) bool {
+	cover = strings.TrimSpace(cover)
+	if id == "" || cover == "" {
+		return false
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	t := db.byID[id]
+	if t == nil || t.OnlineSource == "" || strings.TrimSpace(t.OnlineCover) != "" {
+		return false
+	}
+	t.OnlineCover = cover
+	db.saveLocked()
+	return true
+}
+
+// SetOnlineMeta 用源站回填虚拟曲目的专辑名与歌手，并立刻重算专辑/艺人索引。
+// 只动这两个字段，不碰文件名与在线 id。
+func (db *DB) SetOnlineMeta(id, album, singer string) bool {
+	album = strings.TrimSpace(album)
+	singer = strings.TrimSpace(singer)
+	if id == "" || (album == "" && singer == "") {
+		return false
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	t := db.byID[id]
+	if t == nil || strings.TrimSpace(t.OnlineSource) == "" {
+		return false
+	}
+	changed := false
+	if album != "" && album != t.Album {
+		t.Album = album
+		changed = true
+	}
+	if singer != "" && singer != t.Artist {
+		t.Artist = singer
+		changed = true
+	}
+	if !changed {
+		return false
+	}
+	db.reindexLocked()
+	db.saveLocked()
+	return true
+}
+
 // SetFavoriteFor 设置某个用户的收藏。
 func (db *DB) SetFavoriteFor(user, trackID string, on bool) bool {
 	db.mu.Lock()
@@ -1248,6 +1390,20 @@ func (db *DB) TokenUser(tok string) (string, bool) {
 		return "", false
 	}
 	return t.User, true
+}
+
+// AnyToken 随便挑一个还在有效期的会话 token：进程内部自访问（预热在线直链）
+// 拼不出带着 Authorization 的请求，只能借客户端存在库里的 token 过鉴权。
+func (db *DB) AnyToken() string {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	now := time.Now().Unix()
+	for tok, t := range db.data.Tokens {
+		if t.ExpiresAt >= now {
+			return tok
+		}
+	}
+	return ""
 }
 
 // DeleteTokensOf 吊销某个用户的全部 token，keep 指定的那个不动（改密时保留当前会话）。

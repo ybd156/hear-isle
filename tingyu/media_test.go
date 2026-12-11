@@ -1025,8 +1025,10 @@ func TestDownloadMetaCleanStoredText(t *testing.T) {
 			t.Fatalf("%s 里还有转义残留: %q", field, v)
 		}
 	}
-	if tr.Artist != "D小学生&暗号的主人" {
-		t.Fatalf("Artist = %q，期望 %q", tr.Artist, "D小学生&暗号的主人")
+	// `&` 在艺术家字段里是「多人合作」的分隔符：先还原 `\u0026`，
+	// 再由 artistnorm.go 拆成两个人、统一用 `/` 拼回去。
+	if tr.Artist != "D小学生/暗号的主人" {
+		t.Fatalf("Artist = %q，期望 %q", tr.Artist, "D小学生/暗号的主人")
 	}
 	if tr.Album != "小镇故事" {
 		t.Fatalf("Album = %q，期望 %q", tr.Album, "小镇故事")

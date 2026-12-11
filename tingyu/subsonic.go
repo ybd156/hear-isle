@@ -366,14 +366,28 @@ func (a *API) handleSubsonic(w http.ResponseWriter, r *http.Request) {
 	case "getLyrics":
 		title := r.URL.Query().Get("title")
 		artist := r.URL.Query().Get("artist")
-		tracks, _, _ := a.db.Snapshot()
-		for _, t := range tracks {
-			if (title == "" || strings.EqualFold(t.Title, title)) && (artist == "" || strings.EqualFold(t.Artist, artist)) && t.LyricPath != "" {
-				if b, err := readFileString(t.LyricPath); err == nil {
-					a.writeSub(w, r, &SubEnvelope{Lyrics: &SubLyrics{Artist: t.Artist, Title: t.Title, Value: b}})
-					return
+		// 先按 id 精确找（客户端播放时手上就有 id），再按歌名+歌手找。
+		// 命中曲目后走 lyricForTrack：本地 .lrc → 同目录同名 .lrc → 在线刮一次。
+		t := a.db.Track(r.URL.Query().Get("id"))
+		if t == nil && title != "" {
+			tracks, _, _ := a.db.Snapshot()
+			for _, x := range tracks {
+				if strings.EqualFold(x.Title, title) && (artist == "" || strings.EqualFold(x.Artist, artist)) {
+					t = x
+					break
 				}
 			}
+		}
+		if t != nil {
+			if b := a.lyricForTrack(t); strings.TrimSpace(b) != "" {
+				a.writeSub(w, r, &SubEnvelope{Lyrics: &SubLyrics{Artist: t.Artist, Title: t.Title, Value: b}})
+				return
+			}
+		}
+		// 曲库里没有这首（远程曲目/漫游），直接按歌名+歌手刮一次。
+		if b := a.lyricForName(title, artist); strings.TrimSpace(b) != "" {
+			a.writeSub(w, r, &SubEnvelope{Lyrics: &SubLyrics{Artist: artist, Title: title, Value: b}})
+			return
 		}
 		a.writeSub(w, r, &SubEnvelope{Lyrics: &SubLyrics{}})
 	case "getPlaylists":

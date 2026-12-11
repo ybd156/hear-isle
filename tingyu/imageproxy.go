@@ -24,7 +24,13 @@ func (a *API) handleImageProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden url", 403)
 		return
 	}
+	a.serveImageURL(w, r, raw)
+}
 
+// serveImageURL 取远端图片并落盘缓存后回给客户端。
+// compat 层（官方 App 的封面接口）也复用它：在线收藏的虚拟曲目只有源站图片地址，
+// 没有本地封面文件，App 那边就是靠这个接口把封面取走的。
+func (a *API) serveImageURL(w http.ResponseWriter, r *http.Request, raw string) {
 	dir := filepath.Join(a.db.Dir(), "imgcache")
 	key := sha1hex(raw)
 	for _, ext := range []string{".jpg", ".png", ".webp", ".gif"} {

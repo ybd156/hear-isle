@@ -37,6 +37,15 @@ type Track struct {
 	// Hidden 标记同一首歌的重复副本（同艺人+标题+近似时长），
 	// 默认不展示，带 ?dup=1 时才返回，避免列表里一首歌出现好几次。
 	Hidden bool `json:"hidden,omitempty"`
+	// OnlineSource / OnlineID 标记「在线虚拟曲目」：它没有本地文件，
+	// 只记住源站（kuwo/kugou/qq/…）和那首歌的 id，播放时实时取流。
+	// 有了它，在线歌单才能「直接加入我的歌单」而不必先整单下载。
+	OnlineSource string `json:"onlineSource,omitempty"`
+	OnlineID     string `json:"onlineId,omitempty"`
+	// OnlineCover 是虚拟曲目在源站的封面地址（收藏/导入时顺手记下来）。
+	// 虚拟曲目没有本地文件当然也没有 CoverKey，不记这一条，歌单里的
+	// 小封面永远是灰色占位符——用户以为「封面没同步」。
+	OnlineCover string `json:"onlineCover,omitempty"`
 
 	// 运行时字段，不落盘
 	AlbumID  string `json:"albumId"`
@@ -44,12 +53,16 @@ type Track struct {
 }
 
 type Album struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	Artist     string `json:"artist"`
-	Year       int    `json:"year"`
-	Genre      string `json:"genre"`
-	CoverKey   string `json:"coverKey"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Artist   string `json:"artist"`
+	Year     int    `json:"year"`
+	Genre    string `json:"genre"`
+	CoverKey string `json:"coverKey"`
+	// Cover 是「拿不到本地封面时」的兜底地址：在线虚拟曲目没有本地文件，
+	// 专辑封面只能回落到源站图（经 /api/proxy/image 中转）。
+	// 每次 handleAlbums 现算，不落盘（reindex 时会清空）。
+	Cover      string `json:"cover,omitempty"`
 	TrackCount int    `json:"trackCount"`
 	Duration   int    `json:"duration"`
 	AddedAt    int64  `json:"addedAt"`
@@ -71,6 +84,9 @@ type Playlist struct {
 	TrackIDs  []string `json:"trackIds"`
 	CreatedAt int64    `json:"createdAt"`
 	UpdatedAt int64    `json:"updatedAt"`
+	// Cover 是在线歌单自带的封面地址（只对「从在线歌单导入」的歌单有值）。
+	// 本地歌单没有它，封面从第一首曲目的 CoverKey 派生，见 playlistCoverURL。
+	Cover string `json:"cover,omitempty"`
 }
 
 type HistoryEntry struct {
@@ -124,6 +140,9 @@ type Settings struct {
 	FilenameRule   string `json:"filenameRule"`   // 文件名兜底规则：auto / split / title
 	CoverEnrichOff bool   `json:"coverEnrichOff"` // 关闭入库后自动补封面（默认关=开着）
 	LyricEnrichOff bool   `json:"lyricEnrichOff"` // 关闭入库后自动补歌词（默认关=开着）
+	// ScrapeFields 记住上一次在刮削页勾选的字段，下次进页面沿用（空=用默认的封面+专辑）。
+	// 存在服务端而不是 localStorage：同一个人换设备/换浏览器不必重勾。
+	ScrapeFields []string `json:"scrapeFields"`
 }
 
 type User struct {

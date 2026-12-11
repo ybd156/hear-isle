@@ -1781,6 +1781,9 @@ type teeEnv struct {
 
 func newTeeEnv(t *testing.T, upstreamURL string) *teeEnv {
 	t.Helper()
+	// 用例只验边听边存的落盘逻辑，上游是 httptest。preview 现在是「Go 源优先」，
+	// 不关掉它，每个用例都会拿假 id 去打真源，卡在 DNS/超时上（实测整包挂死）。
+	t.Setenv("SY_ONLINE_GO", "off")
 	lib := t.TempDir()
 	dataDir := t.TempDir()
 	db, err := OpenDB(dataDir)
@@ -2030,6 +2033,37 @@ func TestTeeDisabledWritesNothing(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(env.lib, "在线")); !os.IsNotExist(err) {
 		t.Fatalf("SY_TEE=0 不应转正: %v", err)
+	}
+}
+
+// 4b) 默认（没设 SY_TEE）：试听是纯代理，不落盘、不入库。
+// 用户反馈「试听就下专辑和歌」——默认开启边听边存会在点一下试听时
+// 就往库里塞整首歌和一张专辑，所以默认值改成关闭。
+func TestTeeOffByDefault(t *testing.T) {
+	t.Setenv("SY_TEE", "")
+	body := teeTestAudio(128 << 10)
+	up := &teeUpstream{body: body}
+	upSrv := httptest.NewServer(http.HandlerFunc(up.handle))
+	defer upSrv.Close()
+	env := newTeeEnv(t, upSrv.URL)
+
+	if plan := env.api.teePrepare(downloadMeta{Source: "netease", ID: "1005", Name: "默认", Singer: "测试"}); plan != nil {
+		t.Fatalf("未开启 SY_TEE 时不应下发落盘计划: %+v", plan)
+	}
+	resp := env.get(teeQueryFor("1005"))
+	got, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, body) {
+		t.Fatalf("默认应正常代理：%d vs %d", len(got), len(body))
+	}
+	if entries, err := os.ReadDir(filepath.Join(env.db.Dir(), "tee")); err == nil && len(entries) > 0 {
+		t.Fatalf("默认不应产生 .part，实际 %d 个文件", len(entries))
+	}
+	if _, err := os.Stat(filepath.Join(env.lib, "在线")); !os.IsNotExist(err) {
+		t.Fatalf("默认不应转正入库: %v", err)
 	}
 }
 

@@ -257,6 +257,13 @@ func (s *Scanner) scanOne(root, path string, seen *seenSet) string {
 	fillFromFilename(t, path, s.db.Settings().FilenameRule)
 	cleanTrackTextFields(t) // 文件名兜底出来的文本同样可能带转义
 
+	// 艺术家归一化：第三方标签常把整条署名塞进 singer（「A/B/C/D/E」），
+	// 不收敛的话艺术家页会被「一首歌一个条目」冲垮。见 artistnorm.go。
+	t.Artist = NormalizeArtistField(s.db.DataDir(), t.Artist)
+	if strings.TrimSpace(t.AlbumArtist) != "" {
+		t.AlbumArtist = NormalizeArtistField(s.db.DataDir(), t.AlbumArtist)
+	}
+
 	if key := s.covers.Put(m.Cover); key != "" {
 		t.CoverKey = key
 	} else if key := s.dirCover(filepath.Dir(path)); key != "" {
@@ -300,7 +307,14 @@ func (s *Scanner) albumCover(t *Track) string {
 	if t == nil || albumUnknown(t.Album) {
 		return ""
 	}
-	return s.db.AlbumCoverKey(albumGroupID(t.AlbumArtist, t.Album))
+	// 聚合键必须和 reindexLocked 里算的一模一样（专辑艺人空则退到歌手、
+	// 专辑名过 displayAlbumName），否则这里查不到同专辑已有的封面，
+	// 每首歌都白跑一次联网拉图。
+	aa := t.AlbumArtist
+	if aa == "" {
+		aa = t.Artist
+	}
+	return s.db.AlbumCoverKey(albumGroupID(aa, displayAlbumName(t.Album, t.Title)))
 }
 
 func (s *Scanner) saveLyrics(id, body string) string {
@@ -343,6 +357,10 @@ func (s *Scanner) prune(seen *seenSet) int {
 	tracks, _, _ := s.db.Snapshot()
 	removed := 0
 	for _, t := range tracks {
+		// 在线虚拟曲目没有本地文件，不在 seen 里属于正常现象，不能当「文件被删」清掉。
+		if t.OnlineSource != "" {
+			continue
+		}
 		seen.mu.Lock()
 		_, ok := seen.m[trackKey(t.Root, t.RelPath)]
 		seen.mu.Unlock()

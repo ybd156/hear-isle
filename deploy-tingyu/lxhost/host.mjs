@@ -942,12 +942,25 @@ async function main() {
     return 0;
   }
   if (args.serve) return startServe(args);
+  cliMode = true;
   return runCli(args);
 }
 
+// CLI 模式下必须主动退出：源脚本常留 version.json 轮询、定时器、keep-alive 连接，
+// 事件循环永远不空，进程会一直挂着。Go 侧等的是「进程退出」，于是「校验其实成功了，
+// 却一直等到超时」——用户看到的就是「添加不进去」。结果已经在 stdout 里，flush 后直接退。
+let cliMode = false;
+
 main()
   .then((code) => {
-    if (typeof code === 'number' && code !== 0) process.exitCode = code;
+    const rc = typeof code === 'number' ? code : 0;
+    if (cliMode) {
+      process.exitCode = rc;
+      process.stdout.write('', () => process.exit(rc));
+      setTimeout(() => process.exit(rc), 300).unref?.();
+      return;
+    }
+    if (rc !== 0) process.exitCode = rc;
   })
   .catch((e) => {
     const stage = e && e.stage ? e.stage : 'init';

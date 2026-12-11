@@ -40,6 +40,11 @@ type API struct {
 	httpAddr string
 	tlsAddr  string
 
+	// 反代子路径前缀（main 在启动时注入，缺省为空 = 根路径）。
+	// 服务端回环请求（虚拟曲目取流、后台预热）必须带上它，否则挂在 /tingyu 下时
+	// 回环会 404，表现就是「在线曲目点了没声音」。
+	basePath string
+
 	// 分享链接仓库（<data>/shares.json），首次用接口时懒加载
 	shareOnce  sync.Once
 	shareMu    sync.Mutex
@@ -55,6 +60,11 @@ type API struct {
 func (a *API) SetListen(httpAddr, tlsAddr string) {
 	a.httpAddr = httpAddr
 	a.tlsAddr = tlsAddr
+}
+
+// SetBasePath 由 main 在启动时注入反代子路径前缀（如 /tingyu），留空表示根路径。
+func (a *API) SetBasePath(prefix string) {
+	a.basePath = NormalizeBasePath(prefix)
 }
 
 // SetShutdown 由 main 注入退出回收动作（例如停掉自动拉起的 sidecar）。
@@ -152,6 +162,8 @@ func (a *API) Routes() http.Handler {
 	// ---- 扫描 ----
 	mux.HandleFunc("POST /api/scan", a.auth(a.requireAdmin(a.handleScan)))
 	mux.HandleFunc("GET /api/scan", a.auth(a.handleScanState))
+	mux.HandleFunc("POST /api/upload", a.auth(a.requireAdmin(a.handleUpload)))
+	mux.HandleFunc("POST /api/scrape", a.auth(a.requireAdmin(a.handleScrape)))
 
 	// ---- 曲库目录 / 文件夹浏览 ----
 	mux.HandleFunc("GET /api/library/roots", a.auth(a.handleRoots))
@@ -162,6 +174,7 @@ func (a *API) Routes() http.Handler {
 	// ---- 在线搜歌（musicdl sidecar 代理） ----
 	mux.HandleFunc("GET /api/online/health", a.auth(a.handleOnlineHealth))
 	mux.HandleFunc("GET /api/online/search", a.auth(a.handleOnlineSearch))
+	mux.HandleFunc("GET /api/online/artists", a.auth(a.handleOnlineArtists))
 	mux.HandleFunc("GET /api/online/search/stream", a.auth(a.handleOnlineSearchStream))
 	mux.HandleFunc("GET /api/online/alternatives", a.auth(a.handleOnlineAlternatives))
 	mux.HandleFunc("POST /api/online/download", a.auth(a.handleOnlineDownload))
@@ -177,6 +190,19 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/online/downloads", a.auth(a.handleClearDownloads))
 	mux.HandleFunc("POST /api/online/playlist/import", a.auth(a.handlePlaylistImport))
 	mux.HandleFunc("GET /api/online/playlist/import/{id}", a.auth(a.handlePlaylistImportStatus))
+	// 在线歌单直接收藏：只登记虚拟曲目（不下载），播放时实时取流。
+	mux.HandleFunc("POST /api/online/playlist/favorite", a.auth(a.handleOnlineFavorite))
+	// 老数据补封面：虚拟曲目早期没记 OnlineCover，歌单里全是灰占位。
+	// 启动要回源站搜全库（后台跑），只给管理员；进度用 GET 查。
+	mux.HandleFunc("POST /api/online/cover-backfill", a.auth(a.requireAdmin(a.handleOnlineCoverBackfill)))
+	mux.HandleFunc("GET /api/online/cover-backfill", a.auth(a.handleOnlineCoverBackfillState))
+	// 排行榜：热歌/新歌/飙升/原创，点开即可播、可整榜存成歌单。
+	mux.HandleFunc("GET /api/online/charts", a.auth(a.handleOnlineCharts))
+	mux.HandleFunc("GET /api/online/chart", a.auth(a.handleOnlineChart))
+	// 艺术家归一化：改完 data 目录的 artist-alias.json 后 POST 一次即生效。
+	mux.HandleFunc("GET /api/artists/rules", a.auth(a.handleArtistRules))
+	mux.HandleFunc("POST /api/artists/rules", a.auth(a.requireAdmin(a.handleArtistRulesSave)))
+	mux.HandleFunc("POST /api/artists/renormalize", a.auth(a.requireAdmin(a.handleArtistRenormalize)))
 
 	// ---- 洛雪音乐（LX Music）自定义源 ----
 	mux.HandleFunc("GET /api/lx/scripts", a.auth(a.requireAdmin(a.handleLXScripts)))
@@ -185,6 +211,7 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("POST /api/lx/scripts/{id}/enable", a.auth(a.requireAdmin(a.handleLXEnable)))
 	mux.HandleFunc("POST /api/lx/order", a.auth(a.requireAdmin(a.handleLXOrder)))
 	mux.HandleFunc("POST /api/lx/scripts/{id}/test", a.auth(a.requireAdmin(a.handleLXTest)))
+	mux.HandleFunc("POST /api/lx/host/start", a.auth(a.requireAdmin(a.handleLXHostStart)))
 
 	// ---- 维护：备份 / 回收站 / 缓存清理 ----
 	mux.HandleFunc("GET /api/backup", a.auth(a.requireAdmin(a.handleBackupList)))
@@ -674,6 +701,8 @@ func (a *API) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		FilenameRule   *string `json:"filenameRule"`
 		CoverEnrichOff *bool   `json:"coverEnrichOff"`
 		LyricEnrichOff *bool   `json:"lyricEnrichOff"`
+		// 刮削页上次勾选的字段（空数组=恢复默认）
+		ScrapeFields *[]string `json:"scrapeFields"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil {
 		writeErr(w, 400, "参数错误")
@@ -811,6 +840,10 @@ func (a *API) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if in.LyricEnrichOff != nil {
 		st.LyricEnrichOff = *in.LyricEnrichOff
 	}
+	if in.ScrapeFields != nil {
+		// 只收己知字段并去重：这条分支不能让脏值进库，下次进页面会拿着它去勾选
+		st.ScrapeFields = sanitizeScrapeFields(*in.ScrapeFields)
+	}
 	a.db.SetSettings(st)
 	writeJSON(w, 200, a.db.Settings())
 }
@@ -867,7 +900,18 @@ func (a *API) handleAlbums(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	limit, offset := pageParams(r, 200)
-	writeJSON(w, 200, map[string]any{"total": len(albums), "items": sliceAlbums(albums, offset, limit)})
+	page := sliceAlbums(albums, offset, limit)
+	// 本地有封面走 /api/cover/<key>；全是在线虚拟曲目的专辑没有 CoverKey，
+	// 回落到第一首的源站封面（经图片代理中转，绕开防盗链）。
+	for _, al := range page {
+		if al.CoverKey != "" {
+			continue
+		}
+		if u := a.db.AlbumOnlineCover(al.ID); u != "" {
+			al.Cover = "/api/proxy/image?url=" + url.QueryEscape(u)
+		}
+	}
+	writeJSON(w, 200, map[string]any{"total": len(albums), "items": page})
 }
 
 func sliceAlbums(as []*Album, offset, limit int) []*Album {
@@ -1111,6 +1155,11 @@ func (a *API) handleStream(w http.ResponseWriter, r *http.Request) {
 // serveFile 输出音频本体，走 http.ServeContent：
 // Range / If-Range / 206 分段全部由标准库处理，播放器拖动进度条才能秒响应。
 func (a *API) serveFile(w http.ResponseWriter, r *http.Request, t *Track) {
+	// 在线虚拟曲目没有本地文件，播放（含 Range）走在线取流回环代理。
+	if t.OnlineSource != "" {
+		a.serveOnline(w, r, t)
+		return
+	}
 	// 浏览器放不了的格式（ape/wma/dsf…）可请求 ?format=mp3 走 ffmpeg 实时转码
 	if f := r.URL.Query().Get("format"); f != "" && a.ffmpeg != "" && !strings.EqualFold(f, t.Format) {
 		a.serveTranscode(w, r, t, f)
@@ -1331,9 +1380,35 @@ func (a *API) handlePlaylists(w http.ResponseWriter, r *http.Request) {
 		if !isAdmin && p.Owner != "" && p.Owner != user {
 			continue
 		}
-		out = append(out, map[string]any{"id": p.ID, "name": p.Name, "comment": p.Comment, "trackCount": len(p.TrackIDs), "updatedAt": p.UpdatedAt})
+		out = append(out, map[string]any{"id": p.ID, "name": p.Name, "comment": p.Comment, "trackCount": len(p.TrackIDs), "updatedAt": p.UpdatedAt, "cover": a.playlistCoverURL(p)})
 	}
 	writeJSON(w, 200, map[string]any{"total": len(out), "items": out})
+}
+
+// playlistCoverURL 给前端一个能直接塞进 <img src> 的地址：
+// 「从在线歌单导入」的歌单用源封面，走 /api/proxy/image 代取（图床有防盗链）；
+// 本地歌单没有源封面，就用第一首曲目的封面——歌单一首歌都没有时返回空串，
+// 前端画占位图标。以前歌单卡片根本没图，看起来像「图片没同步」。
+func (a *API) playlistCoverURL(p *Playlist) string {
+	if p == nil {
+		return ""
+	}
+	if strings.TrimSpace(p.Cover) != "" {
+		return "/api/proxy/image?url=" + url.QueryEscape(strings.TrimSpace(p.Cover))
+	}
+	_, tracks := a.db.Playlist(p.ID)
+	for _, t := range tracks {
+		if t != nil && t.CoverKey != "" {
+			return "/api/cover/" + t.CoverKey
+		}
+	}
+	// 全是虚拟曲目时本地没有任何 CoverKey，退到第一首在源站的封面地址。
+	for _, t := range tracks {
+		if t != nil && strings.TrimSpace(t.OnlineCover) != "" {
+			return "/api/proxy/image?url=" + url.QueryEscape(strings.TrimSpace(t.OnlineCover))
+		}
+	}
+	return ""
 }
 
 func (a *API) handleCreatePlaylist(w http.ResponseWriter, r *http.Request) {
@@ -1367,7 +1442,7 @@ func (a *API) handlePlaylist(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "无权访问该歌单")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"playlist": p, "tracks": tracks})
+	writeJSON(w, 200, map[string]any{"playlist": p, "tracks": tracks, "cover": a.playlistCoverURL(p)})
 }
 
 // canEditPlaylist 歌单归属校验：owner 为空的历史歌单人人可用，
@@ -1420,11 +1495,36 @@ func (a *API) handlePlaylistAdd(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		TrackIDs []string `json:"trackIds"`
 		TrackID  string   `json:"trackId"`
+		// 在线搜索结果的那一行没有本地文件：前端把 source/id/名字一起带上来，
+		// 这里先登记成「虚拟曲目」再进歌单。不然 UpdatePlaylist 收尾会把 byID
+		// 里查不到的 id 当成脏数据当场剪掉——表现就是「提示加入成功、歌单还是空的」。
+		Track *importTrack `json:"track"`
 	}
 	json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in)
 	ids := in.TrackIDs
 	if in.TrackID != "" {
 		ids = append(ids, in.TrackID)
+	}
+	if t := in.Track; t != nil && strings.TrimSpace(t.Source) != "" && strings.TrimSpace(t.ID) != "" {
+		id := onlineTrackID(t.Source, t.ID)
+		if a.db.Track(id) == nil {
+			a.db.AddOnlineTrack(&Track{
+				ID:           id,
+				Title:        t.Name,
+				Artist:       NormalizeArtistField(a.db.DataDir(), t.Singer),
+				Album:        t.Album,
+				Duration:     int(t.DurationS),
+				Format:       "mp3",
+				Size:         int64(t.DurationS * 16000),
+				AddedAt:      nowUnix(),
+				OnlineSource: t.Source,
+				OnlineID:     t.ID,
+				// 虚拟曲目没有本地文件，封面只能靠源站地址记住：
+				// 漏了这个字段，从「加入歌单」进来的歌全是灰占位（与收藏链路不一致）。
+				OnlineCover: strings.TrimSpace(t.Cover),
+			})
+		}
+		ids = append(ids, id)
 	}
 	if len(ids) == 0 {
 		writeErr(w, 400, "没有要添加的曲目")
@@ -1434,6 +1534,7 @@ func (a *API) handlePlaylistAdd(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "无权修改该歌单")
 		return
 	}
+	added := 0
 	ok := a.db.UpdatePlaylist(r.PathValue("id"), func(p *Playlist) bool {
 		seen := map[string]bool{}
 		for _, id := range p.TrackIDs {
@@ -1443,6 +1544,7 @@ func (a *API) handlePlaylistAdd(w http.ResponseWriter, r *http.Request) {
 			if !seen[id] {
 				p.TrackIDs = append(p.TrackIDs, id)
 				seen[id] = true
+				added++
 			}
 		}
 		return true
@@ -1451,7 +1553,7 @@ func (a *API) handlePlaylistAdd(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "歌单不存在")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "added": len(ids)})
+	writeJSON(w, 200, map[string]any{"ok": true, "added": added})
 }
 
 func (a *API) handlePlaylistRemove(w http.ResponseWriter, r *http.Request) {

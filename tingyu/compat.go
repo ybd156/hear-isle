@@ -794,6 +794,31 @@ func compatCoverID(coverKey string) string {
 	return "album_" + coverKey
 }
 
+// 在线收藏的虚拟曲目没有本地封面文件，但带着源站封面地址（OnlineCover）。
+// 给客户端一个虚拟 coverId，compatCover 里再按它去源站取图（复用 imgcache 落盘），
+// 否则官方 App 的「最近播放」「最近添加专辑」全是灰占位。
+const (
+	compatOnlineCoverPrefix      = "online_"
+	compatOnlineAlbumCoverPrefix = "onlinealbum_"
+)
+
+func compatTrackCoverID(t *Track) string {
+	if t.CoverKey != "" {
+		return compatCoverID(t.CoverKey)
+	}
+	if strings.TrimSpace(t.OnlineCover) != "" {
+		return compatOnlineCoverPrefix + t.ID
+	}
+	return ""
+}
+
+func compatAlbumCoverID(al *Album) string {
+	if al.CoverKey != "" {
+		return compatCoverID(al.CoverKey)
+	}
+	return compatOnlineAlbumCoverPrefix + al.ID
+}
+
 // compatAudioSpec 是官方 App 三处（track/list、track/metadata、track/audio-info）
 // 共用的技术参数块。以前三处各写一份、bitrate 一边 bps 一边 kbps，
 // 客户端「歌曲信息」页里码率/位深/大小就时有时无，这里统一成一个口径。
@@ -835,21 +860,25 @@ func compatTrackObj(t *Track, fav map[string]int64) map[string]any {
 	if artistID == "" {
 		artistID = sha1hex("artist:" + t.Artist)[:16]
 	}
+	coverID := compatTrackCoverID(t)
+	// 专辑名与专辑对象保持同一套归一（空/纯标点 → 单曲），否则同一张专辑
+	// 在曲目行和专辑页上会显示成两个名字。
+	albumName := displayAlbumName(t.Album, t.Title)
 	return map[string]any{
 		"guid":    t.ID,
 		"title":   t.Title,
 		"artists": []map[string]any{{"guid": artistID, "name": t.Artist}},
 		"album": map[string]any{
-			"guid": albumID, "name": t.Album, "coverId": compatCoverID(t.CoverKey),
+			"guid": albumID, "name": albumName, "coverId": coverID,
 		},
-		"coverId":     compatCoverID(t.CoverKey),
+		"coverId":     coverID,
 		"duration":    int64(t.Duration) * 1000, // 官方用毫秒
 		"trackNumber": t.TrackNo,
 		"discNumber":  t.DiscNo,
 		"year":        t.Year,
 		"genre":       t.Genre,
 		// 客户端「歌曲信息」页读的就是这些字段：缺一个就整行空着。
-		"albumName":  t.Album,
+		"albumName":  albumName,
 		"artistName": t.Artist,
 		"albumGUID":  albumID,
 		"artistGUID": artistID,
@@ -860,9 +889,13 @@ func compatTrackObj(t *Track, fav map[string]int64) map[string]any {
 		"bitrate":    t.Bitrate * 1000,
 		"bitDepth":   spec["bitDepth"],
 		"isLossless": isLosslessFormat(t.Format),
-		"hasLyric":   strings.TrimSpace(t.LyricPath) != "",
+		// 客户端只有拿到 hasLyric=true 才会去请求 lyric/list；以前这里只看
+		// 「磁盘上有没有 .lrc」，下载来的曲目几乎都没 .lrc，于是客户端整屏「没有歌词」。
+		// 现在按「能刮到」算有：真去请求时 lyricForTrack 会现场抓一次并落盘，
+		// 抓不到就返回空列表，客户端也只是显示没有歌词，不会报错。
+		"hasLyric": strings.TrimSpace(t.LyricPath) != "" || strings.TrimSpace(t.Title) != "",
 		"lyricId": func() string {
-			if strings.TrimSpace(t.LyricPath) != "" {
+			if strings.TrimSpace(t.LyricPath) != "" || strings.TrimSpace(t.Title) != "" {
 				return "local"
 			}
 			return ""
@@ -905,7 +938,7 @@ func compatAlbumObj(al *Album) map[string]any {
 		"guid":       al.ID,
 		"name":       al.Name,
 		"artists":    []map[string]any{{"guid": sha1hex("artist:" + al.Artist)[:16], "name": al.Artist}},
-		"coverId":    compatCoverID(al.CoverKey),
+		"coverId":    compatAlbumCoverID(al),
 		"trackCount": al.TrackCount,
 		"releaseDate": func() string {
 			if al.Year > 0 {
@@ -931,11 +964,21 @@ func compatArtistObj(ar *Artist) map[string]any {
 	}
 }
 
-func compatPlaylistObj(p *Playlist) map[string]any {
+func (a *API) compatPlaylistObj(p *Playlist) map[string]any {
+	// 歌单封面：Playlist.Cover 存的是源站 http(s) 地址（收藏/导入时带过来的），
+	// 没有本地 key 可以拼 playlist_<key>——以前那个前缀判断永不成立，是死分支。
+	// 一律退回第一首的封面（在线收藏的歌单全是虚拟曲目，走 online_<trackId>）。
+	// 以前这里写死空串，客户端歌单页就是一片灰。
+	coverID := ""
+	if len(p.TrackIDs) > 0 {
+		if t := a.db.Track(p.TrackIDs[0]); t != nil {
+			coverID = compatTrackCoverID(t)
+		}
+	}
 	return map[string]any{
 		"guid":       p.ID,
 		"name":       p.Name,
-		"coverId":    "",
+		"coverId":    coverID,
 		"trackCount": len(p.TrackIDs),
 		"createdAt":  p.CreatedAt * 1000,
 		"updatedAt":  p.UpdatedAt * 1000,
@@ -1130,6 +1173,11 @@ func (a *API) compatStream(w http.ResponseWriter, r *http.Request) {
 		compatErr(w, 200, 404, "曲目不存在")
 		return
 	}
+	// 在线虚拟曲目：App 里点播放同样要能出声音，走在线取流而不是本地文件。
+	if t.OnlineSource != "" {
+		a.serveOnline(w, r, t)
+		return
+	}
 	f, err := os.Open(t.Path)
 	if err != nil {
 		compatErr(w, 200, 404, "文件不可读")
@@ -1257,7 +1305,7 @@ func (a *API) compatPlaylistList(w http.ResponseWriter, r *http.Request) {
 		if !a.canEditPlaylist(r, p) {
 			continue // 别人的歌单连名字都不该出现
 		}
-		list = append(list, compatPlaylistObj(p))
+		list = append(list, a.compatPlaylistObj(p))
 	}
 	compatOK(w, map[string]any{"list": list, "total": len(list)})
 }
@@ -1272,7 +1320,7 @@ func (a *API) compatPlaylistDetail(w http.ResponseWriter, r *http.Request) {
 		compatErr(w, 200, 403, "无权访问该歌单")
 		return
 	}
-	compatOK(w, compatPlaylistObj(p))
+	compatOK(w, a.compatPlaylistObj(p))
 }
 
 func (a *API) compatPlaylistBatch(w http.ResponseWriter, r *http.Request) {
@@ -1287,7 +1335,7 @@ func (a *API) compatPlaylistBatch(w http.ResponseWriter, r *http.Request) {
 			if !a.canEditPlaylist(r, p) {
 				continue
 			}
-			list = append(list, compatPlaylistObj(p))
+			list = append(list, a.compatPlaylistObj(p))
 		}
 	}
 	compatOK(w, map[string]any{"list": list})
@@ -1303,6 +1351,9 @@ func (a *API) compatPlaylistTracks(w http.ResponseWriter, r *http.Request) {
 		compatErr(w, 200, 403, "无权访问该歌单")
 		return
 	}
+	// 客户端拉歌单曲目列表后，用户往往几秒内就会点播放。先用这段空档在后台把
+	// 在线曲目的直链解好，按下播放时就能直接开流（否则首字节要等 5~14 秒）。
+	a.warmOnlineURLs(r.Host, tracks)
 	a.compatTrackPage(w, r, tracks, "position,asc")
 }
 
@@ -1381,7 +1432,7 @@ func (a *API) compatSearchPlaylist(w http.ResponseWriter, r *http.Request) {
 	items := compatSlice(hit, page, size)
 	list := make([]map[string]any, 0, len(items))
 	for _, p := range items {
-		list = append(list, compatPlaylistObj(p))
+		list = append(list, a.compatPlaylistObj(p))
 	}
 	compatOK(w, map[string]any{"list": list, "total": len(hit)})
 }
@@ -1423,29 +1474,93 @@ func (a *API) compatSuggest(w http.ResponseWriter, r *http.Request) {
 // ---------- 歌词 / 封面 ----------
 
 func (a *API) compatLyric(w http.ResponseWriter, r *http.Request) {
-	t := a.db.Track(r.URL.Query().Get("trackGUID"))
-	if t == nil {
-		compatOK(w, map[string]any{"list": []any{}, "preferred": 0})
-		return
+	q := r.URL.Query()
+	gid := strings.TrimSpace(q.Get("trackGUID"))
+	text := ""
+	if t := a.db.Track(gid); t != nil {
+		// 本地没有就去在线抓一次（结果会落盘到 <data>/lyrics/<id>.lrc 并回填 LyricPath），
+		// 否则官方客户端对下载曲目永远显示「没有歌词」。
+		// 官方客户端整页只等这一件事，给它比网页更长的预算：9 秒一到就回空列表，
+		// 客户端只会显示「暂无歌词」，而词往往下一秒就落盘了。
+		text = a.lyricForTrackBudget(t, 9*time.Second)
 	}
-	// 本地没有就去在线抓一次（结果会落盘到 <data>/lyrics/<id>.lrc 并回填 LyricPath），
-	// 否则官方客户端对下载曲目永远显示「没有歌词」。
-	text := a.lyricForTrack(t)
+	// 客户端也可能拿不到曲目行（远程/漫游曲目只带歌名与歌手），这时按
+	// title+artist 兜一次，抓到的词按名字哈希落盘，下次同曲直接命中。
+	if strings.TrimSpace(text) == "" {
+		if strings.TrimSpace(q.Get("title")) != "" {
+			text = a.lyricForName(q.Get("title"), q.Get("artist"))
+		}
+	}
+	// 官方客户端的模型是 LyricDto{guid, content, isLRC, offset, source}
+	// 与 LyricDataDto{list, preferred}，且 preferred 存的是**歌词条的 guid**，
+	// 不是下标；source 是整数。以前我们发 id/lyric/source:"local"/preferred:0，
+	// 客户端反序列化后拿不到 content，界面只能显示「暂无歌词」。
+	// 这里按官方形状发，同时保留 id/lyric/language 三个旧键给自研 web 端。
 	list := []any{}
+	preferred := ""
 	if strings.TrimSpace(text) != "" {
+		if gid == "" {
+			// 只有歌名/歌手时也要给一个稳定 guid，让 preferred 能对上条目。
+			sum := sha256.Sum256([]byte(q.Get("title") + "\x00" + q.Get("artist")))
+			gid = hex.EncodeToString(sum[:8])
+		}
 		list = append(list, map[string]any{
+			"guid":     gid,
+			"content":  text,
+			"isLRC":    lyricIsLRC(text),
+			"offset":   0,
+			"source":   1,
 			"id":       "local",
 			"lyric":    text,
-			"source":   "local",
 			"language": "zh",
-			"offset":   0,
 		})
+		preferred = gid
 	}
-	compatOK(w, map[string]any{"list": list, "preferred": 0})
+	compatOK(w, map[string]any{"list": list, "preferred": preferred})
+}
+
+// lyricIsLRC 报告正文里是否带 LRC 时间轴（[mm:ss.xx]）。官方客户端据此决定
+// 走「逐行同步」还是「整段文本」渲染，判定错了会退化成没有时间轴的纯文本。
+func lyricIsLRC(s string) bool {
+	for i := 0; i+3 < len(s); i++ {
+		if s[i] != '[' || s[i+1] < '0' || s[i+1] > '9' {
+			continue
+		}
+		j := i + 1
+		for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+			j++
+		}
+		if j < len(s) && s[j] == ':' {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *API) compatCover(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("coverId")
+	// 虚拟封面：在线收藏的曲目/专辑没有本地文件，直接回源站图片（带落盘缓存）。
+	if strings.HasPrefix(id, compatOnlineAlbumCoverPrefix) {
+		_, tracks := a.db.Album(strings.TrimPrefix(id, compatOnlineAlbumCoverPrefix))
+		for i := range tracks {
+			if u := strings.TrimSpace(tracks[i].OnlineCover); u != "" {
+				a.serveImageURL(w, r, u)
+				return
+			}
+		}
+		compatErr(w, 200, 404, "没有封面")
+		return
+	}
+	if strings.HasPrefix(id, compatOnlineCoverPrefix) {
+		if t := a.db.Track(strings.TrimPrefix(id, compatOnlineCoverPrefix)); t != nil {
+			if u := strings.TrimSpace(t.OnlineCover); u != "" {
+				a.serveImageURL(w, r, u)
+				return
+			}
+		}
+		compatErr(w, 200, 404, "没有封面")
+		return
+	}
 	key := id
 	for _, p := range []string{"track_", "album_", "artist_", "playlist_"} {
 		key = strings.TrimPrefix(key, p)
@@ -2379,7 +2494,7 @@ func (a *API) compatPlaylistCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	owner, _ := a.compatTokenUser(r)
 	p := a.db.CreatePlaylist(name, owner)
-	compatOK(w, compatPlaylistObj(p))
+	compatOK(w, a.compatPlaylistObj(p))
 }
 
 func (a *API) compatPlaylistEdit(w http.ResponseWriter, r *http.Request) {
@@ -2423,7 +2538,7 @@ func (a *API) compatPlaylistEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p, _ := a.db.Playlist(in.GUID)
-	compatOK(w, compatPlaylistObj(p))
+	compatOK(w, a.compatPlaylistObj(p))
 }
 
 func (a *API) compatPlaylistAdd(w http.ResponseWriter, r *http.Request) {
@@ -2494,7 +2609,7 @@ func (a *API) compatPlaylistMutateTracks(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	p, _ := a.db.Playlist(in.GUID)
-	compatOK(w, compatPlaylistObj(p))
+	compatOK(w, a.compatPlaylistObj(p))
 }
 
 func (a *API) compatPlaylistDelete(w http.ResponseWriter, r *http.Request) {

@@ -109,8 +109,33 @@ func (a *API) handleLXScripts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"scripts": rt.store.List(),
 		"sources": lxSourceKeys,
-		"host":    map[string]any{"running": running, "base": base},
+		// 宿主是懒启动的：没取过链就是「未启动」，不是坏了。这里把「能不能起」
+		// 和「为什么没起」一并给出去，页面才能显示有意义的状态而不是干巴巴三个字。
+		"host": map[string]any{
+			"running":  running,
+			"base":     base,
+			"canStart": rt.host.Available() == nil,
+			"reason":   lxHostReason(running),
+		},
 	})
+}
+
+// handleLXHostStart 立即拉起自定义源宿主（页面上「启动宿主」按钮）。
+func (a *API) handleLXHostStart(w http.ResponseWriter, r *http.Request) {
+	rt := a.lx
+	if rt == nil {
+		writeErr(w, 500, "自定义源不可用")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	base, err := rt.host.Start(ctx)
+	ok := err == nil && base != ""
+	out := map[string]any{"running": ok, "base": base, "reason": lxHostReason(ok)}
+	if err != nil {
+		out["error"] = err.Error()
+	}
+	writeJSON(w, 200, out)
 }
 
 // handleLXAdd 上传脚本：先落临时文件跑一次宿主 --list，通过才入库。
@@ -176,6 +201,10 @@ func (a *API) handleLXAdd(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	listed, err := rt.host.List(ctx, tmpPath)
 	if err != nil {
+		if ctx.Err() != nil {
+			writeErr(w, 400, "脚本校验超时（25 秒）：这个脚本初始化太慢或卡死，换一个源脚本试试")
+			return
+		}
 		writeErr(w, 400, "脚本校验失败："+err.Error())
 		return
 	}
@@ -391,13 +420,17 @@ func (a *API) lxLinkFor(ctx context.Context, in lxResolveInput) (lxLink, error) 
 		return lxLink{}, fmt.Errorf("源 %s 未启用自定义源脚本", src)
 	}
 	// 同一个源可以启用多个脚本：按用户排好的优先级依次试，第一个成功的就用它。
-	var firstErr error
+	// 每次失败都记下来（不是只留第一条）：只报首个脚本的错，会让人以为后面的脚本没被试过。
+	var errs []string
+	note := func(err error) {
+		if err != nil {
+			errs = append(errs, err.Error())
+		}
+	}
 	for _, entry := range list {
 		decl := entry.Sources[src]
 		if len(decl.Actions) > 0 && !lxHasString(decl.Actions, "musicUrl") {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("脚本 %s 没有声明 %s 的 musicUrl", entry.Name, src)
-			}
+			note(fmt.Errorf("脚本 %s 没有声明 %s 的 musicUrl", entry.Name, src))
 			continue
 		}
 		quality := lxPickQuality(decl.Qualitys, in.Quality)
@@ -410,9 +443,7 @@ func (a *API) lxLinkFor(ctx context.Context, in lxResolveInput) (lxLink, error) 
 			Info:    info,
 		})
 		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
+			note(fmt.Errorf("脚本 %s 调用失败：%w", entry.Name, err))
 			continue
 		}
 		if !resp.Ok {
@@ -420,24 +451,38 @@ func (a *API) lxLinkFor(ctx context.Context, in lxResolveInput) (lxLink, error) 
 			if stage == "" {
 				stage = "request"
 			}
-			if firstErr == nil {
-				firstErr = fmt.Errorf("脚本 %s 取链失败（%s）：%s", entry.Name, stage, lxFallback(resp.Error, "未知错误"))
-			}
+			note(fmt.Errorf("脚本 %s 取链失败（%s）：%s", entry.Name, stage, lxFallback(resp.Error, "未知错误")))
 			continue
 		}
 		link, err := lxResultURL(resp.Result)
 		if err != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("脚本 %s：%w", entry.Name, err)
+			note(fmt.Errorf("脚本 %s：%w", entry.Name, err))
+			continue
+		}
+		// 脚本能"换到地址"不代表地址能播：中转域名被墙、防盗链、上游 5xx 都会让
+		// 直链变成死链。可达性检查必须放在这个循环里逐个脚本做，否则第一个脚本
+		// 返回一条死链就整体回落到 Go 源，后面明明可用的脚本根本没机会被试。
+		if err := a.lxLinkReachable(ctx, link); err != nil {
+			// 常见的「脚本没坏、它指的中转域名死了」：社区脚本普遍写死
+			// yinyue.haitangw.net 这类免费中转，域名一挂整条脚本就全废，用户看到的是
+			// 「自定义源不能用」。同一家族常有仍活着的镜像（同为 /music/<src>.php），
+			// 这里做一次可验证的改写：改写后仍要过同一个可达性门禁，探不通就用原错误。
+			mirror := lxMirrorURL(link)
+			if mirror != "" {
+				if err2 := a.lxLinkReachable(ctx, mirror); err2 == nil {
+					logf("[lx] %s 的直链域名已失效，自动改写为镜像：%s", entry.Name, mirror)
+					return lxLink{URL: mirror, Quality: quality, Script: entry}, nil
+				}
 			}
+			note(fmt.Errorf("脚本 %s 给的直链不可用：%w", entry.Name, err))
 			continue
 		}
 		return lxLink{URL: link, Quality: quality, Script: entry}, nil
 	}
-	if firstErr == nil {
-		firstErr = fmt.Errorf("源 %s 没有可用的自定义源脚本", src)
+	if len(errs) == 0 {
+		return lxLink{}, fmt.Errorf("源 %s 没有可用的自定义源脚本", src)
 	}
-	return lxLink{}, firstErr
+	return lxLink{}, fmt.Errorf("%s", strings.Join(errs, "；"))
 }
 
 // lxResolveItem 把 LX 直链包成和 goResolveItem 同形状的条目。
@@ -446,11 +491,8 @@ func (a *API) lxResolveItem(ctx context.Context, in lxResolveInput) (map[string]
 	if err != nil {
 		return nil, err
 	}
-	// 脚本换得出地址 ≠ 地址能播：第三方脚本常用中转域名，防盗链/地域限制会直接掐断。
-	// 探不通就回落，避免播放器拿到死链后干等。
-	if err := a.lxLinkReachable(ctx, link.URL); err != nil {
-		return nil, fmt.Errorf("脚本 %s 给的直链不可用：%w", link.Script.Name, err)
-	}
+	// 可达性已在 lxLinkFor 的逐脚本循环里验过（挑脚本时就要知道哪条能播），
+	// 这里再探一次只是白花一个往返：同一批 CDN 偶发 521 还会把刚验过的链误判成死链。
 	item := map[string]any{
 		"source":    in.Source,
 		"id":        in.ID,
@@ -974,6 +1016,7 @@ type lxRuntimeBackend interface {
 	Invoke(ctx context.Context, req lxInvokeRequest) (*lxHostResponse, error)
 	List(ctx context.Context, scriptPath string) (*lxHostResponse, error)
 	Status() (base string, running bool)
+	Start(ctx context.Context) (base string, err error)
 	Available() error
 	Close() error
 }
@@ -992,6 +1035,17 @@ func (n *nodeRuntime) List(ctx context.Context, scriptPath string) (*lxHostRespo
 }
 
 func (n *nodeRuntime) Status() (string, bool) { return n.host.Status() }
+
+// Start 主动拉起宿主（页面上的「启动宿主」按钮）；失败的错因直接给人看。
+func (n *nodeRuntime) Start(ctx context.Context) (string, error) {
+	if err := n.Available(); err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return n.host.ensure()
+}
 
 // Available 只做静态检查（node 可执行文件 + host.mjs 是否存在），不拉起进程。
 func (n *nodeRuntime) Available() error {
@@ -1132,6 +1186,27 @@ func lxSandboxArgs(node, hostScript string, extra ...string) []string {
 	return args
 }
 
+// lxHostDiag 用一句人话说明「为什么现在没在跑」：缺 node、缺 host.mjs，
+// 或者只是还没轮到它（宿主懒启动，第一次取链时才拉起）。
+// lxHostReason 按当前状态给一句话，running 时不要再说「按需启动」，
+// 否则用户点了启动、状态回到页面上还是「没在跑」的味道。
+func lxHostReason(running bool) string {
+	if running {
+		return "自定义源宿主正在运行，取链会优先走脚本"
+	}
+	return lxHostDiag()
+}
+
+func lxHostDiag() string {
+	if _, err := lxNodePath(); err != nil {
+		return "找不到 node：装 node 或设 SY_NODE 指向它"
+	}
+	if _, err := lxHostScriptPath(); err != nil {
+		return "找不到 lxhost/host.mjs：用 SY_LX_HOST 指定，或把 lxhost 目录放在程序旁边"
+	}
+	return "宿主按需启动：第一次取链时自动拉起，平常不常驻"
+}
+
 // lxHostScriptPath 找 lxhost/host.mjs：SY_LX_HOST → 可执行文件旁 → 工作目录。
 func lxHostScriptPath() (string, error) {
 	var tried []string
@@ -1175,6 +1250,10 @@ func lxListOnce(ctx context.Context, scriptPath string, extraReadDirs ...string)
 	dirs := append([]string{filepath.Dir(scriptPath)}, extraReadDirs...)
 	args := append(lxSandboxArgs(node, hostScript, dirs...), hostScript, "--script", scriptPath, "--list")
 	cmd := lxCommandContext(ctx, node, args...)
+	// WaitDelay：node 被 ctx 杀掉后，它派生的子进程/句柄可能还占着 stdout 管道，
+	// cmd.Output() 会一直等管道关闭——表现就是「导入一个混淆脚本，请求永远不返回」。
+	// 给一个兜底等待窗口，超时就强制收尾并返回 ctx 的错误。
+	cmd.WaitDelay = 5 * time.Second
 	lxApplyHidden(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -1359,6 +1438,50 @@ func fetchLXScriptOnce(ctx context.Context, raw string) (string, error) {
 	return fetchLXScriptBody(ctx, raw)
 }
 
+// lxMirrorURL 把「已死的免费中转域名」改写到同家族的活镜像。
+//
+// 社区脚本（海棠系）把地址写死成 http://yinyue.haitangw.net/<src>/<xxx>.php；
+// 该域名早已 Cloudflare 521。同一家族的 https://musicapi.haitangw.net/music/<src>.php
+// 仍在提供服务（wy/kw 实测可用，kg/qq/mg 已废）。这里只做「域名 + 路径前缀」替换，
+// 查询参数原样保留，并在调用方过一次可达性门禁——探不通就当没改写。
+func lxMirrorURL(link string) string {
+	u, err := url.Parse(strings.TrimSpace(link))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	switch host {
+	case "yinyue.haitangw.net", "music.haitangw.cc", "175.27.166.236":
+	default:
+		return ""
+	}
+	seg := strings.Split(strings.Trim(strings.ToLower(u.Path), "/"), "/")
+	if len(seg) == 0 {
+		return ""
+	}
+	var src string
+	switch {
+	case strings.HasPrefix(seg[0], "wy"):
+		src = "wy"
+	case strings.HasPrefix(seg[0], "kw"):
+		src = "kw"
+	case strings.HasPrefix(seg[0], "kg"):
+		src = "kg"
+	case strings.HasPrefix(seg[0], "qq"):
+		src = "qq"
+	case strings.HasPrefix(seg[0], "mg"):
+		src = "mg"
+	default:
+		return ""
+	}
+	q := u.Query()
+	if q.Get("type") == "" {
+		q.Set("type", "mp3")
+	}
+	m := url.URL{Scheme: "https", Host: "musicapi.haitangw.net", Path: "/music/" + src + ".php", RawQuery: q.Encode()}
+	return m.String()
+}
+
 // lxLinkReachable 用 1 字节 Range 探一下自定义源给的直链：脚本能换出地址不代表
 // 地址真能播（常被防盗链/地域限制掐掉，表现为 403/521/空响应）。探不通就让调用方
 // 回落到内置源，而不是把一个死链丢给播放器。
@@ -1375,6 +1498,14 @@ func (a *API) lxLinkReachable(ctx context.Context, link string) error {
 	}
 	req.Header.Set("Range", "bytes=0-0")
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+	// 部分源站(酷我/酷狗/咪咕的 CDN)校验 Referer：探针不带 Referer 会被 403，
+	// 于是「直链其实能播」被误判成死链，整条洛雪链路就被跳过了。这里按域名补上，
+	// 与实际播放(handleOnlinePreview 的直连分支)保持一致。
+	if u, perr := url.Parse(link); perr == nil {
+		if ref := goPlayReferer(strings.ToLower(u.Hostname())); ref != "" {
+			req.Header.Set("Referer", ref)
+		}
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return err
@@ -1383,6 +1514,12 @@ func (a *API) lxLinkReachable(ctx context.Context, link string) error {
 	io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusPartialContent:
+		// 200 也不代表能播：中转镜像对会员曲会回「200 + JSON 错误体」
+		// （{"code":"200000","info":"暂不提供试听地址"}），把这种当成功，
+		// 播放器拿到的就是一串 JSON。判死，让调用方换脚本/换源。
+		if !looksLikeAudioType(resp.Header.Get("Content-Type")) {
+			return fmt.Errorf("直链返回的不是音频（%s）", resp.Header.Get("Content-Type"))
+		}
 		return nil
 	}
 	return fmt.Errorf("直链返回 HTTP %d", resp.StatusCode)

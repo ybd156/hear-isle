@@ -270,6 +270,8 @@ func main() {
 		onlineToken = sidecar.token
 	}
 	api := NewAPI(db, sc, covers, webHandler(), cfg.FFmpeg, newOnlineClient(cfg.OnlineURL, onlineToken))
+	// 回环请求（虚拟曲目取流 / 后台预热）要按同一个前缀拼 URL，先于任何请求注入。
+	api.SetBasePath(cfg.BasePath)
 	// 下载入库的新曲目：扫描收尾后自动走一次「补专辑/封面」，不用用户手动点补全。
 	sc.SetEnrichHook(api.enrichIngestedTracks)
 	api.SetListen(cfg.Addr, cfg.TLSAddr)

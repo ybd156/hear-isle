@@ -1109,7 +1109,9 @@ func TestOnlinePreviewAppliesQualityCap(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	want := []string{"128k", "320k", ""}
+	// auto 不再「交白卷」：源站/脚本的 auto 会给最高一档（flac 25~35MB），
+	// 中转镜像只有 40~100KB/s，边下边播必然卡，所以 preview 把 auto 兜成 128k。
+	want := []string{"128k", "320k", "128k"}
 	if len(got) != len(want) {
 		t.Fatalf("sidecar 收到的请求数不对: %v", got)
 	}
