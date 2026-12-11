@@ -47,6 +47,9 @@ tingyu/tools/**/node_modules/
 # ---- 与听屿无关的历史档案（属另一个产品 fnAudio 与 NAS 运维记录，留在磁盘备查但不进库）----
 docs/legacy/
 
+# ---- 多智能体协作状态（运行时，不进库）----
+.agent-teams/
+
 # ---- 编辑器 / 系统 ----
 .vscode/
 .idea/

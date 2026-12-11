@@ -3,7 +3,7 @@
 ## tingyu/ — 听屿项目文档
 - `DESIGN.md` 前端设计规范（配色/组件/交互，源自 stitch 设计稿）
 - `home.html` 设计参考稿（stitch 产出）
-- `code-map.md` 后端代码地图（62 个 Go 文件 / 20 个域，自动生成）
+- `code-map.md` 后端代码地图（63 个 Go 文件 / 20 个域，自动生成；计数以 `tools/gates/check_docs_counts.mjs` 实跑为准）
 
 ## legacy/ — 历史项目文档（非听屿，仅存档）
 | 目录 | 内容 | 文件数 |
