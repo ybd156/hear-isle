@@ -1,5 +1,5 @@
 // UI 验收：只看可播开关、390 宽布局、队列抽屉、歌单详情（有源时）
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,8 +9,9 @@ const PASS = process.env.SY_PASS || 'admin';
 const CHROME = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 const PORT = 9251;
 const shots = join(process.cwd(), 'shots', 'ui'); mkdirSync(shots, { recursive: true });
+const profile = join(tmpdir(), 'ty-ui-' + Date.now());
 const chrome = spawn(CHROME, ['--headless=new', `--remote-debugging-port=${PORT}`,
-  '--user-data-dir=' + join(tmpdir(), 'ty-ui-' + Date.now()), '--no-first-run', '--disable-gpu',
+  `--user-data-dir=${profile}`, '--no-first-run', '--disable-gpu',
   '--autoplay-policy=no-user-gesture-required', '--mute-audio', 'about:blank'], { stdio: 'ignore' });
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 for (let i = 0; i < 80; i++) { try { const r = await fetch(`http://127.0.0.1:${PORT}/json/version`); if (r.ok) break; } catch { } await sleep(200); }
@@ -69,18 +70,48 @@ if (hasRows > 0) {
 
 // 4) 歌单详情（需要在线源；失败只记录不判死）
 await ev(`location.hash='#/online?tab=pl&q=%E9%95%BF%E5%9F%8E'`); await sleep(7000);
-const cards = await ev(`document.querySelectorAll('#plBox .card').length`);
+// 目标元素缺失必须显式 FAIL（t37）：#plBox 是规范 §12.6 冻结的幻影 id（git 全历史零命中）。
+// 真实 DOM：在线歌单搜索结果是 #onlineList 里的 .card[data-plid]（views-online.js:720-726），
+// 详情页曲目容器是 #plTracks（views-online.js:807），歌单头 .pl-head 与它同级。
+const cards = await ev(`document.querySelectorAll('#onlineList .card[data-plid]').length`);
 if (cards > 0) {
-  await ev(`document.querySelector('#plBox .card').click()`); await sleep(6000);
-  const pl = await ev(`(()=>{const h=document.querySelector('#plBox .pl-head .sub'); const rows=document.querySelectorAll('#plBox tbody tr').length; const btn=document.querySelector('#plBox tbody tr .act button'); return {head:h?h.textContent.trim():'', rows, btn: btn? btn.textContent.trim():'', more: !!document.querySelector('#plBox .more-row')};})()`);
+  await ev(`document.querySelector('#onlineList .card[data-plid]').click()`); await sleep(6000);
+  const hasPlBox = await ev(`!!document.querySelector('#plTracks')`);
+  if (hasPlBox) ok('在线歌单详情渲染出曲目容器 #plTracks'); else no('缺少目标元素 #plTracks（在线歌单详情曲目容器）');
+  const pl = await ev(`(()=>{const h=document.querySelector('.page-head .sub'); const rows=document.querySelectorAll('#plTracks tbody tr').length; const btn=document.querySelector('#plTracks tbody tr .act button'); return {head:h?h.textContent.trim():'', rows, btn: btn? btn.textContent.trim():'', more: !!document.querySelector('#plTracks .more-row')};})()`);
   /总时长/.test(pl.head) ? ok('歌单头显示总时长', pl.head) : no('歌单头缺总时长', pl.head);
   pl.btn === '试听' ? ok('歌单行内是文字「试听」', pl.btn) : no('歌单行内按钮', pl.btn);
   pl.rows > 0 ? ok('歌单曲目已渲染', pl.rows + ' 行' + (pl.more ? '（有显示更多）' : '')) : no('歌单曲目为空');
   await shot('u03-playlist');
-} else no('歌单搜索无结果（源站原因），跳过歌单详情检查');
+} else no('缺少目标元素 #onlineList .card[data-plid]（在线歌单搜索结果，源站无结果或容器未渲染）');
 
   console.log('\n通过 ' + out.filter(o => o[0]).length + '/' + out.length);
   writeFileSync(join(shots, 'report.json'), JSON.stringify(out, null, 2));
   const bad = out.filter(o => !o[0]);
-  chrome.kill();
+  killChrome();
   if (bad.length) { console.error('未通过: ' + bad.map(b => b[1]).join(' | ')); process.exitCode = 1; }
+
+// t37：收尾必须确定。实测 chrome.kill() 在 Windows 上杀不掉整棵进程树（每次运行残留 9 个 chrome
+// 进程），子进程句柄与调试 WebSocket 让 node 事件循环不退出 → 脚本永远不返回退出码，「缺元素 →
+// exit 1」落不到 CI 上。这里按本脚本自己的 profile 精确清掉自己拉起的 chrome 树（不触碰其他脚本
+// 或其他 agent 的浏览器），再显式退出。函数声明会被提升，尾部调用时 chrome、profile 均已初始化。
+function killChrome() {
+  try {
+    if (process.platform === 'win32') {
+      // t51：先按 spawn 出来的 PID 杀整棵进程树（renderer/gpu/utility 都是它的子孙），再按本脚本
+      // 独有的 --user-data-dir=<完整路径> 精确匹配兜底，逐个按 PID 杀树。禁止按 chrome.exe 进程名
+      // 或 profile 名批量 taskkill —— 那会误杀其它脚本 / 其它 agent 的监听进程（t37 实测误杀
+      // 9222/9253/9254）。
+      spawnSync('powershell', ['-NoProfile', '-Command',
+      // t51 修正：Chrome 在命令行里给 profile 路径加引号（--user-data-dir="C:\...\ty-xxx"），且
+      // chrome.pid 可能只是短命启动器（Chrome 会再起真正的浏览器主进程），所以 PID 树只是第一道；
+      // 兜底用「含 --user-data-dir= 且含本脚本完整 profile 路径」双条件逐个按 PID 杀树
+      // （绝不按进程名 / profile 名批量 taskkill）。
+        `taskkill /F /T /PID ${chrome.pid} 2>$null | Out-Null; Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*--user-data-dir=*' -and $_.CommandLine -like '*${profile}*' } | ForEach-Object { taskkill /F /T /PID $_.ProcessId 2>$null | Out-Null }`],
+        { stdio: 'ignore' });
+    }
+  } catch { }
+  try { chrome.kill(); } catch { }
+}
+await new Promise(r => setTimeout(r, 100));
+process.exit(process.exitCode || 0);

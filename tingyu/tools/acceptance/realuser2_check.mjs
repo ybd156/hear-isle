@@ -1,5 +1,5 @@
 // 第二轮真实用户体检：修完第一轮问题后，覆盖"加入歌单/下载/删除/空态/设置持久化/Subsonic"等真实路径。
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -141,7 +141,8 @@ await step('在线搜歌 → 下载入库', async () => {
   if (!(await waitFor(`document.querySelectorAll('#onlineList tbody tr').length > 0`, 45000))) throw new Error('搜不到结果');
   await sleep(800);
   // 点第一行的下载按钮
-  const btn = await ev(`(()=>{const b=document.querySelector('#onlineList tbody tr [data-act=odl]'); if(!b) return null; const x=b.getBoundingClientRect(); return {x:x.x+x.width/2,y:x.y+x.height/2};})()`);
+  // t51：目标在视口外时先滚动到位，否则 CDP 坐标点击会静默落空（点击不生效 → 后续断言失真 / 假绿）。
+  const btn = await ev(`(()=>{const b=document.querySelector('#onlineList tbody tr [data-act=odl]'); if(!b) return null; const q=b.getBoundingClientRect(); if(q.top<0||q.bottom>innerHeight||q.left<0||q.right>innerWidth) b.scrollIntoView({block:'center',inline:'nearest'}); const x=b.getBoundingClientRect(); return {x:x.x+x.width/2,y:x.y+x.height/2};})()`);
   if (!btn) throw new Error('结果行没有下载按钮');
   await clickAt(btn.x, btn.y);
   await sleep(1000);
@@ -258,9 +259,31 @@ bad.forEach(b => console.log(' - ' + b.n + ' :: ' + b.d));
 console.log('控制台错误: ' + [...new Set(errors)].slice(0, 8).join(' | '));
 console.log('网络 4xx/5xx: ' + [...new Set(netBad)].slice(0, 8).join(' | '));
   writeFileSync(join(shots, 'report.json'), JSON.stringify({ results, errors: [...new Set(errors)], netBad: [...new Set(netBad)] }, null, 2));
-  const bad = results.filter(r => !r.ok);
-  chrome.kill();
+  // t51：HEAD 版本此处重复声明了模块级 const bad（255 行已声明），整个文件
+  // SyntaxError: Identifier 'bad' has already been declared —— 脚本自始无法运行。删除重复声明，
+  // 断言语义与阈值一律不变（bad 仍由 255 行同一表达式算出），只让脚本恢复可运行。
+  killChrome();
   if (bad.length || errors.length || netBad.length) {
     console.error('未通过: ' + bad.map(b => b.n).join(' | '));
     process.exitCode = 1;
   }
+
+// t51：清理必须定向 —— 只杀本脚本自己拉起的 chrome：先按 spawn 出来的 PID 杀整棵进程树，
+// 再兜底清掉命令行里带本脚本独有 --user-data-dir=<完整路径> 的残留进程，逐个按 PID 杀树。
+// 绝不按 chrome.exe 进程名批量 taskkill，也不按 profile 名模糊匹配（t37 实测误杀 9222/9253/9254）。
+function killChrome() {
+  try {
+    if (process.platform === 'win32') {
+      spawnSync('powershell', ['-NoProfile', '-Command',
+      // t51 修正：Chrome 在命令行里给 profile 路径加引号（--user-data-dir="C:\...\ty-xxx"），且
+      // chrome.pid 可能只是短命启动器（Chrome 会再起真正的浏览器主进程），所以 PID 树只是第一道；
+      // 兜底用「含 --user-data-dir= 且含本脚本完整 profile 路径」双条件逐个按 PID 杀树
+      // （绝不按进程名 / profile 名批量 taskkill）。
+        `taskkill /F /T /PID ${chrome.pid} 2>$null | Out-Null; Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*--user-data-dir=*' -and $_.CommandLine -like '*${profile}*' } | ForEach-Object { taskkill /F /T /PID $_.ProcessId 2>$null | Out-Null }`],
+        { stdio: 'ignore' });
+    }
+  } catch { }
+  try { chrome.kill(); } catch { }
+}
+// t51：显式退出 —— 调试 WebSocket / 子进程句柄会让 node 事件循环不退出，脚本永远不返回退出码。
+process.exit(process.exitCode || 0);

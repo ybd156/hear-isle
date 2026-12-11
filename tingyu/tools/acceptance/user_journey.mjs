@@ -1,7 +1,7 @@
 // 以真实用户方式驱动浏览器：坐标点击（真命中测试）、键入、回车、拖动、刷新。
 // 目的不是"断言接口通"，而是抓真实使用中的问题（点不动、遮挡、状态丢失）。
 // 用法: node tools/user_journey.mjs [baseURL]
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -73,7 +73,19 @@ async function rect(cdp, sel) {
 }
 
 // 真坐标点击：先看命中的是不是目标元素，被遮挡直接记问题
+// t51：目标在视口外时先滚动到位，否则 CDP 坐标点击会静默落空 —— 视口外的坐标 elementFromPoint
+// 返回 null，会被误记成「点击被遮挡」且点击根本没发生（后续断言失真 / 假绿）。滚动后重新量 rect。
+async function scrollIntoViewIfNeeded(cdp, sel) {
+  await ev(cdp, `(() => {
+    const el = document.querySelector(${JSON.stringify(sel)});
+    if (!el) return;
+    const b = el.getBoundingClientRect();
+    if (b.top < 0 || b.bottom > innerHeight || b.left < 0 || b.right > innerWidth) el.scrollIntoView({ block: 'center', inline: 'nearest' });
+  })()`);
+}
+
 async function click(cdp, sel, label = sel) {
+  await scrollIntoViewIfNeeded(cdp, sel);
   const r = await rect(cdp, sel);
   if (!r) { issues.push(`找不到可见元素: ${label} (${sel})`); return false; }
   const hit = await ev(cdp, `(() => {
@@ -91,6 +103,7 @@ async function click(cdp, sel, label = sel) {
 }
 
 async function typeInto(cdp, sel, text) {
+  await scrollIntoViewIfNeeded(cdp, sel);
   const r = await rect(cdp, sel);
   if (!r) { issues.push(`输入框不可见: ${sel}`); return; }
   await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: r.x, y: r.y, button: 'left', clickCount: 1 });
@@ -157,6 +170,8 @@ try {
   await click(cdp, '#playBtn', '播放/暂停');
   await sleep(600);
   check(await ev(cdp, `document.querySelector('#audio').paused`), '再次点击暂停');
+  // t51：进度条在视口外时先滚动到位，否则 CDP 坐标点击会静默落空（断言误红 / 误判）。
+  await scrollIntoViewIfNeeded(cdp, '#seek');
   const seekRect = await rect(cdp, '#seek');
   if (seekRect) {
     const x = seekRect.x + seekRect.w * 0.25;
@@ -220,6 +235,8 @@ try {
   check(st.hash === '#/settings', '设置页路由正确');
   check(st.blocks >= 5, `设置页有 ${st.blocks} 个分区`);
   note('  状态徽标: ' + JSON.stringify(st.badges));
+  // t51：音量滑条同理，先滚动到位再量 rect。
+  await scrollIntoViewIfNeeded(cdp, '#setVol');
   const volRect = await rect(cdp, '#setVol');
   if (volRect) {
     const x = volRect.x + volRect.w * 0.4;
@@ -309,7 +326,7 @@ try {
   issues.push('脚本异常: ' + e.message);
   console.error('JOURNEY FAILED:', e.message);
 } finally {
-  chrome.kill();
+  killChrome();
   await sleep(300);
   try { rmSync(profile, { recursive: true, force: true }); } catch { }
 }
@@ -317,3 +334,23 @@ try {
 console.log('\n==== 发现的问题 (' + issues.length + ') ====');
 issues.forEach((x, i) => console.log(`${i + 1}. ${x}`));
 process.exitCode = issues.length ? 1 : 0;
+
+// t51：清理必须定向 —— 只杀本脚本自己拉起的 chrome：先按 spawn 出来的 PID 杀整棵进程树，
+// 再兜底清掉命令行里带本脚本独有 --user-data-dir=<完整路径> 的残留进程，逐个按 PID 杀树。
+// 绝不按 chrome.exe 进程名批量 taskkill，也不按 profile 名模糊匹配（t37 实测误杀 9222/9253/9254）。
+function killChrome() {
+  try {
+    if (process.platform === 'win32') {
+      spawnSync('powershell', ['-NoProfile', '-Command',
+      // t51 修正：Chrome 在命令行里给 profile 路径加引号（--user-data-dir="C:\...\ty-xxx"），且
+      // chrome.pid 可能只是短命启动器（Chrome 会再起真正的浏览器主进程），所以 PID 树只是第一道；
+      // 兜底用「含 --user-data-dir= 且含本脚本完整 profile 路径」双条件逐个按 PID 杀树
+      // （绝不按进程名 / profile 名批量 taskkill）。
+        `taskkill /F /T /PID ${chrome.pid} 2>$null | Out-Null; Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*--user-data-dir=*' -and $_.CommandLine -like '*${profile}*' } | ForEach-Object { taskkill /F /T /PID $_.ProcessId 2>$null | Out-Null }`],
+        { stdio: 'ignore' });
+    }
+  } catch { }
+  try { chrome.kill(); } catch { }
+}
+// t51：显式退出 —— 调试 WebSocket / 子进程句柄会让 node 事件循环不退出，脚本永远不返回退出码。
+process.exit(process.exitCode || 0);

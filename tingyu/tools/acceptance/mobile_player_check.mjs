@@ -1,5 +1,5 @@
 // 手机端播放条专项：上一首/下一首/进度条是否真的可点可用
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,7 +27,8 @@ const { ready, send } = connect(t.webSocketDebuggerUrl); await ready;
 await send('Page.enable'); await send('Runtime.enable');
 const ev = async (e) => { const r = await send('Runtime.evaluate', { expression: e, awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw new Error(r.exceptionDetails.text); return r.result.value; };
 const rect = (sel) => ev(`(()=>{const e=document.querySelector(${JSON.stringify(sel)}); if(!e) return null; const b=e.getBoundingClientRect(); const cs=getComputedStyle(e); return {x:b.x+b.width/2,y:b.y+b.height/2,w:b.width,h:b.height,vis: cs.display!=='none'&&cs.visibility!=='hidden'&&b.width>0};})()`);
-const tap = async (sel) => { const r = await rect(sel); if (!r || !r.vis) throw new Error('不可见: ' + sel); await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: r.x, y: r.y }); await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: r.x, y: r.y, button: 'left', buttons: 1, clickCount: 1 }); await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: r.x, y: r.y, button: 'left', buttons: 1, clickCount: 1 }); return r; };
+// t51：目标在视口外时先滚动到位，否则 CDP 坐标点击会静默落空（点击不生效 → 后续断言失真 / 假绿）。
+const tap = async (sel) => { await ev(`(()=>{const e=document.querySelector(${JSON.stringify(sel)}); if(!e) return; const b=e.getBoundingClientRect(); if(b.top<0||b.bottom>innerHeight||b.left<0||b.right>innerWidth) e.scrollIntoView({block:'center',inline:'nearest'});})()`); const r = await rect(sel); if (!r || !r.vis) throw new Error('不可见: ' + sel); await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: r.x, y: r.y }); await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: r.x, y: r.y, button: 'left', buttons: 1, clickCount: 1 }); await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: r.x, y: r.y, button: 'left', buttons: 1, clickCount: 1 }); return r; };
 const waitFor = async (expr, ms = 10000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { try { if (await ev(expr)) return true; } catch { } await sleep(250); } return false; };
 const shot = async (n) => { const r = await send('Page.captureScreenshot', { format: 'png' }); writeFileSync(join(shots, n + '.png'), Buffer.from(r.data, 'base64')); };
 const out = [];
@@ -67,6 +68,8 @@ t3 === t1 ? ok('上一首回到原曲', t3) : no('上一首回到原曲', `${t3}
 
 // 拖进度条
 const before = await ev(`document.querySelector('#audio').currentTime`);
+// t51：进度条在视口外时先滚动到位，否则 CDP 坐标点击会静默落空（断言会误红 / 误判）。
+await ev(`(()=>{const e=document.querySelector('#seek'); if(!e) return; const b=e.getBoundingClientRect(); if(b.top<0||b.bottom>innerHeight||b.left<0||b.right>innerWidth) e.scrollIntoView({block:'center',inline:'nearest'});})()`);
 const s = await rect('#seek');
 await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: s.x + s.w * 0.3, y: s.y, button: 'left', buttons: 1, clickCount: 1 });
 await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: s.x + s.w * 0.3, y: s.y, button: 'left', buttons: 1, clickCount: 1 });
@@ -93,5 +96,25 @@ await shot('m02-tracks');
   console.log('\n通过 ' + out.filter(o => o[0]).length + '/' + out.length);
   writeFileSync(join(shots, 'report.json'), JSON.stringify(out, null, 2));
   const bad = out.filter(o => !o[0]);
-  chrome.kill();
+  killChrome();
   if (bad.length) { console.error('未通过: ' + bad.map(b => b[1]).join(' | ')); process.exitCode = 1; }
+
+// t51：清理必须定向 —— 只杀本脚本自己拉起的 chrome：先按 spawn 出来的 PID 杀整棵进程树，
+// 再兜底清掉命令行里带本脚本独有 --user-data-dir=<完整路径> 的残留进程，逐个按 PID 杀树。
+// 绝不按 chrome.exe 进程名批量 taskkill，也不按 profile 名模糊匹配（t37 实测误杀 9222/9253/9254）。
+function killChrome() {
+  try {
+    if (process.platform === 'win32') {
+      spawnSync('powershell', ['-NoProfile', '-Command',
+      // t51 修正：Chrome 在命令行里给 profile 路径加引号（--user-data-dir="C:\...\ty-xxx"），且
+      // chrome.pid 可能只是短命启动器（Chrome 会再起真正的浏览器主进程），所以 PID 树只是第一道；
+      // 兜底用「含 --user-data-dir= 且含本脚本完整 profile 路径」双条件逐个按 PID 杀树
+      // （绝不按进程名 / profile 名批量 taskkill）。
+        `taskkill /F /T /PID ${chrome.pid} 2>$null | Out-Null; Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*--user-data-dir=*' -and $_.CommandLine -like '*${profile}*' } | ForEach-Object { taskkill /F /T /PID $_.ProcessId 2>$null | Out-Null }`],
+        { stdio: 'ignore' });
+    }
+  } catch { }
+  try { chrome.kill(); } catch { }
+}
+// t51：显式退出 —— 调试 WebSocket / 子进程句柄会让 node 事件循环不退出，脚本永远不返回退出码。
+process.exit(process.exitCode || 0);

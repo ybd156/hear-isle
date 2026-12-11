@@ -14,11 +14,16 @@
 // 口径（写死在这里，改口径要同步改文档措辞）：
 //   生产 Go   = tingyu/*.go 去掉 *_test.go          → 文件数 / 总行数
 //   测试 Go   = tingyu/*_test.go                    → 文件数 / 总行数
-//   web       = tingyu/web/{app.js,style.css,index.html}
+//   web       = tingyu/web 下**递归**的 *.js / *.css / *.html → 文件数 / 总行数
+//               排除规则（写死）：sw.js（Service Worker，不属于应用打包体）、
+//               node_modules 与隐藏目录、临时探针文件（文件名以 `_` 开头，
+//               或含 `.probe.` / `.tmp.`）。
+//               —— 模块化后 app.js/style.css 会拆成 web/js/*.js、web/css/*.css，
+//               只数那三个文件会让 code-map.md 的数字变成假数。
 //   sidecar   = online/service.py
 //   tools     = tingyu/tools 下递归的 *.mjs
 // 行数定义：以换行符分隔的行数；文件末尾没有换行也算一行。
-import { readFileSync, writeFileSync, readdirSync, statSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, readdirSync, existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -36,27 +41,40 @@ const countLines = (p) => {
 };
 
 const listFiles = (dir, filter, out = []) => {
-  for (const name of readdirSync(dir)) {
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const name = e.name;
+    if (name === "node_modules" || name.startsWith(".")) continue;
     const p = join(dir, name);
-    if (statSync(p).isDirectory()) listFiles(p, filter, out);
+    if (e.isDirectory()) listFiles(p, filter, out);
     else if (filter(name)) out.push(p);
   }
   return out;
 };
+
+// 临时探针与 Service Worker 不计入 web 口径。
+const isWebProbe = (n) => n.startsWith("_") || n.includes(".probe.") || n.includes(".tmp.");
+const webFilter = (n) =>
+  (n.endsWith(".js") || n.endsWith(".css") || n.endsWith(".html")) && n !== "sw.js" && !isWebProbe(n);
 
 const goFiles = readdirSync(ROOT).filter((f) => f.endsWith(".go"));
 const prod = goFiles.filter((f) => !f.endsWith("_test.go"));
 const test = goFiles.filter((f) => f.endsWith("_test.go"));
 const sum = (paths) => paths.reduce((a, p) => a + countLines(p), 0);
 
+const WEB_DIR = join(ROOT, "web");
+if (!existsSync(WEB_DIR)) {
+  console.error(`FAIL 找不到 ${WEB_DIR}`);
+  process.exit(1);
+}
+const webFiles = listFiles(WEB_DIR, webFilter);
+
 const actual = {
   prodFiles: prod.length,
   prodLines: sum(prod.map((f) => join(ROOT, f))),
   testFiles: test.length,
   testLines: sum(test.map((f) => join(ROOT, f))),
-  appJs: countLines(join(ROOT, "web", "app.js")),
-  css: countLines(join(ROOT, "web", "style.css")),
-  html: countLines(join(ROOT, "web", "index.html")),
+  webFiles: webFiles.length,
+  webLines: sum(webFiles),
   py: countLines(join(REPO, "online", "service.py")),
   mjs: listFiles(join(ROOT, "tools"), (n) => n.endsWith(".mjs")).length,
 };
@@ -64,7 +82,7 @@ const actual = {
 const expected =
   `生产 Go ${actual.prodFiles} 文件 / ${actual.prodLines} 行；` +
   `测试 ${actual.testFiles} 文件 / ${actual.testLines} 行；` +
-  `web/app.js ${actual.appJs} 行、style.css ${actual.css} 行、index.html ${actual.html} 行；` +
+  `web 递归 *.js/*.css/*.html（不含 sw.js 与临时探针）${actual.webFiles} 文件 / ${actual.webLines} 行；` +
   `online/service.py ${actual.py} 行；` +
   `tools 下 .mjs ${actual.mjs} 个。`;
 

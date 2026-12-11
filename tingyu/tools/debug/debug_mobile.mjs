@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -10,6 +10,10 @@ const profile = join(tmpdir(), 'ty-mob-' + Date.now());
 const chrome = spawn(CHROME, ['--headless=new', `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`,
   '--no-first-run', '--disable-gpu', '--autoplay-policy=no-user-gesture-required', '--mute-audio', 'about:blank'], { stdio: 'ignore' });
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+// t52：观测失败必须反映到退出码（原脚本无论观测是否完成都 process.exit(0)，空转绿灯）。
+// 只记录「观测对象缺失 / 观测未完成」，不新增阈值断言，已打印的输出保持原样。
+const fails = [];
+const isBad = (v) => typeof v === 'string' && (v.startsWith('EXC') || v.startsWith('NOEL'));
 async function ver() { for (let i = 0; i < 80; i++) { try { const r = await fetch(`http://127.0.0.1:${PORT}/json/version`); if (r.ok) return; } catch { } await sleep(200); } throw new Error('no cdp'); }
 function connect(url) {
   const ws = new WebSocket(url); let id = 0; const pending = new Map(); const events = [];
@@ -29,7 +33,8 @@ const click = async (sel, idx = 0) => { const r = await ev(`(()=>{const e=docume
 await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
 await send('Page.navigate', { url: BASE + '/' }); await sleep(2000);
 await ev(`(()=>{document.querySelector('#pw').value='${PASS}';})()`);
-await click('#loginForm button[type=submit]');
+const loginClick = await click('#loginForm button[type=submit]');
+if (isBad(loginClick)) fails.push('登录提交按钮不可点：' + loginClick);
 await sleep(3500);
 
 const metrics = await ev(`(() => {
@@ -42,11 +47,33 @@ const metrics = await ev(`(() => {
   return { innerW: window.innerWidth, clientW: d.clientWidth, scrollW: d.scrollWidth, bodyScrollW: b.scrollWidth, wide: wide.slice(0, 12) };
 })()`);
 console.log(JSON.stringify(metrics, null, 2));
+if (!metrics || typeof metrics !== 'object' || !Number.isFinite(metrics.innerW) || !Number.isFinite(metrics.scrollW)) fails.push('首屏横向溢出指标不完整');
 
 // 逐页检查横向溢出
 for (const route of ['#/albums', '#/tracks', '#/favorites', '#/folders', '#/online', '#/settings', '#/artists']) {
   await ev(`location.hash='${route}'`); await sleep(1500);
   const m = await ev(`({h: location.hash, sw: document.documentElement.scrollWidth, iw: window.innerWidth})`);
   console.log(route, JSON.stringify(m));
+  if (isBad(m) || !m || !Number.isFinite(m.sw) || !Number.isFinite(m.iw)) fails.push(`路由 ${route} 的溢出指标不可观测`);
 }
-chrome.kill(); process.exit(0);
+killChrome();
+if (fails.length) { console.error('观测未完成 ' + fails.length + ' 项：'); fails.forEach(f => console.error(' - ' + f)); }
+process.exit(fails.length ? 1 : 0);
+
+// t51：清理必须定向 —— 只杀本脚本自己拉起的 chrome：先按 spawn 出来的 PID 杀整棵进程树，
+// 再兜底清掉命令行里带本脚本独有 --user-data-dir=<完整路径> 的残留进程，逐个按 PID 杀树。
+// 绝不按 chrome.exe 进程名批量 taskkill，也不按 profile 名模糊匹配（t37 实测误杀 9222/9253/9254）。
+function killChrome() {
+  try {
+    if (process.platform === 'win32') {
+      spawnSync('powershell', ['-NoProfile', '-Command',
+      // t51 修正：Chrome 在命令行里给 profile 路径加引号（--user-data-dir="C:\...\ty-xxx"），且
+      // chrome.pid 可能只是短命启动器（Chrome 会再起真正的浏览器主进程），所以 PID 树只是第一道；
+      // 兜底用「含 --user-data-dir= 且含本脚本完整 profile 路径」双条件逐个按 PID 杀树
+      // （绝不按进程名 / profile 名批量 taskkill）。
+        `taskkill /F /T /PID ${chrome.pid} 2>$null | Out-Null; Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*--user-data-dir=*' -and $_.CommandLine -like '*${profile}*' } | ForEach-Object { taskkill /F /T /PID $_.ProcessId 2>$null | Out-Null }`],
+        { stdio: 'ignore' });
+    }
+  } catch { }
+  try { chrome.kill(); } catch { }
+}

@@ -1,6 +1,6 @@
 // 真实用户视角的整站体检：坐标点击/键入/拖动，抓"点不动、状态丢、加载不出、报错"这类问题。
 // 用法: node tools/realuser_check.mjs [baseURL]
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -402,8 +402,31 @@ async function main() {
   console.log('\n控制台错误 ' + consoleErrors.length + '：'); uniqConsole.forEach(x => console.log('  · ' + x));
   console.log('网络异常 ' + netFails.length + '：'); uniqNet.forEach(x => console.log('  · ' + x));
   writeFileSync(join(shots, 'report.json'), JSON.stringify({ results, consoleErrors: uniqConsole, netFails: uniqNet }, null, 2));
-  chrome.kill();
-  process.exit(0);
+  killChrome();
+  // t52：失败已收集（bad）必须反映到退出码。原为无条件 process.exit(0)，
+  // 即 bad.length > 0 也报绿灯（空转绿灯）。断言与阈值一律不改：
+  // 仍然只按 bad.length 判定，控制台错误 / 网络异常依旧只打印、不参与判定。
+  process.exit(bad.length > 0 ? 1 : 0);
 }
 
-main().catch(e => { console.error('FATAL', e); chrome.kill(); process.exit(1); });
+main().catch(e => { console.error('FATAL', e); killChrome(); process.exit(1); });
+
+// t51：清理必须定向 —— 只杀本脚本自己拉起的 chrome：先按 spawn 出来的 PID 杀整棵进程树，
+// 再兜底清掉命令行里带本脚本独有 --user-data-dir=<完整路径> 的残留进程，逐个按 PID 杀树。
+// 绝不按 chrome.exe 进程名批量 taskkill，也不按 profile 名模糊匹配（t37 实测误杀 9222/9253/9254）。
+// 注意：main() 末尾的退出码已由 t52 修正为 process.exit(bad.length > 0 ? 1 : 0)
+// （原为无条件 process.exit(0)，bad.length > 0 也绿灯）；断言语义与阈值未改动。
+function killChrome() {
+  try {
+    if (process.platform === 'win32') {
+      spawnSync('powershell', ['-NoProfile', '-Command',
+      // t51 修正：Chrome 在命令行里给 profile 路径加引号（--user-data-dir="C:\...\ty-xxx"），且
+      // chrome.pid 可能只是短命启动器（Chrome 会再起真正的浏览器主进程），所以 PID 树只是第一道；
+      // 兜底用「含 --user-data-dir= 且含本脚本完整 profile 路径」双条件逐个按 PID 杀树
+      // （绝不按进程名 / profile 名批量 taskkill）。
+        `taskkill /F /T /PID ${chrome.pid} 2>$null | Out-Null; Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*--user-data-dir=*' -and $_.CommandLine -like '*${profile}*' } | ForEach-Object { taskkill /F /T /PID $_.ProcessId 2>$null | Out-Null }`],
+        { stdio: 'ignore' });
+    }
+  } catch { }
+  try { chrome.kill(); } catch { }
+}

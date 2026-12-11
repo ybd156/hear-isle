@@ -1,5 +1,5 @@
 // 验收：设置持久化、在线搜索状态保留、下载记录
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -32,7 +32,9 @@ const send = (method, params = {}) => new Promise((res, rej) => { const i = ++id
 for (const m of ['Page.enable', 'Runtime.enable', 'Network.enable', 'Log.enable']) await send(m);
 const ev = async x => (await send('Runtime.evaluate', { expression: x, awaitPromise: true, returnByValue: true })).result.value;
 const rect = async sel => ev(`(()=>{const el=document.querySelector(${JSON.stringify(sel)});if(!el)return null;const r=el.getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+r.height/2};})()`);
-const click = async sel => { const r = await rect(sel); if (!r) return false; await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: r.x, y: r.y, button: 'left', clickCount: 1 }); await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: r.x, y: r.y, button: 'left', clickCount: 1 }); return true; };
+// t51：目标在视口外时先滚动到位，否则 CDP 坐标点击会静默落空（点击不生效 → 后续断言失真 / 假绿）。
+const scrollIntoViewIfNeeded = async sel => ev(`(()=>{const el=document.querySelector(${JSON.stringify(sel)});if(!el)return;const b=el.getBoundingClientRect();if(b.top<0||b.bottom>innerHeight||b.left<0||b.right>innerWidth)el.scrollIntoView({block:'center',inline:'nearest'});})()`);
+const click = async sel => { await scrollIntoViewIfNeeded(sel); const r = await rect(sel); if (!r) return false; await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: r.x, y: r.y, button: 'left', clickCount: 1 }); await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: r.x, y: r.y, button: 'left', clickCount: 1 }); return true; };
 const typeInto = async (sel, text) => { await click(sel); await ev(`(()=>{const e=document.querySelector(${JSON.stringify(sel)});e.focus();e.select?.();})()`); await send('Input.insertText', { text }); };
 const shot = async name => { const r = await send('Page.captureScreenshot', { format: 'png' }); writeFileSync(join(shots, name), Buffer.from(r.data, 'base64')); };
 
@@ -97,10 +99,31 @@ try {
   console.error('FAILED:', e.message);
   issues.push(e.message);
 } finally {
-  chrome.kill();
+  killChrome();
   await sleep(300);
   try { rmSync(profile, { recursive: true, force: true }); } catch { }
 }
 console.log('\n==== 问题 (' + issues.length + ') ====');
 issues.forEach((x, i) => console.log(`${i + 1}. ${x}`));
 process.exitCode = issues.length ? 1 : 0;
+
+// t51：清理必须定向 —— 只杀本脚本自己拉起的 chrome：先按 spawn 出来的 PID 杀整棵进程树
+// （renderer/gpu/utility 都是它的子孙），再兜底清掉命令行里带本脚本独有 --user-data-dir=<完整路径>
+// 的残留进程，逐个按 PID 杀树。绝不按 chrome.exe 进程名批量 taskkill，也不按 profile 名模糊匹配
+// —— 那会误杀其它脚本 / 其它 agent 的监听进程（t37 实测误杀 9222/9253/9254）。清理后必须显式 exit，
+// 否则调试 WebSocket / 子进程句柄会让 node 事件循环不退出，脚本永远不返回退出码。
+function killChrome() {
+  try {
+    if (process.platform === 'win32') {
+      spawnSync('powershell', ['-NoProfile', '-Command',
+      // t51 修正：Chrome 在命令行里给 profile 路径加引号（--user-data-dir="C:\...\ty-xxx"），且
+      // chrome.pid 可能只是短命启动器（Chrome 会再起真正的浏览器主进程），所以 PID 树只是第一道；
+      // 兜底用「含 --user-data-dir= 且含本脚本完整 profile 路径」双条件逐个按 PID 杀树
+      // （绝不按进程名 / profile 名批量 taskkill）。
+        `taskkill /F /T /PID ${chrome.pid} 2>$null | Out-Null; Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*--user-data-dir=*' -and $_.CommandLine -like '*${profile}*' } | ForEach-Object { taskkill /F /T /PID $_.ProcessId 2>$null | Out-Null }`],
+        { stdio: 'ignore' });
+    }
+  } catch { }
+  try { chrome.kill(); } catch { }
+}
+process.exit(process.exitCode);
