@@ -4,13 +4,24 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#EDF1F1">
+<meta name="theme-color" content="#F4EFE8">
 <title>听屿 · 私人曲库</title>
 <script>
 /* 主题必须在首帧之前定下来，否则深色用户会先看到一屏白再闪黑。
    取值：auto（跟系统）/ dark / light，存在 localStorage。 */
 (function () {
   try {
+    /* 界面字号同理要抢在首帧之前：模块链里 theme.js 是第 3 个模块，等它跑到
+       applyFontSize()（js/theme.js:212）时首帧早就画完了，small / large 用户会先看到
+       一屏 normal 再跳档。合法值集合与 js/theme.js:73 的 FONTSIZE_KEYS 逐字一致，
+       存储键与 js/theme.js:77 的 store.getItem('ty_fontsize') 一致（core.js 的
+       storageFacade 是纯透传，不加键前缀）。
+       非法值（含从未设置）刻意不写属性：交给 CSS 的 html:not([data-fontsize]) 兜底成
+       normal，随后 theme.js 写入的 normal 与它视觉等价，不会二次跳变。 */
+    var fs = localStorage.getItem('ty_fontsize');
+    if (fs === 'small' || fs === 'normal' || fs === 'large') {
+      document.documentElement.dataset.fontsize = fs;
+    }
     var mode = localStorage.getItem('ty_theme') || 'auto';
     var dark = mode === 'dark' ||
       (mode === 'auto' && window.matchMedia &&
@@ -18,7 +29,7 @@
     document.documentElement.classList.toggle('dark', dark);
     document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
     var m = document.querySelector('meta[name="theme-color"]');
-    if (m) m.setAttribute('content', dark ? '#12161A' : '#EDF1F1');
+    if (m) m.setAttribute('content', dark ? '#14110E' : '#F4EFE8');
   } catch (e) { /* 隐私模式下 localStorage 会抛，退回浅色即可 */ }
 })();
 </script>
@@ -27,62 +38,110 @@
 <link rel="icon" href="/favicon.svg">
 </head>
 <body>
+<svg class="ty-sprite" aria-hidden="true" focusable="false" width="0" height="0" style="position:absolute">
+  <symbol id="i-home" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 11 12 3.5l8.5 7.5"/><path d="M6 9.5v11h12v-11"/><path d="M10 20.5v-5h4v5"/></symbol>
+  <symbol id="i-heart" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1-1.1a5.5 5.5 0 0 0-7.8 7.8l1 1L12 21.2l7.8-7.8 1-1a5.5 5.5 0 0 0 0-7.8z"/></symbol>
+  <symbol id="i-history" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 1.8"/></symbol>
+  <symbol id="i-album" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></symbol>
+  <symbol id="i-artist" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="3.8"/><path d="M4.5 20.5a7.5 7.5 0 0 1 15 0"/></symbol>
+  <symbol id="i-genre" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 9-9 9-9-9z"/><circle cx="12" cy="12" r="2.6"/></symbol>
+  <symbol id="i-library" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 4.5v15"/><path d="M8.5 4.5v15"/><path d="M12.5 4.5l3 15"/><path d="M19.5 4.5v15"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6.5a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+  <symbol id="i-cloud" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18.5a4.5 4.5 0 0 1-.4-8.98 6 6 0 0 1 11.4 1.5 3.75 3.75 0 0 1-.8 7.48z"/></symbol>
+  <symbol id="i-sparkle" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M18.5 15.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"/></symbol>
+  <symbol id="i-prev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18.5 5.5v13L8.5 12z"/><path d="M5.5 5.5v13"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M7 4.5v15l12-7.5z"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6.5" y="4.5" width="4" height="15" rx="1"/><rect x="13.5" y="4.5" width="4" height="15" rx="1"/></symbol>
+  <symbol id="i-next" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 5.5v13L15.5 12z"/><path d="M18.5 5.5v13"/></symbol>
+  <symbol id="i-mode-loop" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2.5l3.5 3.5L17 9.5"/><path d="M3.5 11.5V10a4 4 0 0 1 4-4h13"/><path d="M7 21.5L3.5 18 7 14.5"/><path d="M20.5 12.5V14a4 4 0 0 1-4 4h-13"/></symbol>
+  <symbol id="i-mode-one" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2.5l3.5 3.5L17 9.5"/><path d="M3.5 11.5V10a4 4 0 0 1 4-4h13"/><path d="M7 21.5L3.5 18 7 14.5"/><path d="M20.5 12.5V14a4 4 0 0 1-4 4h-13"/><path d="M11.2 10.6 12.5 9.5v5"/><path d="M11 14.5h3"/></symbol>
+  <symbol id="i-mode-shuffle" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 6.5h-3.6a3 3 0 0 0-2.4 1.2L9.4 15.3a3 3 0 0 1-2.4 1.2H3"/><path d="M21 17.5h-3.6a3 3 0 0 1-2.4-1.2l-.9-1.2"/><path d="M3 6.5h3.6a3 3 0 0 1 2.4 1.2l.9 1.2"/><path d="M18 3.5l3 3-3 3"/><path d="M18 14.5l3 3-3 3"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M4 12h16"/><path d="M4 17h16"/></symbol>
+  <symbol id="i-sidebar" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M9 4.5v15"/></symbol>
+  <symbol id="i-queue" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.5h11"/><path d="M4 11h11"/><path d="M4 15.5h7"/><path d="M15.5 12.5v6l4.5-3z"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></symbol>
+  <symbol id="i-theme-auto" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17"/><path d="M12 20.5a8.5 8.5 0 0 0 0-17z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-theme-dark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></symbol>
+  <symbol id="i-theme-light" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2.5V5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8"/></symbol>
+  <symbol id="i-lyrics" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 4.5H4A1.5 1.5 0 0 0 2.5 6v9A1.5 1.5 0 0 0 4 16.5h3v4l4.5-4H20a1.5 1.5 0 0 0 1.5-1.5V6A1.5 1.5 0 0 0 20 4.5z"/><path d="M7 9h10"/><path d="M7 12.5h6"/></symbol>
+  <symbol id="i-heart-fill" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M12 20.8S4 15.6 4 10.2A4.3 4.3 0 0 1 12 7.9a4.3 4.3 0 0 1 8 2.3c0 5.4-8 10.6-8 10.6z"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12"/><path d="M18 6L6 18"/></symbol>
+  <symbol id="i-expand" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4H20v5.5"/><path d="M9.5 20H4v-5.5"/><path d="M20 4l-6.5 6.5"/><path d="M4 20l6.5-6.5"/></symbol>
+  <symbol id="i-collapse" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5h5.5V4"/><path d="M20 14.5h-5.5V20"/><path d="M9.5 9.5L4 4"/><path d="M14.5 14.5L20 20"/></symbol>
+  <symbol id="i-chevron-down" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9.5l6 6 6-6"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></symbol>
+  <symbol id="i-chevron-left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 6l-6 6 6 6"/></symbol>
+  <symbol id="i-chevron-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 6l6 6-6 6"/></symbol>
+  <symbol id="i-arrow-left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M19.5 12H4.5"/><path d="M10.5 6l-6 6 6 6"/></symbol>
+  <symbol id="i-arrow-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12h15"/><path d="M13.5 6l6 6-6 6"/></symbol>
+  <symbol id="i-arrow-up" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19.5V4.5"/><path d="M6 10.5l6-6 6 6"/></symbol>
+  <symbol id="i-arrow-down" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.5v15"/><path d="M6 13.5l6 6 6-6"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12.5l5 5 10-11"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5"/><path d="M12 7.6v.6"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7.5 11l4.5 4.5 4.5-4.5"/><path d="M4.5 19.5h15"/></symbol>
+  <symbol id="i-share" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4.5h5.5V10"/><path d="M19.5 4.5L11 13"/><path d="M19.5 13.5v5a1.5 1.5 0 0 1-1.5 1.5H6a1.5 1.5 0 0 1-1.5-1.5V6A1.5 1.5 0 0 1 6 4.5h5"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 7h15"/><path d="M9.5 7V4.5h5V7"/><path d="M6.5 7l1 12.5h9l1-12.5"/><path d="M10 11v5"/><path d="M14 11v5"/></symbol>
+  <symbol id="i-swap" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8.5h14"/><path d="M14.5 5l3.5 3.5-3.5 3.5"/><path d="M20 15.5H6"/><path d="M9.5 12l-3.5 3.5 3.5 3.5"/></symbol>
+  <symbol id="i-music" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></symbol>
+</svg>
 <div id="login" class="login hidden">
   <form class="login-card" id="loginForm">
     <div class="brand big">
-      <span class="brand-dot"><svg viewBox="0 0 64 64" aria-hidden="true"><path d="M26 44V22l18-4v20" fill="none" stroke="#04120f" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="21" cy="45" r="6" fill="#04120f"/><circle cx="39" cy="41" r="6" fill="#04120f"/></svg></span>
+      <span class="brand-dot"><svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="M26 44V22l18-4v20" fill="none" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="21" cy="45" r="6"/><circle cx="39" cy="41" r="6"/></svg></span>
       <span>听屿<em>私人曲库</em></span>
     </div>
     <label>用户名<input id="username" value="admin" autocomplete="username"></label>
     <label>密码<input id="pw" value="admin" autocomplete="off"></label>
     <button class="btn primary" type="submit">进入曲库</button>
-    <p class="hint" id="loginHint">首次启动默认 admin / admin，请尽快修改。</p>
+    <p class="hint" id="loginHint" role="status">首次启动默认 admin / admin，请尽快修改。</p>
   </form>
 </div>
 
 <div id="app" class="app hidden">
   <aside class="sidebar">
-    <div class="brand"><span class="brand-dot"><svg viewBox="0 0 64 64" aria-hidden="true"><path d="M26 44V22l18-4v20" fill="none" stroke="#04120f" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="21" cy="45" r="6" fill="#04120f"/><circle cx="39" cy="41" r="6" fill="#04120f"/></svg></span><span>听屿</span></div>
+    <div class="brand"><span class="brand-dot"><svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="M26 44V22l18-4v20" fill="none" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="21" cy="45" r="6"/><circle cx="39" cy="41" r="6"/></svg></span><span>听屿</span></div>
     <nav class="nav" id="nav" aria-label="主导航">
-      <a href="#/home" data-route="#/home" class="nav-item"><i aria-hidden="true">◆</i>首页</a>
-      <a href="#/favorites" data-route="#/favorites" class="nav-item"><i aria-hidden="true">♥</i>收藏</a>
-      <a href="#/history" data-route="#/history" class="nav-item"><i aria-hidden="true">◷</i>最近播放</a>
-      <a href="#/albums" data-route="#/albums" class="nav-item"><i aria-hidden="true">▦</i>专辑</a>
-      <a href="#/artists" data-route="#/artists" class="nav-item"><i aria-hidden="true">☺</i>歌手</a>
-      <a href="#/genres" data-route="#/genres" class="nav-item"><i aria-hidden="true">◈</i>风格</a>
-      <a href="#/tracks" data-route="#/tracks" class="nav-item"><i aria-hidden="true">♪</i>音乐库</a>
-      <a href="#/folders" data-route="#/folders" class="nav-item"><i aria-hidden="true">▤</i>文件夹</a>
-      <a href="#/online" data-route="#/online" class="nav-item"><i aria-hidden="true">☁</i>在线搜歌</a>
-      <a href="#/settings" data-route="#/settings" class="nav-item"><i aria-hidden="true">⚙</i>设置</a>
+      <a href="#/home" data-route="#/home" class="nav-item"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-home"></use></svg>首页</a>
+      <a href="#/favorites" data-route="#/favorites" class="nav-item"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-heart"></use></svg>收藏</a>
+      <a href="#/history" data-route="#/history" class="nav-item"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-history"></use></svg>最近播放</a>
+      <a href="#/albums" data-route="#/albums" class="nav-item"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-album"></use></svg>专辑</a>
+      <a href="#/artists" data-route="#/artists" class="nav-item"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-artist"></use></svg>歌手</a>
+      <a href="#/genres" data-route="#/genres" class="nav-item"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-genre"></use></svg>风格</a>
+      <a href="#/tracks" data-route="#/tracks" class="nav-item"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-library"></use></svg>音乐库</a>
+      <a href="#/folders" data-route="#/folders" class="nav-item"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-folder"></use></svg>文件夹</a>
+        <a href="#/online" data-route="#/online" class="nav-item"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-cloud"></use></svg>在线搜歌</a>
+        <a href="#/scrape" data-route="#/scrape" class="nav-item"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-sparkle"></use></svg>刮削</a>
+      <a href="#/settings" data-route="#/settings" class="nav-item"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-settings"></use></svg>设置</a>
     </nav>
-    <div class="side-title">歌单 <button class="mini" id="newPlaylist" type="button" title="新建歌单" aria-label="新建歌单">＋</button></div>
+    <div class="side-title">歌单 <button class="mini" id="newPlaylist" type="button" title="新建歌单" aria-label="新建歌单"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-plus"></use></svg></button></div>
     <div class="playlists" id="sidePlaylists"></div>
     <div class="side-foot" id="scanState">扫描：空闲</div>
     <button class="side-collapse" id="sideCollapse" type="button" aria-label="收起侧栏" title="收起侧栏"
-      onclick="document.getElementById('app').classList.toggle('side-collapsed')">‹ 收起</button>
+      onclick="document.getElementById('app').classList.toggle('side-collapsed')"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-chevron-left"></use></svg>收起</button>
   </aside>
 
   <button class="side-expand" id="sideExpand" type="button" aria-label="展开导航" title="展开导航"
-    onclick="document.getElementById('app').classList.remove('side-collapsed')">☰</button>
+    onclick="document.getElementById('app').classList.remove('side-collapsed')"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-sidebar"></use></svg></button>
 
   <main class="main">
     <header class="topbar">
-      <button class="icon-btn only-mobile" id="menuBtn" type="button" title="菜单" aria-label="打开导航">☰</button>
+      <button class="icon-btn only-mobile" id="menuBtn" type="button" title="菜单" aria-label="打开导航" aria-expanded="false" aria-controls="nav"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-menu"></use></svg></button>
       <div class="search" role="search">
         <input id="searchInput" type="search" placeholder="搜索歌曲/歌手/专辑/歌单" autocomplete="off" spellcheck="false" enterkeyhint="search" aria-label="搜索歌曲、歌手、专辑或歌单">
-        <button class="icon-btn" id="searchBtn" type="button" title="搜索" aria-label="搜索">⌕</button>
+        <button class="icon-btn" id="searchBtn" type="button" title="搜索" aria-label="搜索"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-search"></use></svg></button>
       </div>
       <div class="top-actions">
         <button class="btn ghost" id="rootsBtn" type="button">目录</button>
         <button class="btn ghost" id="scanBtn" type="button">扫描曲库</button>
-        <button class="btn ghost" id="themeBtn" type="button" title="切换深色 / 浅色" aria-label="切换深色或浅色">◐ 深色</button>
+        <button class="btn ghost" id="themeBtn" type="button" title="外观：跟随系统（点击切换）" aria-label="外观：跟随系统，点击切换到下一种"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-theme-auto"></use></svg> 跟随系统</button>
         <button class="btn ghost" id="logoutBtn" type="button">退出</button>
       </div>
     </header>
     <div class="warnbar hidden" id="weakPwBar" role="alert">
       <span>管理员口令仍是默认值或弱口令，能连到这台机器的人都能进曲库。</span>
       <a class="btn small" href="#/settings/account">去改密码</a>
-      <button class="icon-btn" id="weakPwClose" type="button" aria-label="关闭这条提示" title="本次先不提醒">✕</button>
+      <button class="icon-btn" id="weakPwClose" type="button" aria-label="关闭这条提示" title="本次先不提醒"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button>
     </div>
     <section id="view" class="view" aria-label="内容"></section>
   </main>
@@ -95,41 +154,41 @@
         <div class="p-sub" id="pSub">选择一首歌开始</div>
       </div>
     </div>
-    <div class="p-lyric" id="pLyric" title="点击查看完整歌词">
+    <div class="p-lyric" id="pLyric" title="点击查看完整歌词" role="button" tabindex="0" aria-label="查看完整歌词">
       <span></span><span></span><span></span>
     </div>
     <div class="p-center">
       <div class="p-controls">
-        <button class="icon-btn" id="prevBtn" type="button" title="上一首" aria-label="上一首">⏮</button>
-        <button class="play-btn" id="playBtn" type="button" title="播放" aria-label="播放">▶</button>
-        <button class="icon-btn" id="nextBtn" type="button" title="下一首" aria-label="下一首">⏭</button>
-        <button class="icon-btn" id="modeBtn" type="button" title="播放模式" aria-label="播放模式">↻</button>
+        <button class="icon-btn" id="prevBtn" type="button" title="上一首" aria-label="上一首"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-prev"></use></svg></button>
+        <button class="play-btn" id="playBtn" type="button" title="播放" aria-label="播放"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-play"></use></svg></button>
+        <button class="icon-btn" id="nextBtn" type="button" title="下一首" aria-label="下一首"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-next"></use></svg></button>
+        <button class="icon-btn" id="modeBtn" type="button" title="播放模式：列表循环" aria-label="播放模式：列表循环"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-mode-loop"></use></svg></button>
       </div>
       <div class="p-progress">
         <span id="curTime">0:00</span>
-        <input type="range" id="seek" min="0" max="1000" value="0" aria-label="播放进度">
+        <input type="range" id="seek" min="0" max="1000" value="0" aria-label="播放进度" aria-valuetext="0:00 / 0:00">
         <span id="durTime">0:00</span>
       </div>
     </div>
     <div class="p-right">
-      <button class="icon-btn" id="favBtn" type="button" title="收藏" aria-label="收藏当前歌曲">♡</button>
-      <button class="icon-btn" id="lyricBtn" type="button" title="歌词" aria-label="歌词">词</button>
-      <button class="icon-btn" id="queueBtn" type="button" title="队列" aria-label="播放队列">☰</button>
-      <input type="range" id="volume" min="0" max="100" value="90" class="vol" aria-label="音量">
+      <button class="icon-btn" id="favBtn" type="button" title="收藏" aria-label="收藏当前歌曲" aria-pressed="false"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-heart"></use></svg></button>
+      <button class="icon-btn" id="lyricBtn" type="button" title="歌词" aria-label="歌词"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-lyrics"></use></svg></button>
+      <button class="icon-btn" id="queueBtn" type="button" title="队列" aria-label="播放队列"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-queue"></use></svg></button>
+      <input type="range" id="volume" min="0" max="100" value="90" class="vol" aria-label="音量" aria-valuetext="音量 90%">
     </div>
   </div>
   <audio id="audio" preload="metadata"></audio>
 
-  <div class="drawer" id="queueDrawer" role="dialog" aria-label="播放队列">
-    <div class="drawer-head"><b>播放队列</b><button class="icon-btn" data-close type="button" title="关闭" aria-label="关闭队列">×</button></div>
+  <div class="drawer" id="queueDrawer" role="dialog" aria-modal="true" aria-label="播放队列">
+    <div class="drawer-head"><b>播放队列</b><button class="icon-btn" data-close type="button" title="关闭" aria-label="关闭队列"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
     <div class="drawer-body" id="queueList"></div>
   </div>
-  <div class="lypage" id="lyricsPage" role="dialog" aria-modal="true" aria-label="正在播放">
+  <div class="lyrics-page" id="lyricsPage" role="dialog" aria-modal="true" aria-label="正在播放">
     <div class="ly-bg" id="lyBg"></div>
     <div class="ly-topbar">
-      <button class="ly-round" id="lyClose" type="button" title="收起播放页" aria-label="收起播放页">⌄</button>
+      <button class="ly-round" id="lyClose" type="button" title="收起播放页" aria-label="收起播放页"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-chevron-down"></use></svg></button>
       <span class="ly-now">正在播放</span>
-      <button class="ly-round" id="lyExpand" type="button" title="全屏" aria-label="全屏显示">⛶</button>
+      <button class="ly-round" id="lyExpand" type="button" title="全屏" aria-label="全屏显示"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-expand"></use></svg></button>
     </div>
     <div class="ly-stage">
       <section class="ly-left">
@@ -140,14 +199,14 @@
         </div>
         <div class="ly-bar">
           <span id="lyCur">0:00</span>
-          <input type="range" id="lySeek" min="0" max="1000" value="0" aria-label="播放进度">
+          <input type="range" id="lySeek" min="0" max="1000" value="0" aria-label="播放进度" aria-valuetext="0:00 / 0:00">
           <span id="lyDur">0:00</span>
           <span class="ly-fmt" id="lyFmt" hidden></span>
         </div>
         <div class="ly-ctrl">
-          <button class="ly-skip" id="lyPrev" type="button" title="上一首" aria-label="上一首">⏮</button>
-          <button class="ly-play" id="lyPlay" type="button" title="播放" aria-label="播放">▶</button>
-          <button class="ly-skip" id="lyNext" type="button" title="下一首" aria-label="下一首">⏭</button>
+          <button class="ly-skip" id="lyPrev" type="button" title="上一首" aria-label="上一首"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-prev"></use></svg></button>
+          <button class="ly-play" id="lyPlay" type="button" title="播放" aria-label="播放"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-play"></use></svg></button>
+          <button class="ly-skip" id="lyNext" type="button" title="下一首" aria-label="下一首"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-next"></use></svg></button>
         </div>
       </section>
       <section class="ly-body" id="lyBody" tabindex="0" aria-label="歌词">
@@ -158,7 +217,7 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <div class="modal hidden" id="rootsModal" role="dialog" aria-modal="true" aria-labelledby="rootsTitle">
     <div class="modal-card">
-      <div class="modal-head"><b id="rootsTitle">曲库目录</b><button class="icon-btn" id="rootsClose" type="button" title="关闭" aria-label="关闭">×</button></div>
+      <div class="modal-head"><b id="rootsTitle">曲库目录</b><button class="icon-btn" id="rootsClose" type="button" title="关闭" aria-label="关闭"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
       <div class="modal-body" id="rootsList"></div>
       <div class="modal-foot">
         <input id="rootInput" placeholder="容器内绝对路径，例如 /music/经典" aria-label="曲库目录路径">
@@ -169,7 +228,7 @@
   </div>
   <div class="modal hidden" id="dlg" role="dialog" aria-modal="true" aria-labelledby="dlgTitle">
     <div class="modal-card">
-      <div class="modal-head"><b id="dlgTitle">提示</b><button class="icon-btn" id="dlgClose" type="button" title="关闭" aria-label="关闭">×</button></div>
+      <div class="modal-head"><b id="dlgTitle">提示</b><button class="icon-btn" id="dlgClose" type="button" title="关闭" aria-label="关闭"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
       <div class="modal-body" id="dlgBody"></div>
       <div class="modal-foot" style="justify-content:flex-end">
         <button class="btn ghost" id="dlgCancel" type="button">取消</button>
