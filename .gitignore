@@ -56,3 +56,6 @@ docs/legacy/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# 交叉编译产物（构建机生成，别进库）
+tingyu-linux-amd64

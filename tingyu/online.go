@@ -170,6 +170,32 @@ func (a *API) handleOnlineHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, out)
 }
 
+// handleOnlineSetup 透出 sidecar 的「内置源组件」状态：装没装、什么版本、正在装没有。
+func (a *API) handleOnlineSetup(w http.ResponseWriter, r *http.Request) {
+	if !a.onlineOrFail(w) {
+		return
+	}
+	var out map[string]any
+	if err := a.online.do(r.Context(), "GET", "/setup/status", nil, nil, &out); err != nil {
+		writeErr(w, 502, "在线服务不可用："+err.Error())
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
+// handleOnlineSetupInstall 让 sidecar 在后台 pip 装 musicdl（非商业许可，不随镜像分发）。
+func (a *API) handleOnlineSetupInstall(w http.ResponseWriter, r *http.Request) {
+	if !a.onlineOrFail(w) {
+		return
+	}
+	var out map[string]any
+	if err := a.online.do(r.Context(), "POST", "/setup/install", nil, nil, &out); err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
 func (a *API) handleOnlineSearch(w http.ResponseWriter, r *http.Request) {
 	if !a.onlineOrFail(w) {
 		return

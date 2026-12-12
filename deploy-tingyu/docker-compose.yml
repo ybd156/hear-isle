@@ -65,7 +65,12 @@ services:
       LISTEN_HOST: 0.0.0.0
       # 与 tingyu 侧的 SY_ONLINE_TOKEN 必须一致；留空则 sidecar 不校验任何凭据。
       API_TOKEN: "${ONLINE_API_TOKEN:?请先在 deploy-tingyu/.env 里设置 ONLINE_API_TOKEN}"
+      # 内置源组件（musicdl）由用户在设置页按需安装到这个持久卷；
+      # 镜像里不带它（PolyForm-Noncommercial 不允许分发），不装时搜歌接口回 503 并给出安装提示。
+      PIP_TARGET: /deps
+      MUSICDL_PIN: "${MUSICDL_PIN:-2.14.2}"
     volumes:
       - /opt/music/在线:/downloads
+      - ./deps:/deps
     expose:
       - "53000"

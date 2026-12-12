@@ -735,6 +735,22 @@
 
 .set-actions .set-hint, .set-save .set-hint { margin: 0; }
 
+/* 组件安装日志：等宽、限高、可滚，装完才出现 */
+.set-log {
+  max-height: 200px;
+  margin: var(--sp-2) 0 0;
+  padding: var(--sp-2);
+  overflow: auto;
+  border-radius: var(--r-sm);
+  background: var(--bg-sunken, rgba(0, 0, 0, .04));
+  color: var(--content-secondary);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: var(--fs-caption);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
 /* 服务端日志查看器已独立成页（#/logs，样式见文件末尾 .log-box） */
 /* 移除目录：低强调的图标按钮，悬停才显危险色 */
 .set-del {

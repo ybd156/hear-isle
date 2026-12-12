@@ -1,17 +1,23 @@
 # 第三方组件与许可证
 
 本仓库自己的代码按 [LICENSE](LICENSE)（MIT）发布。下面是它依赖、打包或调用到的第三方组件，
-各自的许可证以对方为准。**其中 musicdl 是非商业许可，这决定了整个 sidecar 镜像的使用范围。**
+各自的许可证以对方为准。**musicdl 与 ffmpeg 都不随镜像分发**（前者非商业许可、后者 GPL），
+由用户在网页「设置 → 组件」里按需安装到自己的数据目录。
 
 ## 打包进镜像的
 
 | 组件 | 版本 | 许可证 | 说明 |
 |---|---|---|---|
-| musicdl | 2.14.2 | **PolyForm-Noncommercial-1.0.0** | `online/` sidecar 用它取链/下载。仅限**非商业**用途；不得移除其版权与许可声明。内置源（网易/酷我/酷狗/QQ/咪咕）全部经它取链，所以 `tingyu-online` 镜像只能非商业分发与使用。 |
 | Node.js | Alpine `nodejs` 包 | MIT | 只给洛雪自定义源宿主 `lxhost/host.mjs` 当运行时。 |
-| ffmpeg | Alpine `ffmpeg` 包 | GPL-2.0-or-later AND LGPL-2.1-or-later（Alpine 打包口径） | 把 APE/WMA/DSF 等浏览器放不了的格式实时转码；sidecar 里也用它处理 HLS 转封装。 |
 | Alpine Linux | 3.20 | 各包各自许可 | 应用镜像基础层。 |
 | python | 3.12-slim | PSF-2.0 | sidecar 基础层。 |
+
+## 不打包、由用户按需安装的
+
+| 组件 | 版本 | 许可证 | 说明 |
+|---|---|---|---|
+| musicdl | 2.14.2（`MUSICDL_PIN` 可改） | **PolyForm-Noncommercial-1.0.0** | 内置源（网易/酷我/酷狗/QQ/咪咕）取链与下载全靠它。**镜像里不带**：用户在「设置 → 组件 → 内置源组件」点安装，由 sidecar 自己 `pip install` 到 `/deps` 持久卷。仅限**非商业**用途，不得移除其版权与许可声明。 |
+| ffmpeg | eugeneware/ffmpeg-static b6.0（linux x64 静态构建） | GPL-2.0-or-later | APE/WMA/DSF 等浏览器放不了的格式转码。**镜像里不带**：用户在「设置 → 组件 → 转码组件」点安装，下载到 `<数据目录>/tools/ffmpeg`。不装只是这些格式不能转码，flac/mp3 照常。 |
 
 ## 只调接口、不含源码的
 

@@ -16,11 +16,13 @@
 from __future__ import annotations
 
 import json
+import importlib
 import math
 import logging
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -256,6 +258,13 @@ def parse_sources(raw: str | None, default: list[str]) -> tuple[list[str], list[
 # --------------------------------------------------------------------------
 
 MUSICDL_VERSION = "unknown"
+# 内置源组件（musicdl）是「非商业」许可，不随镜像分发：由用户在网页「设置 → 内置源组件」
+# 里按需安装到 DEPS_DIR（持久卷），所以这个进程必须在它缺席时也能正常起来。
+MUSICDL_OK = False
+MUSICDL_PIN = os.environ.get("MUSICDL_PIN", "2.14.2").strip() or "2.14.2"
+DEPS_DIR = os.path.abspath(os.environ.get("PIP_TARGET", "/deps").strip() or "/deps")
+_INSTALL_LOCK = threading.Lock()
+_INSTALL: dict = {"running": False, "log": "", "error": "", "startedAt": 0.0, "finishedAt": 0.0}
 _REGISTERED: dict = {}
 _CLIENTS: dict[tuple[str, int], object] = {}
 _CLIENTS_LOCK = threading.Lock()
@@ -269,15 +278,127 @@ _TOKENS_LOCK = threading.Lock()
 _TOKENS_MAX = 20000
 
 
-def init_musicdl() -> None:
-    """导入 musicdl 并缓存注册表。"""
-    global MUSICDL_VERSION, _REGISTERED
-    import musicdl as pkg
-    from musicdl.modules import BuildMusicClient, MusicClientBuilder
+def ensure_deps_path() -> None:
+    """把用户自装的依赖目录挂进 sys.path（镜像里没有 musicdl）。"""
+    if DEPS_DIR and os.path.isdir(DEPS_DIR) and DEPS_DIR not in sys.path:
+        sys.path.insert(0, DEPS_DIR)
+        importlib.invalidate_caches()
 
+
+def init_musicdl() -> bool:
+    """导入 musicdl 并缓存注册表；没装就返回 False，不让进程退出。"""
+    global MUSICDL_VERSION, _REGISTERED, MUSICDL_OK
+    ensure_deps_path()
+    try:
+        import musicdl as pkg
+        from musicdl.modules import BuildMusicClient, MusicClientBuilder  # noqa: F401
+    except Exception as err:  # noqa: BLE001 - 任何导入失败都只说明「还没装」
+        MUSICDL_OK = False
+        MUSICDL_VERSION = "unknown"
+        _REGISTERED = {}
+        LOG.warning(
+            "内置源组件未安装（%s）。在网页「设置 → 内置源组件」里可以一键安装 %s",
+            err,
+            MUSICDL_PIN,
+        )
+        return False
     MUSICDL_VERSION = getattr(pkg, "__version__", "unknown")
     _REGISTERED = dict(MusicClientBuilder.REGISTERED_MODULES)
+    MUSICDL_OK = True
     LOG.info("musicdl %s 已加载，注册源 %d 个", MUSICDL_VERSION, len(_REGISTERED))
+    return True
+
+
+def setup_status() -> dict:
+    with _INSTALL_LOCK:
+        state = dict(_INSTALL)
+    return {
+        "installed": MUSICDL_OK,
+        "version": MUSICDL_VERSION if MUSICDL_OK else "",
+        "required": MUSICDL_PIN,
+        "depsDir": DEPS_DIR,
+        "sources": len(_REGISTERED) if MUSICDL_OK else 0,
+        "installing": bool(state["running"]),
+        "log": str(state["log"])[-4000:],
+        "error": state["error"],
+    }
+
+
+def _install_worker() -> None:
+    try:
+        os.makedirs(DEPS_DIR, exist_ok=True)
+        base = [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--no-cache-dir",
+            "--upgrade",
+            "--target",
+            DEPS_DIR,
+            f"musicdl=={MUSICDL_PIN}",
+        ]
+        # 先用环境里配的源（国内镜像往往没有 musicdl），失败再退回官方 PyPI。
+        attempts = [base, base + ["--index-url", "https://pypi.org/simple"]]
+        proc = None
+        out = ""
+        for i, cmd in enumerate(attempts):
+            LOG.info("开始安装内置源组件（第 %d 次）：%s", i + 1, " ".join(cmd))
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+            out += (proc.stdout or "") + (proc.stderr or "")
+            if proc.returncode == 0:
+                break
+            LOG.warning("第 %d 次安装失败（退出码 %d），%s", i + 1, proc.returncode,
+                        "改用官方 PyPI 重试" if i + 1 < len(attempts) else "不再重试")
+        with _INSTALL_LOCK:
+            _INSTALL["log"] = out[-8000:]
+        if proc is None or proc.returncode != 0:
+            with _INSTALL_LOCK:
+                _INSTALL["error"] = f"pip 退出码 {proc.returncode if proc else -1}"
+            LOG.error("内置源组件安装失败：pip 退出码 %s", proc.returncode if proc else "?")
+            return
+        importlib.invalidate_caches()
+        if not init_musicdl():
+            with _INSTALL_LOCK:
+                _INSTALL["error"] = "装完了但导入失败，看日志最后几行"
+            return
+        LOG.info("内置源组件安装完成：musicdl %s", MUSICDL_VERSION)
+    except Exception as err:  # noqa: BLE001
+        with _INSTALL_LOCK:
+            _INSTALL["error"] = f"{type(err).__name__}: {err}"
+        LOG.error("内置源组件安装异常：%s", err)
+    finally:
+        with _INSTALL_LOCK:
+            _INSTALL["running"] = False
+            _INSTALL["finishedAt"] = time.time()
+
+
+def start_install() -> dict:
+    """后台跑 pip install；立刻返回当前状态，前端轮询 /setup/status。"""
+    with _INSTALL_LOCK:
+        if _INSTALL["running"]:
+            raise ApiError(409, "正在安装中，请稍候")
+        _INSTALL.update(
+            {"running": True, "log": "", "error": "", "startedAt": time.time(), "finishedAt": 0.0}
+        )
+    threading.Thread(target=_install_worker, name="musicdl-install", daemon=True).start()
+    return setup_status()
+
+
+def require_musicdl() -> None:
+    if not MUSICDL_OK:
+        raise ApiError(
+            503,
+            "内置源组件未安装：打开「设置 → 内置源组件」点安装（一次性，约 1 分钟）",
+        )
+
+
+# 这些路由的底层实现全走 musicdl（BuildMusicClient / SongInfo），没装就直接 503，
+# 而不是让 ImportError 冒到通用 except 里变成 500。
+NEED_MUSICDL_ROUTES = {
+    "/search", "/search/stream", "/artists", "/resolve", "/lyric", "/enrich",
+    "/preview", "/playlist", "/playlist/search", "/download", "/probe", "/meta",
+}
 
 
 def default_sources() -> list[str]:
@@ -2821,6 +2942,15 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self._send_json(200, {"ok": True, "musicdl": MUSICDL_VERSION})
                 return
+            if route == "/setup/status":
+                if not self._guard():
+                    return
+                self._send_json(200, setup_status())
+                return
+            if route in NEED_MUSICDL_ROUTES:
+                if not self._guard():
+                    return
+                require_musicdl()
             if route == "/search/stream":
                 if not self._guard():
                     return
@@ -2897,11 +3027,17 @@ class Handler(BaseHTTPRequestHandler):
         try:
             parsed = urlparse(self.path)
             route = parsed.path.rstrip("/") or "/"
+            if route == "/setup/install":
+                if not self._guard():
+                    return
+                self._send_json(200, start_install())
+                return
             if route not in ("/download", "/probe"):
                 self._send_error_json(404, f"no route for {route}")
                 return
             if not self._guard():
                 return
+            require_musicdl()
             payload = self._read_json_body()
             result = do_download(payload) if route == "/download" else do_probe(payload)
             self._send_json(200, result)

@@ -1,3 +1,7 @@
-# musicdl sidecar 依赖
-# musicdl 已锁定当时可用版本；升级前请先跑 README 里的自测步骤。
-musicdl==2.14.2
+# musicdl sidecar 的运行时依赖
+#
+# 这里**故意是空的**：musicdl 是 PolyForm-Noncommercial-1.0.0 许可，不允许随镜像分发。
+# 用户在网页「设置 → 内置源组件」点安装后，由 sidecar 自己 pip 装到 /deps 持久卷
+# （版本由环境变量 MUSICDL_PIN 锁定，默认 2.14.2）。
+#
+# service.py 只用标准库，所以镜像本身不需要任何第三方包。

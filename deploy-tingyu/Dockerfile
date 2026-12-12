@@ -3,9 +3,10 @@
 # 这是仓库里唯一的容器构建入口；原 tingyu/Dockerfile 的源码多阶段构建已合并到这里。
 FROM alpine:3.20
 
-# ffmpeg：把 APE/WMA/DSF 等浏览器放不了的格式实时转成 mp3/aac
+# ffmpeg 不再随镜像分发：它是 GPL 二进制，由用户在「设置 → 可选组件」里按需装到 /data/tools。
+# 不装也能听 flac/mp3，只是 APE/WMA/DSF 这类要转码的格式放不了。
 # nodejs：洛雪自定义源宿主 lxhost/host.mjs 的运行时；缺了它自定义源接口回 503
-RUN apk add --no-cache ca-certificates tzdata ffmpeg nodejs wget \
+RUN apk add --no-cache ca-certificates tzdata nodejs wget \
  && adduser -D -u 10001 -h /app app
 
 COPY tingyu-linux-amd64 /usr/local/bin/tingyu

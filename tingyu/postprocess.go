@@ -70,7 +70,7 @@ func (a *API) enrichDownloaded(path string, meta downloadMeta) enrichResult {
 // writeTags 用 ffmpeg 流复制写入 title/artist/album/album_artist，不动音频数据。
 // 容器不支持（ape/wma/dsf 等）时直接跳过，避免把文件搞坏。
 func (a *API) writeTags(path string, meta downloadMeta) bool {
-	if a.ffmpeg == "" {
+	if a.ff() == "" {
 		return false
 	}
 	ext := strings.ToLower(filepath.Ext(path))
@@ -105,7 +105,7 @@ func (a *API) writeTags(path string, meta downloadMeta) bool {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	ffCmd := exec.CommandContext(ctx, a.ffmpeg, args...)
+	ffCmd := exec.CommandContext(ctx, a.ff(), args...)
 	applyWindowless(ffCmd)
 	if out, err := ffCmd.CombinedOutput(); err != nil {
 		_ = out
@@ -179,7 +179,7 @@ func (a *API) writeLyricFile(path string, meta downloadMeta) bool {
 
 // embedCover 把封面写进音频文件（attached_pic），失败就保持原文件不动。
 func (a *API) embedCover(path string, meta downloadMeta) bool {
-	if a.ffmpeg == "" || strings.TrimSpace(meta.Cover) == "" {
+	if a.ff() == "" || strings.TrimSpace(meta.Cover) == "" {
 		return false
 	}
 	ext := strings.ToLower(filepath.Ext(path))
@@ -214,7 +214,7 @@ func (a *API) embedCover(path string, meta downloadMeta) bool {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	ffCmd := exec.CommandContext(ctx, a.ffmpeg, args...)
+	ffCmd := exec.CommandContext(ctx, a.ff(), args...)
 	applyWindowless(ffCmd)
 	if out, err := ffCmd.CombinedOutput(); err != nil {
 		_ = out
