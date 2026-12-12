@@ -2476,6 +2476,15 @@
   white-space: nowrap;
 }
 
+/* 成功率贴在脚本名后面，弱化处理：它是解释「为什么排在这」，不是主信息 */
+.lx-order-rate {
+  color: var(--muted);
+  font-family: var(--font-num);
+  font-size: var(--fs-caption);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .lx-order-btns { display: inline-flex; gap: 4px; }
 
 /* 箭头本身不放大，命中区由 --hit 撑住（桌面 32px / 触屏 44px） */

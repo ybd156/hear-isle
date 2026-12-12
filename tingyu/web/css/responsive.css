@@ -438,6 +438,8 @@
 
 @media (max-width: 480px) {
   .lx-order-name { max-width: 9em; }
+  /* 窄屏优先保证脚本名和箭头够宽，成功率让位（排序结果本身已经体现了它） */
+  .lx-order-rate { display: none; }
 }
 
 

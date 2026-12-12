@@ -99,21 +99,40 @@ async function viewSettings() {
   };
 
   /* —— 同一源多脚本的取链顺序 ——
-     rank 是「该源内的取链顺序」，1 最先尝试；0 = 没排过（新启用的脚本），一律排最后。
-     同一 rank 保持接口返回的脚本顺序，别让列表每次刷新都跳。 */
+     顺序先看取链成功率（后端算好的 stats），再看 rank（手动优先级），
+     两边算法必须一致，否则列表显示的顺序和实际取链顺序会对不上。 */
   const LX_ORD_RANK = 9999;
   const lxOrdRank = (sc, src) => {
     const r = Number(((sc && sc.rank) || {})[src]) || 0;
     return r > 0 ? r : LX_ORD_RANK;
   };
+  // 与后端 lxRate 同一套拉普拉斯平滑：新脚本 0.5，样本越多越可信。
+  const lxStatOf = (sc, src) => {
+    const st = ((sc && sc.stats) || {})[src] || {};
+    const ok = Number(st.ok) || 0;
+    const fail = Number(st.fail) || 0;
+    return { ok, fail, n: ok + fail, rate: (ok + 1) / (ok + fail + 2) };
+  };
   // list: /api/lx/scripts 的 scripts 数组；返回该源已启用脚本的有序列表
   const lxOrderOf = (list, src) => (list || [])
     .filter(sc => sc && sc.enabled && sc.enabled[src])
-    .map((sc, i) => ({ id: sc.id, name: sc.name || '未命名脚本', rank: lxOrdRank(sc, src), i }))
-    .sort((a, b) => (a.rank - b.rank) || (a.i - b.i))
-    .map(x => ({ id: x.id, name: x.name, rank: x.rank === LX_ORD_RANK ? 0 : x.rank }));
+    .map((sc, i) => {
+      const st = lxStatOf(sc, src);
+      return { id: sc.id, name: sc.name || '未命名脚本', rank: lxOrdRank(sc, src), rate: st.rate, ok: st.ok, fail: st.fail, i };
+    })
+    .sort((a, b) => (b.rate - a.rate) || (a.rank - b.rank) || (a.i - b.i))
+    .map(x => ({ id: x.id, name: x.name, rank: x.rank === LX_ORD_RANK ? 0 : x.rank, ok: x.ok, fail: x.fail }));
 
   const LX_CIRC = '①②③④⑤⑥⑦⑧⑨⑩⑪⑫';
+
+  // 成功率按「成功/总次数」显示；一次没试过就说没试过，别写 0%。
+  const lxRateText = (it) => {
+    const ok = Number(it && it.ok) || 0;
+    const fail = Number(it && it.fail) || 0;
+    const n = ok + fail;
+    if (!n) return '未试过';
+    return Math.round((ok / n) * 100) + '%（' + ok + '/' + n + '）';
+  };
 
   // 一个音乐源一行「优先顺序」：序号 + 脚本名 + 上移/下移（触屏不小于 28x28，见 style.css）
   const lxOrderRow = (src, items) => {
@@ -121,6 +140,7 @@ async function viewSettings() {
     const lis = items.map((it, i) => `<li class="lx-order-item" data-lx-oid="${esc(it.id)}">
             <span class="lx-order-no" aria-hidden="true">${no(i)}</span>
             <span class="lx-order-name" title="${esc(it.name)}">${esc(it.name)}</span>
+            <span class="lx-order-rate" title="取链成功率：成功次数 / 尝试次数">${esc(lxRateText(it))}</span>
             <span class="lx-order-btns">
               <button type="button" class="lx-order-btn" data-lx-omove="-1" data-lx-osrc="${esc(src)}"
                 data-lx-oid="${esc(it.id)}" title="上移" aria-label="上移 ${esc(it.name)}"${i === 0 ? ' disabled' : ''}>${icon('arrow-up')}</button>
@@ -132,7 +152,7 @@ async function viewSettings() {
         data-lx-order-ids="${esc(JSON.stringify(items.map(x => x.id)))}">
         <div class="lx-order-head">${esc(lxLabel(src))} · 优先顺序</div>
         <ol class="lx-order-list">${lis}</ol>
-        <p class="lx-order-hint">同一源启用多个脚本时，按这个顺序取链，前面的失败自动试下一个；新启用的排在最后。</p>
+        <p class="lx-order-hint">按取链成功率自动排（成功率高的先试），成功率相同才按手动顺序；上移/下移会清掉该源的战绩，让新顺序立刻生效。</p>
       </div>`;
   };
 
@@ -143,7 +163,10 @@ async function viewSettings() {
     // 不用拼选择器：源 key 里出现引号或反斜杠就会把选择器拼坏（转义一个还会漏另一个）
     const box = Array.from(card.querySelectorAll('.lx-order'))
       .find(el => el.dataset.lxOrder === src) || null;
-    const items = (order || []).map(x => ({ id: x.id, name: x.name || '未命名脚本', rank: Number(x.rank) || 0 }));
+    const items = (order || []).map(x => ({
+      id: x.id, name: x.name || '未命名脚本', rank: Number(x.rank) || 0,
+      ok: Number(x.ok) || 0, fail: Number(x.fail) || 0,
+    }));
     if (items.length < 2) { if (box) box.remove(); return; }
     const holder = document.createElement('div');
     holder.innerHTML = lxOrderRow(src, items);

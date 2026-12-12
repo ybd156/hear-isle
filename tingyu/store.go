@@ -41,6 +41,10 @@ type persisted struct {
 	Settings        Settings                    `json:"settings"`
 	Ignored         []string                    `json:"ignored"` // 用户手动移除过的 root\x00rel，重扫也不再收录
 	LastScan        ScanState                   `json:"lastScan"`
+	// OnlineRefs 记「在线曲目 → 本地文件」：key 是 source\x00id，value 是落盘路径。
+	// 下载完成时写入，播放虚拟曲目时据此优先放本地文件（下载记录只留最近 200 条，
+	// 不能当长期索引）。
+	OnlineRefs map[string]string `json:"onlineRefs,omitempty"`
 }
 
 // DB 是全部状态的唯一持有者。读写都走锁，落盘用临时文件 + rename 原子替换，
@@ -715,6 +719,50 @@ func (db *DB) TrackIDByPath(path string) string {
 		}
 	}
 	return ""
+}
+
+// onlineRefKey 是「在线曲目 → 本地文件」索引的 key：源名小写 + NUL + 在线 id。
+// NUL 不会出现在任何一方的取值里，拼起来不会歧义。
+func onlineRefKey(source, id string) string {
+	return strings.ToLower(strings.TrimSpace(source)) + "\x00" + strings.TrimSpace(id)
+}
+
+// SetOnlineRef 记下「这条在线曲目已经下载到哪个文件」，供播放时本地优先。
+// 下载记录只保留最近 200 条、会被裁掉，不能当长期索引，所以单独存这张表。
+func (db *DB) SetOnlineRef(source, id, path string) {
+	source, id, path = strings.TrimSpace(source), strings.TrimSpace(id), strings.TrimSpace(path)
+	if source == "" || id == "" || path == "" {
+		return
+	}
+	key := onlineRefKey(source, id)
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.data.OnlineRefs == nil {
+		db.data.OnlineRefs = map[string]string{}
+	}
+	if db.data.OnlineRefs[key] == path {
+		return
+	}
+	db.data.OnlineRefs[key] = path
+	db.saveSoonLocked()
+}
+
+// LocalTrackForOnline 返回同一首在线曲目已经入库的本地曲目；没有则 nil。
+// 只在「确实是同一首」（同源同 id）时命中，不做标题/歌手猜测，避免放错歌。
+func (db *DB) LocalTrackForOnline(source, id string) *Track {
+	key := onlineRefKey(source, id)
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	path := db.data.OnlineRefs[key]
+	if path == "" {
+		return nil
+	}
+	for _, t := range db.byID {
+		if t.Path == path && t.OnlineSource == "" {
+			return copyTrack(t)
+		}
+	}
+	return nil
 }
 
 func (db *DB) SetSettings(s Settings) {

@@ -3457,6 +3457,8 @@ func (a *API) finishOnlineDownload(w http.ResponseWriter, out map[string]any, me
 	})
 	// 落盘后补歌词与内嵌封面（失败不影响下载结果），再触发扫描
 	if path != "" {
+		// 记下「这首在线曲目已经落地到哪个文件」：在线歌单里的虚拟曲目播放时据此改放本地。
+		a.db.SetOnlineRef(meta.Source, meta.ID, path)
 		enrich := a.enrichDownloaded(path, meta)
 		out["lyric"] = enrich.Lyric
 		out["cover"] = enrich.Cover

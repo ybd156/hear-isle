@@ -1250,11 +1250,35 @@ func (a *API) handleStream(w http.ResponseWriter, r *http.Request) {
 	a.serveFile(w, r, t)
 }
 
+// localForOnline 返回可以顶替这条在线曲目的本地曲目（没有就 nil）。
+//
+// 判据只有两条：同源同 id（下载时记下的映射，不做标题猜测），以及文件确实还在。
+// 文件被删掉/移动后必须回落到在线取流，否则用户点到的是 404。
+func (a *API) localForOnline(t *Track) *Track {
+	if t == nil || t.OnlineSource == "" {
+		return nil
+	}
+	local := a.db.LocalTrackForOnline(t.OnlineSource, t.OnlineID)
+	if local == nil {
+		return nil
+	}
+	if fi, err := os.Stat(local.Path); err != nil || fi.IsDir() {
+		return nil
+	}
+	return local
+}
+
 // serveFile 输出音频本体，走 http.ServeContent：
 // Range / If-Range / 206 分段全部由标准库处理，播放器拖动进度条才能秒响应。
 func (a *API) serveFile(w http.ResponseWriter, r *http.Request, t *Track) {
 	// 在线虚拟曲目没有本地文件，播放（含 Range）走在线取流回环代理。
 	if t.OnlineSource != "" {
+		// 但这首已经下载过时优先放本地文件：同一首（同源同 id）在库里就不要再走在线。
+		// 走本地才能享受 Range/转码/离线可用，也省掉一次回环代理。
+		if local := a.localForOnline(t); local != nil {
+			a.serveFile(w, r, local)
+			return
+		}
 		a.serveOnline(w, r, t)
 		return
 	}
