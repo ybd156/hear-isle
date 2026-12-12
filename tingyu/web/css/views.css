@@ -735,23 +735,7 @@
 
 .set-actions .set-hint, .set-save .set-hint { margin: 0; }
 
-/* 服务端日志查看器：等宽、可滚、深底（长日志里时间戳和路径要对齐才看得清） */
-.set-log {
-  max-height: 20em;
-  margin: var(--sp-3) 0 0;
-  padding: var(--sp-3);
-  overflow: auto;
-  border-radius: var(--r-sm, 6px);
-  background: var(--surface-sunken, #1b1b1b);
-  color: var(--content-primary);
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: var(--fs-caption);
-  line-height: 1.55;
-  white-space: pre-wrap;
-  word-break: break-all;
-}
-
-
+/* 服务端日志查看器已独立成页（#/logs，样式见文件末尾 .log-box） */
 /* 移除目录：低强调的图标按钮，悬停才显危险色 */
 .set-del {
   flex: none;
@@ -2895,3 +2879,33 @@ html[data-density="cozy"] .set-card { padding: var(--sp-5); }
   .dl-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .dl-table td.dl-prog { width: auto; }
 }
+
+/* ---- 日志页（#/logs）----
+   日志行没有级别字段，颜色是前端按内容猜的：错误走 --signal，警告走 --accent。
+   等宽 + 自动换行，长路径和 URL 不会把横向滚动条撑出来。 */
+.log-toolbar { display: flex; flex-wrap: wrap; gap: var(--sp-2, 8px); align-items: center; margin: 0 0 var(--sp-3, 12px); }
+.log-field { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-caption); color: var(--content-secondary); }
+.log-field select { height: 30px; }
+.log-q { flex: 1 1 220px; min-width: 160px; max-width: 360px; height: 30px; }
+.log-auto { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-caption); color: var(--content-secondary); }
+.log-meta { margin: 0 0 var(--sp-2, 8px); font-size: var(--fs-caption); color: var(--content-secondary); }
+.log-meta code { font-size: inherit; }
+.log-box {
+  margin: 0;
+  padding: var(--sp-3, 12px) var(--sp-4, 16px);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md, 10px);
+  background: var(--surface-sunken);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  /* 底部播放器是浮层，扣掉它的高度，否则最后几行永远被盖住 */
+  max-height: calc(100vh - 330px);
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.log-line { display: block; }
+.log-err { color: var(--signal); }
+.log-warn { color: var(--accent); }
+.log-empty { color: var(--content-secondary); }

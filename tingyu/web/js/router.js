@@ -1,14 +1,14 @@
 /* 听屿 · router —— 由 app.js 拆分而来，行为与原实现一致 */
 (() => {
   'use strict';
-  const { $, $$, S, StaleRoute, api, askDeleteMode, audio, bindRootsModal, checkWeakPassword, closeLyrics, deleteToast, dialog, doLogin, downloadItem, dropFromQueue, enrichMeta, errorState, esc, favIcon, fmtDur, fmtSize, loadSidePlaylists, logout, nextTrack, on, onlinePageRender, openAltPicker, openArtistRules, playPreview, playQueue, pollScan, prevTrack, pruneQueue, refreshAfterPlaylistChange, rememberPage, renderQueue, scrollBehavior, setNowPlaying, shareCopy, showApp, showLogin, smooth, store, streamURL, syncFavBtn, syncModeBtn, syncSeekAria, syncVolAria, toast, trackTable, view, viewAlbum, viewAlbums, viewAlbumsRecent, viewArtist, viewArtists, viewDownloads, viewFavorites, viewFolders, viewGenres, viewHistory, viewHome, viewOnline, viewOnlinePlaylist, viewPlaylist, viewScrape, viewSearch, viewSettings, viewTracks } = window.TY;
+  const { $, $$, S, StaleRoute, api, askDeleteMode, audio, bindRootsModal, checkWeakPassword, closeLyrics, deleteToast, dialog, doLogin, downloadItem, dropFromQueue, enrichMeta, errorState, esc, favIcon, fmtDur, fmtSize, loadSidePlaylists, logout, nextTrack, on, onlinePageRender, openAltPicker, openArtistRules, playPreview, playQueue, pollScan, prevTrack, pruneQueue, refreshAfterPlaylistChange, rememberPage, renderQueue, scrollBehavior, setNowPlaying, shareCopy, showApp, showLogin, smooth, store, streamURL, syncFavBtn, syncModeBtn, syncSeekAria, syncVolAria, toast, trackTable, view, viewAlbum, viewAlbums, viewAlbumsRecent, viewArtist, viewArtists, viewDownloads, viewFavorites, viewFolders, viewGenres, viewHistory, viewHome, viewLogs, viewOnline, viewOnlinePlaylist, viewPlaylist, viewScrape, viewSearch, viewSettings, viewTracks } = window.TY;
 
 const routes = [
   ['#/home', viewHome], ['#/albums?sort=recent', viewAlbumsRecent], ['#/albums', viewAlbums],
   ['#/artists', viewArtists], ['#/genres', viewGenres],
   ['#/tracks', viewTracks], ['#/favorites', viewFavorites], ['#/history', viewHistory],
   ['#/folders', viewFolders], ['#/scrape', viewScrape], ['#/online/pl/', viewOnlinePlaylist], ['#/online', viewOnline], ['#/settings', viewSettings],
-  ['#/downloads', viewDownloads],
+  ['#/downloads', viewDownloads], ['#/logs', viewLogs],
   ['#/album/', viewAlbum], ['#/artist/', viewArtist], ['#/playlist/', viewPlaylist], ['#/search/', viewSearch],
 ];
 
