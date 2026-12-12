@@ -11,12 +11,12 @@ import unittest
 import service
 
 
-def _song(name, url="http://example.com/a.mp3", sid="1", ext="mp3"):
+def _song(name, url="http://example.com/a.mp3", sid="1", ext="mp3", singer="测试歌手"):
     return types.SimpleNamespace(
         download_url=url,
         ext=ext,
         song_name=name,
-        singers="测试歌手",
+        singers=singer,
         album="测试专辑",
         cover_url="",
         duration_s=200,
@@ -78,13 +78,22 @@ class BudgetTest(unittest.TestCase):
 
         def fake(cls, kw, limit):
             calls.append(cls)
-            return [_song("晴天", sid="9")]
+            # 夹具的歌手必须和查询的歌手对得上：_pick_fallback_song 会校验歌手，
+            # 给个不相干的歌手会被正确滤掉，这条用例测的就不是「命中」了。
+            return [_song("晴天", sid="9", singer="周杰伦")]
 
         service.search_one_source = fake
         song, cls = service._fallback_resolve("晴天", "周杰伦", budget=5.0)
         self.assertIsNotNone(song)
         self.assertEqual(cls, "NeteaseMusicClient")
         self.assertEqual(len(calls), 1, "命中后不应继续打后面的源")
+
+    def test_fallback_skips_wrong_singer(self):
+        """同名不同人必须跳过：只校验歌名会把别人的翻唱塞给用户。"""
+        service.search_one_source = lambda cls, kw, limit: [_song("晴天", sid="1", singer="翻唱歌手")]
+        song, cls = service._fallback_resolve("晴天", "周杰伦", budget=5.0)
+        self.assertIsNone(song)
+        self.assertEqual(cls, "")
 
     def test_do_resolve_bounded_when_everything_fails(self):
         def slow_search(cls, kw, limit):
