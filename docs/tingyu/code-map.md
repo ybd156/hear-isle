@@ -9,7 +9,7 @@
 > **模块链门禁（`tools/gates/check_assets.mjs`）**：① **入口唯一** —— `web/index.html` 里带 `src` 的 `<script>` 与 `rel="stylesheet"` 的 `<link>` 各恰好 1 个，且都带 `?v=__ASSET_V__`（分片一律由 `app.js` 的加载器与 `style.css` 的 `@import` 拉进来）；② **模块内禁止再套加载器** —— `web/js/*.js` 不得 `document.createElement('script')`、不得 `document.write`、不得 `import()` 动态加载、不得对 script 元素赋 `.src`、不得把 `/js/` 分片路径赋给任何 `.src`（加载器只允许存在于 `app.js`）；`web/js/` 不存在时该判据跳过、不报错。`audio.src = nextSrc`（换源/播放）、模板字符串内联的 `onerror="…this.src=this.dataset.raw…"`（封面回填兜底）属合法用法，不判红。门禁不解析 `const MODULES = [`、也不硬编码 css/js 文件数（计数一致性由 `check_docs_counts.mjs` 负责）。
 
 <!-- counts:begin -->
-生产 Go 63 文件 / 25731 行；测试 26 文件 / 9116 行；web 递归 *.js/*.css/*.html（不含 sw.js 与临时探针）23 文件 / 12962 行；online/service.py 2918 行；tools 下 .mjs 37 个。
+生产 Go 64 文件 / 26212 行；测试 32 文件 / 9735 行；web 递归 *.js/*.css/*.html（不含 sw.js 与临时探针）23 文件 / 12992 行；online/service.py 2983 行；tools 下 .mjs 38 个。
 <!-- counts:end -->
 
 > 下表的「域 → 文件 → 行数」是 **2026-12-08 人工划分的快照**，只覆盖当时的主干文件；此后新增的 `netguard.go` `pathsafe.go` `gosafe.go` `secret.go` `password.go` `atomicfile.go` `restart.go` `assets_test.go` 等未重排域归属。要看当前真实文件与行数，以顶部计数块为准。

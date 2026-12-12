@@ -24,3 +24,7 @@
 *.mkv binary
 *.pem binary
 *.key binary
+
+# Windows 批处理必须是 CRLF：cmd 解析 LF 版 build.bat 会静默少跑步骤（踩过）
+*.bat text eol=crlf
+*.cmd text eol=crlf
