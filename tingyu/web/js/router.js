@@ -213,6 +213,24 @@ view.addEventListener('click', async (ev) => {
       // 删完立刻从播放队列摘掉，避免播放条还留着能点但播不出声的条目
       dropFromQueue(delId);
       route();
+    } else if (act === 'batchdeltracks') {
+      const ids = Array.from(window.TY.selTracks || []);
+      if (!ids.length) { toast('先勾选要删的歌曲'); return; }
+      // 与单曲删除同一套三选一，避免「批量」和「单条」语义不一致
+      const mode = await askDeleteMode(`删除 ${ids.length} 首歌`,
+        `<p class="hint" style="margin-top:0">已勾选 ${ids.length} 首，全部按下面的方式处理。</p>`);
+      if (!mode) return;
+      const d = await api('/api/tracks/batch-delete?mode=' + encodeURIComponent(mode), {
+        method: 'POST',
+        body: { ids },
+      });
+      toast(deleteToast(mode, d));
+      ids.forEach(dropFromQueue);
+      window.TY.clearSel();
+      route();
+    } else if (act === 'selclear') {
+      window.TY.clearSel();
+      route();
     } else if (act === 'delalbum') {
       const mode = await askDeleteMode('删除专辑',
         '<p class="hint" style="margin-top:0">这张专辑的全部歌曲都按下面的方式处理。</p>');

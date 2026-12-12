@@ -962,6 +962,43 @@ func (a *API) handleDeleteDownload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "filesRemoved": removed, "filesFailed": failed})
 }
 
+// handleBatchDeleteDownloads 批量删下载记录（POST /api/downloads/batch-delete?file=1）。
+// 与单条删除一致：默认只删记录，file=1 时连落盘文件一起删（仍受曲库目录边界约束）。
+func (a *API) handleBatchDeleteDownloads(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		IDs []string `json:"ids"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&in); err != nil {
+		writeErr(w, 400, "请求体不是合法 JSON")
+		return
+	}
+	if len(in.IDs) == 0 {
+		writeErr(w, 400, "没有选中记录")
+		return
+	}
+	withFile := r.URL.Query().Get("file") == "1"
+	var paths []string
+	deleted := 0
+	for _, id := range in.IDs {
+		d, ok := a.db.DeleteDownload(id)
+		if !ok {
+			continue
+		}
+		deleted++
+		if withFile && d.Path != "" {
+			paths = append(paths, d.Path)
+		}
+	}
+	if deleted == 0 {
+		writeErr(w, 404, "选中的记录都不存在了")
+		return
+	}
+	removed, failed := a.removeDownloadFiles(paths)
+	writeJSON(w, 200, map[string]any{
+		"ok": true, "removed": deleted, "filesRemoved": removed, "filesFailed": failed,
+	})
+}
+
 // removeDownloadFiles 删掉一批下载落盘的文件，返回成功/失败条数。
 //
 // 只删「曲库目录里的普通文件」：记录里的 path 来自历史数据与远端元数据，

@@ -3,11 +3,63 @@
   'use strict';
   const { $, BRAND_SVG, S, albumCoverSrc, coverURL, esc, favIcon, fmtDur, icon, pageState, pageStateKey, trackCoverSrc, trackSpec } = window.TY;
 
+// 勾选批量删：选中状态存在模块里，翻页/换路由重画后仍然保留，
+// 只有真正删完或点「取消选择」才清空。
+const sel = new Set();
+
+function selBar() {
+  return `<div class="sel-bar" data-selbar${sel.size ? '' : ' hidden'}>
+    <span data-selcnt>已选 ${sel.size} 首</span>
+    <span class="grow"></span>
+    <button class="btn ghost small danger" type="button" data-act="batchdeltracks">删除选中</button>
+    <button class="btn ghost small" type="button" data-act="selclear">取消选择</button>
+  </div>`;
+}
+
+// 勾选框和「全选」的状态同步：表格每次 route() 都会重建，所以靠委托监听，
+// 不逐行绑事件（列表 300 行时逐行绑会明显拖慢渲染）。
+function paintSel(wrap) {
+  if (!wrap) return;
+  const cnt = wrap.querySelector('[data-selcnt]');
+  const bar = wrap.querySelector('[data-selbar]');
+  if (cnt) cnt.textContent = `已选 ${sel.size} 首`;
+  if (bar) bar.hidden = sel.size === 0;
+  const all = wrap.querySelector('[data-sel-all]');
+  if (all) {
+    const boxes = Array.from(wrap.querySelectorAll('[data-sel-id]'));
+    const on = boxes.filter(b => b.checked).length;
+    all.checked = boxes.length > 0 && on === boxes.length;
+    all.indeterminate = on > 0 && on < boxes.length;
+  }
+}
+
+document.addEventListener('change', (ev) => {
+  const t = ev.target;
+  if (!t || !t.closest) return;
+  const all = t.closest('[data-sel-all]');
+  if (all) {
+    const wrap = all.closest('.tracks-wrap');
+    if (!wrap) return;
+    wrap.querySelectorAll('[data-sel-id]').forEach((cb) => {
+      cb.checked = all.checked;
+      if (all.checked) sel.add(cb.dataset.selId); else sel.delete(cb.dataset.selId);
+    });
+    paintSel(wrap);
+    return;
+  }
+  const one = t.closest('[data-sel-id]');
+  if (!one) return;
+  if (one.checked) sel.add(one.dataset.selId); else sel.delete(one.dataset.selId);
+  paintSel(one.closest('.tracks-wrap'));
+});
+
 function trackRow(t, i, ctx) {
   const fav = S.favs.has(t.id);
   const playing = S.queue[S.qi] && S.queue[S.qi].id === t.id;
   const spec = trackSpec(t);
   return `<tr class="${playing ? 'playing' : ''}" data-id="${esc(t.id)}">
+    <td class="sel"><input type="checkbox" class="row-sel" data-sel-id="${esc(t.id)}"
+      aria-label="选择：${esc(t.title)}"${sel.has(t.id) ? ' checked' : ''}></td>
     <td class="idx" data-num="${i + 1}">${playing ? icon('music') : i + 1}</td>
     <td>
       <div class="tt tt-row">
@@ -62,8 +114,8 @@ function trackTable(tracks, ctxName) {
     </div>`;
   // data-ctxname 是给翻页用的显式域名：ctx 键里带首曲 id，靠 split(':') 猜域名
   // 一旦域名自身含冒号（搜索词、文件夹路径）就会猜错，翻页后整张表退化成 all。
-  return `<div class="tracks-wrap" data-ctx="${esc(key)}" data-ctxname="${esc(ctxName || '')}"><table class="tracks">
-    <thead><tr><th></th><th>标题</th><th class="hide-m">专辑</th><th class="hide-m">格式</th><th class="num">时长</th><th class="act"></th></tr></thead>
+  return `<div class="tracks-wrap" data-ctx="${esc(key)}" data-ctxname="${esc(ctxName || '')}">${selBar()}<table class="tracks">
+    <thead><tr><th class="sel"><input type="checkbox" class="sel-all" data-sel-all aria-label="全选本页"></th><th></th><th>标题</th><th class="hide-m">专辑</th><th class="hide-m">格式</th><th class="num">时长</th><th class="act"></th></tr></thead>
     <tbody>${slice.map((t, i) => trackRow(t, start + i, ctxName)).join('')}</tbody></table>${pager}</div>`;
 }
 
@@ -90,6 +142,9 @@ function cardHTML(item, kind) {
   Object.assign(window.TY, {
     cardHTML,
     trackRow,
-    trackTable
+    trackTable,
+    selTracks: sel,
+    clearSel() { sel.clear(); },
+    paintSel
   });
 })();

@@ -324,28 +324,73 @@ input[type="range"]::-moz-range-thumb {
 .tracks thead th.act { width: 88px; }
 
 /* 本地列表（歌单/专辑/搜索结果）：多余宽度全部留给「标题」。
-   以前专辑列跟着一起被撑宽，短专辑名下就是一大片空白，看着像少了一列。 */
-.tracks-wrap:not([data-kind]) .tracks thead th:nth-child(3) {
+   以前专辑列跟着一起被撑宽，短专辑名下就是一大片空白，看着像少了一列。
+   注意列序：勾选框(1) / 序号(2) / 标题(3) / 专辑(4) / 格式(5) / 时长(6) / 操作(7)。 */
+.tracks-wrap:not([data-kind]) .tracks thead th:nth-child(4) {
   width: 1%;
   white-space: nowrap;
 }
 
-.tracks-wrap:not([data-kind]) .tracks tbody td:nth-child(3) { white-space: nowrap; }
+.tracks-wrap:not([data-kind]) .tracks tbody td:nth-child(4) { white-space: nowrap; }
 
 /* 格式/来源列按内容宽度走：宽度压到 1% 会让「网易云」竖着折行。 */
-.tracks-wrap:not([data-kind]) .tracks thead th:nth-child(4),
-.tracks-wrap:not([data-kind]) .tracks tbody td:nth-child(4) {
+.tracks-wrap:not([data-kind]) .tracks thead th:nth-child(5),
+.tracks-wrap:not([data-kind]) .tracks tbody td:nth-child(5) {
   width: 1%;
   white-space: nowrap;
   padding-right: var(--sp-4);
 }
 
 /* 时长列同理：它是右对齐的，宽度一宽，数字左边就是一条空带。 */
-.tracks-wrap:not([data-kind]) .tracks thead th:nth-child(5),
-.tracks-wrap:not([data-kind]) .tracks tbody td:nth-child(5) {
+.tracks-wrap:not([data-kind]) .tracks thead th:nth-child(6),
+.tracks-wrap:not([data-kind]) .tracks tbody td:nth-child(6) {
   width: 1%;
   white-space: nowrap;
 }
+
+/* 勾选列：只放一个复选框，宽度压到最窄，别抢标题的位置 */
+.tracks .sel {
+  width: 28px;
+  padding-left: var(--sp-3);
+  padding-right: 0;
+  text-align: center;
+}
+
+.tracks .sel input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+  vertical-align: middle;
+}
+
+/* 勾选后出现的批量操作条：贴在表头上方，跟着 .tracks-wrap 的圆角走 */
+.sel-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--accent-weak, rgba(29, 104, 138, .08));
+  border-bottom: 1px solid var(--line);
+  font-size: var(--fs-caption);
+  color: var(--content);
+}
+
+.sel-bar[hidden] { display: none; }
+
+.sel-bar .grow { flex: 1; }
+
+/* 下载页把选中条放在 section-title 里，不能带底色和边框 */
+.dl-selbar {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--fs-caption);
+  color: var(--content-secondary);
+}
+
+.dl-selbar[hidden] { display: none; }
 
 
 .tracks tbody tr { height: var(--row-h); }
