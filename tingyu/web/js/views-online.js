@@ -235,9 +235,10 @@ async function viewOnline(query) {
   onlineViewSeq++;
   const p = new URLSearchParams(query || '');
   const tab = p.get('tab') || onlineTab;
-  onlineTab = tab;
   // 下载记录已独立成页（#/downloads）：老书签 / 老入口一律重定向过去
-  if (tab === 'dl') { location.hash = '#/downloads'; return; }
+  // 顺手把模块里的 tab 复位成 song：否则下一次进本页又拿 dl 再跳一次，成了死循环。
+  if (tab === 'dl') { onlineTab = 'song'; location.hash = '#/downloads'; return; }
+  onlineTab = tab;
   const kw = p.get('q') || '';
   const picked = onlineSources();
 
@@ -245,8 +246,11 @@ async function viewOnline(query) {
   if (!kw && !p.get('tab')) {
     const saved = loadOnlineState();
     if (saved && (saved.q || saved.tab === 'dl')) {
+      // 老会话里存的 tab 可能还是已独立成页的 dl：退回「搜歌曲」，
+      // 不能把它当 tab 参数传下去（那样每次点「在线搜歌」都会被弹到下载页）。
+      const t = saved.tab === 'dl' ? 'song' : (saved.tab || 'song');
       onlineRestored = true;
-      return viewOnline('q=' + encodeURIComponent(saved.q || '') + '&tab=' + (saved.tab || 'song'));
+      return viewOnline('q=' + encodeURIComponent(saved.q || '') + '&tab=' + t);
     }
   }
   saveOnlineState(tab, kw);
