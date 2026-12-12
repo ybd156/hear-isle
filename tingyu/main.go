@@ -24,7 +24,7 @@ import (
 	"time"
 )
 
-const appVersion = "1.2.8"
+const appVersion = "1.2.9"
 
 // buildStamp 由 build.bat 通过 -ldflags "-X main.buildStamp=<时间戳>" 注入；
 // 直接 go run / go test 时停在这个值上，也是「不是正式构建」的标志。
