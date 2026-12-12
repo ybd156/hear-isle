@@ -1170,16 +1170,30 @@ func lxReadDirs() []string {
 	return append([]string(nil), lxAllowDirs...)
 }
 
-// lxPermissionSupported 探测一次 node 是否支持 --permission（Node >= 20）。
-// 不支持时返回 false 并打一条警告，沙箱降级为纯 vm 隔离。
+// lxPermissionSupported 判断 node 是否支持 --permission（Node >= 20）。
+// 先读版本号再决定：直接拿 --permission 试跑的话，老版本 node 会当成未知参数退出，
+// 日志里就是一句「signal: killed」，看着像出错，其实只是降级到 vm 隔离（功能照常）。
 func lxPermissionSupported(node string) bool {
 	lxPermOnce.Do(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
-		cmd := lxCommandContext(ctx, node, "--permission", "-e", "0")
+		cmd := lxCommandContext(ctx, node, "-v")
 		lxApplyHidden(cmd)
-		if err := cmd.Run(); err != nil {
-			logf("[lx] node 不支持 --permission（%v）：自定义源脚本只有 vm 隔离，建议升级到 Node 20+", err)
+		out, err := cmd.Output()
+		if err != nil {
+			logf("[lx] 读不到 node 版本（%v）：自定义源脚本只有 vm 隔离", err)
+			return
+		}
+		ver := strings.TrimSpace(string(out))
+		// 形如 v18.20.4；解析不出来就当不支持，保守降级
+		body := strings.TrimPrefix(ver, "v")
+		major, convErr := strconv.Atoi(strings.SplitN(body, ".", 2)[0])
+		if convErr != nil {
+			logf("[lx] 认不出 node 版本 %q：自定义源脚本只有 vm 隔离", ver)
+			return
+		}
+		if major < 20 {
+			logf("[lx] node %s 低于 20：自定义源脚本只有 vm 隔离（功能不受影响，升级 node 可加进程级沙箱）", ver)
 			return
 		}
 		lxPermOK = true

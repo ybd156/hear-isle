@@ -15,8 +15,7 @@ async function viewSettings() {
   const autoState = await api('/api/autostart').catch(() => null);
   // 已保存的地址和正在跑的不一致 = 有一份改动在等重启
   const listenPending = !!(listenState && listenState.saved && listenState.saved.addr
-    && (listenState.saved.addr !== ((listenState.running && listenState.running.addr) || '')
-      || (listenState.saved.tlsAddr || '') !== ((listenState.running && listenState.running.tlsAddr) || '')));
+    && listenState.saved.addr !== ((listenState.running && listenState.running.addr) || ''));
   const st = s.settings || {};
   // 边听边存：服务端有布尔值就以它为准，并回写本机镜像；拿不到时才退回 localStorage。
   const autoSave = (typeof st.autosave_preview === 'boolean')
@@ -134,12 +133,40 @@ async function viewSettings() {
     return Math.round((ok / n) * 100) + '%（' + ok + '/' + n + '）';
   };
 
+  /* 卡片默认折叠，摘要行就要把「按成功率排」的结果写出来：
+     不然不展开卡片的人根本看不出有这个机制（用户反馈「没看出成功率优选」）。 */
+  let lxData = lxState;
+  const lxSummaryText = () => {
+    const list = (lxData && lxData.scripts) || [];
+    if (!list.length) return '还没导入脚本';
+    const n = list.length;
+    // 挑「尝试次数最多」的源举例：次数越多越说明问题，也避免拿只试过一次的源吹牛
+    let best = null;
+    LX_SRC_ORDER.filter(k => k !== 'local').forEach(src => {
+      const items = lxOrderOf(list, src);
+      const top = items[0];
+      if (!top) return;
+      const att = (Number(top.ok) || 0) + (Number(top.fail) || 0);
+      if (!att) return;
+      if (!best || att > best.att) best = { src, top, att };
+    });
+    if (!best) return n + ' 个脚本 · 还没有战绩，取一次链就出现';
+    return n + ' 个脚本 · ' + lxLabel(best.src) + '首选「' + (best.top.name || '未命名脚本') + '」' + lxRateText(best.top);
+  };
+  const lxPaintSummary = () => {
+    const el = $('#lxSum');
+    if (el) el.textContent = lxSummaryText();
+  };
+
   // 一个音乐源一行「优先顺序」：序号 + 脚本名 + 上移/下移（触屏不小于 28x28，见 style.css）
   const lxOrderRow = (src, items) => {
     const no = i => LX_CIRC[i] || (i + 1) + '.';
+    // 一个源只启用了一个脚本时也照样显示：不然「按成功率优选」在界面上根本看不见
+    const anyTried = items.some(it => (Number(it.ok) || 0) + (Number(it.fail) || 0) > 0);
     const lis = items.map((it, i) => `<li class="lx-order-item" data-lx-oid="${esc(it.id)}">
             <span class="lx-order-no" aria-hidden="true">${no(i)}</span>
-            <span class="lx-order-name" title="${esc(it.name)}">${esc(it.name)}</span>
+            <span class="lx-order-name" title="${esc(it.name)}">${esc(it.name)}${i === 0
+        ? ' <span class="lx-order-pick" title="取链时先试这个">首选</span>' : ''}</span>
             <span class="lx-order-rate" title="取链成功率：成功次数 / 尝试次数">${esc(lxRateText(it))}</span>
             <span class="lx-order-btns">
               <button type="button" class="lx-order-btn" data-lx-omove="-1" data-lx-osrc="${esc(src)}"
@@ -152,7 +179,9 @@ async function viewSettings() {
         data-lx-order-ids="${esc(JSON.stringify(items.map(x => x.id)))}">
         <div class="lx-order-head">${esc(lxLabel(src))} · 优先顺序</div>
         <ol class="lx-order-list">${lis}</ol>
-        <p class="lx-order-hint">按取链成功率自动排（成功率高的先试），成功率相同才按手动顺序；上移/下移会清掉该源的战绩，让新顺序立刻生效。</p>
+        <p class="lx-order-hint">${anyTried
+        ? '按取链成功率自动排（高的先试），第一个换到能播的直链就停、不再试后面的；成功率相同才按手动顺序。上移/下移会清掉该源的战绩，让新顺序立刻生效。'
+        : '还没有战绩：搜一首歌取一次链，成功率就会出现在这里。在那之前按手动顺序试，第一个成功即停。'}</p>
       </div>`;
   };
 
@@ -167,7 +196,7 @@ async function viewSettings() {
       id: x.id, name: x.name || '未命名脚本', rank: Number(x.rank) || 0,
       ok: Number(x.ok) || 0, fail: Number(x.fail) || 0,
     }));
-    if (items.length < 2) { if (box) box.remove(); return; }
+    if (items.length < 1) { if (box) box.remove(); return; }
     const holder = document.createElement('div');
     holder.innerHTML = lxOrderRow(src, items);
     const fresh = holder.firstElementChild;
@@ -199,6 +228,8 @@ async function viewSettings() {
           const order = (d && d.order) || ids.map((id, i) => ({ id, name: id, rank: i + 1 }));
           lxPaintOrder(src, order);
           toast('顺序已保存');
+          // 拖顺序会清掉该源的战绩（见 lx.go SetOrder），摘要行得跟着重算
+          await lxRefresh();
         } catch (e) {
           toast(e.message);
           btn.disabled = false;
@@ -248,11 +279,11 @@ async function viewSettings() {
   const lxCardInner = (d) => {
     const host = (d && d.host) || {};
     const list = (d && d.scripts) || [];
-    // 需要显示「优先顺序」的源：同一个源有 ≥2 个脚本启用（1 个或 0 个都不显示）
+    // 需要显示「优先顺序」的源：只要该源启用了脚本就显示（1 个也要显示成功率与首选）
     const orders = LX_SRC_ORDER
       .filter(k => k !== 'local')
       .map(k => ({ src: k, items: lxOrderOf(list, k) }))
-      .filter(o => o.items.length >= 2)
+      .filter(o => o.items.length >= 1)
       .map(o => lxOrderRow(o.src, o.items))
       .join('');
     return `<div class="set-sec-title">洛雪自定义源</div>
@@ -292,6 +323,7 @@ async function viewSettings() {
     const ta = $('#lxScript');
     const nm = $('#lxName');
     const keep = { script: ta ? ta.value : '', name: nm ? nm.value : '' };
+    lxData = d;
     card.innerHTML = lxCardInner(d);
     const ta2 = $('#lxScript');
     const nm2 = $('#lxName');
@@ -301,6 +333,7 @@ async function viewSettings() {
   };
 
 const lxBind = () => {
+  lxPaintSummary();
   // 宿主状态：以前只有「未启动」三个字，看不出是坏了还是没轮到。
   // 现在给出原因，并给一个「启动宿主」按钮，点了立刻拉起并刷新状态。
   const hostBtn = $('#lxHostStart');
@@ -712,7 +745,7 @@ const lxBind = () => {
             </label>
 
             <details class="set-more">
-              <summary>洛雪自定义源<span class="set-dim">脚本管理，一般不用动</span></summary>
+              <summary>洛雪自定义源<span class="set-dim" id="lxSum">脚本管理，一般不用动</span></summary>
               <div class="lx-card" id="lxCard">${lxCardInner(lxState)}</div>
             </details>
 
@@ -902,52 +935,32 @@ const lxBind = () => {
             <div class="set-actions">
               <button class="btn ghost small" type="button" id="netRefresh">重新探测</button>
             </div>
-            <p class="set-hint">手机 / 电视 / 其他电脑连同一个 Wi-Fi 就能访问。手机连不上时先看 Windows 防火墙是否放行 ${esc(net ? net.httpPort : '52100')} / ${esc(net ? net.tlsPort : '52101')} 入站。</p>
-          </div>
-
-          <div class="set-card">
-            <div class="set-sec-title">自签证书</div>
-            <div class="row"><div class="k">到期时间</div><div class="v">${net && net.cert && net.cert.exists
-              ? esc(net.cert.notAfter || '未知')
-              : '<span class="warn">未生成</span>'}</div></div>
-            <div class="row"><div class="k">证书覆盖</div><div class="v">${net && net.cert && net.cert.san && net.cert.san.length
-              ? esc(net.cert.san.join(' · '))
-              : '—'}</div></div>
             <div class="row"><div class="k">监听范围</div><div class="v">${
               (net && (net.httpAddr || '').indexOf('0.0.0.0') >= 0) || /^:\d+$/.test((net && net.httpAddr) || '')
                 ? '所有网卡 · 局域网可访问'
                 : '仅本机（改 SY_ADDR=:52100 可开放局域网）'
-            }<br><span class="set-dim">HTTP ${esc(net ? net.httpAddr : ':52100')} · HTTPS ${esc(net ? net.tlsAddr : ':52101')}</span></div></div>
-            ${net && net.cert && net.cert.missingIPs && net.cert.missingIPs.length
-              ? `<div class="errbox">证书里缺少这些 IP：${net.cert.missingIPs.map(esc).join('、')}。手机用 HTTPS 会报证书错误，点「重签证书」再重启。</div>` : ''}
-            <div class="set-actions">
-              <button class="btn primary small" type="button" id="netRecert">重签证书（含所有局域网 IP）</button>
-              <button class="btn ghost small" type="button" id="netCertDL">下载证书</button>
-            </div>
-            <p class="set-hint">重签后要重启 tingyu 才生效。证书装到手机后，到「设置 ${icon('chevron-right')} 通用 ${icon('chevron-right')} 关于 ${icon('chevron-right')} 证书信任设置」里启用完全信任。</p>
+            }<br><span class="set-dim">HTTP ${esc(net ? net.httpAddr : ':52100')}</span></div></div>
+            <p class="set-hint">手机 / 电视 / 其他电脑连同一个 Wi-Fi 就能访问。手机连不上时先看 Windows 防火墙是否放行 ${esc(net ? net.httpPort : '52100')} 入站。</p>
+            <p class="set-hint">外网访问交给反向代理：程序只监听明文 HTTP，HTTPS 在反代那侧终结（证书、域名、端口都在反代里配）。</p>
           </div>
 
           <div class="set-card">
             <div class="set-sec-title">监听地址与开机自启</div>
             <div class="row"><div class="k">正在运行</div><div class="v">${listenState
-              ? `<code>HTTP ${esc((listenState.running && listenState.running.addr) || '—')}</code> · <code>HTTPS ${esc((listenState.running && listenState.running.tlsAddr) || '—')}</code>`
+              ? `<code>HTTP ${esc((listenState.running && listenState.running.addr) || '—')}</code>`
               : '<span class="warn">读取失败</span>'}</div></div>
             <div class="row"><div class="k">已保存</div><div class="v">${listenState
               ? ((listenState.saved && listenState.saved.addr)
-                  ? `<code>HTTP ${esc(listenState.saved.addr)}</code>${listenState.saved.tlsAddr ? ` · <code>HTTPS ${esc(listenState.saved.tlsAddr)}</code>` : ''}`
+                  ? `<code>HTTP ${esc(listenState.saved.addr)}</code>`
                   : '<span class="set-dim">跟随启动参数</span>')
               : '—'}</div></div>
             <div class="field"><span>HTTP 监听</span>
               <input id="setAddr" placeholder=":52100" aria-label="HTTP 监听地址"
                 value="${esc((listenState && listenState.saved && listenState.saved.addr) || (listenState && listenState.running && listenState.running.addr) || '')}">
             </div>
-            <div class="field"><span>HTTPS 监听（可空）</span>
-              <input id="setTlsAddr" placeholder=":52101" aria-label="HTTPS 监听地址"
-                value="${esc((listenState && listenState.saved && listenState.saved.tlsAddr) || (listenState && listenState.running && listenState.running.tlsAddr) || '')}">
-            </div>
             <div class="set-actions">
               <button class="btn primary small" type="button" id="setAddrSave">保存</button>
-              <span class="set-hint">形如 <code>:52100</code>；两个都留空 = 跟随启动参数。</span>
+              <span class="set-hint">形如 <code>:52100</code>；留空 = 跟随启动参数。</span>
             </div>
             <div class="set-restart" id="setRestartBox" ${listenPending ? '' : 'hidden'}>
               <span>已保存，重启后生效</span>
@@ -1149,7 +1162,7 @@ const lxBind = () => {
       const d = await api('/api/net');
       const n = (d.urls || []).length;
       const el = $('#setProbeState');
-      if (el) el.textContent = `已探测 ${n} 个地址 · 证书${d.cert && d.cert.exists ? '已生成' : '缺失'}`;
+      if (el) el.textContent = `已探测 ${n} 个地址`;
       toast(`网络正常：${n} 个访问地址`);
     } catch (e) { toast(e.message); }
     probe.disabled = false;
@@ -1814,23 +1827,7 @@ const lxBind = () => {
     toast('桌面通知已开启');
   };
 
-  // ---- 连接 / 证书 ----
-  const recert = $('#netRecert');
-  if (recert) recert.onclick = async () => {
-    recert.disabled = true;
-    try {
-      const d = await api('/api/net/cert', { method: 'POST' });
-      toast('证书已重签（' + (d.san || []).length + ' 个 SAN），重启 tingyu 后生效');
-      viewSettings();
-    } catch (e) { toast(e.message); }
-    recert.disabled = false;
-  };
-  const certDL = $('#netCertDL');
-  if (certDL) certDL.onclick = () => {
-    // 直接跳转即可：同源导航会带上 HttpOnly 的 ty_token cookie，
-    // 不必把真 token 写进地址栏（地址栏会进历史记录、也会被截图带走）。
-    location.href = '/api/net/cert.pem';
-  };
+  // ---- 连接 ----
   const netRefresh = $('#netRefresh');
   if (netRefresh) netRefresh.onclick = () => viewSettings();
 
@@ -2039,11 +2036,10 @@ const lxBind = () => {
   const addrSave = $('#setAddrSave');
   if (addrSave) addrSave.onclick = async () => {
     const addr = ($('#setAddr').value || '').trim();
-    const tlsAddr = ($('#setTlsAddr').value || '').trim();
     if (!addr) { toast('请填写 HTTP 监听地址，形如 :52100'); return; }
     addrSave.disabled = true;
     try {
-      await api('/api/net/listen', { method: 'POST', body: { addr, tlsAddr } });
+      await api('/api/net/listen', { method: 'POST', body: { addr } });
       const note = $('#setRestartBox');
       if (note) note.hidden = false;
       toast('已保存，重启后生效');

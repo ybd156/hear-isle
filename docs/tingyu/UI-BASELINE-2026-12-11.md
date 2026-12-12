@@ -974,7 +974,7 @@ nav player rootsTitle sideCollapse sideExpand
 | `-addr` | `:52100` | 监听地址 |
 | `-user` / `-pass` | `admin` / `admin` | 管理员账号 |
 | `-base-path` | 空 | 反代子路径前缀 |
-| `-tls-cert` / `-tls-key` / `-tls-addr` | 空 / 空 / `:52101` | HTTPS |
+| ~~`-tls-cert` / `-tls-key` / `-tls-addr`~~ | — | 2026-12-13 移除：TLS 交给外部反向代理，程序只监听明文 HTTP |
 | `-online-url` / `-online-token` | 空 | musicdl sidecar |
 | `-scan-interval` | `0` | 自动扫描间隔，0 = 关闭 |
 
