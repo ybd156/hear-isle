@@ -23,8 +23,9 @@ const (
 )
 
 // warmOnlineURLs 后台预热虚拟曲目的直链，已经缓存过的跳过。
-func (a *API) warmOnlineURLs(host string, tracks []*Track) {
-	if host == "" || (!onlineGoEnabled() && a.lx == nil) {
+// 不再接收调用方的 Host：回环地址由 loopbackBase 从监听配置算出来（见 online_stream.go）。
+func (a *API) warmOnlineURLs(tracks []*Track) {
+	if !onlineGoEnabled() && a.lx == nil {
 		return
 	}
 	sem := make(chan struct{}, warmConcurrency)
@@ -46,7 +47,7 @@ func (a *API) warmOnlineURLs(host string, tracks []*Track) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			a.warmOnlineURL(host, t)
+			a.warmOnlineURL(t)
 		}(t)
 	}
 	if n > 0 {
@@ -57,24 +58,26 @@ func (a *API) warmOnlineURLs(host string, tracks []*Track) {
 // warmOnlineURL 借道自家的 /api/online/preview 走一遍完整解析链：
 // 解析成功后 mk 会把直链写进 directCache，播放时直接命中。
 // 只要一小段 Range 就够，不必真把音频拉下来。
-func (a *API) warmOnlineURL(host string, t *Track) {
+func (a *API) warmOnlineURL(t *Track) {
 	q := url.Values{}
 	q.Set("source", t.OnlineSource)
 	q.Set("id", t.OnlineID)
 	q.Set("name", t.Title)
 	q.Set("singer", t.Artist)
 	q.Set("album", t.Album)
-	if tk := a.db.AnyToken(); tk != "" {
-		q.Set("token", tk)
-	}
+	tk := a.db.AnyToken()
 	ctx, cancel := context.WithTimeout(context.Background(), warmBudget)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "GET", "http://"+host+a.basePath+"/api/online/preview?"+q.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", a.loopbackBase()+"/api/online/preview?"+q.Encode(), nil)
 	if err != nil {
 		return
 	}
+	// 凭据走请求头，不进查询串（与 serveOnline 同一约定）。
+	if tk != "" {
+		req.Header.Set("X-Auth-Token", tk)
+	}
 	req.Header.Set("Range", "bytes=0-1023")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := loopbackClient.Do(req)
 	if err != nil {
 		return
 	}

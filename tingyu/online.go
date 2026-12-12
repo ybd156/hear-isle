@@ -496,6 +496,26 @@ func (a *API) handleOnlineDownload(w http.ResponseWriter, r *http.Request) {
 // Go 直链优先，拿不到直链（源站失效/要登录）就退回 sidecar /download。
 // 试听「边听边存」复用同一套逻辑，两条路不再各写一份下载。
 func (a *API) downloadOnline(ctx context.Context, meta downloadMeta, preferSource, preferFormat string) (map[string]any, error) {
+	// 登记一条「下载中」任务：下载页要能看到实时进度（字节数随 io.Copy 增长）。
+	// 任务只活在内存里，成功/失败都在这里收口，调用方不必管。
+	task := dlReg.Begin(meta)
+	ctx = withDLTask(ctx, task)
+	out, err := a.downloadOnlineInner(ctx, meta, preferSource, preferFormat)
+	if err != nil {
+		task.fail(err)
+		return nil, err
+	}
+	path, _ := out["path"].(string)
+	var size int64
+	if v, ok := out["bytes"].(float64); ok {
+		size = int64(v)
+	}
+	task.done(path, size)
+	return out, nil
+}
+
+// downloadOnlineInner 是真正的下载链路，外层 downloadOnline 只负责任务登记。
+func (a *API) downloadOnlineInner(ctx context.Context, meta downloadMeta, preferSource, preferFormat string) (map[string]any, error) {
 	// Go 直链优先：解析和落盘都在本进程完成，省掉 sidecar「回源再写一次盘」。
 	if onlineGoEnabled() {
 		if out, err := a.goDownloadOnline(ctx, meta); err == nil {
@@ -896,12 +916,88 @@ func (a *API) handleOnlineEnrich(w http.ResponseWriter, r *http.Request) {
 func (a *API) handleDownloads(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	items := a.db.Downloads(limit)
-	writeJSON(w, 200, map[string]any{"total": len(items), "items": items})
+	total, ok, failed := a.db.DownloadStats()
+	running := dlReg.Running()
+	writeJSON(w, 200, map[string]any{
+		"total": len(items),
+		"items": items,
+		// counts 给下载页顶部那排数字用：任务数 = 进行中 + 记录数
+		"counts": map[string]any{
+			"running": running, "done": ok, "failed": failed,
+			"records": total, "tasks": running + total,
+		},
+		// tasks 是本次进程内的任务（含刚结束的），带实时字节数
+		"tasks": dlReg.List(),
+	})
 }
 
 func (a *API) handleClearDownloads(w http.ResponseWriter, r *http.Request) {
+	// file=1 时连音频文件一起删；默认只清记录（与旧行为一致）
+	removeFiles := r.URL.Query().Get("file") == "1"
+	var paths []string
+	if removeFiles {
+		for _, d := range a.db.DownloadsRaw() {
+			if d.Path != "" {
+				paths = append(paths, d.Path)
+			}
+		}
+	}
 	a.db.ClearDownloads()
-	writeJSON(w, 200, map[string]any{"ok": true})
+	removed, failed := a.removeDownloadFiles(paths)
+	writeJSON(w, 200, map[string]any{"ok": true, "filesRemoved": removed, "filesFailed": failed})
+}
+
+// handleDeleteDownload 删单条记录（DELETE /api/downloads/{id}?file=1）。
+func (a *API) handleDeleteDownload(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	d, ok := a.db.DeleteDownload(id)
+	if !ok {
+		writeErr(w, 404, "下载记录不存在")
+		return
+	}
+	removed, failed := 0, 0
+	if r.URL.Query().Get("file") == "1" && d.Path != "" {
+		removed, failed = a.removeDownloadFiles([]string{d.Path})
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "filesRemoved": removed, "filesFailed": failed})
+}
+
+// removeDownloadFiles 删掉一批下载落盘的文件，返回成功/失败条数。
+//
+// 只删「曲库目录里的普通文件」：记录里的 path 来自历史数据与远端元数据，
+// 不设边界的话一次误操作就能删到曲库外的文件。目录、符号链接一律跳过。
+func (a *API) removeDownloadFiles(paths []string) (removed, failed int) {
+	seen := map[string]bool{}
+	for _, p := range paths {
+		p = strings.TrimSpace(p)
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		if !a.underLibrary(p) {
+			failed++
+			continue
+		}
+		st, err := os.Stat(p)
+		if err != nil {
+			// 文件本来就不在了：不算失败（记录已经删掉，用户目的达成）
+			continue
+		}
+		if st.IsDir() {
+			failed++
+			continue
+		}
+		if err := os.Remove(p); err != nil {
+			failed++
+			continue
+		}
+		removed++
+	}
+	// 删了文件要让曲库跟上：否则界面上还留着一首点不动的曲目
+	if removed > 0 {
+		a.sc.Start()
+	}
+	return removed, failed
 }
 
 // handleOnlinePreview 代理 sidecar 的 /preview：边下边转，支持 Range。
@@ -1316,6 +1412,9 @@ func (a *API) handleOnlinePreview(w http.ResponseWriter, r *http.Request) {
 			if plan != nil {
 				plan.abort()
 			}
+			// 客户端只看到 502，服务端必须留下原因：上游/自定义源各自的失败在这里合并，
+			// 没有这条日志就只能靠用户复述「播放失败」来猜是超时、拒绝还是格式不对。
+			logf("[online] 取流失败 meta=%s/%s rng=%q: %v", meta.Source, meta.ID, rng, err)
 			writeErr(w, 502, "试听失败："+err.Error())
 			return
 		}
@@ -1608,12 +1707,14 @@ func (a *API) proxySearchStream(r *http.Request, dst http.ResponseWriter, q, sou
 	}
 	resp, err := streamClient.Do(req)
 	if err != nil {
+		logf("[online] 搜索请求失败 %s: %v", req.URL.Redacted(), err)
 		writeErr(dst, 502, "搜索失败："+err.Error())
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		logf("[online] 搜索上游 %s 返回 %s: %s", req.URL.Redacted(), resp.Status, strings.TrimSpace(string(b)))
 		writeErr(dst, 502, "在线服务返回 "+resp.Status+": "+strings.TrimSpace(string(b)))
 		return
 	}
@@ -3099,6 +3200,9 @@ func (a *API) saveDirectLink(ctx context.Context, link string, meta downloadMeta
 	if resp.ContentLength > maxAudioBytes {
 		return nil, fmt.Errorf("音频过大（%d 字节），超过单文件上限", resp.ContentLength)
 	}
+	// 有 Content-Length 就报总长，下载页据此画进度条；没有就只显示已下载量。
+	task := dlTaskFrom(ctx)
+	task.setTotal(resp.ContentLength)
 
 	ext := teeExtFor(resp.Header.Get("Content-Type"))
 	if u, perr := url.Parse(link); perr == nil {
@@ -3116,7 +3220,7 @@ func (a *API) saveDirectLink(ctx context.Context, link string, meta downloadMeta
 		return nil, err
 	}
 	tmpName := tmp.Name()
-	written, err := io.Copy(tmp, io.LimitReader(resp.Body, maxAudioBytes))
+	written, err := io.Copy(dlProgressWriter{w: tmp, t: task}, io.LimitReader(resp.Body, maxAudioBytes))
 	cerr := tmp.Close()
 	if err == nil {
 		err = cerr
@@ -3353,6 +3457,8 @@ func (a *API) finishOnlineDownload(w http.ResponseWriter, out map[string]any, me
 	})
 	// 落盘后补歌词与内嵌封面（失败不影响下载结果），再触发扫描
 	if path != "" {
+		// 记下「这首在线曲目已经落地到哪个文件」：在线歌单里的虚拟曲目播放时据此改放本地。
+		a.db.SetOnlineRef(meta.Source, meta.ID, path)
 		enrich := a.enrichDownloaded(path, meta)
 		out["lyric"] = enrich.Lyric
 		out["cover"] = enrich.Cover

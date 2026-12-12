@@ -319,6 +319,11 @@ func NormalizeArtistList(dataDir, raw string) []string {
 func applyArtistRules(tracks []*Track, dataDir string) int {
 	changed := 0
 	for _, t := range tracks {
+		// library.json 里混进 null 元素（手改/半截写入）时不能整库起不来：
+		// 跳过这一条，其余照常归一化。
+		if t == nil {
+			continue
+		}
 		artist := NormalizeArtistField(dataDir, t.Artist)
 		if artist != t.Artist {
 			t.Artist = artist

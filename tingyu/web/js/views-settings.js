@@ -99,21 +99,40 @@ async function viewSettings() {
   };
 
   /* —— 同一源多脚本的取链顺序 ——
-     rank 是「该源内的取链顺序」，1 最先尝试；0 = 没排过（新启用的脚本），一律排最后。
-     同一 rank 保持接口返回的脚本顺序，别让列表每次刷新都跳。 */
+     顺序先看取链成功率（后端算好的 stats），再看 rank（手动优先级），
+     两边算法必须一致，否则列表显示的顺序和实际取链顺序会对不上。 */
   const LX_ORD_RANK = 9999;
   const lxOrdRank = (sc, src) => {
     const r = Number(((sc && sc.rank) || {})[src]) || 0;
     return r > 0 ? r : LX_ORD_RANK;
   };
+  // 与后端 lxRate 同一套拉普拉斯平滑：新脚本 0.5，样本越多越可信。
+  const lxStatOf = (sc, src) => {
+    const st = ((sc && sc.stats) || {})[src] || {};
+    const ok = Number(st.ok) || 0;
+    const fail = Number(st.fail) || 0;
+    return { ok, fail, n: ok + fail, rate: (ok + 1) / (ok + fail + 2) };
+  };
   // list: /api/lx/scripts 的 scripts 数组；返回该源已启用脚本的有序列表
   const lxOrderOf = (list, src) => (list || [])
     .filter(sc => sc && sc.enabled && sc.enabled[src])
-    .map((sc, i) => ({ id: sc.id, name: sc.name || '未命名脚本', rank: lxOrdRank(sc, src), i }))
-    .sort((a, b) => (a.rank - b.rank) || (a.i - b.i))
-    .map(x => ({ id: x.id, name: x.name, rank: x.rank === LX_ORD_RANK ? 0 : x.rank }));
+    .map((sc, i) => {
+      const st = lxStatOf(sc, src);
+      return { id: sc.id, name: sc.name || '未命名脚本', rank: lxOrdRank(sc, src), rate: st.rate, ok: st.ok, fail: st.fail, i };
+    })
+    .sort((a, b) => (b.rate - a.rate) || (a.rank - b.rank) || (a.i - b.i))
+    .map(x => ({ id: x.id, name: x.name, rank: x.rank === LX_ORD_RANK ? 0 : x.rank, ok: x.ok, fail: x.fail }));
 
   const LX_CIRC = '①②③④⑤⑥⑦⑧⑨⑩⑪⑫';
+
+  // 成功率按「成功/总次数」显示；一次没试过就说没试过，别写 0%。
+  const lxRateText = (it) => {
+    const ok = Number(it && it.ok) || 0;
+    const fail = Number(it && it.fail) || 0;
+    const n = ok + fail;
+    if (!n) return '未试过';
+    return Math.round((ok / n) * 100) + '%（' + ok + '/' + n + '）';
+  };
 
   // 一个音乐源一行「优先顺序」：序号 + 脚本名 + 上移/下移（触屏不小于 28x28，见 style.css）
   const lxOrderRow = (src, items) => {
@@ -121,6 +140,7 @@ async function viewSettings() {
     const lis = items.map((it, i) => `<li class="lx-order-item" data-lx-oid="${esc(it.id)}">
             <span class="lx-order-no" aria-hidden="true">${no(i)}</span>
             <span class="lx-order-name" title="${esc(it.name)}">${esc(it.name)}</span>
+            <span class="lx-order-rate" title="取链成功率：成功次数 / 尝试次数">${esc(lxRateText(it))}</span>
             <span class="lx-order-btns">
               <button type="button" class="lx-order-btn" data-lx-omove="-1" data-lx-osrc="${esc(src)}"
                 data-lx-oid="${esc(it.id)}" title="上移" aria-label="上移 ${esc(it.name)}"${i === 0 ? ' disabled' : ''}>${icon('arrow-up')}</button>
@@ -132,7 +152,7 @@ async function viewSettings() {
         data-lx-order-ids="${esc(JSON.stringify(items.map(x => x.id)))}">
         <div class="lx-order-head">${esc(lxLabel(src))} · 优先顺序</div>
         <ol class="lx-order-list">${lis}</ol>
-        <p class="lx-order-hint">同一源启用多个脚本时，按这个顺序取链，前面的失败自动试下一个；新启用的排在最后。</p>
+        <p class="lx-order-hint">按取链成功率自动排（成功率高的先试），成功率相同才按手动顺序；上移/下移会清掉该源的战绩，让新顺序立刻生效。</p>
       </div>`;
   };
 
@@ -143,7 +163,10 @@ async function viewSettings() {
     // 不用拼选择器：源 key 里出现引号或反斜杠就会把选择器拼坏（转义一个还会漏另一个）
     const box = Array.from(card.querySelectorAll('.lx-order'))
       .find(el => el.dataset.lxOrder === src) || null;
-    const items = (order || []).map(x => ({ id: x.id, name: x.name || '未命名脚本', rank: Number(x.rank) || 0 }));
+    const items = (order || []).map(x => ({
+      id: x.id, name: x.name || '未命名脚本', rank: Number(x.rank) || 0,
+      ok: Number(x.ok) || 0, fail: Number(x.fail) || 0,
+    }));
     if (items.length < 2) { if (box) box.remove(); return; }
     const holder = document.createElement('div');
     holder.innerHTML = lxOrderRow(src, items);
@@ -1001,14 +1024,16 @@ const lxBind = () => {
             <p class="set-hint">把版本、平台、地址、在线状态和曲库统计拼成一段文本，复制后直接发给维护者。</p>
             <div class="set-actions">
               <button class="btn ghost small" type="button" id="setDiagCopy">复制诊断信息</button>
+              <button class="btn ghost small" type="button" id="setLogRefresh">查看服务端日志</button>
             </div>
+            <pre class="set-log" id="setLogBox" hidden></pre>
           </div>
 
           <div class="set-card set-danger">
             <div class="set-sec-title">下载记录</div>
-            <div class="row"><div class="v">查看在线下载历史
-              <span class="set-dim">只读列表，不影响已经下载好的文件。</span></div>
-              <button class="btn ghost small" type="button" id="goDownloads">查看</button></div>
+            <div class="row"><div class="v">在线下载任务
+              <span class="set-dim">进度、失败原因、删除记录或连同文件一起删，都在「下载」页。</span></div>
+              <button class="btn ghost small" type="button" id="goDownloads">打开下载页</button></div>
             <div class="row"><div class="v">清空下载记录
               <span class="set-dim">只删记录，不删已下载到曲库里的文件。</span></div>
               <button class="btn small" type="button" id="clearDownloads">清空</button></div>
@@ -1196,18 +1221,38 @@ const lxBind = () => {
       viewSettings();
     };
   });
-  $('#setScan').onclick = async () => {
+  // 扫描按钮一钮两用：空闲时「立即扫描」，扫描中变「停止扫描」。
+  // 大库全量扫描要几分钟，此前只能干等；后端 POST /api/scan/stop 会扫到哪算哪
+  // （不做删除清理，不会因为停一次就把没扫到的歌清掉）。
+  const scanBtn = $('#setScan');
+  const startScan = async () => {
     const d = await api('/api/scan', { method: 'POST' });
     toast(d.started ? '已开始扫描' : '扫描已在进行中');
-    const tick = async () => {
-      const stt = await api('/api/scan');
-      const el = $('#setScanState');
-      if (el) el.textContent = stt.running ? `扫描中 ${stt.done}/${stt.total}` : `上次：${stt.total} 首`;
-      if (stt.running) setTimeout(tick, 900);
-      else { notifyScanDone(stt); pruneQueue(); loadSidePlaylists(); }
-    };
     tick();
   };
+  const stopScan = async () => {
+    scanBtn.disabled = true;
+    try {
+      const d = await api('/api/scan/stop', { method: 'POST' });
+      if (!d.stopping) toast('当前没有扫描在跑');
+    } catch (e) { toast(e.message); }
+    scanBtn.disabled = false;
+  };
+  const tick = async () => {
+    const stt = await api('/api/scan');
+    const el = $('#setScanState');
+    if (el) {
+      if (stt.running) el.textContent = `扫描中 ${stt.done}/${stt.total}`;
+      else if (stt.cancelled) el.textContent = `已停止：扫到 ${stt.done}/${stt.total}`;
+      else el.textContent = `上次：${stt.total} 首`;
+    }
+    scanBtn.textContent = stt.running ? (stt.stopping ? '停止中…' : '停止扫描') : '立即扫描';
+    scanBtn.disabled = !!stt.stopping;
+    scanBtn.onclick = stt.running ? stopScan : startScan;
+    if (stt.running) setTimeout(tick, 900);
+    else if (!stt.cancelled) { notifyScanDone(stt); pruneQueue(); loadSidePlaylists(); }
+  };
+  scanBtn.onclick = startScan;
   $('#setCoverEnrich').onclick = async () => {
     const btn = $('#setCoverEnrich');
     const showState = (st) => {
@@ -1665,7 +1710,7 @@ const lxBind = () => {
   paintUiState();
   paintHomeCards();
 
-  $('#goDownloads').onclick = () => { location.hash = '#/online?tab=dl'; };  $('#clearDownloads').onclick = async () => {
+  $('#goDownloads').onclick = () => { location.hash = '#/downloads'; };  $('#clearDownloads').onclick = async () => {
     if (!confirm('清空下载记录？不影响已下载的文件。')) return;
     await api('/api/online/downloads', { method: 'DELETE' });
     toast('已清空');
@@ -1783,7 +1828,9 @@ const lxBind = () => {
   };
   const certDL = $('#netCertDL');
   if (certDL) certDL.onclick = () => {
-    location.href = '/api/net/cert.pem?token=' + encodeURIComponent(S.token);
+    // 直接跳转即可：同源导航会带上 HttpOnly 的 ty_token cookie，
+    // 不必把真 token 写进地址栏（地址栏会进历史记录、也会被截图带走）。
+    location.href = '/api/net/cert.pem';
   };
   const netRefresh = $('#netRefresh');
   if (netRefresh) netRefresh.onclick = () => viewSettings();
@@ -1805,6 +1852,31 @@ const lxBind = () => {
       `UA ${navigator.userAgent}`,
     ];
     copyText(lines.join('\n'), '诊断信息');
+  };
+
+  // ---- 高级：服务端日志（尾部 200 行，管理员可见）----
+  const logBtn = $('#setLogRefresh');
+  if (logBtn) logBtn.onclick = async () => {
+    const box = $('#setLogBox');
+    logBtn.disabled = true;
+    try {
+      const r = await api('/api/logs?tail=200');
+      const lines = (r && r.lines) || [];
+      if (!r || !r.enabled) {
+        box.textContent = '这个构建没有写日志文件（只写 stderr），看不到服务端日志。';
+      } else if (!lines.length) {
+        box.textContent = '（日志还是空的）';
+      } else {
+        box.textContent = (r.path ? `# ${r.path}\n` : '') + lines.join('\n');
+      }
+      box.hidden = false;
+      box.scrollTop = box.scrollHeight;
+    } catch (e) {
+      box.textContent = '读取失败：' + (e && e.message ? e.message : e);
+      box.hidden = false;
+    } finally {
+      logBtn.disabled = false;
+    }
   };
 
   /* ---- 曲库：入库与刮削（文件名兜底规则 / 封面与歌词补全开关） ---- */

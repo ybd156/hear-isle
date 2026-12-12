@@ -285,10 +285,7 @@ func (a *API) handleLXEnable(w http.ResponseWriter, r *http.Request) {
 	}
 	// 同一个源可以同时启用多个脚本，新启用的排在已有脚本后面。
 	list := rt.store.EnabledList(source)
-	order := make([]map[string]any, 0, len(list))
-	for i, o := range list {
-		order = append(order, map[string]any{"id": o.ID, "name": o.Name, "rank": i + 1})
-	}
+	order := lxOrderPayload(list, source)
 	out := map[string]any{"script": entry, "source": source, "enabled": enabled, "order": order}
 	writeJSON(w, 200, out)
 }
@@ -318,11 +315,26 @@ func (a *API) handleLXOrder(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	order := make([]map[string]any, 0, len(list))
-	for i, o := range list {
-		order = append(order, map[string]any{"id": o.ID, "name": o.Name, "rank": i + 1})
-	}
+	order := lxOrderPayload(list, source)
 	writeJSON(w, 200, map[string]any{"source": source, "order": order})
+}
+
+// lxOrderPayload 把「当前取链顺序」摊平成前端要的形状：名次 + 战绩 + 成功率。
+// 名次就是实际尝试次序（成功率优先、手动 Rank 兜底），前端直接照着显示即可。
+func lxOrderPayload(list []lxScriptEntry, source string) []map[string]any {
+	out := make([]map[string]any, 0, len(list))
+	for i, o := range list {
+		st := o.Stats[source]
+		item := map[string]any{
+			"id": o.ID, "name": o.Name, "rank": i + 1,
+			"ok": st.OK, "fail": st.Fail,
+		}
+		if st.OK+st.Fail > 0 {
+			item["rate"] = float64(st.OK) / float64(st.OK+st.Fail)
+		}
+		out = append(out, item)
+	}
+	return out
 }
 
 // handleLXTest 直接转发宿主，前端「测试」按钮用：
@@ -443,10 +455,12 @@ func (a *API) lxLinkFor(ctx context.Context, in lxResolveInput) (lxLink, error) 
 			Info:    info,
 		})
 		if err != nil {
+			a.lx.store.RecordResult(entry.ID, src, false)
 			note(fmt.Errorf("脚本 %s 调用失败：%w", entry.Name, err))
 			continue
 		}
 		if !resp.Ok {
+			a.lx.store.RecordResult(entry.ID, src, false)
 			stage := resp.Stage
 			if stage == "" {
 				stage = "request"
@@ -456,6 +470,7 @@ func (a *API) lxLinkFor(ctx context.Context, in lxResolveInput) (lxLink, error) 
 		}
 		link, err := lxResultURL(resp.Result)
 		if err != nil {
+			a.lx.store.RecordResult(entry.ID, src, false)
 			note(fmt.Errorf("脚本 %s：%w", entry.Name, err))
 			continue
 		}
@@ -471,12 +486,15 @@ func (a *API) lxLinkFor(ctx context.Context, in lxResolveInput) (lxLink, error) 
 			if mirror != "" {
 				if err2 := a.lxLinkReachable(ctx, mirror); err2 == nil {
 					logf("[lx] %s 的直链域名已失效，自动改写为镜像：%s", entry.Name, mirror)
+					a.lx.store.RecordResult(entry.ID, src, true)
 					return lxLink{URL: mirror, Quality: quality, Script: entry}, nil
 				}
 			}
+			a.lx.store.RecordResult(entry.ID, src, false)
 			note(fmt.Errorf("脚本 %s 给的直链不可用：%w", entry.Name, err))
 			continue
 		}
+		a.lx.store.RecordResult(entry.ID, src, true)
 		return lxLink{URL: link, Quality: quality, Script: entry}, nil
 	}
 	if len(errs) == 0 {
@@ -1604,10 +1622,28 @@ type lxScriptEntry struct {
 	Sources     map[string]lxSourceDecl `json:"sources"`
 	Enabled     map[string]bool         `json:"enabled"`
 	// Rank 是「同一 source 内的取链优先级」，1 最先尝试。0 表示从未排过序。
-	Rank    map[string]int `json:"rank,omitempty"`
-	AddedAt int64          `json:"addedAt"`
-	Mtime   int64          `json:"mtime"`
-	Size    int64          `json:"size"`
+	Rank map[string]int `json:"rank,omitempty"`
+	// Stats 是按源累计的取链成败次数。取链顺序先看成功率、再看 Rank：
+	// 排在前面的脚本要真能换到可播的直链才有意义，手动排序只作为同分时的次序。
+	Stats   map[string]lxStat `json:"stats,omitempty"`
+	AddedAt int64             `json:"addedAt"`
+	Mtime   int64             `json:"mtime"`
+	Size    int64             `json:"size"`
+}
+
+// lxStat 是一条脚本在某个源上的取链战绩：OK 成功、Fail 失败。
+type lxStat struct {
+	OK   int `json:"ok"`
+	Fail int `json:"fail"`
+}
+
+// lxRate 返回平滑后的成功率（拉普拉斯平滑）。
+//
+// 直接用 OK/(OK+Fail) 会让「试过一次成功」的脚本拿到 100%，压过「试过 80 次成功 76 次」
+// 的老脚本；加一平滑后前者 2/3、后者 77/82，样本越多越可信，这正是想要的次序。
+// 一次都没试过的新脚本落在 0.5：排在已验证可用的后面、已验证失败的（如 0/4→0.17）前面。
+func lxRate(st lxStat) float64 {
+	return float64(st.OK+1) / float64(st.OK+st.Fail+2)
 }
 
 type lxIndex struct {
@@ -1665,12 +1701,15 @@ func (s *LXStore) normalize(e *lxScriptEntry) {
 	}
 	en := make(map[string]bool, len(lxSourceKeys))
 	rk := make(map[string]int, len(lxSourceKeys))
+	stt := make(map[string]lxStat, len(lxSourceKeys))
 	for _, k := range lxSourceKeys {
 		en[k] = e.Enabled[k]
 		rk[k] = e.Rank[k]
+		stt[k] = e.Stats[k]
 	}
 	e.Enabled = en
 	e.Rank = rk
+	e.Stats = stt
 }
 
 // cloneEntry 深拷贝：调用方拿到的副本不能和仓库里的 map 共享。
@@ -1883,17 +1922,7 @@ func (s *LXStore) EnabledList(source string) []lxScriptEntry {
 		out = append(out, cloneEntry(e))
 	}
 	sort.SliceStable(out, func(i, j int) bool {
-		ri, rj := out[i].Rank[source], out[j].Rank[source]
-		if ri == 0 {
-			ri = 1 << 20
-		}
-		if rj == 0 {
-			rj = 1 << 20
-		}
-		if ri != rj {
-			return ri < rj
-		}
-		return out[i].AddedAt < out[j].AddedAt
+		return lxBefore(out[i], out[j], source)
 	})
 	return out
 }
@@ -1929,10 +1958,47 @@ func (s *LXStore) SetOrder(source string, ids []string) ([]lxScriptEntry, error)
 			rank++
 		}
 	}
+	// 手动拖动 = 用户明确表态「就按这个顺序」，此时清掉该源的战绩：
+	// 否则成功率高的脚本会立刻把刚拖到下面的脚本顶回去，看着像拖动没生效。
+	// 清空后新顺序立即生效，后续取链重新累计。
+	for _, e := range s.index.Scripts {
+		if e.Enabled[source] {
+			e.Stats[source] = lxStat{}
+		}
+	}
 	if err := s.saveLocked(); err != nil {
 		return nil, err
 	}
 	return s.enabledListLocked(source), nil
+}
+
+// RecordResult 记一次取链成败（ok=true 成功）。用于成功率打分与自动重排。
+//
+// 只记脚本自身的原因（调用失败、没换到地址、直链不可播）；「没声明 musicUrl」
+// 这类配置问题不算脚本战绩，不计入。
+func (s *LXStore) RecordResult(id, source string, ok bool) {
+	if !lxValidSourceKey(source) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.findLocked(id)
+	if e == nil {
+		return
+	}
+	if e.Stats == nil {
+		e.Stats = map[string]lxStat{}
+	}
+	st := e.Stats[source]
+	if ok {
+		st.OK++
+	} else {
+		st.Fail++
+	}
+	e.Stats[source] = st
+	if err := s.saveLocked(); err != nil {
+		logf("[lx] 保存取链战绩失败：%v", err)
+	}
 }
 
 func (s *LXStore) enabledListLocked(source string) []lxScriptEntry {
@@ -1943,19 +2009,29 @@ func (s *LXStore) enabledListLocked(source string) []lxScriptEntry {
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {
-		ri, rj := out[i].Rank[source], out[j].Rank[source]
-		if ri == 0 {
-			ri = 1 << 20
-		}
-		if rj == 0 {
-			rj = 1 << 20
-		}
-		if ri != rj {
-			return ri < rj
-		}
-		return out[i].AddedAt < out[j].AddedAt
+		return lxBefore(out[i], out[j], source)
 	})
 	return out
+}
+
+// lxBefore 是取链顺序的唯一判据（两处排序共用，避免两套规则漂移）：
+// 成功率高的先试，同分再按用户手动排的 Rank，最后按导入时间保证稳定。
+func lxBefore(a, b lxScriptEntry, source string) bool {
+	ra, rb := lxRate(a.Stats[source]), lxRate(b.Stats[source])
+	if ra != rb {
+		return ra > rb
+	}
+	ri, rj := a.Rank[source], b.Rank[source]
+	if ri == 0 {
+		ri = 1 << 20
+	}
+	if rj == 0 {
+		rj = 1 << 20
+	}
+	if ri != rj {
+		return ri < rj
+	}
+	return a.AddedAt < b.AddedAt
 }
 
 // EnabledFor 返回该源优先级最高的脚本（旧调用点的兼容入口）。

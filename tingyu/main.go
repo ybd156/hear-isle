@@ -24,7 +24,7 @@ import (
 	"time"
 )
 
-const appVersion = "1.2.8"
+const appVersion = "1.2.10"
 
 // buildStamp 由 build.bat 通过 -ldflags "-X main.buildStamp=<时间戳>" 注入；
 // 直接 go run / go test 时停在这个值上，也是「不是正式构建」的标志。
@@ -226,9 +226,12 @@ func main() {
 		_ = os.MkdirAll(cfg.Data, 0o755)
 		logPath = filepath.Join(cfg.Data, "tingyu.log")
 	}
+	// logHandle 留到 API 构造后交给它：设置页「日志与诊断」要读这个文件的尾部。
+	var logHandle *LogFile
 	if lf, err := OpenLogFile(logPath, int64(cfg.LogRotateMB)<<20, cfg.LogKeep); err != nil {
 		log.Printf("[boot] 打开日志文件失败：%v（继续只写 stderr）", err)
 	} else {
+		logHandle = lf
 		if consoleAttached() {
 			log.SetOutput(io.MultiWriter(os.Stderr, lf))
 		} else {
@@ -244,6 +247,11 @@ func main() {
 	db.EnsureRoots(cfg.Libraries)
 	if n := db.CleanTitles(); n > 0 {
 		log.Printf("[boot] 已修正 %d 首曲目的脏标题（音轨号前缀 / 歌手名重复）", n)
+	}
+	// 老数据里「下载过但没记 source/id」的曲目：补建 在线→本地 映射，
+	// 否则每次播放都要先取链（2~3 秒）才回落到本地文件。
+	if n := db.BackfillOnlineRefs(); n > 0 {
+		log.Printf("[boot] 已补建 %d 条「在线曲目 → 本地文件」映射（播放直接走本地）", n)
 	}
 	for _, root := range db.Roots() {
 		if st, err := os.Stat(root); err != nil || !st.IsDir() {
@@ -270,6 +278,9 @@ func main() {
 		onlineToken = sidecar.token
 	}
 	api := NewAPI(db, sc, covers, webHandler(), cfg.FFmpeg, newOnlineClient(cfg.OnlineURL, onlineToken))
+	if logHandle != nil {
+		api.SetLogFile(logHandle, logPath)
+	}
 	// 回环请求（虚拟曲目取流 / 后台预热）要按同一个前缀拼 URL，先于任何请求注入。
 	api.SetBasePath(cfg.BasePath)
 	// 下载入库的新曲目：扫描收尾后自动走一次「补专辑/封面」，不用用户手动点补全。

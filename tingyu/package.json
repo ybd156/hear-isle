@@ -6,8 +6,9 @@
   "scripts": {
     "gates": "node tools/gates/run.mjs",
     "check:js": "node --check web/app.js",
+    "test:web": "node --test web/test/core_urls.test.mjs web/test/queue_prune.test.mjs",
     "test:go": "go test -count=1 ./...",
-    "test": "npm run gates && npm run check:js && npm run test:go"
+    "test": "npm run gates && npm run check:js && npm run test:web && npm run test:go"
   },
   "engines": {
     "node": ">=18"

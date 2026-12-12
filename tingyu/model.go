@@ -101,6 +101,8 @@ type HistoryEntry struct {
 
 // Download 是在线下载的一条记录（成功或失败都记，方便回头找）。
 type Download struct {
+	// ID 是删除单条记录用的稳定标识；老数据没有这个字段，读到空串时按「不可单删」处理。
+	ID     string `json:"id,omitempty"`
 	Name   string `json:"name"`
 	Singer string `json:"singer"`
 	Album  string `json:"album"`
@@ -165,7 +167,11 @@ type Token struct {
 }
 
 type ScanState struct {
-	Running   bool   `json:"running"`
+	Running bool `json:"running"`
+	// Stopping 表示「已请求停止、正在收尾」：界面据此把按钮切成「停止中…」，
+	// 避免用户连点。Cancelled 是收尾后的最终结果。
+	Stopping  bool   `json:"stopping,omitempty"`
+	Cancelled bool   `json:"cancelled,omitempty"`
 	StartedAt int64  `json:"startedAt"`
 	EndedAt   int64  `json:"endedAt"`
 	Total     int    `json:"total"`

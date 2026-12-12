@@ -150,12 +150,12 @@ function esc(s) {
 }
 
 function coverURL(key) {
-  return key ? `/api/cover/${encodeURIComponent(key)}?token=${encodeURIComponent(S.token)}` : '';
+  return key ? `/api/cover/${encodeURIComponent(key)}` : '';
 }
 
 // 在线封面统一走服务端代理：网易云/酷我的图床对 Referer 敏感，直连常常 403
 function imgSrc(u) {
-  return u ? `/api/proxy/image?url=${encodeURIComponent(u)}&token=${encodeURIComponent(S.token)}` : '';
+  return u ? `/api/proxy/image?url=${encodeURIComponent(u)}` : '';
 }
 
 // 一条曲目该用哪张封面：本地有 CoverKey 就用本地抽取出来的图；
@@ -177,12 +177,15 @@ function albumCoverSrc(a) {
   return '';
 }
 
-// 服务端已经拼好的媒体地址（/api/cover/…、/api/proxy/image?…）：<img> 发不出
-// Authorization 头，token 必须进查询串，否则一律 401、onerror 后只剩占位符号。
+// 服务端已经拼好的媒体地址（/api/cover/…、/api/proxy/image?…）。
+// 这些请求由 <img>/<audio> 自己发出，带不了 Authorization 头——但它们会带 cookie：
+// 登录时服务端已经种下 HttpOnly 的 ty_token（SameSite=Lax，同源子资源请求会带上），
+// 所以地址里**不再拼 token**。以前把真 token 拼进查询串，等于把 30 天有效的凭证
+// 写进浏览历史、Referer、反代访问日志和截图里，一条 <img> 就漏一次。
+// 服务端 tokenFrom() 仍兼容 ?token=（老书签/分享链接不断），但新生成的地址不再带。
 function mediaURL(u) {
   const s = String(u || '');
-  if (!s || !s.startsWith('/api/')) return s;
-  return s + (s.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(S.token);
+  return s;
 }
 
 // 歌词字号：设置页可调，写 CSS 变量，所有歌词页/播放器同步
@@ -202,27 +205,30 @@ setLyFont(lyFont());
 const BRAND_SVG = `<svg viewBox="0 0 64 64" aria-hidden="true"><defs><linearGradient id="tyBrandG" x1="0" y1="0" x2="1" y2="1"><stop offset="0" style="stop-color:var(--brand-a)"/><stop offset="1" style="stop-color:var(--brand-b)"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#tyBrandG)"/><path d="M26 44V22l18-4v20" style="stroke:var(--brand-ink)" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round"/><circle cx="21" cy="45" r="6" style="fill:var(--brand-ink)"/><circle cx="39" cy="41" r="6" style="fill:var(--brand-ink)"/></svg>`;
 
 function streamURL(id) {
-  return `/api/stream/${encodeURIComponent(id)}?token=${encodeURIComponent(S.token)}`;
+  return `/api/stream/${encodeURIComponent(id)}`;
 }
 
 /* 分享：建一条链接并尽量复制到剪贴板。
-   局域网 HTTP 下 navigator.clipboard 常常不可用，退回 prompt() 让人手动复制。 */
+   局域网 HTTP 下 navigator.clipboard 常常不可用，退回 prompt() 让人手动复制。
+   有效期默认 7 天（168 小时）：分享页是免登录的，永久链接一旦被转发出去就收不回来。
+   真要永久，得显式传 permanent:true（目前只给「设置 → 分享管理」里的手动操作留口子）。 */
 async function shareCopy(kind, id) {
   let d;
   try {
-    d = await api('/api/share', { method: 'POST', body: { kind, id, ttlHours: 0 } });
+    d = await api('/api/share', { method: 'POST', body: { kind, id, ttlHours: 168 } });
   } catch (e) {
     toast('创建分享失败：' + e.message);
     return;
   }
   const full = location.origin + (d && d.url ? d.url : '');
+  const until = (d && d.expiresAt) ? String(d.expiresAt) : '7 天';
   let ok = false;
   try {
     await navigator.clipboard.writeText(full);
     ok = true;
   } catch (_) { /* 退回手动复制 */ }
-  if (ok) toast('分享链接已复制：' + full);
-  else prompt('分享链接（手动复制）：', full);
+  if (ok) toast('分享链接已复制（' + until + ' 有效）：' + full);
+  else prompt('分享链接（' + until + ' 有效，手动复制）：', full);
 }
 
 // 路由代际：每次 route() 自增。慢请求回来时代际已经变了，说明用户早就切走，

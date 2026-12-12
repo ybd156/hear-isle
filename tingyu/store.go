@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -40,6 +41,10 @@ type persisted struct {
 	Settings        Settings                    `json:"settings"`
 	Ignored         []string                    `json:"ignored"` // 用户手动移除过的 root\x00rel，重扫也不再收录
 	LastScan        ScanState                   `json:"lastScan"`
+	// OnlineRefs 记「在线曲目 → 本地文件」：key 是 source\x00id，value 是落盘路径。
+	// 下载完成时写入，播放虚拟曲目时据此优先放本地文件（下载记录只留最近 200 条，
+	// 不能当长期索引）。
+	OnlineRefs map[string]string `json:"onlineRefs,omitempty"`
 }
 
 // DB 是全部状态的唯一持有者。读写都走锁，落盘用临时文件 + rename 原子替换，
@@ -54,7 +59,11 @@ type DB struct {
 	byAlbum  map[string][]*Track
 	byArtist map[string][]*Track
 	dirty    int
-	coverMu  sync.Mutex
+	// pendingSave / saveTimer 是「合并落盘」用：历史、下载记录这类高频低价值数据
+	// 不立刻整库写盘，而是攒到一次。见 saveSoonLocked。
+	pendingSave bool
+	saveTimer   *time.Timer
+	coverMu     sync.Mutex
 }
 
 func OpenDB(dir string) (*DB, error) {
@@ -234,6 +243,8 @@ func (db *DB) saveLocked() {
 		log.Printf("[db] 序列化失败: %v", err)
 		return
 	}
+	// 序列化成功就算这次改动已经落过盘，清掉合并标记（写盘失败下面会打日志）。
+	db.pendingSave = false
 	tmp := db.path + ".tmp"
 	// 库里有可还原的口令，只能自己可读。
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
@@ -261,24 +272,59 @@ func (db *DB) saveLocked() {
 
 func (db *DB) Save() {
 	db.mu.Lock()
+	// 退出/重启/备份前必须把攒着的改动写出去，否则最后 300ms 的播放记录会丢。
+	if db.saveTimer != nil {
+		db.saveTimer.Stop()
+		db.saveTimer = nil
+	}
 	db.saveLocked()
 	db.mu.Unlock()
 }
 
-// UpsertTrack 只改曲目表，不重建索引：扫描是批量写入，
-// 每写一首就重建一次索引会退化成 O(n²)。
-func (db *DB) UpsertTrack(t *Track) {
-	db.mu.Lock()
-	replaced := false
-	for i, old := range db.data.Tracks {
-		if old.ID == t.ID {
-			db.data.Tracks[i] = t
-			replaced = true
-			break
-		}
+// dbFlushDelay 是合并落盘的窗口。
+const dbFlushDelay = 300 * time.Millisecond
+
+// saveSoonLocked 把这次改动挂到一次合并落盘上，而不是立刻整库写盘。
+//
+// 以前播一首歌就 Marshal 整个库再写盘（实测 ~300ms 全程持写锁），播放时其他请求全排在
+// 后面；客户端连播时这就是「点一首歌，全站卡一下」的根源。历史与下载记录丢几百毫秒
+// 无感，所以只有这两类走合并；设置、曲目、歌单这些仍然同步 saveLocked。
+func (db *DB) saveSoonLocked() {
+	db.pendingSave = true
+	if db.saveTimer == nil {
+		db.saveTimer = time.AfterFunc(dbFlushDelay, db.flushPending)
 	}
-	if !replaced {
+}
+
+func (db *DB) flushPending() {
+	db.mu.Lock()
+	db.saveTimer = nil
+	if db.pendingSave {
+		db.saveLocked()
+	}
+	db.mu.Unlock()
+}
+
+// UpsertTrack 只改曲目表与 byID 索引，不重建专辑/艺术家索引：扫描是批量写入，
+// 每写一首就整体重建会退化成 O(n²)。
+//
+// 这里以前连 byID 都不维护、靠线性遍历 data.Tracks 找同 id 的那一首——全库两万首时
+// 一次全量扫描就是两万 × 平均一万次比较（约 2×10⁸ 次），这才是「库越大扫得越久」的
+// 真正来源，不是重建索引。现在用 byID 做 O(1) 定位。
+//
+// 命中已有条目时**就地覆盖同一个 *Track**（`*old = *t`）：byAlbum/byArtist 里存的就是
+// 这个指针，字段跟着一起更新，不会出现「索引指向旧对象、曲目表是新对象」的双份数据。
+// 专辑/艺术家统计与去重仍由扫描收尾的 Reindex 统一重算。
+func (db *DB) UpsertTrack(t *Track) {
+	if t == nil {
+		return
+	}
+	db.mu.Lock()
+	if old := db.byID[t.ID]; old != nil {
+		*old = *t
+	} else {
 		db.data.Tracks = append(db.data.Tracks, t)
+		db.byID[t.ID] = t
 	}
 	db.dirty++
 	if db.dirty%200 == 0 {
@@ -309,16 +355,11 @@ func (db *DB) AddOnlineTracks(ts []*Track) {
 		if t == nil {
 			continue
 		}
-		replaced := false
-		for i, old := range db.data.Tracks {
-			if old.ID == t.ID {
-				db.data.Tracks[i] = t
-				replaced = true
-				break
-			}
-		}
-		if !replaced {
+		if old := db.byID[t.ID]; old != nil {
+			*old = *t
+		} else {
 			db.data.Tracks = append(db.data.Tracks, t)
+			db.byID[t.ID] = t
 		}
 	}
 	// 收藏的歌也要立刻进专辑/艺术家索引，否则「艺术家」页永远是旧数字
@@ -366,6 +407,9 @@ func (db *DB) removeTrackLocked(id string) {
 			break
 		}
 	}
+	// byID 也要立刻摘掉：否则删完再 Track(id) 还能拿到那首已删的歌，
+	// 歌单/收藏的清理判断也会跟着错。专辑/艺术家索引由后续 Reindex 重算。
+	delete(db.byID, id)
 	db.dirty++
 }
 
@@ -677,10 +721,118 @@ func (db *DB) TrackIDByPath(path string) string {
 	return ""
 }
 
+// onlineRefKey 是「在线曲目 → 本地文件」索引的 key：源名小写 + NUL + 在线 id。
+// NUL 不会出现在任何一方的取值里，拼起来不会歧义。
+func onlineRefKey(source, id string) string {
+	return strings.ToLower(strings.TrimSpace(source)) + "\x00" + strings.TrimSpace(id)
+}
+
+// SetOnlineRef 记下「这条在线曲目已经下载到哪个文件」，供播放时本地优先。
+// 下载记录只保留最近 200 条、会被裁掉，不能当长期索引，所以单独存这张表。
+func (db *DB) SetOnlineRef(source, id, path string) {
+	source, id, path = strings.TrimSpace(source), strings.TrimSpace(id), strings.TrimSpace(path)
+	if source == "" || id == "" || path == "" {
+		return
+	}
+	key := onlineRefKey(source, id)
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.data.OnlineRefs == nil {
+		db.data.OnlineRefs = map[string]string{}
+	}
+	if db.data.OnlineRefs[key] == path {
+		return
+	}
+	db.data.OnlineRefs[key] = path
+	db.saveSoonLocked()
+}
+
+// LocalTrackForOnline 返回同一首在线曲目已经入库的本地曲目；没有则 nil。
+// 只在「确实是同一首」（同源同 id）时命中，不做标题/歌手猜测，避免放错歌。
+func (db *DB) LocalTrackForOnline(source, id string) *Track {
+	key := onlineRefKey(source, id)
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	path := db.data.OnlineRefs[key]
+	if path == "" {
+		return nil
+	}
+	for _, t := range db.byID {
+		if t.Path == path && t.OnlineSource == "" {
+			return copyTrack(t)
+		}
+	}
+	return nil
+}
+
+// BackfillOnlineRefs 给「在线曲目 → 已下载的本地文件」补建映射。
+//
+// 老版本的下载流程没把 source/id 记进 onlineRefs（下载记录里只有
+// name/singer/path），于是库里有成对的「虚拟在线曲目 + 已落盘本地曲目」，
+// 但播放时 LocalTrackForOnline 查不到，只能先去取链、卡两三秒才回落到本地。
+// 这里按「标题 + 歌手」把这类成对关系补上；同一键命中多首本地文件就跳过
+// （宁可慢一点，也不放错歌）。重复调用无副作用，返回新补的条数。
+func (db *DB) BackfillOnlineRefs() int {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.data.OnlineRefs == nil {
+		db.data.OnlineRefs = map[string]string{}
+	}
+	locals := make(map[string][]string, len(db.data.Tracks))
+	for _, t := range db.data.Tracks {
+		if t.Path == "" || t.OnlineSource != "" {
+			continue
+		}
+		if k := refMatchKey(t.Title, t.Artist); k != "" {
+			locals[k] = append(locals[k], t.Path)
+		}
+	}
+	n := 0
+	for _, t := range db.data.Tracks {
+		if t.OnlineSource == "" || t.OnlineID == "" {
+			continue
+		}
+		key := onlineRefKey(t.OnlineSource, t.OnlineID)
+		if db.data.OnlineRefs[key] != "" {
+			continue
+		}
+		paths := locals[refMatchKey(t.Title, t.Artist)]
+		if len(paths) != 1 {
+			continue
+		}
+		db.data.OnlineRefs[key] = paths[0]
+		n++
+	}
+	if n > 0 {
+		db.saveSoonLocked()
+	}
+	return n
+}
+
+// refMatchKey 把「标题 + 歌手」归一成比对键：大小写、空白与常见括号标点
+// 不参与比较，避免「弱水三千 (0.8xDJ版)」和全角括号版本对不上。
+func refMatchKey(title, artist string) string {
+	f := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			switch r {
+			case ' ', '\t', '\u3000', '-', '_', '.', '·', '（', '）', '(', ')', '[', ']', '【', '】':
+				return -1
+			}
+			return r
+		}, strings.ToLower(strings.TrimSpace(s)))
+	}
+	t := f(title)
+	if t == "" {
+		return ""
+	}
+	return t + "|" + f(artist)
+}
+
 func (db *DB) SetSettings(s Settings) {
 	db.mu.Lock()
 	db.data.Settings = s
-	db.saveLocked()
+	// 索引依赖设置（比如是否按文件夹聚合），所以要先重建再落盘。
+	// 以前是「落盘 → 重建 → 再落盘」：一次勾选写两遍全库，还都是持锁全量 Marshal。
 	db.reindexLocked()
 	db.saveLocked()
 	db.mu.Unlock()
@@ -1212,7 +1364,7 @@ func (db *DB) AddHistory(e HistoryEntry) {
 		last := db.data.History[n-1]
 		if last.User == e.User && last.TrackID == e.TrackID && e.At-last.At < 1800 {
 			db.data.History[n-1] = e
-			db.saveLocked()
+			db.saveSoonLocked()
 			return
 		}
 	}
@@ -1220,7 +1372,7 @@ func (db *DB) AddHistory(e HistoryEntry) {
 	if len(db.data.History) > 500 {
 		db.data.History = db.data.History[len(db.data.History)-500:]
 	}
-	db.saveLocked()
+	db.saveSoonLocked()
 }
 
 // ---- 在线下载记录 ----
@@ -1228,11 +1380,14 @@ func (db *DB) AddHistory(e HistoryEntry) {
 func (db *DB) AddDownload(d Download) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	if strings.TrimSpace(d.ID) == "" {
+		d.ID = newDownloadID()
+	}
 	db.data.Downloads = append(db.data.Downloads, d)
 	if len(db.data.Downloads) > 200 {
 		db.data.Downloads = db.data.Downloads[len(db.data.Downloads)-200:]
 	}
-	db.saveLocked()
+	db.saveSoonLocked()
 }
 
 func (db *DB) Downloads(limit int) []map[string]any {
@@ -1245,7 +1400,7 @@ func (db *DB) Downloads(limit int) []map[string]any {
 	for i := len(db.data.Downloads) - 1; i >= 0 && len(out) < limit; i-- {
 		d := db.data.Downloads[i]
 		item := map[string]any{
-			"name": d.Name, "singer": d.Singer, "album": d.Album, "source": d.Source,
+			"id": d.ID, "name": d.Name, "singer": d.Singer, "album": d.Album, "source": d.Source,
 			"path": d.Path, "bytes": d.Bytes, "at": d.At, "ok": d.OK, "error": d.Error,
 		}
 		// 下载完成后扫描入库，按路径回查曲目 id，前端可以直接播
@@ -1268,6 +1423,61 @@ func (db *DB) ClearDownloads() {
 	defer db.mu.Unlock()
 	db.data.Downloads = nil
 	db.saveLocked()
+}
+
+// downloadSeq 只增不减，配合纳秒时间戳保证记录 id 唯一。
+// 只在 AddDownload 里（已持 db.mu）自增，不需要额外加锁。
+var downloadSeq int64
+
+// newDownloadID 给下载记录生成一个短标识（时间戳 + 序号）。
+// 不用曲目 id：同一首歌可以下很多次，每次都是一条独立记录。
+func newDownloadID() string {
+	downloadSeq++
+	return fmt.Sprintf("dl%d-%d", time.Now().UnixNano(), downloadSeq)
+}
+
+// DeleteDownload 按 id 删一条记录，返回被删的那条（用于「连文件一起删」）。
+// 老记录没有 id 时按 name+at+path 兜底匹配，避免界面上一堆删不掉的僵尸行。
+func (db *DB) DeleteDownload(id string) (Download, bool) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return Download{}, false
+	}
+	for i, d := range db.data.Downloads {
+		if d.ID != id {
+			continue
+		}
+		db.data.Downloads = append(db.data.Downloads[:i], db.data.Downloads[i+1:]...)
+		db.saveLocked()
+		return d, true
+	}
+	return Download{}, false
+}
+
+// DownloadsRaw 返回记录的副本（含 path），给「清空并删文件」用。
+func (db *DB) DownloadsRaw() []Download {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	out := make([]Download, len(db.data.Downloads))
+	copy(out, db.data.Downloads)
+	return out
+}
+
+// DownloadStats 统计记录条数：total 全部、ok 成功、failed 失败。
+func (db *DB) DownloadStats() (total, ok, failed int) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	for _, d := range db.data.Downloads {
+		total++
+		if d.OK {
+			ok++
+		} else {
+			failed++
+		}
+	}
+	return total, ok, failed
 }
 
 // History 返回全部用户的历史（兼容旧调用点）。

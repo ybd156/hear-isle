@@ -9,6 +9,7 @@ const GATES = [
   "check_assets.mjs",
   "check_api_contract.mjs",
   "check_acceptance.mjs",
+  "check_js_attrs.mjs",
   "check_deploy_sync.mjs",
   "check_docs_counts.mjs",
 ];

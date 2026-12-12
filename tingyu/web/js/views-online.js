@@ -235,6 +235,9 @@ async function viewOnline(query) {
   onlineViewSeq++;
   const p = new URLSearchParams(query || '');
   const tab = p.get('tab') || onlineTab;
+  // 下载记录已独立成页（#/downloads）：老书签 / 老入口一律重定向过去
+  // 顺手把模块里的 tab 复位成 song：否则下一次进本页又拿 dl 再跳一次，成了死循环。
+  if (tab === 'dl') { onlineTab = 'song'; location.hash = '#/downloads'; return; }
   onlineTab = tab;
   const kw = p.get('q') || '';
   const picked = onlineSources();
@@ -243,8 +246,11 @@ async function viewOnline(query) {
   if (!kw && !p.get('tab')) {
     const saved = loadOnlineState();
     if (saved && (saved.q || saved.tab === 'dl')) {
+      // 老会话里存的 tab 可能还是已独立成页的 dl：退回「搜歌曲」，
+      // 不能把它当 tab 参数传下去（那样每次点「在线搜歌」都会被弹到下载页）。
+      const t = saved.tab === 'dl' ? 'song' : (saved.tab || 'song');
       onlineRestored = true;
-      return viewOnline('q=' + encodeURIComponent(saved.q || '') + '&tab=' + (saved.tab || 'song'));
+      return viewOnline('q=' + encodeURIComponent(saved.q || '') + '&tab=' + t);
     }
   }
   saveOnlineState(tab, kw);
@@ -266,11 +272,10 @@ async function viewOnline(query) {
       <span class="tab ${tab === 'artist' ? 'on' : ''}" data-tab="artist">搜歌手</span>
       <span class="tab ${tab === 'pl' ? 'on' : ''}" data-tab="pl">搜歌单</span>
       <span class="tab ${tab === 'chart' ? 'on' : ''}" data-tab="chart">排行榜</span>
-      <span class="tab ${tab === 'dl' ? 'on' : ''}" data-tab="dl">下载记录</span>
     </div>
     ${tab === 'pl' ? `<div class="chips">${PL_SOURCES.map(([k, n]) =>
       `<span class="chip ${plSrc() === k ? 'on' : ''}" data-plsrc="${k}">${n}</span>`).join('')}</div>` : ''}
-    ${tab === 'dl' || tab === 'chart' ? '' : `<div class="online-bar">
+    ${tab === 'chart' ? '' : `<div class="online-bar">
       <input id="onlineQ" placeholder="${tab === 'artist' ? '搜歌手，例如：周杰伦、邓紫棋' : (tab === 'pl' ? '搜索歌单，例如：周杰伦 精选' : '搜索全网歌曲，例如：稻香 周杰伦')}" value="${esc(kw)}">
       <select id="onlineLimit" title="每个源取多少条" style="width:auto;padding:6px 8px"><option value="20">20 条/源</option><option value="50" selected>50 条/源</option><option value="100">100 条/源</option></select>${tab === 'song' ? `
       <label class="lbl">匹配${optSelectHTML('optMatch', ONLINE_MATCH_OPTS, onlineOpt('match'))}</label>
@@ -278,12 +283,12 @@ async function viewOnline(query) {
       <label class="lbl">歌词${optSelectHTML('optLyric', ONLINE_LYRIC_OPTS, onlineOpt('lyric'))}</label>` : ''}<button class="btn primary" id="onlineSearch">搜索</button>
     </div>`}
     ${tab === 'song' ? `<div class="chips">${COMMON_SOURCES.map(([k, n, cred]) =>
-      `<span class="chip ${picked.has(k) ? 'on' : ''}" data-src="${k}"${cred ? ' title="需要登录/凭据，未配置时无结果"' : ''}>${n}${cred ? '<i class="cred">凭据</i>' : ''}</span>`).join('')}
+      `<span class="chip ${picked.has(k) ? 'on' : ''}" data-src="${esc(k)}"${cred ? ' title="需要登录/凭据，未配置时无结果"' : ''}>${n}${cred ? '<i class="cred">凭据</i>' : ''}</span>`).join('')}
       <span class="chip more" id="moreSrc">${srcExpanded ? '收起源' : '更多源 ' + EXTRA_SOURCES.length}</span>
       <span class="chip only-playable ${window.TY.state.onlyPlayable ? 'on' : ''}" id="onlyPlayable"
         title="隐藏探活判定为不可播的结果">只看可播</span></div>
       ${srcExpanded ? `<div class="chips chips-more">${EXTRA_SOURCES.map(([k, n, cred]) =>
-        `<span class="chip ${picked.has(k) ? 'on' : ''}" data-src="${k}"${cred ? ' title="需要登录/凭据，未配置时无结果"' : ''}>${n}${cred ? '<i class="cred">凭据</i>' : ''}</span>`).join('')}</div>` : ''}` : ''}
+        `<span class="chip ${picked.has(k) ? 'on' : ''}" data-src="${esc(k)}"${cred ? ' title="需要登录/凭据，未配置时无结果"' : ''}>${n}${cred ? '<i class="cred">凭据</i>' : ''}</span>`).join('')}</div>` : ''}` : ''}
     ${tab === 'song' ? `<div class="chips chips-qfmt">${QFMT.map(([v, n]) =>
       `<span class="chip qfmt ${preferFormatCache === v ? 'on' : ''}" data-qfmt="${v}"
         title="跨源兜底时优先要这种格式（同时写入下载音质偏好）">${n}</span>`).join('')}
@@ -409,8 +414,6 @@ async function viewOnline(query) {
       }
     };
   });
-
-  if (tab === 'dl') { await renderDownloads(); return; }
 
   // 按歌手口径没有「流式多源」这回事：一次聚合请求出结果，也不吃歌曲缓存。
   const artistMode = tab === 'artist';
@@ -652,54 +655,6 @@ async function streamSearchInner(kw, picked) {
   }
 }
 
-async function renderDownloads() {
-  const box = $('#onlineList');
-  box.innerHTML = '<p class="empty">加载中…</p>';
-  let d;
-  try {
-    d = await api('/api/online/downloads?limit=100');
-  } catch (e) {
-    box.innerHTML = `<div class="errbox">${esc(e.message)}</div>`;
-    return;
-  }
-  const items = d.items || [];
-  if (!items.length) {
-    box.innerHTML = '<p class="empty">还没有下载记录；下载成功后这里会留一条，可以直接回放</p>';
-    return;
-  }
-  box.innerHTML = `
-    <div class="section-title"><h2>下载记录</h2><span class="sub">${items.length} 条</span>
-      <span class="grow"></span><button class="btn ghost" id="dlClear">清空</button></div>
-    <table class="tracks">
-      <thead><tr><th></th><th>歌曲</th><th class="hide-m">专辑</th><th class="hide-m">源</th><th class="num">大小</th><th class="act"></th></tr></thead>
-      <tbody>${items.map(it => `<tr>
-        <td class="idx"><span role="img" aria-label="${it.ok ? '成功' : '失败'}">${it.ok ? icon('check') : icon('close')}</span></td>
-        <td><div class="tt">
-          <span>${esc(it.name || '(未命名)')}</span>
-          <small>${esc(it.singer || '')}${it.ok ? '' : ' · ' + esc(it.error || '失败')}</small>
-        </div></td>
-        <td class="hide-m">${esc(it.album || '')}</td>
-        <td class="hide-m"><span class="src">${esc(it.source || '')}</span></td>
-        <td class="num">${it.bytes ? (it.bytes / 1048576).toFixed(1) + 'M' : '-'}</td>
-        <td class="act">${it.trackId
-          ? `<button class="icon-btn" data-dlplay="${esc(it.trackId)}" title="播放" aria-label="播放">${icon('play')}</button>`
-          : '<span style="color:var(--muted);font-size:var(--fs-caption)">未入库</span>'}</td>
-      </tr>`).join('')}</tbody></table>`;
-
-  $('#dlClear').onclick = async () => {
-    if (!confirm('清空下载记录？（不影响已经下载的文件）')) return;
-    await api('/api/online/downloads', { method: 'DELETE' });
-    renderDownloads();
-  };
-  box.querySelectorAll('[data-dlplay]').forEach(b => {
-    b.onclick = async () => {
-      try {
-        const tr = await api('/api/track/' + encodeURIComponent(b.dataset.dlplay));
-        playQueue([tr], 0);
-      } catch (e) { toast(e.message); }
-    };
-  });
-}
 
 const PL_SOURCES = [['netease', '网易云'], ['kuwo', '酷我'], ['kugou', '酷狗']];
 
@@ -1655,7 +1610,7 @@ async function playPreview(it, allowAlt = true, exclude = '') {
   const paintCover = (url) => {
     S.previewCover = url || '';
     $('#pCover').innerHTML = url
-      ? `<img src="${url}" alt="">`
+      ? `<img src="${esc(url)}" alt="">`
       : `<span class="cover-ph">${BRAND_SVG}</span>`;
     const img = $('#pCover').querySelector('img');
     // 图床抽风/防盗链 403 时别留一个破图标，同样去补一张
@@ -1865,7 +1820,6 @@ function pickDir(start) {
     qfmtName,
     qfmtSeq,
     refreshAfterPlaylistChange,
-    renderDownloads,
     rescueShortClip,
     saveChartAsPlaylist,
     saveOnlineOpts,

@@ -2353,6 +2353,20 @@ def do_resolve(payload: dict) -> dict:
 
 
 
+def _size_text(size) -> str:
+    """字节数转人类可读串。SongInfo 的 download_url_status["file_size"] 是字符串，
+    而接口返回的是字节数，两者在 status 里必须同时给出（kuwo 那条路径写死 "0MB"）。"""
+    try:
+        n = int(size or 0)
+    except (TypeError, ValueError):
+        n = 0
+    if n <= 0:
+        return "0MB"
+    if n >= 1024 ** 3:
+        return f"{n / 1024 ** 3:.2f}GB"
+    return f"{n / 1024 ** 2:.1f}MB"
+
+
 def _netease_direct(sid: str, name: str = "", singer: str = "", album: str = "", cover: str = "",
                     br: int = 320000):
     """直接用网易云 player/url 接口拿直链，比回源搜索快且命中率高。
@@ -2371,21 +2385,69 @@ def _netease_direct(sid: str, name: str = "", singer: str = "", album: str = "",
     url = row.get("url") or ""
     if not url:
         return None
-    return types.SimpleNamespace(
-        download_url=url,
-        ext=row.get("type") or "mp3",
-        song_name=name,
-        singers=singer,
-        album=album,
-        cover_url=cover,
-        duration_s=int((row.get("time") or 0) / 1000),
-        file_size_bytes=row.get("size"),
-        bitrate=int(row.get("br") or 0),
-        default_download_headers={},
-        default_download_cookies={},
-        identifier=sid,
-        source="netease",
-    )
+    ext = str(row.get("type") or "mp3").lstrip(".")
+    size = row.get("size")
+    try:
+        size = int(size) if size is not None else 0
+    except (TypeError, ValueError):
+        size = 0
+    dur_s = int((row.get("time") or 0) / 1000)
+    br = int(row.get("br") or 0)
+    headers = {"User-Agent": _PREVIEW_UA, "Referer": "https://music.163.com/"}
+
+    # 必须返回真正的 musicdl SongInfo：/download 的准入判据是
+    # `song.with_valid_download_url`（service.py:1092），而它是 SongInfo 的属性。
+    # 原来这里返回裸 SimpleNamespace，那个属性不存在 → getattr 兜底 False →
+    # 网易云直链明明拿到了也一律 502。同文件 _kuwo_song_from_row（:565）是正确样板。
+    try:
+        from musicdl.modules import SongInfo
+
+        status = {"ok": True, "download_url": url, "ext": ext,
+                  "file_size_bytes": size, "file_size": _size_text(size)}
+        song = SongInfo(
+            raw_data={"player_url": dict(row)},
+            source="netease",
+            root_source="netease",
+            song_name=name or sid,
+            singers=singer,
+            album=album,
+            ext=ext,
+            duration_s=dur_s or None,
+            duration=f"{dur_s // 60}:{dur_s % 60:02d}" if dur_s else "",
+            lyric=None,
+            cover_url=cover,
+            download_url=url,
+            download_url_status=status,
+            default_download_headers=headers,
+            identifier=sid,
+        )
+        # SongInfo 没在构造参数里声明的字段，能挂就挂（song_to_item 会读 bitrate）。
+        for key, value in (("bitrate", br), ("file_size_bytes", size)):
+            try:
+                setattr(song, key, value)
+            except Exception:  # noqa: BLE001 - 只读属性就跳过，不影响主流程
+                pass
+        return song
+    except Exception as err:  # noqa: BLE001 - 库版本差异不该让整条链路崩掉
+        LOG.warning("netease 直链构造 SongInfo 失败，退回轻量对象：%s", err)
+        return types.SimpleNamespace(
+            download_url=url,
+            ext=ext,
+            song_name=name or sid,
+            singers=singer,
+            album=album,
+            cover_url=cover,
+            duration_s=dur_s,
+            duration=f"{dur_s // 60}:{dur_s % 60:02d}" if dur_s else "",
+            file_size_bytes=size,
+            bitrate=br,
+            default_download_headers=headers,
+            default_download_cookies={},
+            identifier=sid,
+            source="netease",
+            # 兜底对象也把准入判据显式给出来，否则 /download 仍然 502。
+            with_valid_download_url=bool(url),
+        )
 
 
 def _netease_urls(ids) -> dict:
@@ -2456,6 +2518,9 @@ def _netease_direct_search(keyword: str, limit: int) -> list:
             default_download_cookies={},
             identifier=sid,
             source="netease",
+            # 搜索结果会进 token 缓存，用户随后点下载/试听时用的就是它：
+            # 少了这个判据，/download 会把它当成「没换到直链」直接 502（同 :1092）。
+            with_valid_download_url=bool(url),
         ))
     LOG.info("netease 直连搜索 q=%r 命中 %d 条，%d 条有直链，耗时 %.2fs",
              kw, len(out), sum(1 for s in out if s.download_url), time.time() - started)

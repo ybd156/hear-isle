@@ -31,6 +31,11 @@ type API struct {
 	// 洛雪自定义源（脚本仓库 + 宿主进程），首次取链才拉起 node
 	lx *lxRuntime
 
+	// 日志文件（-log-file，缺省 <data>/tingyu.log）：设置页「日志与诊断」要看尾部。
+	// 可能为 nil（打开失败时只写 stderr），handler 里按空处理。
+	logFile *LogFile
+	logPath string
+
 	// 最近完成的写任务（删除/恢复），给 /task/list 用：官方 App 走的是「提交任务 +
 	// 轮询 task/list」的模型，只回结果不给任务会让它以为服务端不支持这个操作。
 	taskMu     sync.Mutex
@@ -44,6 +49,14 @@ type API struct {
 	// 服务端回环请求（虚拟曲目取流、后台预热）必须带上它，否则挂在 /tingyu 下时
 	// 回环会 404，表现就是「在线曲目点了没声音」。
 	basePath string
+
+	// 回环基地址的测试钩子：只有 httptest 环境会填，生产永远走监听配置。
+	// 见 loopbackBase —— 回环地址绝不能来自请求头（那是客户端可控的）。
+	loopbackOverride string
+
+	// 登录失败限速（按 IP + 账号，进程级）。见 login_guard.go。
+	limitOnce sync.Once
+	limit     *loginLimiter
 
 	// 分享链接仓库（<data>/shares.json），首次用接口时懒加载
 	shareOnce  sync.Once
@@ -108,6 +121,7 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("POST /api/auth/pw", a.auth(a.handleChangePassword))
 	mux.HandleFunc("GET /api/settings", a.auth(a.handleSettings))
 	mux.HandleFunc("PUT /api/settings", a.auth(a.requireAdmin(a.handleUpdateSettings)))
+	mux.HandleFunc("GET /api/logs", a.auth(a.requireAdmin(a.handleLogs)))
 	// 局域网接入：地址探测 / 重签证书 / 下载证书（手机装 CA 用）
 	mux.HandleFunc("GET /api/net", a.auth(a.handleNet))
 	mux.HandleFunc("GET /api/net/listen", a.auth(a.handleNetListenGet))
@@ -162,6 +176,7 @@ func (a *API) Routes() http.Handler {
 	// ---- 扫描 ----
 	mux.HandleFunc("POST /api/scan", a.auth(a.requireAdmin(a.handleScan)))
 	mux.HandleFunc("GET /api/scan", a.auth(a.handleScanState))
+	mux.HandleFunc("POST /api/scan/stop", a.auth(a.requireAdmin(a.handleScanStop)))
 	mux.HandleFunc("POST /api/upload", a.auth(a.requireAdmin(a.handleUpload)))
 	mux.HandleFunc("POST /api/scrape", a.auth(a.requireAdmin(a.handleScrape)))
 
@@ -188,6 +203,11 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("GET /api/online/resolve", a.auth(a.handleOnlineResolve))
 	mux.HandleFunc("GET /api/online/downloads", a.auth(a.handleDownloads))
 	mux.HandleFunc("DELETE /api/online/downloads", a.auth(a.handleClearDownloads))
+	// 下载页用的独立入口（同一套处理器）：/api/downloads 带任务实时状态与计数。
+	// 保留 /api/online/downloads 别名，官方 App 与老前端仍在用。
+	mux.HandleFunc("GET /api/downloads", a.auth(a.handleDownloads))
+	mux.HandleFunc("DELETE /api/downloads", a.auth(a.handleClearDownloads))
+	mux.HandleFunc("DELETE /api/downloads/{id}", a.auth(a.handleDeleteDownload))
 	mux.HandleFunc("POST /api/online/playlist/import", a.auth(a.handlePlaylistImport))
 	mux.HandleFunc("GET /api/online/playlist/import/{id}", a.auth(a.handlePlaylistImportStatus))
 	// 在线歌单直接收藏：只登记虚拟曲目（不下载），播放时实时取流。
@@ -279,7 +299,35 @@ func (a *API) Routes() http.Handler {
 		}
 		writeErr(w, http.StatusNotFound, "接口不存在："+r.Method+" "+p)
 	}))
-	return logMiddleware(mux)
+	return logMiddleware(securityHeaders(mux))
+}
+
+// securityHeaders 给所有响应补最小安全头。
+//
+// CSP 里 script-src 必须留 'unsafe-inline'：首页首帧前有内联主题脚本
+// （web/index.html:9），模板里也大量用 onclick/onerror 内联处理器，收紧会直接白屏。
+// 所以真正的注入防线是「属性值一律 esc()」（tools/gates/check_js_attrs.mjs 守），
+// 这里挡的是外部脚本、iframe 嵌套与数据外带这类别的面。
+func securityHeaders(h http.Handler) http.Handler {
+	const csp = "default-src 'self'; " +
+		"img-src 'self' data: blob: https:; " +
+		"media-src 'self' blob: https:; " +
+		"style-src 'self' 'unsafe-inline'; " +
+		"script-src 'self' 'unsafe-inline'; " +
+		"font-src 'self' data:; " +
+		"connect-src 'self'; " +
+		"frame-ancestors 'self'; " +
+		"base-uri 'none'; " +
+		"object-src 'none'; " +
+		"form-action 'self'"
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hd := w.Header()
+		hd.Set("X-Content-Type-Options", "nosniff")
+		hd.Set("Referrer-Policy", "no-referrer")
+		hd.Set("X-Frame-Options", "SAMEORIGIN")
+		hd.Set("Content-Security-Policy", csp)
+		h.ServeHTTP(w, r)
+	})
 }
 
 func logMiddleware(h http.Handler) http.Handler {
@@ -334,10 +382,10 @@ func logMiddleware(h http.Handler) http.Handler {
 			start := time.Now()
 			h.ServeHTTP(lw, r)
 			if peek != "" {
-				logf("[other] %s %s -> %d %dms body=%q", r.Method, r.URL.RequestURI(),
+				logf("[other] %s %s -> %d %dms body=%q", r.Method, redactURI(r.URL.RequestURI()),
 					lw.status, time.Since(start).Milliseconds(), peek)
 			} else {
-				logf("[other] %s %s -> %d %dms ua=%q", r.Method, r.URL.RequestURI(),
+				logf("[other] %s %s -> %d %dms ua=%q", r.Method, redactURI(r.URL.RequestURI()),
 					lw.status, time.Since(start).Milliseconds(), r.UserAgent())
 			}
 			return
@@ -412,6 +460,45 @@ func redactBody(s string) string {
 	s = bodySecretQuoted.ReplaceAllString(s, "${1}***${3}")
 	return bodySecretBare.ReplaceAllString(s, "${1}***")
 }
+
+// logSecretParams 是「进了日志就等于泄露」的查询参数：
+// token 是 30 天有效的会话凭证（老分享链接/书签还在用它），stoken/password/pw/authx
+// 是 Subsonic 与改密接口的明文口令。
+var logSecretParams = map[string]bool{
+	"token": true, "stoken": true, "password": true, "pw": true, "authx": true, "p": true,
+}
+
+// redactURI 给访问日志用：敏感查询值打码、超长 URL 截断。
+// 访问日志会长期留存，也会被用户整段贴进工单/截图里——原样记 ?token= 就是把凭证写进日志。
+// 解析失败时退回正则替换，宁可多打一层码也不漏。
+func redactURI(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	out := raw
+	if u, err := url.ParseRequestURI(raw); err == nil && u.RawQuery != "" {
+		q := u.Query()
+		changed := false
+		for k := range q {
+			if logSecretParams[strings.ToLower(k)] {
+				q.Set(k, "***")
+				changed = true
+			}
+		}
+		if changed {
+			u.RawQuery = q.Encode()
+			out = u.RequestURI()
+		}
+	} else {
+		out = uriSecretRe.ReplaceAllString(out, "${1}***")
+	}
+	if len(out) > 200 {
+		out = out[:200] + "…"
+	}
+	return out
+}
+
+var uriSecretRe = regexp.MustCompile(`(?i)([?&](?:token|stoken|password|pw|authx|p)=)[^&]*`)
 
 type statusWriter struct {
 	http.ResponseWriter
@@ -517,12 +604,29 @@ func (a *API) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请求体不是合法 JSON")
 		return
 	}
+	// 限速在验证之前：sleep 300ms 只能拖慢单连接，挡不住并行爆破，
+	// 所以按 IP 与账号分别计数，超限直接 429（见 login_guard.go）。
+	ip := ClientIP(r)
+	lim := a.loginGuard()
+	if wait := lim.check(ip, in.Username); wait > 0 {
+		writeRetryAfter(w, wait)
+		return
+	}
 	u := a.db.User(strings.TrimSpace(in.Username))
 	if u == nil || !verifyPassword(u, in.Pw) {
+		lim.fail(ip, in.Username)
 		time.Sleep(300 * time.Millisecond) // 抑制暴力尝试
 		writeErr(w, 401, "用户名或密码错误")
 		return
 	}
+	// 默认/弱口令的管理员账号只许内网登录：公网上拿默认口令进来等于直接交出管理员。
+	// 提示语只在「口令确实正确」之后给，不会变成探测工具。
+	if u.Admin && !isLocalIP(ip) && a.weakAdminPassword() {
+		lim.fail(ip, in.Username)
+		writeErr(w, 403, defaultPwHint)
+		return
+	}
+	lim.reset(ip, in.Username)
 	// 旧库里的口令摘要是单轮 sha1，登录成功时透明升级成 PBKDF2：用户不用改密。
 	if passwordNeedsUpgrade(u) {
 		up := *u
@@ -1152,11 +1256,35 @@ func (a *API) handleStream(w http.ResponseWriter, r *http.Request) {
 	a.serveFile(w, r, t)
 }
 
+// localForOnline 返回可以顶替这条在线曲目的本地曲目（没有就 nil）。
+//
+// 判据只有两条：同源同 id（下载时记下的映射，不做标题猜测），以及文件确实还在。
+// 文件被删掉/移动后必须回落到在线取流，否则用户点到的是 404。
+func (a *API) localForOnline(t *Track) *Track {
+	if t == nil || t.OnlineSource == "" {
+		return nil
+	}
+	local := a.db.LocalTrackForOnline(t.OnlineSource, t.OnlineID)
+	if local == nil {
+		return nil
+	}
+	if fi, err := os.Stat(local.Path); err != nil || fi.IsDir() {
+		return nil
+	}
+	return local
+}
+
 // serveFile 输出音频本体，走 http.ServeContent：
 // Range / If-Range / 206 分段全部由标准库处理，播放器拖动进度条才能秒响应。
 func (a *API) serveFile(w http.ResponseWriter, r *http.Request, t *Track) {
 	// 在线虚拟曲目没有本地文件，播放（含 Range）走在线取流回环代理。
 	if t.OnlineSource != "" {
+		// 但这首已经下载过时优先放本地文件：同一首（同源同 id）在库里就不要再走在线。
+		// 走本地才能享受 Range/转码/离线可用，也省掉一次回环代理。
+		if local := a.localForOnline(t); local != nil {
+			a.serveFile(w, r, local)
+			return
+		}
 		a.serveOnline(w, r, t)
 		return
 	}
@@ -1194,6 +1322,23 @@ func (a *API) serveFile(w http.ResponseWriter, r *http.Request, t *Track) {
 	http.ServeContent(w, r, t.Title, st.ModTime(), f)
 }
 
+// transcodeSem 限制同时运行的 ffmpeg 进程数。
+//
+// 每个转码请求都会 fork 一个 ffmpeg，一首 flac 转 320k 就吃掉一整个核；以前没有上限，
+// 客户端反复拖进度条（每次拖动都是一条新的 /stream?format= 请求）就能把机器打满，
+// 表现是「拖动几次之后整台机器卡住」。等不到槽位的请求宁可快速失败让播放器退避。
+var transcodeSem = make(chan struct{}, transcodeMax())
+
+// transcodeMax 取并发上限，缺省 3（够两三个客户端同时听，又不至于吃满四核）。
+func transcodeMax() int {
+	if v := strings.TrimSpace(os.Getenv("SY_TRANSCODE_MAX")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 3
+}
+
 // serveTranscode 用 ffmpeg 边转边发（无 Range，播放器会按顺序拉流）。
 func (a *API) serveTranscode(w http.ResponseWriter, r *http.Request, t *Track, format string) {
 	st := a.db.Settings()
@@ -1212,6 +1357,21 @@ func (a *API) serveTranscode(w http.ResponseWriter, r *http.Request, t *Track, f
 	}
 	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-i", t.Path,
 		"-vn", "-c:a", codec, "-b:a", bitrate, "-f", container, "pipe:1"}
+
+	// 先抢一个槽位：最多等 3 秒，等不到就 503（带上 Retry-After 让播放器自己退避）。
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	select {
+	case transcodeSem <- struct{}{}:
+		defer func() { <-transcodeSem }()
+	case <-timer.C:
+		w.Header().Set("Retry-After", "2")
+		writeErr(w, http.StatusServiceUnavailable, "转码并发已满，请稍后重试")
+		return
+	case <-r.Context().Done():
+		return
+	}
+
 	cmd := exec.CommandContext(r.Context(), a.ffmpeg, args...)
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
@@ -1226,6 +1386,13 @@ func (a *API) serveTranscode(w http.ResponseWriter, r *http.Request, t *Track, f
 		writeErr(w, 500, "转码进程启动失败")
 		return
 	}
+	// 不管正常结束、客户端断开还是写失败，都必须回收子进程：
+	// 以前写失败那条分支直接 return，Wait 从不执行，僵尸进程会一路攒到重启。
+	defer func() {
+		if werr := cmd.Wait(); werr != nil {
+			logf("[transcode] %s -> %s 失败: %v %s", t.Title, format, werr, strings.TrimSpace(stderr.String()))
+		}
+	}()
 	buf := make([]byte, 64<<10)
 	for {
 		n, rerr := stdout.Read(buf)
@@ -1241,9 +1408,6 @@ func (a *API) serveTranscode(w http.ResponseWriter, r *http.Request, t *Track, f
 		if rerr != nil {
 			break
 		}
-	}
-	if err := cmd.Wait(); err != nil {
-		logf("[transcode] %s -> %s 失败: %v %s", t.Title, format, err, strings.TrimSpace(stderr.String()))
 	}
 }
 
@@ -1622,6 +1786,13 @@ func (a *API) handleScan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"started": started, "force": force, "state": a.sc.State()})
 }
 
+// handleScanStop 手动停止正在跑的扫描（大库全量扫描要几分钟，此前只能干等）。
+// 停止是「扫到哪算哪」：已入库的照样重建索引并落盘，但不做删除清理。
+func (a *API) handleScanStop(w http.ResponseWriter, r *http.Request) {
+	stopped := a.sc.Stop()
+	writeJSON(w, 200, map[string]any{"stopping": stopped, "state": a.sc.State()})
+}
+
 func (a *API) handleScanState(w http.ResponseWriter, r *http.Request) {
 	st := a.sc.State()
 	// 进程刚起来还没扫过时，回放上次落盘的扫描结果，
@@ -1876,6 +2047,41 @@ func (a *API) handleFSDirs(w http.ResponseWriter, r *http.Request) {
 		parent = ""
 	}
 	writeJSON(w, 200, map[string]any{"path": abs, "parent": parent, "dirs": dirs})
+}
+
+// SetLogFile 把启动时打开的日志文件交给 API，供「设置 → 日志与诊断」查看尾部。
+func (a *API) SetLogFile(lf *LogFile, path string) {
+	a.logFile, a.logPath = lf, path
+}
+
+// handleLogs 返回服务端日志的尾部若干行。
+// 为什么只给管理员：日志里有完整路径、在线源地址和错误细节，普通账号不该看。
+func (a *API) handleLogs(w http.ResponseWriter, r *http.Request) {
+	n := 200
+	if v := strings.TrimSpace(r.URL.Query().Get("tail")); v != "" {
+		if k, err := strconv.Atoi(v); err == nil && k > 0 {
+			n = k
+		}
+	}
+	if n > 2000 {
+		n = 2000
+	}
+	out := map[string]any{"lines": []string{}, "enabled": a.logFile != nil, "path": a.logPath}
+	if a.logFile == nil {
+		// 只写 stderr 的构建（控制台模式启动失败等）：不是错误，只是没有文件可读。
+		writeJSON(w, 200, out)
+		return
+	}
+	lines, err := a.logFile.Tail(n)
+	if err != nil {
+		writeErr(w, 500, "读日志失败："+err.Error())
+		return
+	}
+	if lines == nil {
+		lines = []string{}
+	}
+	out["lines"] = lines
+	writeJSON(w, 200, out)
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {

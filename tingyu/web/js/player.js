@@ -1,7 +1,7 @@
 /* 听屿 · player —— 由 app.js 拆分而来，行为与原实现一致 */
 (() => {
   'use strict';
-  const { $, $$, BRAND_SVG, S, api, fmtDur, icon, on, setPlayIcon, store, streamURL, syncFavBtn, syncModeBtn, syncSeekAria, syncVolAria, toast, trackCoverSrc } = window.TY;
+  const { $, $$, BRAND_SVG, S, api, esc, fmtDur, icon, on, setPlayIcon, store, streamURL, syncFavBtn, syncModeBtn, syncSeekAria, syncVolAria, toast, trackCoverSrc } = window.TY;
 
 const audio = $('#audio');
 
@@ -149,7 +149,7 @@ function setNowPlaying(t) {
   // 换 src 后（部分浏览器会把 playbackRate 重置）重新套用倍速
   applyPlayRate();
   $('#pCover').innerHTML = trackCoverSrc(t)
-    ? `<img src="${trackCoverSrc(t)}" alt="">`
+    ? `<img src="${esc(trackCoverSrc(t))}" alt="">`
     : `<span class="cover-ph">${BRAND_SVG}</span>`;
   syncFavBtn(!!(t && S.favs.has(t.id)));
   $$('.tracks tr').forEach(tr => tr.classList.toggle('playing', !!t && tr.dataset.id === t.id));

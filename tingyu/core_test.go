@@ -30,6 +30,7 @@ type testEnv struct {
 	token string
 	sc    *Scanner
 	db    *DB
+	api   *API
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -53,6 +54,9 @@ func newTestEnv(t *testing.T) *testEnv {
 	api := NewAPI(db, sc, covers, webHandler(), "", nil)
 	srv := httptest.NewServer(api.Routes())
 	t.Cleanup(srv.Close)
+	// 服务端自访问（虚拟曲目取流/预热）在 httptest 里没有真实监听端口，
+	// 显式把回环指到测试服务器；生产里这个钩子为空，回环只由监听配置决定。
+	api.loopbackOverride = srv.URL
 
 	if !sc.Start() {
 		t.Fatal("扫描未启动")
@@ -65,7 +69,9 @@ func newTestEnv(t *testing.T) *testEnv {
 		time.Sleep(50 * time.Millisecond)
 	}
 
-	env := &testEnv{srv: srv, lib: lib, sc: sc, db: db}
+	env := &testEnv{srv: srv, lib: lib, sc: sc, db: db, api: api}
+	// 同 newTeeEnv：扫描器可能被测试里的文件操作唤醒，先让它安静再删临时目录。
+	t.Cleanup(func() { quiesceScanner(sc, 250*time.Millisecond) })
 	env.token = env.login(t, "admin", "admin")
 	return env
 }
@@ -1796,7 +1802,34 @@ func newTeeEnv(t *testing.T, upstreamURL string) *teeEnv {
 	api := NewAPI(db, sc, covers, webHandler(), "", newOnlineClient(upstreamURL, "secret"))
 	srv := httptest.NewServer(http.HandlerFunc(api.handleOnlinePreview))
 	t.Cleanup(srv.Close)
+	// 这个环境只挂 preview 一个 handler：回环取流必须指到它，否则 tee 拿不到直链。
+	api.loopbackOverride = srv.URL
+	// 注册顺序很关键：这行在 t.TempDir() 之后，所以它先于目录清理执行。
+	t.Cleanup(func() { quiesceScanner(sc, 250*time.Millisecond) })
 	return &teeEnv{t: t, api: api, db: db, sc: sc, lib: lib, srv: srv}
+}
+
+// quiesceScanner 等到扫描器连续 quiet 时长都没在跑，才放行后面的目录删除。
+// 起因：tee 转正（.part → 正式文件）会触发一次扫描，而 t.TempDir 的 RemoveAll
+// 在 Windows 上与「目录正被写入」撞车，报 `TempDir RemoveAll cleanup: unlinkat …
+// The directory is not empty.`——实测 30 次里 4 次，测试因此偶发红，让人不敢信
+// 这套回归。这个函数在 TempDir cleanup 之前跑（注册更晚 ⇒ 先执行），留出安静期。
+func quiesceScanner(sc *Scanner, quiet time.Duration) {
+	if sc == nil {
+		return
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	var calmSince time.Time
+	for time.Now().Before(deadline) {
+		if sc.State().Running {
+			calmSince = time.Time{}
+		} else if calmSince.IsZero() {
+			calmSince = time.Now()
+		} else if time.Since(calmSince) >= quiet {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 func (e *teeEnv) get(query string) *http.Response {
@@ -1986,13 +2019,24 @@ func TestTeeResumesFromPart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rng := up.lastRange(); rng != fmt.Sprintf("bytes=%d-", partSize) {
-		t.Fatalf("续传应发 Range: bytes=%d-，实际 %q（上游收到的全部 Range：%v）", partSize, rng, up.allRanges())
+	// tee 会话是异步收尾的：上游那条 Range 请求记进 ranges 的时刻可能比客户端的 EOF
+	// 晚一拍（实测偶发：这里读 lastRange 拿到空串，紧接着 allRanges 里已经有这条）。
+	// 所以先等会话结束，再断言「收到过这条续传 Range」——这才是要守的契约。
+	env.waitIdle()
+	want := fmt.Sprintf("bytes=%d-", partSize)
+	gotRange := false
+	for _, rng := range up.allRanges() {
+		if rng == want {
+			gotRange = true
+			break
+		}
+	}
+	if !gotRange {
+		t.Fatalf("续传应发 Range %s，上游实际收到 %v", want, up.allRanges())
 	}
 	if !bytes.Equal(got, body) {
 		t.Fatalf("续传后客户端应拿到完整流：%d vs %d", len(got), len(body))
 	}
-	env.waitIdle()
 
 	final := filepath.Join(env.lib, "在线", "稻香 - 周杰伦.mp3")
 	env.waitFile(final)

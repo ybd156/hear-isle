@@ -41,19 +41,25 @@ const (
 // 实测真机 1.1.19（2026-11-12 抓包）已被新版 App 判为过低，所以默认报一个足够新的版本；
 // 需要跟客户端重新对齐时用 SY_COMPAT_VERSION / SY_COMPAT_MEDIA_VERSION 覆盖，不必重新编译。
 // folderView 能力要求 >= 1.0.10，这里远高于它。
+//
+// 三个版本号的默认值收在 compatVersionDefault 一处：以前三个字面量各写一遍 "1.9.9"，
+// 跟客户端对齐时改漏一个，就会出现「serverVersion 说 1.9.9、mediasrvVersion 还是旧值」
+// 的半升级状态，App 于是时而能删时而报「版本过低」。
+const compatVersionDefault = "1.9.9"
+
 var (
-	compatAPIVersion = envStr("SY_COMPAT_VERSION", "1.9.9")
+	compatAPIVersion = envStr("SY_COMPAT_VERSION", compatVersionDefault)
 	// 媒体服务版本必须是三段号。依据：第三方客户端 FnMusic 的
 	// MusicServerCapabilities.kt 用 `^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$` 匹配
 	// serverVersion，它的单测明确把 "1.0.11.1"（四段）列为 **false**——
 	// 四段号在客户端解析不出来，直接落进「未知 = 过旧」分支，于是点删除就弹
 	// 「音乐应用版本过低，请前往 NAS 升级应用」，而且一个请求都不发。
-	compatMediaVersion = envStr("SY_COMPAT_MEDIA_VERSION", "1.9.9")
+	compatMediaVersion = envStr("SY_COMPAT_MEDIA_VERSION", compatVersionDefault)
 	// NAS 系统版本：客户端也可能拿它做过低判断，别用 0.9.x 这种偏小的值
-	compatSystemVersion = envStr("SY_COMPAT_SYSTEM_VERSION", "1.9.9")
+	compatSystemVersion = envStr("SY_COMPAT_SYSTEM_VERSION", compatVersionDefault)
 	// 整型版本码：客户端的版本比较可能落在 build code 这类整数上，
 	// 取 0 就等于「过低」，所以给一个足够大的值。
-	compatVersionCode = 999999999
+	compatVersionCode = envInt("SY_COMPAT_VERSION_CODE", 999999999)
 )
 
 func (a *API) compatRoutes(mux *http.ServeMux) {
@@ -93,7 +99,7 @@ func (a *API) compatRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /music/api/v1/track/roam-previous", a.compatRoamOne(-1))
 	mux.HandleFunc("GET /music/api/v1/track/metadata", a.compatAuth(a.compatTrackMeta))
 	mux.HandleFunc("GET /music/api/v1/track/audio-info", a.compatAuth(a.compatAudioInfo))
-	mux.HandleFunc("POST /music/api/v1/track/delete", a.compatAuth(a.compatTrackDelete))
+	mux.HandleFunc("POST /music/api/v1/track/delete", a.compatAdmin(a.compatTrackDelete))
 	mux.HandleFunc("GET /music/api/v1/track/stream", a.compatAuth(a.compatStream))
 	mux.HandleFunc("GET /music/api/v1/track/album-detail/list", a.compatAuth(a.compatAlbumTracks))
 	mux.HandleFunc("GET /music/api/v1/track/artist-detail/list", a.compatAuth(a.compatArtistTracks))
@@ -138,15 +144,15 @@ func (a *API) compatRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /music/api/v1/playlist/purge-track", a.compatAuth(a.compatPlaylistPurge))
 
 	// 写操作：音乐文件夹 / 任务 / 索引
-	mux.HandleFunc("POST /music/api/v1/shared-library/create", a.compatAuth(a.compatSharedLibraryCreate))
-	mux.HandleFunc("POST /music/api/v1/shared-library/edit", a.compatAuth(a.compatSharedLibraryEdit))
-	mux.HandleFunc("POST /music/api/v1/shared-library/delete", a.compatAuth(a.compatSharedLibraryDelete))
+	mux.HandleFunc("POST /music/api/v1/shared-library/create", a.compatAdmin(a.compatSharedLibraryCreate))
+	mux.HandleFunc("POST /music/api/v1/shared-library/edit", a.compatAdmin(a.compatSharedLibraryEdit))
+	mux.HandleFunc("POST /music/api/v1/shared-library/delete", a.compatAdmin(a.compatSharedLibraryDelete))
 	mux.HandleFunc("GET /music/api/v1/shared-library/detail", a.compatAuth(a.compatSharedLibraryDetail))
-	mux.HandleFunc("POST /music/api/v1/shared-library/scan", a.compatAuth(a.compatScan))
-	mux.HandleFunc("POST /music/api/v1/shared-library/scan-all", a.compatAuth(a.compatScan))
+	mux.HandleFunc("POST /music/api/v1/shared-library/scan", a.compatAdmin(a.compatScan))
+	mux.HandleFunc("POST /music/api/v1/shared-library/scan-all", a.compatAdmin(a.compatScan))
 	mux.HandleFunc("POST /music/api/v1/task/cancel", a.compatAuth(a.compatTaskAck))
-	mux.HandleFunc("POST /music/api/v1/task/retry", a.compatAuth(a.compatTaskRetry))
-	mux.HandleFunc("POST /music/api/v1/search/index/rebuild", a.compatAuth(a.compatRebuildIndex))
+	mux.HandleFunc("POST /music/api/v1/task/retry", a.compatAdmin(a.compatTaskRetry))
+	mux.HandleFunc("POST /music/api/v1/search/index/rebuild", a.compatAdmin(a.compatRebuildIndex))
 	mux.HandleFunc("GET /music/api/v1/app-center/authed-dir/list", a.compatAuth(a.compatAuthedDirs))
 	mux.HandleFunc("GET /music/api/v1/app-center/authed-dir/sub/list", a.compatAuth(a.compatAuthedSubDirs))
 
@@ -161,8 +167,8 @@ func (a *API) compatRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /music/api/v1/folder-view/list", a.compatAuth(a.compatFolderList))
 	mux.HandleFunc("POST /music/api/v1/folder-view/playable-tracks", a.compatAuth(a.compatFolderPlayable))
 	mux.HandleFunc("POST /music/api/v1/folder-view/add-to-playlist", a.compatAuth(a.compatFolderAddToPlaylist))
-	mux.HandleFunc("POST /music/api/v1/folder-view/delete", a.compatAuth(a.compatFolderDelete))
-	mux.HandleFunc("POST /music/api/v1/folder-view/recover", a.compatAuth(a.compatFolderRecover))
+	mux.HandleFunc("POST /music/api/v1/folder-view/delete", a.compatAdmin(a.compatFolderDelete))
+	mux.HandleFunc("POST /music/api/v1/folder-view/recover", a.compatAdmin(a.compatFolderRecover))
 }
 
 // ---------- 信封与鉴权 ----------
@@ -201,6 +207,23 @@ func (a *API) compatAuth(fn http.HandlerFunc) http.HandlerFunc {
 		// 兼容层与 /api/* 共用同一套校验，避免两套语义漂移。
 		fn(w, r.WithContext(context.WithValue(r.Context(), userKey, user)))
 	}
+}
+
+// compatAdmin 在 compatAuth 之上再要求管理员。
+//
+// 兼容层里有一批**不可回滚**的服务端操作：删曲目（动磁盘文件）、删/改/移除音乐根、
+// 触发扫描、重建索引、删文件夹、恢复文件。官方服务端只对管理员开放这些入口；
+// 这里此前一律只过 compatAuth，等于任何能登录的账号都能删库。
+// 注意错误信封要用 compatErr，客户端按 {code,msg,data} 解析。
+func (a *API) compatAdmin(fn http.HandlerFunc) http.HandlerFunc {
+	return a.compatAuth(func(w http.ResponseWriter, r *http.Request) {
+		name, _ := r.Context().Value(userKey).(string)
+		if !a.db.IsAdmin(name) {
+			compatErr(w, http.StatusForbidden, 403, "需要管理员权限")
+			return
+		}
+		fn(w, r)
+	})
 }
 
 // compatTokenUser 认三种凭据：Cookie music-token、Authorization Bearer、?token=。
@@ -752,7 +775,7 @@ func (a *API) compatTaskList(w http.ResponseWriter, r *http.Request) {
 			"type": "fileScan", "name": "曲库扫描",
 			"total": st.Total, "successCount": st.Done, "failCount": st.Failed,
 			"done": !st.Running, "retryable": false, "canceled": false,
-			"createdAt": st.StartedAt * 1000, "doneAt": st.EndedAt * 1000,
+			"createdAt": st.StartedAt, "doneAt": st.EndedAt,
 		})
 	}
 	compatOK(w, map[string]any{"list": list})
@@ -888,6 +911,9 @@ func compatTrackObj(t *Track, fav map[string]int64) map[string]any {
 		"sampleRate": t.SampleRate,
 		"bitrate":    t.Bitrate * 1000,
 		"bitDepth":   spec["bitDepth"],
+		// 声道数：客户端「歌曲信息」页读的是**这个对象**的顶层 channels，
+		// 只有 compatAudioSpec 里有是不够的（那样整行显示 "-"）。
+		"channels":   t.Channels,
 		"isLossless": isLosslessFormat(t.Format),
 		// 客户端只有拿到 hasLyric=true 才会去请求 lyric/list；以前这里只看
 		// 「磁盘上有没有 .lrc」，下载来的曲目几乎都没 .lrc，于是客户端整屏「没有歌词」。
@@ -924,12 +950,14 @@ func compatTrackObj(t *Track, fav map[string]int64) map[string]any {
 		// 且它似乎「码率为 0 时整块技术参数不显示」，所以采样率/声道也跟着空。
 		"audioSpec": spec,
 		// 添加日期：DTO 里一直缺，客户端「添加日期」那一行就是空的
-		"createdAt":       t.AddedAt * 1000,
-		"addedAt":         t.AddedAt * 1000,
-		"newTrackAddedAt": t.AddedAt * 1000,
-		"updatedAt":       t.MTime * 1000,
-		"created_at":      t.AddedAt * 1000,
-		"added_at":        t.AddedAt * 1000,
+		// 时间戳一律给**秒**：客户端拿它当秒解释（自己 ×1000 变毫秒）。
+		// 以前这里给毫秒，App 的「添加日期」就显示成 58917 年。
+		"createdAt":       t.AddedAt,
+		"addedAt":         t.AddedAt,
+		"newTrackAddedAt": t.AddedAt,
+		"updatedAt":       t.MTime,
+		"created_at":      t.AddedAt,
+		"added_at":        t.AddedAt,
 	}
 }
 
@@ -947,8 +975,8 @@ func compatAlbumObj(al *Album) map[string]any {
 			return ""
 		}(),
 		"barcode":   "",
-		"createdAt": al.AddedAt * 1000,
-		"updatedAt": al.AddedAt * 1000,
+		"createdAt": al.AddedAt,
+		"updatedAt": al.AddedAt,
 	}
 }
 
@@ -980,8 +1008,8 @@ func (a *API) compatPlaylistObj(p *Playlist) map[string]any {
 		"name":       p.Name,
 		"coverId":    coverID,
 		"trackCount": len(p.TrackIDs),
-		"createdAt":  p.CreatedAt * 1000,
-		"updatedAt":  p.UpdatedAt * 1000,
+		"createdAt":  p.CreatedAt,
+		"updatedAt":  p.UpdatedAt,
 	}
 }
 
@@ -1353,7 +1381,7 @@ func (a *API) compatPlaylistTracks(w http.ResponseWriter, r *http.Request) {
 	}
 	// 客户端拉歌单曲目列表后，用户往往几秒内就会点播放。先用这段空档在后台把
 	// 在线曲目的直链解好，按下播放时就能直接开流（否则首字节要等 5~14 秒）。
-	a.warmOnlineURLs(r.Host, tracks)
+	a.warmOnlineURLs(tracks)
 	a.compatTrackPage(w, r, tracks, "position,asc")
 }
 
@@ -1658,8 +1686,8 @@ func (a *API) compatHistory(w http.ResponseWriter, r *http.Request) {
 		// 首页「最近播放」就整排显示成「未知」。
 		obj := compatTrackObj(t, fav)
 		if at, ok := h["at"].(int64); ok {
-			obj["playedAt"] = at * 1000
-			obj["occurredAt"] = at * 1000
+			obj["playedAt"] = at
+			obj["occurredAt"] = at
 		}
 		list = append(list, obj)
 	}

@@ -735,6 +735,22 @@
 
 .set-actions .set-hint, .set-save .set-hint { margin: 0; }
 
+/* 服务端日志查看器：等宽、可滚、深底（长日志里时间戳和路径要对齐才看得清） */
+.set-log {
+  max-height: 20em;
+  margin: var(--sp-3) 0 0;
+  padding: var(--sp-3);
+  overflow: auto;
+  border-radius: var(--r-sm, 6px);
+  background: var(--surface-sunken, #1b1b1b);
+  color: var(--content-primary);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: var(--fs-caption);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
 
 /* 移除目录：低强调的图标按钮，悬停才显危险色 */
 .set-del {
@@ -2476,6 +2492,15 @@
   white-space: nowrap;
 }
 
+/* 成功率贴在脚本名后面，弱化处理：它是解释「为什么排在这」，不是主信息 */
+.lx-order-rate {
+  color: var(--muted);
+  font-family: var(--font-num);
+  font-size: var(--fs-caption);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .lx-order-btns { display: inline-flex; gap: 4px; }
 
 /* 箭头本身不放大，命中区由 --hit 撑住（桌面 32px / 触屏 44px） */
@@ -2814,3 +2839,59 @@ html[data-density="cozy"] .set-card { padding: var(--sp-5); }
 
 /* ---- 数字对齐：页面专属选择器（通用 .num 在 base.css） ---- */
 .stat b, .ly-bar span, .kv b, .row .k, .pager span { font-variant-numeric: tabular-nums; }
+
+/* ── 下载页（#/downloads，views-downloads.js） ───────────────────────────
+   四张数字卡 + 三张表（正在下载 / 已完成 / 失败）。进度条只用现有
+   --accent / --surface-sunken，不引入新色；「已下载但未知总量」用
+   .indet 走条纹动画，避免把不确定的总量画成 100%。 */
+.dl-stats {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px; margin: 4px 0 18px;
+}
+.dl-stat {
+  background: var(--surface-raised); border: 1px solid var(--line);
+  border-radius: 10px; padding: 10px 12px;
+}
+.dl-stat b {
+  display: block; font-size: var(--fs-title); line-height: var(--lh-tight);
+  font-variant-numeric: tabular-nums;
+}
+.dl-stat span { display: block; font-size: var(--fs-caption); color: var(--muted); margin-top: 2px; }
+.dl-stat.running b { color: var(--accent); }
+.dl-stat.failed b { color: var(--danger-ink, #A8321F); }
+
+.dl-table td.dl-prog { width: 38%; min-width: 140px; }
+.dl-bar {
+  position: relative; height: 6px; border-radius: 999px;
+  background: var(--surface-sunken); overflow: hidden;
+}
+.dl-bar > i {
+  position: absolute; inset: 0 auto 0 0; display: block;
+  background: var(--accent); border-radius: 999px;
+  transition: width .25s ease;
+}
+.dl-bar.indet > i {
+  width: 35%; border-radius: 999px;
+  animation: dl-indet 1.2s ease-in-out infinite;
+}
+@keyframes dl-indet {
+  0% { left: -35%; } 100% { left: 100%; }
+}
+.dl-meta {
+  display: block; margin-top: 4px; font-size: var(--fs-caption);
+  color: var(--muted); font-variant-numeric: tabular-nums;
+}
+.dl-dot {
+  display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+  background: var(--accent); animation: dl-pulse 1.4s ease-in-out infinite;
+}
+@keyframes dl-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+.dl-err { color: var(--danger-ink, #A8321F); font-size: var(--fs-caption); }
+@media (prefers-reduced-motion: reduce) {
+  .dl-bar.indet > i, .dl-dot { animation: none; }
+  .dl-bar > i { transition: none; }
+}
+@media (max-width: 720px) {
+  .dl-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dl-table td.dl-prog { width: auto; }
+}
