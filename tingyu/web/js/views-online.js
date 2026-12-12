@@ -702,6 +702,9 @@ function openPlaylist(id, source) {
 }
 
 // 在线歌单独立视图：#/online/pl/<source>/<id>
+// 后台校准中标记：为 true 时忽略缓存，强制走一次网络，避免「重画 → 又命中缓存」打转
+let plRefreshing = false;
+
 async function viewOnlinePlaylist() {
   // hash 里的 id 可能含 /，先按 / 切开再逐段解码
   const tail = (location.hash || '').slice('#/online/pl/'.length);
@@ -716,10 +719,29 @@ async function viewOnlinePlaylist() {
       <h1>歌单</h1><span class="sub">加载中…</span>
     </div>`;
   if ($('#plBack')) $('#plBack').onclick = back;
-  let d;
+  // 歌单详情按 id+源缓存 10 分钟：切到别的页面再回来时先用缓存画出来，
+  // 再在后台拉一次最新数据（变了才重画）。以前每次都重新请求，看着就是「又加载一遍」。
+  const ck = 'ty_pl_cache:' + source + '|' + id;
+  const readCache = () => {
+    try {
+      const c = JSON.parse(sess.getItem(ck) || 'null');
+      if (c && c.at && Date.now() - c.at < 10 * 60 * 1000 && c.d && Array.isArray(c.d.tracks)) return c;
+    } catch (_) { }
+    return null;
+  };
+  const writeCache = (payload) => {
+    try { sess.setItem(ck, JSON.stringify({ at: Date.now(), d: payload })); } catch (_) { }
+  };
+  const cached = plRefreshing ? null : readCache();
+  let d = cached ? cached.d : null;
+  let fromCache = !!cached;
   try {
-    d = await api('/api/online/playlist?id=' + encodeURIComponent(id) + '&source=' + encodeURIComponent(source));
+    if (!d) {
+      d = await api('/api/online/playlist?id=' + encodeURIComponent(id) + '&source=' + encodeURIComponent(source));
+      writeCache(d);
+    }
   } catch (e) {
+    if (!d) {
     view.innerHTML = `
       <div class="page-head">
         <button class="btn ghost" id="plBack">${icon('arrow-left')} 返回</button>
@@ -728,6 +750,7 @@ async function viewOnlinePlaylist() {
       <div class="errbox">${esc(e.message)}</div>`;
     if ($('#plBack')) $('#plBack').onclick = back;
     return;
+    }
   }
   const tracks = d.tracks || [];
   let plName = d.name || '', plCover = d.cover || '';
@@ -777,6 +800,17 @@ async function viewOnlinePlaylist() {
   };
   paintTracks();
   bindOnlineTable(view);
+  // 命中缓存时后台校准一次：歌单内容没变就什么都不做（滚动位置、展开进度都不受影响）
+  if (fromCache) {
+    plRefreshing = true;
+    api('/api/online/playlist?id=' + encodeURIComponent(id) + '&source=' + encodeURIComponent(source))
+      .then((fresh) => {
+        if (!fresh) return;
+        if (JSON.stringify(fresh) !== JSON.stringify(d)) { writeCache(fresh); viewOnlinePlaylist(); }
+      })
+      .catch(() => { })
+      .finally(() => { plRefreshing = false; });
+  }
   $('#plDlAll').onclick = () => downloadAll(tracks.slice(0, 50));
 
   // 整单加入"我的歌单"：后台逐首下载、入库、建歌单，这里轮询进度

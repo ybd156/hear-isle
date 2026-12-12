@@ -27,8 +27,7 @@ var restartInFlight atomic.Bool
 func beginRestart() bool { return restartInFlight.CompareAndSwap(false, true) }
 
 type runtimeConfig struct {
-	Addr    string `json:"addr"`
-	TLSAddr string `json:"tlsAddr"`
+	Addr string `json:"addr"`
 }
 
 func runtimeConfigPath(dir string) string { return filepath.Join(dir, "runtime.json") }
@@ -75,35 +74,24 @@ func validListen(s string) bool {
 
 func (a *API) handleNetListenSet(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Addr    string `json:"addr"`
-		TLSAddr string `json:"tlsAddr"`
+		Addr string `json:"addr"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<14)).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON")
 		return
 	}
 	addr := strings.TrimSpace(body.Addr)
-	tlsAddr := strings.TrimSpace(body.TLSAddr)
 	if !validListen(addr) {
 		writeErr(w, http.StatusBadRequest, "HTTP 监听地址格式不对，应形如 :52100 或 0.0.0.0:52100")
 		return
 	}
-	if tlsAddr != "" && !validListen(tlsAddr) {
-		writeErr(w, http.StatusBadRequest, "HTTPS 监听地址格式不对，应形如 :52101")
-		return
-	}
-	if tlsAddr != "" && tlsAddr == addr {
-		writeErr(w, http.StatusBadRequest, "HTTP 与 HTTPS 不能监听同一个端口")
-		return
-	}
-	cfg := runtimeConfig{Addr: addr, TLSAddr: tlsAddr}
+	cfg := runtimeConfig{Addr: addr}
 	if err := saveRuntimeConfig(a.dataDir(), cfg); err != nil {
 		writeErr(w, http.StatusInternalServerError, "写入 runtime.json 失败: "+err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"addr":            addr,
-		"tlsAddr":         tlsAddr,
 		"saved":           true,
 		"restartRequired": true,
 		"restartUrl":      "/api/system/restart",
@@ -158,21 +146,18 @@ func (a *API) handleSystemRestart(w http.ResponseWriter, r *http.Request) {
 func (a *API) handleNetListenGet(w http.ResponseWriter, r *http.Request) {
 	saved := loadRuntimeConfig(a.dataDir())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"running": map[string]any{"addr": a.httpAddr, "tlsAddr": a.tlsAddr},
-		"saved":   map[string]any{"addr": saved.Addr, "tlsAddr": saved.TLSAddr},
+		"running": map[string]any{"addr": a.httpAddr},
+		"saved":   map[string]any{"addr": saved.Addr},
 	})
 }
 
 // applyRuntimeConfig 供 main 在 flag 解析后调用：命令行没显式给值时才用 runtime.json。
-func applyRuntimeConfig(c *config, dir string, addrExplicit, tlsExplicit bool) {
+func applyRuntimeConfig(c *config, dir string, addrExplicit bool) {
 	rc := loadRuntimeConfig(dir)
-	if rc.Addr == "" && rc.TLSAddr == "" {
+	if rc.Addr == "" {
 		return
 	}
 	if !addrExplicit && rc.Addr != "" && validListen(rc.Addr) {
 		c.Addr = rc.Addr
-	}
-	if !tlsExplicit && rc.TLSAddr != "" && validListen(rc.TLSAddr) {
-		c.TLSAddr = rc.TLSAddr
 	}
 }

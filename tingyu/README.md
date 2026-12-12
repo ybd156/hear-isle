@@ -229,7 +229,7 @@ python tools/compat_probe.py http://127.0.0.1:52100 admin 你的密码
 
 手机接入步骤：
 
-1. 给听屿配 HTTPS（1Panel 反代 + 证书，或自签 + 在手机上信任）；
+1. 在前面挂一层反向代理做 HTTPS（1Panel / nginx + 证书）——程序本身只监听明文 HTTP，不自签也不内置 TLS；
 2. 官方 App / 第三方客户端里选「自定义地址」，填 `https://你的域名/music`；
 3. 用听屿的账号密码登录（服务端自动把明文密码比对成 SHA-256）。
 

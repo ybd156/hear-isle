@@ -16,8 +16,6 @@ services:
       # 默认只绑本机回环：反代和 tingyu 在同一台机器上时，52100 不该对公网开放。
       # 反代在别的机器/容器、必须走宿主网卡时，在 .env 里设 TINGYU_BIND=0.0.0.0。
       - "${TINGYU_BIND:-127.0.0.1}:52100:52100"
-      # 如果不想走反向代理、要在容器里直接提供 HTTPS，再放开 52101 并挂证书：
-      # - "52101:52101"
     environment:
       SY_LIBRARY: /music
       SY_DATA: /data
@@ -40,9 +38,7 @@ services:
       # SY_TRUSTED_CIDRS: ""
       # 挂在反代子路径下时填前缀，如 /tingyu；根路径留空
       # SY_BASE_PATH: ""
-      # 容器里通常让 1Panel/nginx 终结 TLS，容器自身不开 HTTPS
-      # SY_TLS_CERT: /data/tls/cert.pem
-      # SY_TLS_KEY: /data/tls/key.pem
+      # 容器只提供明文 HTTP：TLS 由 1Panel/nginx 等反向代理终结，程序里不再有证书开关
       TZ: Asia/Shanghai
     volumes:
       # 曲库只读；在线下载落在 /opt/music/在线（由 online 容器写）

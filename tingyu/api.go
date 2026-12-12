@@ -43,7 +43,6 @@ type API struct {
 
 	// 监听地址：设置页「局域网访问」要用它拼出可访问的 URL
 	httpAddr string
-	tlsAddr  string
 
 	// 反代子路径前缀（main 在启动时注入，缺省为空 = 根路径）。
 	// 服务端回环请求（虚拟曲目取流、后台预热）必须带上它，否则挂在 /tingyu 下时
@@ -70,9 +69,8 @@ type API struct {
 }
 
 // SetListen 由 main 在启动时调用，把实际监听地址告诉 API 层。
-func (a *API) SetListen(httpAddr, tlsAddr string) {
+func (a *API) SetListen(httpAddr string) {
 	a.httpAddr = httpAddr
-	a.tlsAddr = tlsAddr
 }
 
 // SetBasePath 由 main 在启动时注入反代子路径前缀（如 /tingyu），留空表示根路径。
@@ -122,13 +120,11 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("GET /api/settings", a.auth(a.handleSettings))
 	mux.HandleFunc("PUT /api/settings", a.auth(a.requireAdmin(a.handleUpdateSettings)))
 	mux.HandleFunc("GET /api/logs", a.auth(a.requireAdmin(a.handleLogs)))
-	// 局域网接入：地址探测 / 重签证书 / 下载证书（手机装 CA 用）
+	// 局域网接入：地址探测 / 监听地址在线修改
 	mux.HandleFunc("GET /api/net", a.auth(a.handleNet))
 	mux.HandleFunc("GET /api/net/listen", a.auth(a.handleNetListenGet))
 	mux.HandleFunc("POST /api/net/listen", a.auth(a.requireAdmin(a.handleNetListenSet)))
 	mux.HandleFunc("POST /api/system/restart", a.auth(a.requireAdmin(a.handleSystemRestart)))
-	mux.HandleFunc("POST /api/net/cert", a.auth(a.requireAdmin(a.handleNetCert)))
-	mux.HandleFunc("GET /api/net/cert.pem", a.auth(a.handleNetCertDownload))
 	mux.HandleFunc("POST /api/auth/username", a.auth(a.handleRenameUser))
 	mux.HandleFunc("POST /api/auth/logout-all", a.auth(a.handleLogoutAll))
 	// 用户管理（仅管理员；非管理员 403）

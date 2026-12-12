@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"flag"
-	"fmt"
 	"io"
 	"io/fs"
 	"log"
@@ -101,11 +100,6 @@ type config struct {
 	FFmpeg       string
 	OnlineURL    string
 	OnlineToken  string
-	// TLS：官方客户端要求 HTTPS。给了证书就在 TLSAcAddr 上再起一个 HTTPS 服务，
-	// 原来的 HTTP 端口保持不变（浏览器/Subsonic 继续用）。
-	TLSCert string
-	TLSKey  string
-	TLSAddr string
 	// 日志文件与反向代理信任：默认关闭，不改变原有行为。
 	LogFile      string
 	LogRotateMB  int
@@ -165,31 +159,18 @@ func loadConfig() config {
 	flag.StringVar(&c.FFmpeg, "ffmpeg", envStr("SY_FFMPEG", ""), "ffmpeg 可执行文件路径（留空自动探测）")
 	flag.StringVar(&c.OnlineURL, "online-url", envStr("SY_ONLINE_URL", ""), "musicdl sidecar 地址，如 http://127.0.0.1:53000")
 	flag.StringVar(&c.OnlineToken, "online-token", envStr("SY_ONLINE_TOKEN", ""), "sidecar 的 API_TOKEN")
-	flag.StringVar(&c.TLSCert, "tls-cert", envStr("SY_TLS_CERT", ""), "HTTPS 证书路径（PEM）")
-	flag.StringVar(&c.TLSKey, "tls-key", envStr("SY_TLS_KEY", ""), "HTTPS 私钥路径（PEM）")
-	flag.StringVar(&c.TLSAddr, "tls-addr", envStr("SY_TLS_ADDR", ":52101"), "HTTPS 监听地址")
 	flag.StringVar(&c.LogFile, "log-file", envStr("SY_LOG_FILE", ""), "日志文件路径（留空则写到 <data>/tingyu.log）")
 	flag.IntVar(&c.LogRotateMB, "log-rotate-mb", envInt("SY_LOG_ROTATE_MB", 8), "日志文件轮转大小（MiB）")
 	flag.IntVar(&c.LogKeep, "log-keep", envInt("SY_LOG_KEEP", 5), "日志轮转保留的文件数（含当前文件）")
 	flag.BoolVar(&c.TrustProxy, "trust-proxy", envTruthy("SY_TRUST_PROXY"), "是否信任反向代理的 X-Forwarded-* 头")
 	flag.StringVar(&c.TrustedCIDRs, "trusted-cidrs", envStr("SY_TRUSTED_CIDRS", ""), "可信反代 CIDR 或单个 IP，逗号分隔；留空用私有网段默认值")
 	flag.StringVar(&c.BasePath, "base-path", envStr("SY_BASE_PATH", ""), "挂在反代子路径下时填该前缀，如 /tingyu；留空表示根路径")
-	selfsign := flag.String("selfsign", "", "生成自签证书到数据目录后退出，参数是 SAN 列表，如 192.168.31.123,localhost")
 	flag.Parse()
 
-	// 端口可以在设置页在线改：命令行没显式给 -addr/-tls-addr 时用 <data>/runtime.json 的值
+	// 端口可以在设置页在线改：命令行没显式给 -addr 时用 <data>/runtime.json 的值
 	explicit := map[string]bool{}
 	flag.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
-	applyRuntimeConfig(&c, c.Data, explicit["addr"], explicit["tls-addr"])
-
-	if *selfsign != "" {
-		cert, key, err := selfSignedCert(c.Data+string(os.PathSeparator)+"tls", strings.Split(*selfsign, ","))
-		if err != nil {
-			log.Fatalf("[tls] 生成自签证书失败: %v", err)
-		}
-		fmt.Printf("SY_TLS_CERT=%s\nSY_TLS_KEY=%s\n", cert, key)
-		os.Exit(0)
-	}
+	applyRuntimeConfig(&c, c.Data, explicit["addr"])
 
 	c.Libraries = splitPaths(*libs)
 	if len(c.Libraries) == 0 {
@@ -285,7 +266,7 @@ func main() {
 	api.SetBasePath(cfg.BasePath)
 	// 下载入库的新曲目：扫描收尾后自动走一次「补专辑/封面」，不用用户手动点补全。
 	sc.SetEnrichHook(api.enrichIngestedTracks)
-	api.SetListen(cfg.Addr, cfg.TLSAddr)
+	api.SetListen(cfg.Addr)
 	// 退出时回收按需拉起的 LX 自定义源宿主（node 子进程）
 	defer api.StopLX()
 	// 重启（/api/system/restart）前先回收本实例的资源，再拉新实例
@@ -363,23 +344,6 @@ func main() {
 			srvErr <- err
 		}
 	}()
-
-	// HTTPS 附加监听：官方客户端只认 https，且要求地址里带 /music。
-	if cfg.TLSCert != "" && cfg.TLSKey != "" {
-		tlsSrv := &http.Server{
-			Addr:              cfg.TLSAddr,
-			Handler:           h,
-			ReadHeaderTimeout: 20 * time.Second,
-		}
-		go func() {
-			log.Printf("[boot] HTTPS 已启动 https://0.0.0.0%s/music （证书=%s）", cfg.TLSAddr, cfg.TLSCert)
-			if err := tlsSrv.ListenAndServeTLS(cfg.TLSCert, cfg.TLSKey); err != nil && err != http.ErrServerClosed {
-				log.Printf("[boot] HTTPS 监听失败: %v", err)
-			}
-		}()
-	} else {
-		log.Printf("[boot] 未配置 SY_TLS_CERT/SY_TLS_KEY：官方客户端需要 HTTPS，将无法连接")
-	}
 
 	// 退出路径：信号（控制台 Ctrl+C / systemd / docker stop）或监听失败。
 	// 被 taskkill /F 强杀时走不到这里，子进程由作业对象兜底回收。

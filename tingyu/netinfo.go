@@ -1,19 +1,16 @@
 package main
 
 import (
-	"crypto/x509"
-	"encoding/pem"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 )
 
 // ---------- 局域网接入信息 ----------
 //
-// 设置页要回答三个问题：这台机器在局域网里叫什么地址、手机该填哪个 URL、
-// 自签证书里到底签了哪些 IP（SAN 不含手机访问的 IP，HTTPS 就一定失败）。
+// 设置页要回答两个问题：这台机器在局域网里叫什么地址、手机该填哪个 URL。
+// 程序只提供明文 HTTP，TLS 由外部反向代理终结（证书与端口都在反代那侧），
+// 所以这里不再有自签证书、SAN 检查和 HTTPS 端口。
 
 // 虚拟网卡/隧道不参与「局域网地址」展示：VMware、Hyper-V、Docker、VPN 的网段
 // 手机根本连不到，混进来只会让人填错地址。
@@ -97,42 +94,13 @@ func lanIPv4s() []string {
 	return other
 }
 
-// certSANs 读证书里的 SAN 列表与到期时间（读不出来就返回 ok=false，不报错）。
-func certSANs(path string) (sans []string, notAfter string, ok bool) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, "", false
-	}
-	block, _ := pem.Decode(b)
-	if block == nil {
-		return nil, "", false
-	}
-	crt, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		return nil, "", false
-	}
-	sans = append(sans, crt.DNSNames...)
-	for _, ip := range crt.IPAddresses {
-		sans = append(sans, ip.String())
-	}
-	return sans, crt.NotAfter.Format("2006-01-02"), true
-}
-
-func (a *API) netCertPath() string {
-	return filepath.Join(a.db.Dir(), "tls", "cert.pem")
-}
-
 // handleNet 给设置页「局域网访问」卡片提供数据。
 func (a *API) handleNet(w http.ResponseWriter, r *http.Request) {
 	ips := lanIPv4s()
 	httpPort := portOf(a.httpAddr, "52100")
-	tlsPort := portOf(a.tlsAddr, "52101")
 
-	urls := make([]map[string]any, 0, 4)
+	urls := make([]map[string]any, 0, len(ips)+1)
 	for _, ip := range ips {
-		urls = append(urls, map[string]any{
-			"label": "官方 App（HTTPS）", "url": "https://" + ip + ":" + tlsPort + "/music", "ip": ip,
-		})
 		urls = append(urls, map[string]any{
 			"label": "浏览器（HTTP）", "url": "http://" + ip + ":" + httpPort, "ip": ip,
 		})
@@ -141,66 +109,12 @@ func (a *API) handleNet(w http.ResponseWriter, r *http.Request) {
 		"label": "本机（HTTP）", "url": "http://127.0.0.1:" + httpPort, "ip": "127.0.0.1",
 	})
 
-	certPath := a.netCertPath()
-	sans, notAfter, certOK := certSANs(certPath)
-	// 证书是否覆盖了当前所有局域网 IP —— 不覆盖的话手机 HTTPS 必然报证书错误
-	missing := make([]string, 0, len(ips))
-	for _, ip := range ips {
-		hit := false
-		for _, s := range sans {
-			if s == ip {
-				hit = true
-				break
-			}
-		}
-		if !hit {
-			missing = append(missing, ip)
-		}
-	}
-
 	writeJSON(w, 200, map[string]any{
-		"httpAddr": a.httpAddr, "tlsAddr": a.tlsAddr,
-		"httpPort": httpPort, "tlsPort": tlsPort,
-		"ips":  ips,
-		"urls": urls,
-		"cert": map[string]any{
-			"path": certPath, "exists": certOK, "san": sans, "notAfter": notAfter,
-			"missingIPs": missing,
-		},
+		"httpAddr": a.httpAddr,
+		"httpPort": httpPort,
+		"ips":      ips,
+		"urls":     urls,
 	})
-}
-
-// handleNetCert 按当前所有局域网 IP 重签自签证书（覆盖 tls/cert.pem、key.pem）。
-// 证书在 HTTPS 启动时一次性加载，所以这里返回 restartRequired，由前端提示重启。
-func (a *API) handleNetCert(w http.ResponseWriter, r *http.Request) {
-	hosts := append([]string{"localhost", "127.0.0.1"}, lanIPv4s()...)
-	if hn, err := os.Hostname(); err == nil && strings.TrimSpace(hn) != "" {
-		hosts = append(hosts, hn)
-	}
-	certPath, keyPath, err := selfSignedCert(filepath.Join(a.db.Dir(), "tls"), hosts)
-	if err != nil {
-		writeErr(w, 500, "重签证书失败："+err.Error())
-		return
-	}
-	sans, notAfter, _ := certSANs(certPath)
-	writeJSON(w, 200, map[string]any{
-		"ok": true, "cert": certPath, "key": keyPath,
-		"san": sans, "notAfter": notAfter, "restartRequired": true,
-	})
-}
-
-// handleNetCertDownload 直接给一份 cert.pem，方便传到手机上装成受信任证书。
-func (a *API) handleNetCertDownload(w http.ResponseWriter, r *http.Request) {
-	path := a.netCertPath()
-	b, err := os.ReadFile(path)
-	if err != nil {
-		writeErr(w, 404, "证书不存在，先在设置页重签一次")
-		return
-	}
-	w.Header().Set("Content-Type", "application/x-pem-file")
-	w.Header().Set("Content-Disposition", `attachment; filename="tingyu-cert.pem"`)
-	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write(b)
 }
 
 // portOf 从 ":52100" / "0.0.0.0:52100" 里取端口，取不到用兜底值。

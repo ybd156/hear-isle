@@ -2487,6 +2487,17 @@
 
 .lx-order-btns { display: inline-flex; gap: 4px; }
 
+/* 「首选」标记：贴在排第一的脚本名后面，让「按成功率优选」有落点可看 */
+.lx-order-pick {
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--accent-wash-strong);
+  color: var(--accent);
+  font-size: var(--fs-caption);
+  line-height: 1.6;
+}
+
 /* 箭头本身不放大，命中区由 --hit 撑住（桌面 32px / 触屏 44px） */
 .lx-order-btn {
   display: grid;
