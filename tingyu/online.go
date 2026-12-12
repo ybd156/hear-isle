@@ -1316,6 +1316,9 @@ func (a *API) handleOnlinePreview(w http.ResponseWriter, r *http.Request) {
 			if plan != nil {
 				plan.abort()
 			}
+			// 客户端只看到 502，服务端必须留下原因：上游/自定义源各自的失败在这里合并，
+			// 没有这条日志就只能靠用户复述「播放失败」来猜是超时、拒绝还是格式不对。
+			logf("[online] 取流失败 meta=%s/%s rng=%q: %v", meta.Source, meta.ID, rng, err)
 			writeErr(w, 502, "试听失败："+err.Error())
 			return
 		}
@@ -1608,12 +1611,14 @@ func (a *API) proxySearchStream(r *http.Request, dst http.ResponseWriter, q, sou
 	}
 	resp, err := streamClient.Do(req)
 	if err != nil {
+		logf("[online] 搜索请求失败 %s: %v", req.URL.Redacted(), err)
 		writeErr(dst, 502, "搜索失败："+err.Error())
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		logf("[online] 搜索上游 %s 返回 %s: %s", req.URL.Redacted(), resp.Status, strings.TrimSpace(string(b)))
 		writeErr(dst, 502, "在线服务返回 "+resp.Status+": "+strings.TrimSpace(string(b)))
 		return
 	}

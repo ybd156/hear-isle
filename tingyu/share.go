@@ -30,6 +30,15 @@ type Share struct {
 	Hits      int    `json:"hits"`
 }
 
+// 分享有效期策略：**默认就带有效期**。
+// 以前前端一律传 ttlHours:0，等于每条分享都是永久链接——链接一旦被转发到群里、
+// 被截图、被搜索引擎抓到，就永远能播（分享页免登录）。默认 7 天，最长 1 年，
+// 真要永久必须显式 permanent:true（设置页的「永久」选项才会传）。
+const (
+	shareDefaultTTLHours = 168  // 7 天
+	shareMaxTTLHours     = 8760 // 1 年
+)
+
 func (s *Share) expired(now time.Time) bool {
 	return s.ExpiresAt > 0 && now.Unix() >= s.ExpiresAt
 }
@@ -235,9 +244,10 @@ func expiryText(unix int64) string {
 
 func (a *API) handleShareCreate(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Kind     string `json:"kind"`
-		ID       string `json:"id"`
-		TTLHours int    `json:"ttlHours"`
+		Kind      string `json:"kind"`
+		ID        string `json:"id"`
+		TTLHours  int    `json:"ttlHours"`
+		Permanent bool   `json:"permanent"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON")
@@ -283,8 +293,17 @@ func (a *API) handleShareCreate(w http.ResponseWriter, r *http.Request) {
 		s.Title = pl.Name
 		s.Subtitle = strconv.Itoa(len(tracks)) + " 首"
 	}
-	if body.TTLHours > 0 {
-		s.ExpiresAt = time.Now().Add(time.Duration(body.TTLHours) * time.Hour).Unix()
+	// 有效期：显式 permanent 才给永久；其余一律带期限，缺省 7 天、上限 1 年。
+	// 不信任前端传来的任意数字——负数/超大值都按边界处理，避免「填个大数」变相永久。
+	if !body.Permanent {
+		ttl := body.TTLHours
+		if ttl <= 0 {
+			ttl = shareDefaultTTLHours
+		}
+		if ttl > shareMaxTTLHours {
+			ttl = shareMaxTTLHours
+		}
+		s.ExpiresAt = time.Now().Add(time.Duration(ttl) * time.Hour).Unix()
 	}
 	a.shares().Add(s)
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -362,6 +381,8 @@ func (a *API) handleSharePage(w http.ResponseWriter, r *http.Request) {
 	s := a.shares().Peek(r.PathValue("token"))
 	if s == nil {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		// 失效页也别让中间层缓存：链接过期后被缓存住，用户看到的还是「能播」的旧页面。
+		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusNotFound)
 		w.Write([]byte(sharePageHTML("分享不存在", "链接已过期或已被删除。", "")))
 		return

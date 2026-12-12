@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"io/fs"
 	"log"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -29,6 +31,10 @@ type Scanner struct {
 	mu    sync.Mutex
 	state ScanState
 	force bool
+
+	// stop 是「请停」标志：扫描在后台 goroutine 里逐文件推进，用原子读避免
+	// 每遍历一个目录/文件都去抢 s.mu。Stop() 只置位，真正的收尾在 run() 里做。
+	stop atomic.Bool
 }
 
 func NewScanner(db *DB, covers *CoverStore, lyricsDir string) *Scanner {
@@ -90,6 +96,25 @@ func (s *Scanner) StartForce() bool {
 	return s.start(true)
 }
 
+// Stop 请求停止当前扫描。返回 false 表示当前没有扫描在跑（调用方不用提示）。
+//
+// 之所以需要它：一次全量扫描在两万首的库上要跑好几分钟，此前只能等它自己跑完
+// ——用户误点、或改了目录结构想立刻重扫，都只能干等或者重启进程。
+func (s *Scanner) Stop() bool {
+	s.mu.Lock()
+	if !s.state.Running {
+		s.mu.Unlock()
+		return false
+	}
+	s.state.Stopping = true
+	s.mu.Unlock()
+	s.stop.Store(true)
+	return true
+}
+
+// stopped 供扫描热路径（逐目录/逐文件）查询停止标志。
+func (s *Scanner) stopped() bool { return s.stop.Load() }
+
 func (s *Scanner) start(force bool) bool {
 	s.mu.Lock()
 	if s.state.Running {
@@ -98,6 +123,7 @@ func (s *Scanner) start(force bool) bool {
 	}
 	s.state = ScanState{Running: true, StartedAt: time.Now().Unix()}
 	s.force = force
+	s.stop.Store(false)
 	s.mu.Unlock()
 	go func() {
 		defer func() {
@@ -129,14 +155,23 @@ func (s *Scanner) run() {
 	start := time.Now()
 	roots := s.db.Roots()
 	seen := &seenSet{m: map[string]struct{}{}}
+	cancelled := false
 
 	var files []fileRef
 	for _, root := range roots {
+		if s.stopped() {
+			cancelled = true
+			break
+		}
 		if st, err := os.Stat(root); err != nil || !st.IsDir() {
 			log.Printf("[scan] 跳过不可用目录 %s", root)
 			continue
 		}
 		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			// 遍历阶段就要能停：几万个文件的目录树单是走一遍也够久。
+			if s.stopped() {
+				return fs.SkipAll
+			}
 			if err != nil {
 				return nil // 单个目录不可读不应终止整次扫描
 			}
@@ -153,11 +188,21 @@ func (s *Scanner) run() {
 			files = append(files, fileRef{root: root, path: path})
 			return nil
 		})
+		if errors.Is(err, fs.SkipAll) {
+			cancelled = true
+			break
+		}
 		if err != nil {
 			s.set(func(st *ScanState) { st.Error = err.Error() })
 		}
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
+
+	if cancelled {
+		// 文件清单还没走全，报「共 N 首」只会误导，直接收尾。
+		s.finishCancelled(start, len(files), 0)
+		return
+	}
 
 	s.set(func(st *ScanState) { st.Total = len(files) })
 	log.Printf("[scan] %d 个目录、%d 个音频文件，开始同步", len(roots), len(files))
@@ -165,11 +210,27 @@ func (s *Scanner) run() {
 	// ingest 收集本次新入库（或标签有更新）且仍缺专辑/封面的曲目，
 	// 扫描收尾后交给补元数据钩子——下载入库的歌不必等用户手动点「补全」。
 	var ingest []string
+	done := 0
 	for _, f := range files {
+		if s.stopped() {
+			cancelled = true
+			break
+		}
 		if id := s.scanOne(f.root, f.path, seen); id != "" {
 			ingest = append(ingest, id)
 		}
+		done++
 		s.set(func(st *ScanState) { st.Done++ })
+	}
+
+	if cancelled {
+		// 关键：**不能** prune。seen 只装扫过的文件，此时清理会把「还没扫到」的
+		// 曲目当成「文件已删除」全删掉——停一次扫描丢掉半个库。
+		s.finishCancelled(start, len(files), done)
+		if len(ingest) > 0 {
+			s.requestEnrich(ingest)
+		}
+		return
 	}
 
 	removed := s.prune(seen)
@@ -177,6 +238,7 @@ func (s *Scanner) run() {
 	s.set(func(st *ScanState) {
 		st.Removed = removed
 		st.Running = false
+		st.Stopping = false
 		st.EndedAt = time.Now().Unix()
 	})
 
@@ -189,6 +251,26 @@ func (s *Scanner) run() {
 		log.Printf("[scan] %d 首曲目缺专辑/封面，交给补全链路", len(ingest))
 		s.requestEnrich(ingest)
 	}
+}
+
+// finishCancelled 收尾一次被手动停止的扫描。
+//
+// 与正常收尾的区别：不 prune、不写 LastScan（半程的数字存进去会让界面
+// 一直显示一个不完整的「上次扫描结果」）。已入库的曲目照样重建索引并落盘，
+// 停之前扫到的东西不白扫。
+func (s *Scanner) finishCancelled(start time.Time, total, done int) {
+	s.db.Reindex()
+	s.db.Save()
+	s.set(func(st *ScanState) {
+		st.Running = false
+		st.Stopping = false
+		st.Cancelled = true
+		st.Total = total
+		st.Done = done
+		st.EndedAt = time.Now().Unix()
+	})
+	log.Printf("[scan] 已手动停止：扫到 %d/%d，耗时 %s（未做删除清理）",
+		done, total, time.Since(start).Round(time.Second))
 }
 
 // scanOne 同步一个文件。返回非空 id 表示这条曲目「需要补专辑/封面」

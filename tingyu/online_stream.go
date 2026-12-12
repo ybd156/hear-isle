@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -60,22 +61,16 @@ func (a *API) serveOnline(w http.ResponseWriter, r *http.Request, t *Track) {
 	q.Set("singer", t.Artist)
 	q.Set("album", t.Album)
 	// 官方 App 走 Cookie music-token、Subsonic 走 u/p/t/s，这两种凭据 tokenFrom 都取不到；
-	// 回环请求不带 token 会被 /api/online/preview 的 a.auth 判 401，外层再翻成 502，
+	// 回环请求不带凭据会被 /api/online/preview 的 a.auth 判 401，外层再翻成 502，
 	// 表现就是「在线曲目在 App / Subsonic 里点了没声音」。回环是服务端自己请求自己，
-	// 外层路由已经鉴权过，这里借一个库内 token 过闸即可（online_warm.go 早就这么做）。
+	// 外层路由已经鉴权过，这里借一个库内 token 过闸即可。
+	//
+	// 凭据一律走请求头，不进查询串：查询串会落进访问日志与反代日志，token 不该在那里留痕。
 	tk := tokenFrom(r)
 	if tk == "" {
 		tk = a.db.AnyToken()
 	}
-	if tk != "" {
-		q.Set("token", tk)
-	}
-	host := r.Host
-	if host == "" {
-		http.Error(w, "在线播放失败：没有 Host", 502)
-		return
-	}
-	target := a.loopbackBase(r) + "/api/online/preview?" + q.Encode()
+	target := a.loopbackBase() + "/api/online/preview?" + q.Encode()
 	// 不跟着播放器的取消一起断：客户端拖动/重连时上一段流被掐掉会连累下一段。
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Minute)
 	defer cancel()
@@ -84,19 +79,13 @@ func (a *API) serveOnline(w http.ResponseWriter, r *http.Request, t *Track) {
 		http.Error(w, "在线播放失败", 502)
 		return
 	}
+	if tk != "" {
+		req.Header.Set("X-Auth-Token", tk)
+	}
 	if rg := r.Header.Get("Range"); rg != "" {
 		req.Header.Set("Range", rg)
 	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil && strings.HasPrefix(target, "https://") {
-		// 反代只听明文时 https 回环会连不上：退一次 http 再试，别让整首歌直接哑掉。
-		if req2, err2 := http.NewRequestWithContext(ctx, "GET", "http://"+strings.TrimPrefix(target, "https://"), nil); err2 == nil {
-			if rg := r.Header.Get("Range"); rg != "" {
-				req2.Header.Set("Range", rg)
-			}
-			resp, err = http.DefaultClient.Do(req2)
-		}
-	}
+	resp, err := loopbackClient.Do(req)
 	if err != nil {
 		http.Error(w, "在线播放失败："+err.Error(), 502)
 		return
@@ -126,23 +115,37 @@ func (a *API) serveOnline(w http.ResponseWriter, r *http.Request, t *Track) {
 	_, _ = io.Copy(w, resp.Body)
 }
 
-// loopbackBase 拼回环请求的 scheme://host + 子路径前缀。
-// 客户端可能是 https 直连、也可能是反代终止 TLS 后转 http，还可能挂在 /tingyu 这类
-// 子路径下——三种情况拼错任何一种，虚拟曲目都会「点了没声音」。
-func (a *API) loopbackBase(r *http.Request) string {
-	scheme := "http"
-	if r != nil {
-		if r.TLS != nil {
-			scheme = "https"
-		} else if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
-			scheme = "https"
-		}
+// loopbackClient 只用于「服务端请求自己」（虚拟曲目取流、在线直链预热）。
+//
+// 不用 http.DefaultClient：那个会读环境代理、会跟随重定向，等于给了回环请求一条
+// 通往任意地址的路。回环接口从不重定向，遇到 3xx 一律当失败。
+var loopbackClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy:                 nil,
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       60 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+	},
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+// loopbackBase 拼「进程内自访问」的基地址：http://127.0.0.1:<实际监听端口><子路径>。
+//
+// 主机名必须写死为本机回环，**绝不能用请求里的 Host**：Host 是客户端完全可控的头，
+// 用它拼 URL 等于让任何人把「带着有效 token 的自访问请求」指到自己的服务器上，
+// 一次请求同时拿到 SSRF 与凭证外带（分享页的公开流式接口就能触发）。
+//
+// 端口取实际监听配置（-addr / runtime.json）：明文监听永远都在（main 起两个 server），
+// 所以回环固定走明文，TLS 与反代都不影响这条路径；子路径前缀必须带上，否则挂在
+// /tingyu 下时回环会 404，表现同样是「在线曲目点了没声音」。
+func (a *API) loopbackBase() string {
+	// 测试钩子：httptest 起的服务不在真实监听端口上，用例必须能把回环指过去。
+	// 生产里这个字段永远为空，走下面的真实监听配置。
+	if a.loopbackOverride != "" {
+		return strings.TrimSuffix(a.loopbackOverride, "/") + a.basePath
 	}
-	host := ""
-	if r != nil {
-		host = r.Host
-	}
-	return scheme + "://" + host + a.basePath
+	return "http://127.0.0.1:" + portOf(a.httpAddr, "52100") + a.basePath
 }
 
 // serveDirectStream 把缓存里的直链按 Range 转发给客户端。

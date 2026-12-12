@@ -165,7 +165,11 @@ type Token struct {
 }
 
 type ScanState struct {
-	Running   bool   `json:"running"`
+	Running bool `json:"running"`
+	// Stopping 表示「已请求停止、正在收尾」：界面据此把按钮切成「停止中…」，
+	// 避免用户连点。Cancelled 是收尾后的最终结果。
+	Stopping  bool   `json:"stopping,omitempty"`
+	Cancelled bool   `json:"cancelled,omitempty"`
 	StartedAt int64  `json:"startedAt"`
 	EndedAt   int64  `json:"endedAt"`
 	Total     int    `json:"total"`
