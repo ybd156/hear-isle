@@ -149,6 +149,8 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("GET /api/tracks", a.auth(a.handleTracks))
 	mux.HandleFunc("GET /api/track/{id}", a.auth(a.handleTrack))
 	mux.HandleFunc("DELETE /api/track/{id}", a.auth(a.requireAdmin(a.handleDeleteTrack)))
+	// 勾选后批量删：语义与单曲删除一致（同一首歌整组删，mode 决定索引/回收站/永久）
+	mux.HandleFunc("POST /api/tracks/batch-delete", a.auth(a.requireAdmin(a.handleBatchDeleteTracks)))
 	mux.HandleFunc("GET /api/search", a.auth(a.handleSearch))
 
 	// ---- 媒体 ----
@@ -208,6 +210,7 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("GET /api/downloads", a.auth(a.handleDownloads))
 	mux.HandleFunc("DELETE /api/downloads", a.auth(a.handleClearDownloads))
 	mux.HandleFunc("DELETE /api/downloads/{id}", a.auth(a.handleDeleteDownload))
+	mux.HandleFunc("POST /api/downloads/batch-delete", a.auth(a.handleBatchDeleteDownloads))
 	mux.HandleFunc("POST /api/online/playlist/import", a.auth(a.handlePlaylistImport))
 	mux.HandleFunc("GET /api/online/playlist/import/{id}", a.auth(a.handlePlaylistImportStatus))
 	// 在线歌单直接收藏：只登记虚拟曲目（不下载），播放时实时取流。
@@ -1158,6 +1161,50 @@ func (a *API) handleDeleteTrack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, deleteResp(removed, files, failed, ferr))
+}
+
+// maxBatchDelete 一次批量删除的上限。前端「全选」可能勾到上千条，
+// 但逐条删文件是同步磁盘操作，太大容易把请求拖到超时。
+const maxBatchDelete = 500
+
+// handleBatchDeleteTracks 批量删曲目（POST /api/tracks/batch-delete?mode=...）。
+// 语义与单曲删除完全一致：按「同一首歌」整组删，mode 决定只动索引 / 进回收站 / 永久删。
+// 单条失败不影响其余条目，最后汇总返回。
+func (a *API) handleBatchDeleteTracks(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		IDs []string `json:"ids"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&in); err != nil {
+		writeErr(w, 400, "请求体不是合法 JSON")
+		return
+	}
+	if len(in.IDs) == 0 {
+		writeErr(w, 400, "没有选中曲目")
+		return
+	}
+	if len(in.IDs) > maxBatchDelete {
+		writeErr(w, 400, "一次最多删 500 首，请分批")
+		return
+	}
+	mode := a.deleteModeOf(r)
+	withFiles := mode != "lib"
+	removed, files, failed := 0, 0, 0
+	var firstErr error
+	for _, id := range in.IDs {
+		n, f, bad, ferr := a.db.DeleteTrackGroupFilesOptEx(id, withFiles, mode == "purge")
+		removed += n
+		files += f
+		failed += bad
+		if firstErr == nil && ferr != nil && !errors.Is(ferr, ErrTrackNotFound) {
+			firstErr = ferr
+		}
+	}
+	if removed == 0 && firstErr == nil {
+		writeErr(w, 404, "选中的曲目都不存在了")
+		return
+	}
+	a.db.Reindex()
+	writeJSON(w, 200, deleteResp(removed, files, failed, firstErr))
 }
 
 func (a *API) handleDeleteAlbum(w http.ResponseWriter, r *http.Request) {

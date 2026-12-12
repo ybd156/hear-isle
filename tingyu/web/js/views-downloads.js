@@ -59,6 +59,16 @@
     const seq = window.TY.state.routeSeq || 0;
     const alive = () => seq === (window.TY.state.routeSeq || 0);
     let timer = 0;
+    // 勾选批量删：轮询每 1.5s 重画一次内容区，选中状态必须存在闭包里，
+    // 重画时按它回填 checked，否则勾了半秒就被清掉。
+    const sel = new Set();
+
+    const paintSel = () => {
+      const bar = $('#dlSelBar');
+      const cnt = $('#dlSelCnt');
+      if (cnt) cnt.textContent = `已选 ${sel.size} 条`;
+      if (bar) bar.hidden = sel.size === 0;
+    };
 
     const stop = () => {
       if (timer) { clearTimeout(timer); timer = 0; }
@@ -125,11 +135,17 @@
 
         <div class="section-title"><h2>已完成</h2><span class="sub">${doneItems.length} 条</span>
           <span class="grow"></span>
+          <span class="dl-selbar" id="dlSelBar" hidden><span id="dlSelCnt"></span>
+            <button class="btn ghost small danger" type="button" data-act="delsel" data-file="0">删除选中</button>
+            <button class="btn ghost small danger" type="button" data-act="delsel" data-file="1">删除选中和文件</button>
+          </span>
           <button class="btn ghost small" type="button" data-act="clear" data-file="0">清空记录</button>
           <button class="btn ghost small danger" type="button" data-act="clear" data-file="1">清空记录和文件</button></div>
         ${doneItems.length ? `<table class="tracks dl-table">
-          <thead><tr><th></th><th>歌曲</th><th class="hide-m">专辑</th><th class="hide-m">源</th><th class="num">大小</th><th class="hide-m">时间</th><th class="act"></th></tr></thead>
+          <thead><tr><th class="sel"><input type="checkbox" data-dl-selall aria-label="全选已完成"></th><th></th><th>歌曲</th><th class="hide-m">专辑</th><th class="hide-m">源</th><th class="num">大小</th><th class="hide-m">时间</th><th class="act"></th></tr></thead>
           <tbody>${doneItems.map(it => `<tr>
+            <td class="sel"><input type="checkbox" class="row-sel" data-dl-sel="${esc(it.id || '')}"
+              aria-label="选择：${esc(it.name || '')}"${it.id && sel.has(it.id) ? ' checked' : ''}${it.id ? '' : ' disabled'}></td>
             <td class="idx"><span role="img" aria-label="成功">${icon('check')}</span></td>
             <td><div class="tt"><span>${esc(it.name || '(未命名)')}</span>
               <small>${esc(it.singer || '')}</small></div></td>
@@ -147,8 +163,10 @@
 
         <div class="section-title"><h2>失败</h2><span class="sub">${failItems.length} 条</span></div>
         ${failItems.length ? `<table class="tracks dl-table">
-          <thead><tr><th></th><th>歌曲</th><th class="hide-m">源</th><th class="hide-m">时间</th><th>原因</th><th class="act"></th></tr></thead>
+          <thead><tr><th class="sel"><input type="checkbox" data-dl-selall aria-label="全选失败"></th><th></th><th>歌曲</th><th class="hide-m">源</th><th class="hide-m">时间</th><th>原因</th><th class="act"></th></tr></thead>
           <tbody>${failItems.map(it => `<tr>
+            <td class="sel"><input type="checkbox" class="row-sel" data-dl-sel="${esc(it.id || '')}"
+              aria-label="选择：${esc(it.name || '')}"${it.id && sel.has(it.id) ? ' checked' : ''}${it.id ? '' : ' disabled'}></td>
             <td class="idx"><span role="img" aria-label="失败">${icon('close')}</span></td>
             <td><div class="tt"><span>${esc(it.name || '(未命名)')}</span>
               <small>${esc(it.singer || '')}</small></div></td>
@@ -174,8 +192,33 @@
         }
         if (act === 'clear') {
           clearAll(btn.dataset.file === '1');
+          return;
+        }
+        if (act === 'delsel') {
+          delSelected(btn.dataset.file === '1');
         }
       };
+
+      // 勾选：全选只作用于本表（已完成/失败各一张），单选直接进集合
+      body.onchange = (ev) => {
+        const t = ev.target;
+        if (!t || !t.matches) return;
+        if (t.matches('[data-dl-selall]')) {
+          const table = t.closest('table');
+          if (!table) return;
+          table.querySelectorAll('[data-dl-sel]').forEach((cb) => {
+            if (cb.disabled) return;
+            cb.checked = t.checked;
+            if (t.checked) sel.add(cb.dataset.dlSel); else sel.delete(cb.dataset.dlSel);
+          });
+        } else if (t.matches('[data-dl-sel]')) {
+          if (t.checked) sel.add(t.dataset.dlSel); else sel.delete(t.dataset.dlSel);
+        } else {
+          return;
+        }
+        paintSel();
+      };
+      paintSel();
 
       // 还有任务在跑才继续轮询；全部结束就停，避免空转
       if (alive() && running.length) timer = setTimeout(load, POLL_MS);
@@ -202,6 +245,29 @@
         const r = await api('/api/downloads/' + encodeURIComponent(id) + (withFile ? '?file=1' : ''), { method: 'DELETE' });
         if (withFile && r && r.filesFailed) toast('记录已删，但有 ' + r.filesFailed + ' 个文件没删掉');
         else toast(withFile ? '已删除记录和文件' : '已删除记录');
+      } catch (e) { toast(e.message); }
+      load();
+    };
+
+    const delSelected = async (withFile) => {
+      const ids = Array.from(sel);
+      if (!ids.length) { toast('先勾选要删的记录'); return; }
+      const ok = await dialog({
+        title: withFile ? `删除 ${ids.length} 条记录和文件` : `删除 ${ids.length} 条记录`,
+        body: withFile
+          ? '<p>记录会被删掉，对应的音频文件也会从曲库目录里删除，<b>不可恢复</b>。</p>'
+          : '<p>只删记录，已经下载的文件保留在曲库目录里。</p>',
+        okText: '删除',
+      });
+      if (!ok) return;
+      try {
+        const r = await api('/api/downloads/batch-delete' + (withFile ? '?file=1' : ''), {
+          method: 'POST',
+          body: { ids },
+        });
+        if (withFile && r && r.filesFailed) toast(`已删 ${r.removed} 条，但有 ${r.filesFailed} 个文件没删掉`);
+        else toast(withFile ? `已删除 ${r.removed} 条记录和文件` : `已删除 ${r.removed} 条记录`);
+        sel.clear();
       } catch (e) { toast(e.message); }
       load();
     };
