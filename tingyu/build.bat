@@ -26,13 +26,16 @@ if errorlevel 1 goto :err
 rem Three Go gates: formatting, static checks, tests. This step used to be missing, so a red
 rem test suite still produced shipping binaries (2026-12-12: the sidecar test_resolve_budget was
 rem already red on HEAD and the exe was built anyway).
-echo [3/6] go gates  (gofmt -l / go vet / go test)
+echo [3/6] go + web gates  (gofmt -l / go vet / go test / node --test)
 for /f "delims=" %%f in ('gofmt -l . 2^>nul') do (
   echo BUILD FAILED: gofmt wants to rewrite %%f
   goto :err
 )
 "%GO%" vet ./... || goto :err
 "%GO%" test ./... -count=1 -timeout 300s || goto :err
+rem 前端单测：Go 测试管不到 web/js，门禁只能查字符串。这层真的把模块跑起来
+rem 调一次函数（媒体地址、队列清理），红了就别出包。
+call node --test web\test\core_urls.test.mjs web\test\queue_prune.test.mjs || goto :err
 
 rem Stamp goes into the binary so index.html can ask for ?v=<appVersion>-<stamp>
 rem and every rebuild busts the browser cache without hand-editing the version string.

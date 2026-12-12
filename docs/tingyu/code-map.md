@@ -39,3 +39,14 @@
 ## 平台分片（不可合并）
 
 `*_windows.go` / `*_other.go` 由 build tag 强制分离：autostart、cachegc、detach、lx_proc、procwin，共 5 对 10 个文件。
+
+## 前端单测（web/test）
+
+前端不是「只有门禁查字符串」了。`web/test/harness.mjs` 用 `node:vm` 起一个上下文、喂一套 Proxy 万能 DOM 桩，按浏览器里的顺序把 `web/js/*.js` 这类「经典脚本 + IIFE」灌进去，然后直接调挂在 `window.TY` 上的函数——零 npm 依赖，不引 jsdom。
+
+| 用例 | 覆盖 |
+|---|---|
+| `core_urls.test.mjs` | 媒体地址一律同源且不带 token；`coverURL`/`imgSrc`/`streamURL`/`mediaURL` 的编码与空值；`trackCoverSrc` 的「本地封面 > 源站封面 > 空」优先级；`esc`/`fmtDur` |
+| `queue_prune.test.mjs` | `pruneQueue` 状态机：当前曲目存活时 qi 重算不跳歌、当前曲目被删时 qi=-1 并复位播放条、接口失败保留原队列、无变化不重写存储、空队列不打接口 |
+
+跑法：`npm run test:web`，`build.bat` 第 3 步也会跑（红了不出包）。新增前端逻辑时优先往这两个文件里加断言；要测新模块，先 `loadInto(sandbox, 'xxx.js')` 再调 `window.TY` 上的导出。
