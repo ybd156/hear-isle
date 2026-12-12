@@ -765,6 +765,69 @@ func (db *DB) LocalTrackForOnline(source, id string) *Track {
 	return nil
 }
 
+// BackfillOnlineRefs 给「在线曲目 → 已下载的本地文件」补建映射。
+//
+// 老版本的下载流程没把 source/id 记进 onlineRefs（下载记录里只有
+// name/singer/path），于是库里有成对的「虚拟在线曲目 + 已落盘本地曲目」，
+// 但播放时 LocalTrackForOnline 查不到，只能先去取链、卡两三秒才回落到本地。
+// 这里按「标题 + 歌手」把这类成对关系补上；同一键命中多首本地文件就跳过
+// （宁可慢一点，也不放错歌）。重复调用无副作用，返回新补的条数。
+func (db *DB) BackfillOnlineRefs() int {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.data.OnlineRefs == nil {
+		db.data.OnlineRefs = map[string]string{}
+	}
+	locals := make(map[string][]string, len(db.data.Tracks))
+	for _, t := range db.data.Tracks {
+		if t.Path == "" || t.OnlineSource != "" {
+			continue
+		}
+		if k := refMatchKey(t.Title, t.Artist); k != "" {
+			locals[k] = append(locals[k], t.Path)
+		}
+	}
+	n := 0
+	for _, t := range db.data.Tracks {
+		if t.OnlineSource == "" || t.OnlineID == "" {
+			continue
+		}
+		key := onlineRefKey(t.OnlineSource, t.OnlineID)
+		if db.data.OnlineRefs[key] != "" {
+			continue
+		}
+		paths := locals[refMatchKey(t.Title, t.Artist)]
+		if len(paths) != 1 {
+			continue
+		}
+		db.data.OnlineRefs[key] = paths[0]
+		n++
+	}
+	if n > 0 {
+		db.saveSoonLocked()
+	}
+	return n
+}
+
+// refMatchKey 把「标题 + 歌手」归一成比对键：大小写、空白与常见括号标点
+// 不参与比较，避免「弱水三千 (0.8xDJ版)」和全角括号版本对不上。
+func refMatchKey(title, artist string) string {
+	f := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			switch r {
+			case ' ', '\t', '\u3000', '-', '_', '.', '·', '（', '）', '(', ')', '[', ']', '【', '】':
+				return -1
+			}
+			return r
+		}, strings.ToLower(strings.TrimSpace(s)))
+	}
+	t := f(title)
+	if t == "" {
+		return ""
+	}
+	return t + "|" + f(artist)
+}
+
 func (db *DB) SetSettings(s Settings) {
 	db.mu.Lock()
 	db.data.Settings = s

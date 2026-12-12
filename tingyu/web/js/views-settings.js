@@ -1024,7 +1024,9 @@ const lxBind = () => {
             <p class="set-hint">把版本、平台、地址、在线状态和曲库统计拼成一段文本，复制后直接发给维护者。</p>
             <div class="set-actions">
               <button class="btn ghost small" type="button" id="setDiagCopy">复制诊断信息</button>
+              <button class="btn ghost small" type="button" id="setLogRefresh">查看服务端日志</button>
             </div>
+            <pre class="set-log" id="setLogBox" hidden></pre>
           </div>
 
           <div class="set-card set-danger">
@@ -1850,6 +1852,31 @@ const lxBind = () => {
       `UA ${navigator.userAgent}`,
     ];
     copyText(lines.join('\n'), '诊断信息');
+  };
+
+  // ---- 高级：服务端日志（尾部 200 行，管理员可见）----
+  const logBtn = $('#setLogRefresh');
+  if (logBtn) logBtn.onclick = async () => {
+    const box = $('#setLogBox');
+    logBtn.disabled = true;
+    try {
+      const r = await api('/api/logs?tail=200');
+      const lines = (r && r.lines) || [];
+      if (!r || !r.enabled) {
+        box.textContent = '这个构建没有写日志文件（只写 stderr），看不到服务端日志。';
+      } else if (!lines.length) {
+        box.textContent = '（日志还是空的）';
+      } else {
+        box.textContent = (r.path ? `# ${r.path}\n` : '') + lines.join('\n');
+      }
+      box.hidden = false;
+      box.scrollTop = box.scrollHeight;
+    } catch (e) {
+      box.textContent = '读取失败：' + (e && e.message ? e.message : e);
+      box.hidden = false;
+    } finally {
+      logBtn.disabled = false;
+    }
   };
 
   /* ---- 曲库：入库与刮削（文件名兜底规则 / 封面与歌词补全开关） ---- */

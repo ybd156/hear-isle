@@ -775,7 +775,7 @@ func (a *API) compatTaskList(w http.ResponseWriter, r *http.Request) {
 			"type": "fileScan", "name": "曲库扫描",
 			"total": st.Total, "successCount": st.Done, "failCount": st.Failed,
 			"done": !st.Running, "retryable": false, "canceled": false,
-			"createdAt": st.StartedAt * 1000, "doneAt": st.EndedAt * 1000,
+			"createdAt": st.StartedAt, "doneAt": st.EndedAt,
 		})
 	}
 	compatOK(w, map[string]any{"list": list})
@@ -911,6 +911,9 @@ func compatTrackObj(t *Track, fav map[string]int64) map[string]any {
 		"sampleRate": t.SampleRate,
 		"bitrate":    t.Bitrate * 1000,
 		"bitDepth":   spec["bitDepth"],
+		// 声道数：客户端「歌曲信息」页读的是**这个对象**的顶层 channels，
+		// 只有 compatAudioSpec 里有是不够的（那样整行显示 "-"）。
+		"channels":   t.Channels,
 		"isLossless": isLosslessFormat(t.Format),
 		// 客户端只有拿到 hasLyric=true 才会去请求 lyric/list；以前这里只看
 		// 「磁盘上有没有 .lrc」，下载来的曲目几乎都没 .lrc，于是客户端整屏「没有歌词」。
@@ -947,12 +950,14 @@ func compatTrackObj(t *Track, fav map[string]int64) map[string]any {
 		// 且它似乎「码率为 0 时整块技术参数不显示」，所以采样率/声道也跟着空。
 		"audioSpec": spec,
 		// 添加日期：DTO 里一直缺，客户端「添加日期」那一行就是空的
-		"createdAt":       t.AddedAt * 1000,
-		"addedAt":         t.AddedAt * 1000,
-		"newTrackAddedAt": t.AddedAt * 1000,
-		"updatedAt":       t.MTime * 1000,
-		"created_at":      t.AddedAt * 1000,
-		"added_at":        t.AddedAt * 1000,
+		// 时间戳一律给**秒**：客户端拿它当秒解释（自己 ×1000 变毫秒）。
+		// 以前这里给毫秒，App 的「添加日期」就显示成 58917 年。
+		"createdAt":       t.AddedAt,
+		"addedAt":         t.AddedAt,
+		"newTrackAddedAt": t.AddedAt,
+		"updatedAt":       t.MTime,
+		"created_at":      t.AddedAt,
+		"added_at":        t.AddedAt,
 	}
 }
 
@@ -970,8 +975,8 @@ func compatAlbumObj(al *Album) map[string]any {
 			return ""
 		}(),
 		"barcode":   "",
-		"createdAt": al.AddedAt * 1000,
-		"updatedAt": al.AddedAt * 1000,
+		"createdAt": al.AddedAt,
+		"updatedAt": al.AddedAt,
 	}
 }
 
@@ -1003,8 +1008,8 @@ func (a *API) compatPlaylistObj(p *Playlist) map[string]any {
 		"name":       p.Name,
 		"coverId":    coverID,
 		"trackCount": len(p.TrackIDs),
-		"createdAt":  p.CreatedAt * 1000,
-		"updatedAt":  p.UpdatedAt * 1000,
+		"createdAt":  p.CreatedAt,
+		"updatedAt":  p.UpdatedAt,
 	}
 }
 
@@ -1681,8 +1686,8 @@ func (a *API) compatHistory(w http.ResponseWriter, r *http.Request) {
 		// 首页「最近播放」就整排显示成「未知」。
 		obj := compatTrackObj(t, fav)
 		if at, ok := h["at"].(int64); ok {
-			obj["playedAt"] = at * 1000
-			obj["occurredAt"] = at * 1000
+			obj["playedAt"] = at
+			obj["occurredAt"] = at
 		}
 		list = append(list, obj)
 	}

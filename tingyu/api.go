@@ -31,6 +31,11 @@ type API struct {
 	// 洛雪自定义源（脚本仓库 + 宿主进程），首次取链才拉起 node
 	lx *lxRuntime
 
+	// 日志文件（-log-file，缺省 <data>/tingyu.log）：设置页「日志与诊断」要看尾部。
+	// 可能为 nil（打开失败时只写 stderr），handler 里按空处理。
+	logFile *LogFile
+	logPath string
+
 	// 最近完成的写任务（删除/恢复），给 /task/list 用：官方 App 走的是「提交任务 +
 	// 轮询 task/list」的模型，只回结果不给任务会让它以为服务端不支持这个操作。
 	taskMu     sync.Mutex
@@ -116,6 +121,7 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("POST /api/auth/pw", a.auth(a.handleChangePassword))
 	mux.HandleFunc("GET /api/settings", a.auth(a.handleSettings))
 	mux.HandleFunc("PUT /api/settings", a.auth(a.requireAdmin(a.handleUpdateSettings)))
+	mux.HandleFunc("GET /api/logs", a.auth(a.requireAdmin(a.handleLogs)))
 	// 局域网接入：地址探测 / 重签证书 / 下载证书（手机装 CA 用）
 	mux.HandleFunc("GET /api/net", a.auth(a.handleNet))
 	mux.HandleFunc("GET /api/net/listen", a.auth(a.handleNetListenGet))
@@ -2041,6 +2047,41 @@ func (a *API) handleFSDirs(w http.ResponseWriter, r *http.Request) {
 		parent = ""
 	}
 	writeJSON(w, 200, map[string]any{"path": abs, "parent": parent, "dirs": dirs})
+}
+
+// SetLogFile 把启动时打开的日志文件交给 API，供「设置 → 日志与诊断」查看尾部。
+func (a *API) SetLogFile(lf *LogFile, path string) {
+	a.logFile, a.logPath = lf, path
+}
+
+// handleLogs 返回服务端日志的尾部若干行。
+// 为什么只给管理员：日志里有完整路径、在线源地址和错误细节，普通账号不该看。
+func (a *API) handleLogs(w http.ResponseWriter, r *http.Request) {
+	n := 200
+	if v := strings.TrimSpace(r.URL.Query().Get("tail")); v != "" {
+		if k, err := strconv.Atoi(v); err == nil && k > 0 {
+			n = k
+		}
+	}
+	if n > 2000 {
+		n = 2000
+	}
+	out := map[string]any{"lines": []string{}, "enabled": a.logFile != nil, "path": a.logPath}
+	if a.logFile == nil {
+		// 只写 stderr 的构建（控制台模式启动失败等）：不是错误，只是没有文件可读。
+		writeJSON(w, 200, out)
+		return
+	}
+	lines, err := a.logFile.Tail(n)
+	if err != nil {
+		writeErr(w, 500, "读日志失败："+err.Error())
+		return
+	}
+	if lines == nil {
+		lines = []string{}
+	}
+	out["lines"] = lines
+	writeJSON(w, 200, out)
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {
