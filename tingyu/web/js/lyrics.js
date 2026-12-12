@@ -256,9 +256,11 @@ function openLyrics() {
   $('#lyArtist').textContent = t ? (t.artist || t.singer || '') : '';
   const cover = S.preview ? (S.previewCover || '') : (t && t.coverKey ? coverURL(t.coverKey) : '');
   $('#lyCover').innerHTML = cover
-    ? `<img src="${cover}" referrerpolicy="no-referrer" alt="">`
+    ? `<img src="${esc(cover)}" referrerpolicy="no-referrer" alt="">`
     : `<span class="cover-ph">${BRAND_SVG}</span>`;
-  $('#lyBg').style.backgroundImage = cover ? `url("${cover}")` : 'none';
+  // 封面地址来自服务端数据，拼进 url("…") 前把引号与反斜杠转义掉：
+  // 否则一个含 `")` 的地址能闭掉 url()，往这条声明后面接任意 CSS。
+  $('#lyBg').style.backgroundImage = cover ? `url("${cover.replace(/["\\]/g, '\\$&')}")` : 'none';
   // 格式徽标：本地曲目有 format，在线试听条目靠 ext；都没有就整块收起，不留空框
   const fmt = String((t && (t.format || t.ext)) || '').replace(/^\./, '').toUpperCase();
   const fmtEl = $('#lyFmt');

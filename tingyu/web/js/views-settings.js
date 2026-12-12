@@ -1196,18 +1196,38 @@ const lxBind = () => {
       viewSettings();
     };
   });
-  $('#setScan').onclick = async () => {
+  // 扫描按钮一钮两用：空闲时「立即扫描」，扫描中变「停止扫描」。
+  // 大库全量扫描要几分钟，此前只能干等；后端 POST /api/scan/stop 会扫到哪算哪
+  // （不做删除清理，不会因为停一次就把没扫到的歌清掉）。
+  const scanBtn = $('#setScan');
+  const startScan = async () => {
     const d = await api('/api/scan', { method: 'POST' });
     toast(d.started ? '已开始扫描' : '扫描已在进行中');
-    const tick = async () => {
-      const stt = await api('/api/scan');
-      const el = $('#setScanState');
-      if (el) el.textContent = stt.running ? `扫描中 ${stt.done}/${stt.total}` : `上次：${stt.total} 首`;
-      if (stt.running) setTimeout(tick, 900);
-      else { notifyScanDone(stt); pruneQueue(); loadSidePlaylists(); }
-    };
     tick();
   };
+  const stopScan = async () => {
+    scanBtn.disabled = true;
+    try {
+      const d = await api('/api/scan/stop', { method: 'POST' });
+      if (!d.stopping) toast('当前没有扫描在跑');
+    } catch (e) { toast(e.message); }
+    scanBtn.disabled = false;
+  };
+  const tick = async () => {
+    const stt = await api('/api/scan');
+    const el = $('#setScanState');
+    if (el) {
+      if (stt.running) el.textContent = `扫描中 ${stt.done}/${stt.total}`;
+      else if (stt.cancelled) el.textContent = `已停止：扫到 ${stt.done}/${stt.total}`;
+      else el.textContent = `上次：${stt.total} 首`;
+    }
+    scanBtn.textContent = stt.running ? (stt.stopping ? '停止中…' : '停止扫描') : '立即扫描';
+    scanBtn.disabled = !!stt.stopping;
+    scanBtn.onclick = stt.running ? stopScan : startScan;
+    if (stt.running) setTimeout(tick, 900);
+    else if (!stt.cancelled) { notifyScanDone(stt); pruneQueue(); loadSidePlaylists(); }
+  };
+  scanBtn.onclick = startScan;
   $('#setCoverEnrich').onclick = async () => {
     const btn = $('#setCoverEnrich');
     const showState = (st) => {
@@ -1783,7 +1803,9 @@ const lxBind = () => {
   };
   const certDL = $('#netCertDL');
   if (certDL) certDL.onclick = () => {
-    location.href = '/api/net/cert.pem?token=' + encodeURIComponent(S.token);
+    // 直接跳转即可：同源导航会带上 HttpOnly 的 ty_token cookie，
+    // 不必把真 token 写进地址栏（地址栏会进历史记录、也会被截图带走）。
+    location.href = '/api/net/cert.pem';
   };
   const netRefresh = $('#netRefresh');
   if (netRefresh) netRefresh.onclick = () => viewSettings();

@@ -278,12 +278,12 @@ async function viewOnline(query) {
       <label class="lbl">歌词${optSelectHTML('optLyric', ONLINE_LYRIC_OPTS, onlineOpt('lyric'))}</label>` : ''}<button class="btn primary" id="onlineSearch">搜索</button>
     </div>`}
     ${tab === 'song' ? `<div class="chips">${COMMON_SOURCES.map(([k, n, cred]) =>
-      `<span class="chip ${picked.has(k) ? 'on' : ''}" data-src="${k}"${cred ? ' title="需要登录/凭据，未配置时无结果"' : ''}>${n}${cred ? '<i class="cred">凭据</i>' : ''}</span>`).join('')}
+      `<span class="chip ${picked.has(k) ? 'on' : ''}" data-src="${esc(k)}"${cred ? ' title="需要登录/凭据，未配置时无结果"' : ''}>${n}${cred ? '<i class="cred">凭据</i>' : ''}</span>`).join('')}
       <span class="chip more" id="moreSrc">${srcExpanded ? '收起源' : '更多源 ' + EXTRA_SOURCES.length}</span>
       <span class="chip only-playable ${window.TY.state.onlyPlayable ? 'on' : ''}" id="onlyPlayable"
         title="隐藏探活判定为不可播的结果">只看可播</span></div>
       ${srcExpanded ? `<div class="chips chips-more">${EXTRA_SOURCES.map(([k, n, cred]) =>
-        `<span class="chip ${picked.has(k) ? 'on' : ''}" data-src="${k}"${cred ? ' title="需要登录/凭据，未配置时无结果"' : ''}>${n}${cred ? '<i class="cred">凭据</i>' : ''}</span>`).join('')}</div>` : ''}` : ''}
+        `<span class="chip ${picked.has(k) ? 'on' : ''}" data-src="${esc(k)}"${cred ? ' title="需要登录/凭据，未配置时无结果"' : ''}>${n}${cred ? '<i class="cred">凭据</i>' : ''}</span>`).join('')}</div>` : ''}` : ''}
     ${tab === 'song' ? `<div class="chips chips-qfmt">${QFMT.map(([v, n]) =>
       `<span class="chip qfmt ${preferFormatCache === v ? 'on' : ''}" data-qfmt="${v}"
         title="跨源兜底时优先要这种格式（同时写入下载音质偏好）">${n}</span>`).join('')}
@@ -1655,7 +1655,7 @@ async function playPreview(it, allowAlt = true, exclude = '') {
   const paintCover = (url) => {
     S.previewCover = url || '';
     $('#pCover').innerHTML = url
-      ? `<img src="${url}" alt="">`
+      ? `<img src="${esc(url)}" alt="">`
       : `<span class="cover-ph">${BRAND_SVG}</span>`;
     const img = $('#pCover').querySelector('img');
     // 图床抽风/防盗链 403 时别留一个破图标，同样去补一张

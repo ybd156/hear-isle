@@ -50,7 +50,7 @@ async function viewHome() {
   const railCard = (a) => `<article class="card rail-card" data-href="#/album/${esc(a.id)}" role="button" tabindex="0" aria-label="查看专辑《${esc(a.name)}》">
       <div class="rail-cover">
         ${albumCoverSrc(a)
-          ? `<img loading="lazy" src="${albumCoverSrc(a)}" alt="">`
+          ? `<img loading="lazy" src="${esc(albumCoverSrc(a))}" alt="">`
           : `<span class="rail-ph" aria-hidden="true">${BRAND_SVG}</span>`}
         <button class="play-fab" type="button" data-act="playalbum" data-id="${esc(a.id)}" aria-label="播放专辑《${esc(a.name)}》">${icon('play')}</button>
       </div>
@@ -271,7 +271,7 @@ async function viewAlbum(id) {
   view.innerHTML = `
     <div class="album-head">
       <div class="art">${coverSrc
-        ? `<img src="${coverSrc}" alt="">`
+        ? `<img src="${esc(coverSrc)}" alt="">`
         : `<span class="cover-ph">${BRAND_SVG}</span>`}</div>
       <div>
         <h1>${esc(a.name)}</h1>
@@ -396,7 +396,7 @@ async function viewArtist(id) {
   const d = await api('/api/artist/' + encodeURIComponent(id));
   view.innerHTML = `
     <div class="album-head">
-      <div class="art">${d.artist.coverKey ? `<img src="${coverURL(d.artist.coverKey)}" alt="">` : ''}</div>
+      <div class="art">${d.artist.coverKey ? `<img src="${esc(coverURL(d.artist.coverKey))}" alt="">` : ''}</div>
       <div>
         <h1>${esc(d.artist.name)}</h1>
         <div class="meta"><span>${d.artist.albumCount} 张专辑</span><span>${d.artist.trackCount} 首</span></div>

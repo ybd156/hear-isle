@@ -12,7 +12,7 @@ function trackRow(t, i, ctx) {
     <td>
       <div class="tt tt-row">
       <span class="row-cover">${trackCoverSrc(t)
-        ? `<img loading="lazy" src="${trackCoverSrc(t)}" alt="">` : BRAND_SVG}</span>
+        ? `<img loading="lazy" src="${esc(trackCoverSrc(t))}" alt="">` : BRAND_SVG}</span>
         <div class="tt-txt">
           <span class="link" data-act="play" data-idx="${i}">${esc(t.title)}</span>
           <small><span class="link" data-act="artist" data-id="${esc(t.artistId)}">${esc(t.artist)}</span>${spec ? ' · ' + esc(spec) : ''}</small>
@@ -74,9 +74,9 @@ function cardHTML(item, kind) {
   // 在线虚拟曲目组成的专辑没有本地 CoverKey，服务端给了 cover 兜底地址。
   const coverSrc = kind === 'album' ? albumCoverSrc(item) : (key ? coverURL(key) : '');
   const href = kind === 'artist' ? `#/artist/${item.id}` : `#/album/${item.id}`;
-  return `<div class="card" data-href="${href}">
+  return `<div class="card" data-href="${esc(href)}">
     <div class="cover">
-      ${coverSrc ? `<img loading="lazy" src="${coverSrc}" alt="">` : `<div class="ph">${kind === 'artist' ? icon('artist') : icon('music')}</div>`}
+      ${coverSrc ? `<img loading="lazy" src="${esc(coverSrc)}" alt="">` : `<div class="ph">${kind === 'artist' ? icon('artist') : icon('music')}</div>`}
       ${kind === 'album' ? `<button class="play-fab" data-act="playalbum" data-id="${esc(item.id)}" aria-label="播放专辑">${icon('play')}</button>` : ''}
     </div>
     <div class="t" title="${esc(name)}">${esc(name)}</div>
