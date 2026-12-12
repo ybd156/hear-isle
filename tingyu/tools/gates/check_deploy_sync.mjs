@@ -52,7 +52,16 @@ if (!same(svcSrc, svcCopy)) {
   ok("deploy-tingyu/online/service.py 与 online/service.py 一致", true);
 }
 
-// ---- 2. lxhost 目录双向比对 ----
+// ---- 2. 构建上下文里的其它文件（Dockerfile / requirements）----
+// 这两个同样决定镜像内容：只改源不改副本，打出来的镜像行为就不一样。
+for (const name of ["Dockerfile", "requirements.txt"]) {
+  const a = join(REPO, "online", name);
+  const b = join(REPO, "deploy-tingyu", "online", name);
+  ok(`deploy-tingyu/online/${name} 与 online/${name} 一致`, same(a, b),
+    "源与副本不一致；先跑 build.bat 的同步步骤，不要手改副本");
+}
+
+// ---- 3. lxhost 目录双向比对 ----
 const walk = (dir) => {
   const out = [];
   for (const name of readdirSync(dir)) {
