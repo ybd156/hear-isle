@@ -1006,9 +1006,9 @@ const lxBind = () => {
 
           <div class="set-card set-danger">
             <div class="set-sec-title">下载记录</div>
-            <div class="row"><div class="v">查看在线下载历史
-              <span class="set-dim">只读列表，不影响已经下载好的文件。</span></div>
-              <button class="btn ghost small" type="button" id="goDownloads">查看</button></div>
+            <div class="row"><div class="v">在线下载任务
+              <span class="set-dim">进度、失败原因、删除记录或连同文件一起删，都在「下载」页。</span></div>
+              <button class="btn ghost small" type="button" id="goDownloads">打开下载页</button></div>
             <div class="row"><div class="v">清空下载记录
               <span class="set-dim">只删记录，不删已下载到曲库里的文件。</span></div>
               <button class="btn small" type="button" id="clearDownloads">清空</button></div>
@@ -1685,7 +1685,7 @@ const lxBind = () => {
   paintUiState();
   paintHomeCards();
 
-  $('#goDownloads').onclick = () => { location.hash = '#/online?tab=dl'; };  $('#clearDownloads').onclick = async () => {
+  $('#goDownloads').onclick = () => { location.hash = '#/downloads'; };  $('#clearDownloads').onclick = async () => {
     if (!confirm('清空下载记录？不影响已下载的文件。')) return;
     await api('/api/online/downloads', { method: 'DELETE' });
     toast('已清空');

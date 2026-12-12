@@ -197,6 +197,11 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("GET /api/online/resolve", a.auth(a.handleOnlineResolve))
 	mux.HandleFunc("GET /api/online/downloads", a.auth(a.handleDownloads))
 	mux.HandleFunc("DELETE /api/online/downloads", a.auth(a.handleClearDownloads))
+	// 下载页用的独立入口（同一套处理器）：/api/downloads 带任务实时状态与计数。
+	// 保留 /api/online/downloads 别名，官方 App 与老前端仍在用。
+	mux.HandleFunc("GET /api/downloads", a.auth(a.handleDownloads))
+	mux.HandleFunc("DELETE /api/downloads", a.auth(a.handleClearDownloads))
+	mux.HandleFunc("DELETE /api/downloads/{id}", a.auth(a.handleDeleteDownload))
 	mux.HandleFunc("POST /api/online/playlist/import", a.auth(a.handlePlaylistImport))
 	mux.HandleFunc("GET /api/online/playlist/import/{id}", a.auth(a.handlePlaylistImportStatus))
 	// 在线歌单直接收藏：只登记虚拟曲目（不下载），播放时实时取流。

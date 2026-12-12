@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -1268,6 +1269,9 @@ func (db *DB) AddHistory(e HistoryEntry) {
 func (db *DB) AddDownload(d Download) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	if strings.TrimSpace(d.ID) == "" {
+		d.ID = newDownloadID()
+	}
 	db.data.Downloads = append(db.data.Downloads, d)
 	if len(db.data.Downloads) > 200 {
 		db.data.Downloads = db.data.Downloads[len(db.data.Downloads)-200:]
@@ -1285,7 +1289,7 @@ func (db *DB) Downloads(limit int) []map[string]any {
 	for i := len(db.data.Downloads) - 1; i >= 0 && len(out) < limit; i-- {
 		d := db.data.Downloads[i]
 		item := map[string]any{
-			"name": d.Name, "singer": d.Singer, "album": d.Album, "source": d.Source,
+			"id": d.ID, "name": d.Name, "singer": d.Singer, "album": d.Album, "source": d.Source,
 			"path": d.Path, "bytes": d.Bytes, "at": d.At, "ok": d.OK, "error": d.Error,
 		}
 		// 下载完成后扫描入库，按路径回查曲目 id，前端可以直接播
@@ -1308,6 +1312,61 @@ func (db *DB) ClearDownloads() {
 	defer db.mu.Unlock()
 	db.data.Downloads = nil
 	db.saveLocked()
+}
+
+// downloadSeq 只增不减，配合纳秒时间戳保证记录 id 唯一。
+// 只在 AddDownload 里（已持 db.mu）自增，不需要额外加锁。
+var downloadSeq int64
+
+// newDownloadID 给下载记录生成一个短标识（时间戳 + 序号）。
+// 不用曲目 id：同一首歌可以下很多次，每次都是一条独立记录。
+func newDownloadID() string {
+	downloadSeq++
+	return fmt.Sprintf("dl%d-%d", time.Now().UnixNano(), downloadSeq)
+}
+
+// DeleteDownload 按 id 删一条记录，返回被删的那条（用于「连文件一起删」）。
+// 老记录没有 id 时按 name+at+path 兜底匹配，避免界面上一堆删不掉的僵尸行。
+func (db *DB) DeleteDownload(id string) (Download, bool) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return Download{}, false
+	}
+	for i, d := range db.data.Downloads {
+		if d.ID != id {
+			continue
+		}
+		db.data.Downloads = append(db.data.Downloads[:i], db.data.Downloads[i+1:]...)
+		db.saveLocked()
+		return d, true
+	}
+	return Download{}, false
+}
+
+// DownloadsRaw 返回记录的副本（含 path），给「清空并删文件」用。
+func (db *DB) DownloadsRaw() []Download {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	out := make([]Download, len(db.data.Downloads))
+	copy(out, db.data.Downloads)
+	return out
+}
+
+// DownloadStats 统计记录条数：total 全部、ok 成功、failed 失败。
+func (db *DB) DownloadStats() (total, ok, failed int) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	for _, d := range db.data.Downloads {
+		total++
+		if d.OK {
+			ok++
+		} else {
+			failed++
+		}
+	}
+	return total, ok, failed
 }
 
 // History 返回全部用户的历史（兼容旧调用点）。

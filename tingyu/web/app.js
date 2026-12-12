@@ -1,7 +1,7 @@
 /*
  * 听屿 · 前端入口装配器（tingyu/web/app.js）
  * ------------------------------------------------------------------
- * 本文件只做一件事：按依赖顺序把 js/ 下的 13 个分片依次加载进来，全部就绪后
+ * 本文件只做一件事：按依赖顺序把 js/ 下的 14 个分片依次加载进来，全部就绪后
  * 启动应用。这里不含任何业务逻辑、路由表或 /api 调用 —— 那些都在 js/*.js 里。
  *
  * 为什么选「经典脚本 + window.TY 命名空间」而不是 ES module：
@@ -15,7 +15,7 @@
  *
  *   core → auth → theme → tracks → player → queue → lyrics
  *   → views-library → views-online → views-scrape → views-settings
- *   → roots → router
+ *   → views-downloads → roots → router
  *
  * 分片路径一律写成 `.src = '<字面量>'`：check_assets 靠这条形态机械校验目标
  * 文件存在，写成数组或变量就验不到了。
@@ -45,9 +45,10 @@
   const s9 = document.createElement('script'); s9.src = '/js/views-scrape.js' + query;
   const s10 = document.createElement('script'); s10.src = '/js/views-settings.js' + query;
   const s11 = document.createElement('script'); s11.src = '/js/roots.js' + query;
-  const s12 = document.createElement('script'); s12.src = '/js/router.js' + query;
+  const s12 = document.createElement('script'); s12.src = '/js/views-downloads.js' + query;
+  const s13 = document.createElement('script'); s13.src = '/js/router.js' + query;
 
-  const MODULES = [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12];
+  const MODULES = [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13];
 
   // 调试/自测出口：只读探活状态 + 重画标记，不暴露任何凭证。
   // 必须在 app.js 的同步执行阶段就挂上 —— tools/acceptance/probe_check.mjs 会在页面
