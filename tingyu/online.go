@@ -4545,8 +4545,9 @@ func (a *API) resolveMeta(ctx context.Context, it metaItem) metaResult {
 			if _, _, on := a.lx.enabledFor(src); on {
 				// 列表补「大小/音质」是后台批量活：给它单独的短预算。
 				// 用播放那条 20s 的预算时，一首拿不到直链的歌会把整批（40 行 / 18s）拖死，
-				// 结果整屏「音质 / 大小」都停在 "-"；6s 到点就走下面的 Go 源与跨源兜底。
-				lxCtx, lxCancel := context.WithTimeout(ctx, 6*time.Second)
+				// 结果整屏「音质 / 大小」都停在 "-"；10s 到点就走下面的 Go 源与跨源兜底
+				// （再短会误杀「第三波才成功」的正常脚本：实测有一批要 7~9s）。
+				lxCtx, lxCancel := context.WithTimeout(ctx, 10*time.Second)
 				item, err := a.lxResolveItem(lxCtx, lxResolveInput{
 					Source: it.Source, ID: it.ID, Name: it.Name, Singer: it.Singer,
 				})
