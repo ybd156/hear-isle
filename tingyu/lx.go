@@ -427,6 +427,9 @@ func (a *API) lxLinkFor(ctx context.Context, in lxResolveInput) (lxLink, error) 
 	if src == "" {
 		return lxLink{}, fmt.Errorf("源 %q 不支持自定义源", in.Source)
 	}
+	if l, ok := lxMemoGet(src, in.ID); ok {
+		return l, nil
+	}
 	list := a.lx.enabledList(src)
 	if len(list) == 0 {
 		return lxLink{}, fmt.Errorf("源 %s 未启用自定义源脚本", src)
@@ -445,6 +448,7 @@ func (a *API) lxLinkFor(ctx context.Context, in lxResolveInput) (lxLink, error) 
 	// 同一个源可以启用多个脚本：按用户排好的优先级依次试，第一个成功的就用它。
 	// 每次失败都记下来（不是只留第一条）：只报首个脚本的错，会让人以为后面的脚本没被试过。
 	var errs []string
+	timeouts := 0
 	note := func(err error) {
 		if err != nil {
 			errs = append(errs, err.Error())
@@ -510,6 +514,7 @@ func (a *API) lxLinkFor(ctx context.Context, in lxResolveInput) (lxLink, error) 
 				}
 			}
 			a.lx.store.RecordResult(res[win].entry.ID, src, true)
+			lxMemoPut(src, in.ID, res[win].link)
 			return res[win].link, nil
 		}
 		for i := range res {
@@ -517,12 +522,16 @@ func (a *API) lxLinkFor(ctx context.Context, in lxResolveInput) (lxLink, error) 
 			if errors.Is(err, errLxTimeout) || errors.Is(err, errLxNoBudget) {
 				// 我们自己没给够时间，不是脚本的错：只写进错误串，不记战绩。
 				// 否则一次慢网络就能把好脚本的成功率打到 0，按成功率排序时永远排在最后。
-				note(err)
+				// 超时单独计数、最后合成一句：15 个脚本各来一行「超时」只会把日志刷成噪音。
+				timeouts++
 				continue
 			}
 			a.lx.store.RecordResult(res[i].entry.ID, src, false)
 			note(err)
 		}
+	}
+	if timeouts > 0 {
+		note(fmt.Errorf("%d 个脚本没轮到/没跑完（预算用完）", timeouts))
 	}
 	if len(errs) == 0 {
 		return lxLink{}, fmt.Errorf("源 %s 没有可用的自定义源脚本", src)
@@ -538,11 +547,48 @@ var (
 )
 
 // lxWaveSize / lxAttemptTimeout：每波同时试几个脚本、单个脚本最多给多久。
-// 15 个脚本按 3 个一波、单脚本 10s，最坏 5 波；实际绝大多数波第 1~2 秒就有结果。
+// 15 个脚本按 6 个一波、单脚本 8s：最坏两波就把 20s 预算用满，
+// 而不是像以前 3 个一波那样到第三波就没预算、剩下一半脚本只报「超时」。
 const (
-	lxWaveSize       = 3
-	lxAttemptTimeout = 10 * time.Second
+	lxWaveSize       = 6
+	lxAttemptTimeout = 8 * time.Second
 )
+
+// lxLinkMemoTTL：同源同曲在这么短时间内重复取链，直接用上一次的直链。
+// 上游直链一般 20 分钟有效，取 15 分钟留余量：反复播放、列表补 meta、
+// 播放器重连都不必再走一遍 15 个脚本（那是 10 秒级的等待）。
+const lxLinkMemoTTL = 15 * time.Minute
+
+type lxLinkMemo struct {
+	link lxLink
+	at   time.Time
+}
+
+var lxLinkCache sync.Map // "src\x00id" -> lxLinkMemo
+
+func lxMemoGet(src, id string) (lxLink, bool) {
+	if src == "" || id == "" {
+		return lxLink{}, false
+	}
+	k := src + "\x00" + id
+	v, ok := lxLinkCache.Load(k)
+	if !ok {
+		return lxLink{}, false
+	}
+	m, _ := v.(lxLinkMemo)
+	if m.link.URL == "" || time.Since(m.at) > lxLinkMemoTTL {
+		lxLinkCache.Delete(k)
+		return lxLink{}, false
+	}
+	return m.link, true
+}
+
+func lxMemoPut(src, id string, l lxLink) {
+	if src == "" || id == "" || l.URL == "" {
+		return
+	}
+	lxLinkCache.Store(src+"\x00"+id, lxLinkMemo{link: l, at: time.Now()})
+}
 
 // lxRemaining 返回整条链还剩多少预算（调用方没给 deadline 时 ok=false）。
 func lxRemaining(ctx context.Context) (time.Duration, bool) {
