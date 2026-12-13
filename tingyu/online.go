@@ -93,6 +93,22 @@ func newDownloadClient() *http.Client {
 	}
 }
 
+// sidecarDownloadClient 专给 sidecar 的 POST /download 用。
+// 那条接口是同步的：sidecar 先把整首歌拉完才回 JSON；而网易云没有直链时还要走
+// 「多中转站深度取链」（单曲 20~40s，上限 DEEP_RESOLVE_TIMEOUT=90s）。
+// 用 30s 的响应头超时必然误杀（实测 502「timeout awaiting response headers」），
+// 这里给到 10 分钟，真正的兜底是调用方传进来的 ctx。
+var sidecarDownloadClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).
+			DialContext,
+		ResponseHeaderTimeout: 10 * time.Minute,
+		IdleConnTimeout:       90 * time.Second,
+		ForceAttemptHTTP2:     true,
+	},
+}
+
 var errOnlineDisabled = errors.New("在线音乐服务未配置")
 
 // errLXOnly 是「只用自定义源取链」打开后，非自定义源通路统一返回的错误。
@@ -125,11 +141,7 @@ func (c *onlineClient) do(ctx context.Context, method, path string, query url.Va
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	// /download 是唯一会传音频体的路径，必须走无总超时的 client；其余请求保持 20s 快速失败。
-	cli := c.hc
-	if method == http.MethodPost && path == "/download" && c.dl != nil {
-		cli = c.dl
-	}
+	cli := c.pickClient(method, path)
 	resp, err := cli.Do(req)
 	if err != nil {
 		return err
@@ -152,6 +164,18 @@ func (c *onlineClient) do(ctx context.Context, method, path string, query url.Va
 		return json.Unmarshal(data, out)
 	}
 	return nil
+}
+
+// pickClient 决定这次请求用哪个 http.Client。
+// sidecar 的 POST /download 是「拉完才回包」的同步接口：没有直链时它要先去多中转站
+// 深度取链（单曲 20~40s），拿到直链还要把整首歌下载完才回 JSON，响应头可能要等几分钟。
+// 用 20s/30s 的常规 client 必然误杀（实测 502「timeout awaiting response headers」），
+// 所以单独给它一个宽松的 client；其余请求保持快速失败。
+func (c *onlineClient) pickClient(method, path string) *http.Client {
+	if method == http.MethodPost && path == "/download" {
+		return sidecarDownloadClient
+	}
+	return c.hc
 }
 
 func (a *API) onlineOrFail(w http.ResponseWriter) bool {

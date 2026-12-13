@@ -1161,7 +1161,11 @@ def _netease_deep_song(sid: str, name: str = "", singer: str = "", album: str = 
         row["ar"] = [{"name": singer}]
     if album or cover:
         row["al"] = {"name": album or "", "picUrl": cover or ""}
-    overrides = _request_overrides()
+    # 注意：这里不能传 _request_overrides()。它给的是 (connect, read) 元组，
+    # 是给 requests 用的；musicdl 的第三方站点取链把它当单值 timeout 传下去，
+    # 实测会立刻失败（同一首歌 1.3s 拿不到 vs 不传 24.8s 拿到 jymaster），
+    # 所以深度取链一律不传 override，改由外层线程的 DEEP_RESOLVE_TIMEOUT 兜底。
+    overrides: dict = {}
 
     def _run():
         flac = client._parsewiththirdpartapis(search_result=row, request_overrides=overrides)
