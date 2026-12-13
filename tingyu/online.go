@@ -570,10 +570,16 @@ func (a *API) downloadOnline(ctx context.Context, meta downloadMeta, preferSourc
 
 // downloadOnlineInner 是真正的下载链路，外层 downloadOnline 只负责任务登记。
 func (a *API) downloadOnlineInner(ctx context.Context, meta downloadMeta, preferSource, preferFormat string) (map[string]any, error) {
+	// 前面几层失败的原因都留着：只回最后一层的「no valid download url」时，
+	// 用户和日志都看不出到底是内置源没源、脚本全挂、还是 sidecar 没登录态。
+	var tried []string
 	// Go 直链优先：解析和落盘都在本进程完成，省掉 sidecar「回源再写一次盘」。
 	if onlineGoEnabled() {
 		if out, err := a.goDownloadOnline(ctx, meta); err == nil {
 			return out, nil
+		} else {
+			tried = append(tried, "内置源："+err.Error())
+			logf("[download] %s - %s 内置源失败：%v", meta.Name, meta.Singer, err)
 		}
 	}
 	// 只用自定义源：Go 源那条已在 goDownloadOnline 里按同一条开关拒绝过，
@@ -591,11 +597,15 @@ func (a *API) downloadOnlineInner(ctx context.Context, meta downloadMeta, prefer
 	}
 	var out map[string]any
 	if err := a.online.do(ctx, "POST", "/download", nil, body, &out); err != nil {
+		msg := err.Error()
+		if len(tried) > 0 {
+			msg += "（" + strings.Join(tried, "；") + "）"
+		}
 		a.db.AddDownload(Download{
 			Name: meta.Name, Singer: meta.Singer, Album: meta.Album, Source: meta.Source,
-			At: nowUnix(), OK: false, Error: err.Error(),
+			At: nowUnix(), OK: false, Error: msg,
 		})
-		return nil, err
+		return nil, errors.New(msg)
 	}
 	// sidecar 这条支路原来不核时长：源站把 11 秒的试听片段当整首歌发过来时，
 	// 它会照样回 saved=true，片段就进了曲库（酷我/咪咕会员曲常这样）。
@@ -3325,6 +3335,74 @@ func dedupeCandidates(in []sources.Song) []sources.Song {
 	return out
 }
 
+// normName 归一化曲名/歌手：小写、去空白与常见标点，用来粗判「是不是同一首」。
+// （refMatchKey 是「标题+歌手」的组合键，标题为空时返回空串，不能单用。）
+func normName(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case ' ', '\t', '\u3000', '-', '_', '.', '·', '（', '）', '(', ')', '[', ']', '【', '】':
+			return -1
+		}
+		return r
+	}, strings.ToLower(strings.TrimSpace(s)))
+}
+
+// singerOverlap 判断两组歌手名有没有交集：「吉泽树」对上「吉泽树(退网中)」算命中，
+// 「吉泽树」对「DJ筱轩」不算。归一化复用 refMatchKey（小写、去空白与常见标点）。
+func singerOverlap(want, got string) bool {
+	split := func(s string) []string {
+		fields := strings.FieldsFunc(s, func(r rune) bool {
+			switch r {
+			case '&', ',', '，', '、', '/', ';', '；', '|':
+				return true
+			}
+			return false
+		})
+		out := make([]string, 0, len(fields))
+		for _, f := range fields {
+			if k := normName(f); k != "" {
+				out = append(out, k)
+			}
+		}
+		return out
+	}
+	for _, w := range split(want) {
+		for _, g := range split(got) {
+			if w == g || strings.Contains(g, w) || strings.Contains(w, g) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// candMatches 粗校验候选是不是同一首歌：标题归一化后相同或互相包含，
+// 且歌手有交集。信息缺失的候选放行（宁可按原名试，也不因字段空把候选全拦掉）。
+// 作用：兜底候选里常混进「同名不同人」的翻唱，落盘时会用请求的 meta 命名，
+// 存下来就是一首名字对、内容错的歌——这种宁可判失败让用户看见。
+func candMatches(meta downloadMeta, s sources.Song) bool {
+	name := normName(s.Name)
+	if name == "" {
+		return true
+	}
+	want := normName(meta.Name)
+	if want != "" && !strings.Contains(want, name) && !strings.Contains(name, want) {
+		return false
+	}
+	if strings.TrimSpace(meta.Singer) == "" || strings.TrimSpace(s.Singer) == "" {
+		return true
+	}
+	return singerOverlap(meta.Singer, s.Singer)
+}
+
+// hostOfLink 取直链域名：日志里只留域名，不带 query（直链 token 不能进日志）。
+func hostOfLink(link string) string {
+	if u, err := url.Parse(link); err == nil {
+		return u.Host
+	}
+	return ""
+}
+
 // goDownloadOnline 用 Go 源拿直链并自己落盘，返回与 sidecar /download 同形状的 path/bytes。
 // 全部候选失败就把原因原样返回，上层据此退回 sidecar。
 func (a *API) goDownloadOnline(ctx context.Context, meta downloadMeta) (map[string]any, error) {
@@ -3355,6 +3433,7 @@ func (a *API) goDownloadOnline(ctx context.Context, meta downloadMeta) (map[stri
 			lcancel()
 			if lerr == nil {
 				if out, serr := a.saveDirectLink(ctx, link.URL, meta); serr == nil {
+					logf("[download] %s - %s 走自定义源「%s」host=%s", meta.Name, meta.Singer, link.Script.Name, hostOfLink(link.URL))
 					return out, nil
 				} else if lxOnly {
 					// 只用自定义源：直链拿到了却下不动，也不再换别的源重试。
@@ -3375,6 +3454,7 @@ func (a *API) goDownloadOnline(ctx context.Context, meta downloadMeta) (map[stri
 	if len(primary) > 0 {
 		if _, link, err := sources.ResolveFirstOpts(ctx, primary, 1, a.goSourceTimeout()); err == nil {
 			if out, serr := a.saveDirectLink(ctx, link, meta); serr == nil {
+				logf("[download] %s - %s 主源直链 %s host=%s", meta.Name, meta.Singer, meta.Source, hostOfLink(link))
 				return out, nil
 			}
 			// 直链拿到却下不动（403/链接过期）也别急着失败，继续走跨源兜底。
@@ -3387,6 +3467,21 @@ func (a *API) goDownloadOnline(ctx context.Context, meta downloadMeta) (map[stri
 	// 跨源兜底：按歌名重搜，酷我挂了还有咪咕/网易，不用让用户自己换源重下。
 	// dedupe 保留带 Extra 的那份，gdstudio 的 root 只能从搜索结果里带回来。
 	cands := dedupeCandidates(append(primary, onlineGoSearch(ctx, kw, 5)...))
+	// 同名不同人的翻唱必须先剔掉：落盘用的是请求 meta 的文件名，混进来就是「名字对、内容错」。
+	total := len(cands)
+	keptBySinger := cands[:0]
+	for _, c := range cands {
+		if candMatches(meta, c) {
+			keptBySinger = append(keptBySinger, c)
+		}
+	}
+	cands = keptBySinger
+	if len(cands) == 0 {
+		return nil, fmt.Errorf("候选 %d 个都对不上「%s - %s」，没有可用的备源", total, meta.Name, meta.Singer)
+	}
+	if len(cands) < total {
+		logf("[download] %s - %s 跳过 %d 个同名不同人的候选", meta.Name, meta.Singer, total-len(cands))
+	}
 	// 候选太多只会拖时间，前 6 个已经覆盖「主源 + 常用备源」
 	// 逐个候选试：拿到直链不代表内容完整，源站给「试听片段」时换下一个源。
 	var lastErr error
@@ -3400,6 +3495,7 @@ func (a *API) goDownloadOnline(ctx context.Context, meta downloadMeta) (map[stri
 		}
 		out, serr := a.saveDirectLink(ctx, link, meta)
 		if serr == nil {
+			logf("[download] %s - %s 兜底命中 %s:%s host=%s", meta.Name, meta.Singer, picked.Source, picked.ID, hostOfLink(link))
 			return out, nil
 		}
 		lastErr = serr

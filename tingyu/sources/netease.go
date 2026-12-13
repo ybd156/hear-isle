@@ -17,6 +17,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 )
@@ -207,15 +208,44 @@ func (neteaseSource) Resolve(ctx context.Context, s Song) (string, error) {
 	if strings.TrimSpace(s.ID) == "" {
 		return "", ErrNoURL
 	}
+	// 码率从高到低试：320k 拿不到时 128k 仍有机会给一条能播的直链，
+	// 只在带登录态（会员）时才试 999k 无损——没 cookie 时该档位一律空。
+	brs := []string{"320000", "128000"}
+	if neteaseCookie() != "" {
+		brs = append([]string{"999000"}, brs...)
+	}
+	for _, br := range brs {
+		link, err := neteasePlayerURL(ctx, s.ID, br)
+		if err != nil {
+			return "", err
+		}
+		if strings.HasPrefix(link, "http") {
+			return link, nil
+		}
+	}
+	return "", ErrNoURL
+}
+
+// neteaseCookie 取登录态：与 sidecar 用同一个环境变量名，配一次两边都生效。
+// 不配也能用，只是 VIP/版权曲拿不到直链（player/url 返回 code 404、url 为空）。
+func neteaseCookie() string {
+	return strings.TrimSpace(os.Getenv("NETEASE_COOKIE"))
+}
+
+// neteasePlayerURL 问一次 player/url，返回直链（可能为空）与上游 code。
+func neteasePlayerURL(ctx context.Context, id, br string) (string, error) {
 	q := url.Values{}
-	q.Set("ids", "["+s.ID+"]")
-	q.Set("br", "320000")
+	q.Set("ids", "["+id+"]")
+	q.Set("br", br)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, neteaseURL+"?"+q.Encode(), nil)
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Referer", "http://music.163.com/")
+	if ck := neteaseCookie(); ck != "" {
+		req.Header.Set("Cookie", ck)
+	}
 	resp, err := hc.Do(req)
 	if err != nil {
 		return "", err
@@ -236,5 +266,5 @@ func (neteaseSource) Resolve(ctx context.Context, s Song) (string, error) {
 			return d.URL, nil
 		}
 	}
-	return "", ErrNoURL
+	return "", nil
 }
