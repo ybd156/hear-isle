@@ -86,38 +86,28 @@ func TestLXContentTotal(t *testing.T) {
 	}
 }
 
-// 「15 个脚本全报 context deadline exceeded」曾经是把整条链的 20 秒预算
-// 平均分给所有脚本时算错了：一个卡死的中转域名直接吃光预算，后面的脚本
-// 连 invoke 都发不出去。这里锁住分配规则本身。
-func TestLXShareFor(t *testing.T) {
-	now := time.Now()
-	cases := []struct {
-		name string
-		ctx  context.Context
-		left int
-		lo   time.Duration
-		hi   time.Duration
-	}{
-		// 20s ÷ 15 = 1.33s：高于下限 1.2s，就按均分给
-		{"15 个脚本分 20s", ctxWithDeadline(now.Add(20 * time.Second)), 15, 1200 * time.Millisecond, 1400 * time.Millisecond},
-		// 60s ÷ 3 = 20s：超过上限就按 8s 给
-		{"3 个脚本分 60s 封顶", ctxWithDeadline(now.Add(60 * time.Second)), 3, 8 * time.Second, 8 * time.Second},
-		{"没有 deadline 用上限", context.Background(), 5, 8 * time.Second, 8 * time.Second},
-		{"快没时间了就不给", ctxWithDeadline(now.Add(200 * time.Millisecond)), 4, 0, 0},
-		{"剩余不足下限时按剩余给", ctxWithDeadline(now.Add(900 * time.Millisecond)), 5, 800 * time.Millisecond, 900 * time.Millisecond},
+// 「15 个脚本全报 context deadline exceeded」的根因是整条链共用一个 deadline，
+// 一个卡死的中转域名就能把后面全部饿死。改成按波并发后，判据变成「剩余预算」。
+func TestLXRemaining(t *testing.T) {
+	if _, ok := lxRemaining(context.Background()); ok {
+		t.Fatalf("没有 deadline 时不该说还有预算")
 	}
-	for _, tc := range cases {
-		got := lxShareFor(tc.ctx, tc.left)
-		if got < tc.lo || got > tc.hi {
-			t.Fatalf("%s：拿到 %v，期望落在 [%v, %v]", tc.name, got, tc.lo, tc.hi)
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rem, ok := lxRemaining(ctx)
+	if !ok || rem <= 0 || rem > 5*time.Second {
+		t.Fatalf("剩余预算算错：%v %v", rem, ok)
 	}
 }
 
-func ctxWithDeadline(t time.Time) context.Context {
-	ctx, cancel := context.WithDeadline(context.Background(), t)
-	_ = cancel // 测试里不回收，避免误 Cancel 影响断言
-	return ctx
+// 波大小与单脚本预算是调优过的常量，别被随手改小（改小了就退回「全部超时」）。
+func TestLXWaveConstants(t *testing.T) {
+	if lxWaveSize < 2 || lxWaveSize > 6 {
+		t.Fatalf("波大小 %d 不合理：太小退化成串行，太大则低优先级脚本抢跑", lxWaveSize)
+	}
+	if lxAttemptTimeout < 5*time.Second {
+		t.Fatalf("单脚本预算 %v 太短：非常刀这类脚本要 3.5s", lxAttemptTimeout)
+	}
 }
 
 // 超时是我们掐的，不能记成脚本失败（否则慢网络会把好脚本的成功率打到 0）。
