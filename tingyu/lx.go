@@ -1830,7 +1830,7 @@ func (a *API) lxLinkPlayable(ctx context.Context, link string, duration int) err
 	if duration <= 0 {
 		return nil
 	}
-	if kbps := lxLinkBitrateKbps(ctx, link, duration); kbps > 0 && kbps < lxPreviewBitrateFloor {
+	if kbps := lxLinkBitrateKbps(ctx, link, duration); kbps > 0 && kbps < lxPreviewFloorKbps {
 		return fmt.Errorf("直链只有 %.0fkbps，多半是试听片段（整首 %d 秒）", kbps, duration)
 	}
 	return nil
@@ -1838,7 +1838,16 @@ func (a *API) lxLinkPlayable(ctx context.Context, link string, duration int) err
 
 // lxPreviewBitrateFloor 是「试听片段」与「正常音乐」之间最保守的分界（kbps）。
 // 主流源最低也给 128k，64k 不会误杀；而中转镜像的 16k 片段一定低于它。
-const lxPreviewBitrateFloor = 64.0
+// SY_PREVIEW_MIN_KBPS 可以把这条线挪开：有些版权曲只剩低码率试听，
+// 想「能听就行」的人把它设成 0 就不再拦；默认 64 保持原判据。
+var lxPreviewFloorKbps = func() float64 {
+	if v := envStr("SY_PREVIEW_MIN_KBPS", ""); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f >= 0 {
+			return f
+		}
+	}
+	return 64
+}()
 
 // lxLinkBitrateKbps 用一次 1 字节的 Range 探测拿总长度，按 duration 折算码率。
 // 拿不到长度（没有 Content-Range/Content-Length）就返回 0，表示「判断不了」。
