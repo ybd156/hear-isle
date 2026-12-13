@@ -30,6 +30,8 @@ type API struct {
 	online *onlineClient
 	// 洛雪自定义源（脚本仓库 + 宿主进程），首次取链才拉起 node
 	lx *lxRuntime
+	// LX 源健康观测（死镜像连击 / 连续取链失败），由 /api/lx/health 只读暴露
+	lxHealth *lxHealth
 
 	// 日志文件（-log-file，缺省 <data>/tingyu.log）：设置页「日志与诊断」要看尾部。
 	// 可能为 nil（打开失败时只写 stderr），handler 里按空处理。
@@ -97,7 +99,7 @@ func (a *API) runShutdown() {
 }
 
 func NewAPI(db *DB, sc *Scanner, covers *CoverStore, web http.Handler, ffmpeg string, online *onlineClient) *API {
-	a := &API{db: db, sc: sc, covers: covers, web: web, ffmpeg: ffmpeg, online: online}
+	a := &API{db: db, sc: sc, covers: covers, web: web, ffmpeg: ffmpeg, online: online, lxHealth: newLXHealth()}
 	// 数据目录就是 -data：library.json 所在目录（与 covers/lyrics 同级）
 	a.lx = newLXRuntime(filepath.Dir(db.path))
 	// 删除文件默认进回收站（设置里可关），并顺带定期清理过期项。
@@ -2105,36 +2107,9 @@ func (a *API) handleFSDirs(w http.ResponseWriter, r *http.Request) {
 // SetLogFile 把启动时打开的日志文件交给 API，供「设置 → 日志与诊断」查看尾部。
 func (a *API) SetLogFile(lf *LogFile, path string) {
 	a.logFile, a.logPath = lf, path
-}
-
-// handleLogs 返回服务端日志的尾部若干行。
-// 为什么只给管理员：日志里有完整路径、在线源地址和错误细节，普通账号不该看。
-func (a *API) handleLogs(w http.ResponseWriter, r *http.Request) {
-	n := 200
-	if v := strings.TrimSpace(r.URL.Query().Get("tail")); v != "" {
-		if k, err := strconv.Atoi(v); err == nil && k > 0 {
-			n = k
-		}
-	}
-	if n > 2000 {
-		n = 2000
-	}
-	out := map[string]any{"lines": []string{}, "enabled": a.logFile != nil, "path": a.logPath}
-	if a.logFile == nil {
-		// 只写 stderr 的构建（控制台模式启动失败等）：不是错误，只是没有文件可读。
-		writeJSON(w, 200, out)
-		return
-	}
-	lines, err := a.logFile.Tail(n)
-	if err != nil {
-		writeErr(w, 500, "读日志失败："+err.Error())
-		return
-	}
-	if lines == nil {
-		lines = []string{}
-	}
-	out["lines"] = lines
-	writeJSON(w, 200, out)
+	// 新版 /api/logs（logs.go）从全局路径读，这里同步一次，
+	// 否则 main 注入完仍会被 logs.go 判成「没有配置日志文件」。
+	SetLogPath(path)
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {
