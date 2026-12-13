@@ -3335,13 +3335,17 @@ func (a *API) goDownloadOnline(ctx context.Context, meta downloadMeta) (map[stri
 	lxOnly := a.lxOnlyFor(meta.Source)
 	if a.lx != nil && len(primary) > 0 {
 		if _, _, on := a.lx.enabledFor(lxSourceKey(meta.Source)); on {
-			lctx, lcancel := context.WithTimeout(ctx, 20*time.Second)
+			// 15 个脚本串行试，每个都要连自己的上游：预算给到 35s，
+			// 否则后半段脚本会被预算饿死（表现为「全部 context deadline exceeded」）。
+			lctx, lcancel := context.WithTimeout(ctx, 35*time.Second)
 			link, lerr := a.lxLinkFor(lctx, lxResolveInput{
 				Source: meta.Source,
 				ID:     strings.TrimSpace(meta.ID),
 				Name:   meta.Name,
 				Singer: meta.Singer,
 				Album:  meta.Album,
+				// 时长用来判「这条直链是不是 30 秒试听片段」：拿不到时长就不判。
+				Interval: meta.Duration,
 			})
 			lcancel()
 			if lerr == nil {
