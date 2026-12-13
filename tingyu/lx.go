@@ -412,6 +412,10 @@ type lxResolveInput struct {
 	Album    string
 	Interval int
 	Quality  string
+	// Cheap 只试成功率最高的前几个脚本：列表补「大小/音质」要一次问十几行，
+	// 每行都跑全套脚本会把宿主（每个脚本一个实例、内部串行）淹掉，
+	// 结果连真正要播放的那一首都在排队。播放/下载走完整链路。
+	Cheap bool
 }
 
 // lxLink 取链结果。
@@ -462,6 +466,15 @@ func (a *API) lxLinkFor(ctx context.Context, in lxResolveInput) (lxLink, error) 
 			return lxLink{}, fmt.Errorf("%w：等同一首歌的取链结果超时", errLxTimeout)
 		}
 	}
+	// 抢一个「同时取链」的名额：抢不到就等，别把宿主的脚本实例全占满。
+	select {
+	case lxChainSem <- struct{}{}:
+		defer func() { <-lxChainSem }()
+	case <-ctx.Done():
+		lxFlight.Delete(key)
+		close(call.done)
+		return lxLink{}, fmt.Errorf("%w：等空闲取链名额超时", errLxTimeout)
+	}
 	link, err := a.lxLinkForSlow(ctx, in)
 	lxFlight.Delete(key)
 	call.link, call.err = link, err
@@ -478,6 +491,10 @@ func (a *API) lxLinkForSlow(ctx context.Context, in lxResolveInput) (lxLink, err
 	list := a.lx.enabledList(src)
 	if len(list) == 0 {
 		return lxLink{}, fmt.Errorf("源 %s 未启用自定义源脚本", src)
+	}
+	if in.Cheap && len(list) > lxCheapScripts {
+		// 已按成功率排好序，取前几个就够：整屏补全不该把 15 个脚本全跑一遍。
+		list = list[:lxCheapScripts]
 	}
 	// 把「冷却期内的死脚本」从波里剔掉：它们只会占用预算与耗时。
 	// 全被剔掉（例如一整批都是废域名）时退回原列表——不能因为没人可用就什么都不试。
@@ -597,7 +614,12 @@ var (
 const (
 	lxWaveSize       = 6
 	lxAttemptTimeout = 8 * time.Second
+	lxCheapScripts   = 4
 )
+
+// lxChainSem 限制同时进行的取链条数（不是脚本数）：宿主里每个脚本只有一个实例，
+// 一次开十几条链等于自己把自己排到队尾。播放/下载与列表补全共用这 6 个名额。
+var lxChainSem = make(chan struct{}, 6)
 
 // lxLinkMemoTTL：同源同曲在这么短时间内重复取链，直接用上一次的直链。
 // 上游直链一般 20 分钟有效，取 15 分钟留余量：反复播放、列表补 meta、
