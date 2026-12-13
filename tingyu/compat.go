@@ -2225,7 +2225,7 @@ func (a *API) compatTranscode(w http.ResponseWriter, r *http.Request) {
 		compatErr(w, 200, 404, "曲目不存在")
 		return
 	}
-	if a.ffmpeg == "" {
+	if a.ff() == "" {
 		compatErr(w, 200, 500, "服务端未安装 ffmpeg，无法转码")
 		return
 	}
@@ -2296,7 +2296,7 @@ func (a *API) compatTranscode(w http.ResponseWriter, r *http.Request) {
 		playlist,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(ctx, a.ffmpeg, args...)
+	cmd := exec.CommandContext(ctx, a.ff(), args...)
 	applyWindowless(cmd)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard

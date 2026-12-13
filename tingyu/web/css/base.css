@@ -11,7 +11,7 @@
 
 html, body { height: 100%; }
 
-/* 文本自动放大：iOS Safari 横屏会把正文放大到 130%+，破坏字号档位不变式（TYPO-SPEC §6.4.1）。 */
+/* 文本自动放大：iOS Safari 横屏会把正文放大到 130%+，破坏字号档位不变式（见 DESIGN.md §3）。 */
 html {
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;

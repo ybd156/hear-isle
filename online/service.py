@@ -16,11 +16,13 @@
 from __future__ import annotations
 
 import json
+import importlib
 import math
 import logging
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -256,6 +258,13 @@ def parse_sources(raw: str | None, default: list[str]) -> tuple[list[str], list[
 # --------------------------------------------------------------------------
 
 MUSICDL_VERSION = "unknown"
+# 内置源组件（musicdl）是「非商业」许可，不随镜像分发：由用户在网页「设置 → 内置源组件」
+# 里按需安装到 DEPS_DIR（持久卷），所以这个进程必须在它缺席时也能正常起来。
+MUSICDL_OK = False
+MUSICDL_PIN = os.environ.get("MUSICDL_PIN", "2.14.2").strip() or "2.14.2"
+DEPS_DIR = os.path.abspath(os.environ.get("PIP_TARGET", "/deps").strip() or "/deps")
+_INSTALL_LOCK = threading.Lock()
+_INSTALL: dict = {"running": False, "log": "", "error": "", "startedAt": 0.0, "finishedAt": 0.0}
 _REGISTERED: dict = {}
 _CLIENTS: dict[tuple[str, int], object] = {}
 _CLIENTS_LOCK = threading.Lock()
@@ -269,15 +278,127 @@ _TOKENS_LOCK = threading.Lock()
 _TOKENS_MAX = 20000
 
 
-def init_musicdl() -> None:
-    """导入 musicdl 并缓存注册表。"""
-    global MUSICDL_VERSION, _REGISTERED
-    import musicdl as pkg
-    from musicdl.modules import BuildMusicClient, MusicClientBuilder
+def ensure_deps_path() -> None:
+    """把用户自装的依赖目录挂进 sys.path（镜像里没有 musicdl）。"""
+    if DEPS_DIR and os.path.isdir(DEPS_DIR) and DEPS_DIR not in sys.path:
+        sys.path.insert(0, DEPS_DIR)
+        importlib.invalidate_caches()
 
+
+def init_musicdl() -> bool:
+    """导入 musicdl 并缓存注册表；没装就返回 False，不让进程退出。"""
+    global MUSICDL_VERSION, _REGISTERED, MUSICDL_OK
+    ensure_deps_path()
+    try:
+        import musicdl as pkg
+        from musicdl.modules import BuildMusicClient, MusicClientBuilder  # noqa: F401
+    except Exception as err:  # noqa: BLE001 - 任何导入失败都只说明「还没装」
+        MUSICDL_OK = False
+        MUSICDL_VERSION = "unknown"
+        _REGISTERED = {}
+        LOG.warning(
+            "内置源组件未安装（%s）。在网页「设置 → 内置源组件」里可以一键安装 %s",
+            err,
+            MUSICDL_PIN,
+        )
+        return False
     MUSICDL_VERSION = getattr(pkg, "__version__", "unknown")
     _REGISTERED = dict(MusicClientBuilder.REGISTERED_MODULES)
+    MUSICDL_OK = True
     LOG.info("musicdl %s 已加载，注册源 %d 个", MUSICDL_VERSION, len(_REGISTERED))
+    return True
+
+
+def setup_status() -> dict:
+    with _INSTALL_LOCK:
+        state = dict(_INSTALL)
+    return {
+        "installed": MUSICDL_OK,
+        "version": MUSICDL_VERSION if MUSICDL_OK else "",
+        "required": MUSICDL_PIN,
+        "depsDir": DEPS_DIR,
+        "sources": len(_REGISTERED) if MUSICDL_OK else 0,
+        "installing": bool(state["running"]),
+        "log": str(state["log"])[-4000:],
+        "error": state["error"],
+    }
+
+
+def _install_worker() -> None:
+    try:
+        os.makedirs(DEPS_DIR, exist_ok=True)
+        base = [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--no-cache-dir",
+            "--upgrade",
+            "--target",
+            DEPS_DIR,
+            f"musicdl=={MUSICDL_PIN}",
+        ]
+        # 先用环境里配的源（国内镜像往往没有 musicdl），失败再退回官方 PyPI。
+        attempts = [base, base + ["--index-url", "https://pypi.org/simple"]]
+        proc = None
+        out = ""
+        for i, cmd in enumerate(attempts):
+            LOG.info("开始安装内置源组件（第 %d 次）：%s", i + 1, " ".join(cmd))
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+            out += (proc.stdout or "") + (proc.stderr or "")
+            if proc.returncode == 0:
+                break
+            LOG.warning("第 %d 次安装失败（退出码 %d），%s", i + 1, proc.returncode,
+                        "改用官方 PyPI 重试" if i + 1 < len(attempts) else "不再重试")
+        with _INSTALL_LOCK:
+            _INSTALL["log"] = out[-8000:]
+        if proc is None or proc.returncode != 0:
+            with _INSTALL_LOCK:
+                _INSTALL["error"] = f"pip 退出码 {proc.returncode if proc else -1}"
+            LOG.error("内置源组件安装失败：pip 退出码 %s", proc.returncode if proc else "?")
+            return
+        importlib.invalidate_caches()
+        if not init_musicdl():
+            with _INSTALL_LOCK:
+                _INSTALL["error"] = "装完了但导入失败，看日志最后几行"
+            return
+        LOG.info("内置源组件安装完成：musicdl %s", MUSICDL_VERSION)
+    except Exception as err:  # noqa: BLE001
+        with _INSTALL_LOCK:
+            _INSTALL["error"] = f"{type(err).__name__}: {err}"
+        LOG.error("内置源组件安装异常：%s", err)
+    finally:
+        with _INSTALL_LOCK:
+            _INSTALL["running"] = False
+            _INSTALL["finishedAt"] = time.time()
+
+
+def start_install() -> dict:
+    """后台跑 pip install；立刻返回当前状态，前端轮询 /setup/status。"""
+    with _INSTALL_LOCK:
+        if _INSTALL["running"]:
+            raise ApiError(409, "正在安装中，请稍候")
+        _INSTALL.update(
+            {"running": True, "log": "", "error": "", "startedAt": time.time(), "finishedAt": 0.0}
+        )
+    threading.Thread(target=_install_worker, name="musicdl-install", daemon=True).start()
+    return setup_status()
+
+
+def require_musicdl() -> None:
+    if not MUSICDL_OK:
+        raise ApiError(
+            503,
+            "内置源组件未安装：打开「设置 → 内置源组件」点安装（一次性，约 1 分钟）",
+        )
+
+
+# 这些路由的底层实现全走 musicdl（BuildMusicClient / SongInfo），没装就直接 503，
+# 而不是让 ImportError 冒到通用 except 里变成 500。
+NEED_MUSICDL_ROUTES = {
+    "/search", "/search/stream", "/artists", "/resolve", "/lyric", "/enrich",
+    "/preview", "/playlist", "/playlist/search", "/download", "/probe", "/meta",
+}
 
 
 def default_sources() -> list[str]:
@@ -1494,6 +1615,66 @@ def stream_preview(song, handler) -> None:
         resp.close()
 
 
+# 歌单一次最多回多少首：够大（普通歌单几百首）又不至于把内存和界面拖垮。
+PLAYLIST_MAX_TRACKS = int(_env_float("PLAYLIST_MAX_TRACKS", 1000.0, 30.0))
+# 批量取单曲详情时每批多少个 id：URL 太长会被网关截断，100 实测稳。
+_SONG_DETAIL_BATCH = 100
+
+
+def _netease_song_row(t: dict, pl_cover: str = "") -> dict:
+    """网易单曲 → 统一行。v6 接口给 ar/al/dt，老接口给 artists/album/duration。"""
+    if not isinstance(t, dict):
+        return {}
+    ar = t.get("ar")
+    if not isinstance(ar, list):
+        ar = t.get("artists") or []
+    al = t.get("al")
+    if not isinstance(al, dict):
+        al = t.get("album") or {}
+    singers = ",".join([a.get("name", "") for a in ar if isinstance(a, dict)])
+    dt = t.get("dt") or t.get("duration") or 0
+    return {
+        "source": "netease",
+        "id": str(t.get("id") or ""),
+        "name": t.get("name") or "",
+        "singer": singers,
+        "album": al.get("name") or "",
+        # 单曲不一定带专辑图，退化成歌单封面，列表里至少不是空白
+        "cover": al.get("picUrl") or pl_cover,
+        "duration_s": int(dt / 1000),
+        "has_lyric": True,
+    }
+
+
+def _netease_songs_by_ids(ids: list, pl_cover: str = "") -> list:
+    """按 id 批量取单曲详情（歌单接口只回前 10 首时用来补齐）。单批失败不影响其它批。"""
+    import json as _json
+    import requests as _rq
+
+    out: list = []
+    for i in range(0, len(ids), _SONG_DETAIL_BATCH):
+        # 接口要数字 id（带引号的字符串也能解析，但没必要冒这个险）
+        chunk = [int(x) for x in ids[i:i + _SONG_DETAIL_BATCH] if str(x).isdigit()]
+        if not chunk:
+            continue
+        api = ("https://music.163.com/api/song/detail?ids="
+               + _json.dumps(chunk, separators=(",", ":")))
+        try:
+            resp = _rq.get(api, headers={"User-Agent": _PREVIEW_UA,
+                                         "Referer": "https://music.163.com/"},
+                           timeout=(10, max(20, int(HTTP_TIMEOUT))))
+            data = resp.json() or {}
+        except Exception as err:  # noqa: BLE001
+            LOG.warning("[playlist] 补曲目详情失败 ids=%d: %s: %s",
+                        len(chunk), type(err).__name__, err)
+            continue
+        for t in (data.get("songs") or []):
+            row = _netease_song_row(t, pl_cover)
+            if row.get("id"):
+                out.append(row)
+    return out
+
+
 def do_playlist(raw: str, source: str = "netease") -> dict:
     """解析歌单链接/ID，支持 netease / kuwo。"""
     import re as _re
@@ -1521,25 +1702,23 @@ def do_playlist(raw: str, source: str = "netease") -> dict:
     pl = (data or {}).get("playlist") or {}
     if not pl:
         raise ApiError(404, "playlist not found or private")
-    tracks = []
     pl_cover = pl.get("coverImgUrl") or ""
-    for t in (pl.get("tracks") or []):
-        if not isinstance(t, dict):
-            continue
-        ar = t.get("ar") or []
-        al = t.get("al") or {}
-        singers = ",".join([a.get("name", "") for a in ar if isinstance(a, dict)])
-        tracks.append({
-            "source": "netease",
-            "id": str(t.get("id") or ""),
-            "name": t.get("name") or "",
-            "singer": singers,
-            "album": al.get("name") or "",
-            # 单曲不一定带专辑图，退化成歌单封面，列表里至少不是空白
-            "cover": al.get("picUrl") or pl_cover,
-            "duration_s": int((t.get("dt") or 0) / 1000),
-            "has_lyric": True,
-        })
+    tracks = [_netease_song_row(t, pl_cover) for t in (pl.get("tracks") or [])]
+    tracks = [t for t in tracks if t.get("id")]
+    # 普通歌单的 detail 接口只回前 10 首（trackIds / trackCount 才是全量），
+    # 且 n=1000 这个参数早就不再生效；缺的部分按 id 批量补回来，否则界面永远只有 10 首。
+    ids = [str(x.get("id") or "") for x in (pl.get("trackIds") or []) if isinstance(x, dict)]
+    ids = [x for x in ids if x]
+    want = int(pl.get("trackCount") or len(ids) or 0)
+    if ids and len(tracks) < min(want or len(ids), PLAYLIST_MAX_TRACKS):
+        have = {t["id"] for t in tracks}
+        missing = [x for x in ids if x not in have][:max(0, PLAYLIST_MAX_TRACKS - len(tracks))]
+        extra = _netease_songs_by_ids(missing, pl_cover)
+        if extra:
+            pos = {x: i for i, x in enumerate(ids)}
+            tracks = sorted(tracks + extra, key=lambda t: pos.get(t["id"], len(pos)))
+            LOG.info("[playlist] %s 详情只给 %d 首，已按 trackIds 补到 %d 首",
+                     pid, len(have), len(tracks))
     return {"name": pl.get("name") or "", "cover": pl.get("coverImgUrl") or "",
             "count": len(tracks), "tracks": tracks}
 
@@ -2623,35 +2802,57 @@ def _kuwo_playlist_search(keyword: str, limit: int) -> dict:
 def _kuwo_playlist_detail(pid: str) -> dict:
     import requests as _rq
     api = "http://nplserver.kuwo.cn/pl.svc"
-    params = {"op": "getlistinfo", "pid": pid, "pn": 0, "rn": 200, "encode": "utf8",
-              "keyset": "pl2012", "identity": "kuwo", "pcmp4": 1, "vipver": "MUSIC_9.1.0"}
-    try:
-        resp = _rq.get(api, params=params, headers={"User-Agent": _PREVIEW_UA},
-                       timeout=(10, max(20, int(HTTP_TIMEOUT))), proxies=_KUWO_NO_PROXY)
+    base = {"op": "getlistinfo", "pid": pid, "encode": "utf8", "keyset": "pl2012",
+            "identity": "kuwo", "pcmp4": 1, "vipver": "MUSIC_9.1.0"}
+    page_size = 200
+    tracks, seen = [], set()
+    title, pl_cover, total = "", "", 0
+    # 接口一次最多回 page_size 首（rn 再大也不生效），超过就按 pn 翻页；
+    # 翻页语义不确定时靠「这一页没带来新歌」兜底退出，不会打成死循环。
+    for pn in range(0, 20):
+        params = dict(base, pn=pn, rn=page_size)
         try:
-            data = resp.json()
-        except Exception:  # noqa: BLE001
-            import ast as _ast
-            data = _ast.literal_eval(resp.text)
-    except Exception as err:  # noqa: BLE001
-        raise ApiError(502, f"kuwo playlist fetch failed: {type(err).__name__}: {err}")
-    tracks = []
-    pl_cover = data.get("pic") or ""
-    for m in (data.get("musiclist") or []):
-        if not isinstance(m, dict):
-            continue
-        tracks.append({
-            "source": "kuwo",
-            "id": str(m.get("id") or m.get("rid") or m.get("musicrid") or ""),
-            "name": m.get("name") or "",
-            "singer": m.get("artist") or "",
-            "album": m.get("album") or "",
-            # nplserver 的单曲没有 pic 字段，真正的专辑图在 albumpic（musicPic 常为空串）
-            "cover": m.get("pic") or m.get("albumpic") or m.get("musicPic") or pl_cover,
-            "duration_s": int(m.get("duration") or 0),
-            "has_lyric": True,
-        })
-    return {"name": data.get("title") or "", "cover": pl_cover, "count": len(tracks), "tracks": tracks}
+            resp = _rq.get(api, params=params, headers={"User-Agent": _PREVIEW_UA},
+                           timeout=(10, max(20, int(HTTP_TIMEOUT))), proxies=_KUWO_NO_PROXY)
+            try:
+                data = resp.json()
+            except Exception:  # noqa: BLE001
+                import ast as _ast
+                data = _ast.literal_eval(resp.text)
+        except Exception as err:  # noqa: BLE001
+            if pn == 0:
+                raise ApiError(502, f"kuwo playlist fetch failed: {type(err).__name__}: {err}")
+            LOG.warning("[playlist] 酷我翻页失败 pn=%d：%s: %s", pn, type(err).__name__, err)
+            break
+        if not isinstance(data, dict):
+            break
+        if pn == 0:
+            title = data.get("title") or ""
+            pl_cover = data.get("pic") or ""
+            total = int(data.get("total") or 0)
+        before = len(tracks)
+        for m in (data.get("musiclist") or []):
+            if not isinstance(m, dict):
+                continue
+            sid = str(m.get("id") or m.get("rid") or m.get("musicrid") or "")
+            if not sid or sid in seen:
+                continue
+            seen.add(sid)
+            tracks.append({
+                "source": "kuwo",
+                "id": sid,
+                "name": m.get("name") or "",
+                "singer": m.get("artist") or "",
+                "album": m.get("album") or "",
+                # nplserver 的单曲没有 pic 字段，真正的专辑图在 albumpic（musicPic 常为空串）
+                "cover": m.get("pic") or m.get("albumpic") or m.get("musicPic") or pl_cover,
+                "duration_s": int(m.get("duration") or 0),
+                "has_lyric": True,
+            })
+        if len(tracks) == before or (total and len(tracks) >= total):
+            break
+    return {"name": title, "cover": pl_cover, "count": len(tracks), "tracks": tracks,
+            "total": total}
 
 
 # 酷狗歌单：mobilecdn 的两个老接口至今还开着，不需要登录，也不需要 cookie。
@@ -2713,37 +2914,50 @@ def _kugou_split_filename(name: str) -> tuple[str, str]:
 def _kugou_playlist_detail(pid: str, limit: int = 200) -> dict:
     import requests as _rq
     api = "http://mobilecdn.kugou.com/api/v3/special/song"
-    params = {"format": "json", "specialid": pid, "page": 1, "pagesize": max(1, min(int(limit or 200), 500)),
-              "version": 9108, "area_code": 1, "plat": 0}
-    try:
-        resp = _rq.get(api, params=params, headers={"User-Agent": _KUGOU_PL_UA, "Referer": "https://www.kugou.com/"},
-                       timeout=(10, max(20, int(HTTP_TIMEOUT))))
-        data = resp.json()
-    except Exception as err:  # noqa: BLE001
-        raise ApiError(502, f"kugou playlist fetch failed: {type(err).__name__}: {err}")
-    body = (data or {}).get("data") or {}
-    tracks = []
-    for m in (body.get("info") or []):
-        if not isinstance(m, dict):
-            continue
-        h = str(m.get("hash") or "")
-        if not h:
-            continue
-        title, singer = _kugou_split_filename(m.get("filename") or m.get("songname") or "")
-        tracks.append({
-            # Go 侧酷狗取链只认 hash（kgcloudv2 的 key 是 md5(hash + "kgcloudv2")），所以 id 直接给 hash
-            "source": "kugou",
-            "id": h,
-            "name": title,
-            "singer": singer or str(m.get("singername") or ""),
-            "album": str(m.get("album_name") or ""),
-            "cover": "",
-            "duration_s": int(m.get("duration") or 0),
-            "has_lyric": True,
-            "ext": str(m.get("extname") or ""),
-        })
-    return {"name": "", "cover": "", "count": len(tracks), "tracks": tracks,
-            "total": int(body.get("total") or 0)}
+    page_size = max(1, min(int(limit or 200), 500))
+    tracks, seen = [], set()
+    total = 0
+    # 与酷我同理：一次最多 page_size 首，超出按 page 翻页，没新歌就停。
+    for page in range(1, 21):
+        params = {"format": "json", "specialid": pid, "page": page, "pagesize": page_size,
+                  "version": 9108, "area_code": 1, "plat": 0}
+        try:
+            resp = _rq.get(api, params=params,
+                           headers={"User-Agent": _KUGOU_PL_UA, "Referer": "https://www.kugou.com/"},
+                           timeout=(10, max(20, int(HTTP_TIMEOUT))))
+            data = resp.json()
+        except Exception as err:  # noqa: BLE001
+            if page == 1:
+                raise ApiError(502, f"kugou playlist fetch failed: {type(err).__name__}: {err}")
+            LOG.warning("[playlist] 酷狗翻页失败 page=%d：%s: %s", page, type(err).__name__, err)
+            break
+        body = (data or {}).get("data") or {}
+        if page == 1:
+            total = int(body.get("total") or 0)
+        before = len(tracks)
+        for m in (body.get("info") or []):
+            if not isinstance(m, dict):
+                continue
+            h = str(m.get("hash") or "")
+            if not h or h in seen:
+                continue
+            seen.add(h)
+            title, singer = _kugou_split_filename(m.get("filename") or m.get("songname") or "")
+            tracks.append({
+                # Go 侧酷狗取链只认 hash（kgcloudv2 的 key 是 md5(hash + "kgcloudv2")），所以 id 直接给 hash
+                "source": "kugou",
+                "id": h,
+                "name": title,
+                "singer": singer or str(m.get("singername") or ""),
+                "album": str(m.get("album_name") or ""),
+                "cover": "",
+                "duration_s": int(m.get("duration") or 0),
+                "has_lyric": True,
+                "ext": str(m.get("extname") or ""),
+            })
+        if len(tracks) == before or (total and len(tracks) >= total):
+            break
+    return {"name": "", "cover": "", "count": len(tracks), "tracks": tracks, "total": total}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2821,6 +3035,15 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self._send_json(200, {"ok": True, "musicdl": MUSICDL_VERSION})
                 return
+            if route == "/setup/status":
+                if not self._guard():
+                    return
+                self._send_json(200, setup_status())
+                return
+            if route in NEED_MUSICDL_ROUTES:
+                if not self._guard():
+                    return
+                require_musicdl()
             if route == "/search/stream":
                 if not self._guard():
                     return
@@ -2897,11 +3120,17 @@ class Handler(BaseHTTPRequestHandler):
         try:
             parsed = urlparse(self.path)
             route = parsed.path.rstrip("/") or "/"
+            if route == "/setup/install":
+                if not self._guard():
+                    return
+                self._send_json(200, start_install())
+                return
             if route not in ("/download", "/probe"):
                 self._send_error_json(404, f"no route for {route}")
                 return
             if not self._guard():
                 return
+            require_musicdl()
             payload = self._read_json_body()
             result = do_download(payload) if route == "/download" else do_probe(payload)
             self._send_json(200, result)

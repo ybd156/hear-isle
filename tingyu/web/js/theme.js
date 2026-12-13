@@ -68,7 +68,7 @@ function setDensity(v) {
 
 /* 界面字号三档：small / normal / large，存 ty_fontsize。
    取值只对应 CSS 侧的 html[data-fontsize="…"] 三档块，JS 这里不出现任何字号数值 ——
-   每个档位对应的 --fs-* 由 tokens.css 决定（TYPO-SPEC §1.1 / §1.2）。
+   每个档位对应的 --fs-* 由 tokens.css 决定（见 DESIGN.md §3）。
    与 ty_density / ty_theme / ty_motion 正交：切字号不动它们，切它们不动字号。 */
 const FONTSIZE_KEYS = ['small', 'normal', 'large'];
 const FONTSIZE_LABEL = { small: '小（兼容旧版）', normal: '标准', large: '大' };
@@ -78,13 +78,13 @@ function fontSize() {
     return FONTSIZE_KEYS.includes(v) ? v : 'normal';
   } catch (_) { return 'normal'; }
 }
-// 只写属性、不碰内联 style：内联 --fs-* 会赢过 CSS 的档位块（TYPO-SPEC §1.2）。
+// 只写属性、不碰内联 style：内联 --fs-* 会赢过 CSS 的档位块（见 DESIGN.md §3）。
 function applyFontSize(k) {
   document.documentElement.dataset.fontsize = k;
 }
 function setFontSize(v) {
   const k = FONTSIZE_KEYS.includes(v) ? v : 'normal';
-  // 非法值只回落 normal、不写回 localStorage，避免把脏值固化（TYPO-SPEC §1.2）。
+  // 非法值只回落 normal、不写回 localStorage，避免把脏值固化（见 DESIGN.md §3）。
   // 这里刻意与 setDensity 不同：setDensity 任何值都会写回。
   if (k === v) { try { store.setItem('ty_fontsize', k); } catch (_) { } }
   applyFontSize(k);

@@ -62,7 +62,7 @@ async function viewSettings() {
 
   /* 7 组是固定的顶层结构。组切换只切 hidden，不重渲染：
      handler 只绑一次，切完永远有效；URL 用 replaceState 记住当前组，刷新能停在原处。 */
-  const GROUPS = [['server', '服务器'], ['lib', '曲库'], ['quality', '音质'],
+const GROUPS = [['server', '服务器'], ['tools', '组件'], ['lib', '曲库'], ['quality', '音质'],
                   ['sources', '在线源'], ['play', '播放'],
                   ['ui', '界面'], ['connect', '连接'], ['account', '账户'], ['adv', '高级']];
   const cur = (() => {
@@ -554,6 +554,34 @@ const lxBind = () => {
           </div>
         </section>
 
+        <!-- 1.5 组件：ffmpeg / 内置源都是「按需安装」，镜像里不带 -->
+        <section class="set-group" id="sec-tools" ${paneAttr('tools')}>
+          <h2 class="set-group-title">组件</h2>
+
+          <div class="set-card">
+            <div class="set-sec-title">内置源组件（musicdl）
+              <span class="badge mid set-inline-badge" id="setMusicdlBadge">检查中…</span></div>
+            <p class="set-hint">搜歌、下载、歌词、封面补全都靠它。它按 PolyForm 非商业许可发布，不随镜像分发，
+              需要在这里装一次（约 1 分钟）。装在数据目录里，升级镜像不会丢。</p>
+            <div class="set-actions">
+              <button class="btn small primary" type="button" id="setMusicdlInstall">安装 / 修复</button>
+              <span class="set-hint" id="setMusicdlState"></span>
+            </div>
+            <pre class="set-log" id="setMusicdlLog" hidden></pre>
+          </div>
+
+          <div class="set-card">
+            <div class="set-sec-title">转码组件（ffmpeg）
+              <span class="badge mid set-inline-badge" id="setFfmpegBadge">检查中…</span></div>
+            <p class="set-hint">APE / WMA / DSF 这类浏览器放不了的格式要靠它转码；不装也能听 flac / mp3。
+              同样不随镜像分发，装了落在数据目录的 tools 里。</p>
+            <div class="set-actions">
+              <button class="btn small primary" type="button" id="setFfmpegInstall">安装</button>
+              <span class="set-hint" id="setFfmpegState"></span>
+            </div>
+          </div>
+        </section>
+
         <!-- 2 曲库 -->
         <section class="set-group" id="sec-lib" ${paneAttr('lib')}>
           <h2 class="set-group-title">曲库</h2>
@@ -755,6 +783,11 @@ const lxBind = () => {
                 <span class="set-toggle-txt">跨源兜底
                   <small>本源拿不到直链时，按下面的顺序去别的源找同名可播版本；找不到就用试听片段</small></span>
                 <input type="checkbox" id="setCrossOff" ${st.crossOff ? '' : 'checked'}>
+              </label>
+              <label class="set-toggle">
+                <span class="set-toggle-txt">只用自定义源取链
+                  <small>开了以后，启用了洛雪脚本的源只认脚本给的直链：不再回落 Go 原生源、跨源兜底和内置解析，脚本全挂就直接报错。只想用自己挑的脚本时打开</small></span>
+                <input type="checkbox" id="setLXOnly" ${st.lxOnly ? 'checked' : ''}>
               </label>
               <div class="co-head">
                 <span class="co-label">兜底顺序<span class="set-dim">越靠前越先尝试</span></span>
@@ -1319,6 +1352,7 @@ const lxBind = () => {
           sourceLimit: $('#setSrcLimit') ? Number($('#setSrcLimit').value) : st.sourceLimit,
           previewQuality: $('#setPreviewQuality') ? $('#setPreviewQuality').value : st.previewQuality,
           lyricPrefer: $('#setLyricPrefer') ? $('#setLyricPrefer').value : st.lyricPrefer,
+          lxOnly: $('#setLXOnly') ? $('#setLXOnly').checked : st.lxOnly,
         },
       });
       toast('已保存');
@@ -1412,6 +1446,7 @@ const lxBind = () => {
           sourceLimit: Number(pick('#setSrcLimit', 50)),
           previewQuality: pick('#setPreviewQuality', 'auto'),
           lyricPrefer: pick('#setLyricPrefer', 'auto'),
+          lxOnly: $('#setLXOnly') ? $('#setLXOnly').checked : st.lxOnly,
         },
       });
       toast('已保存');
@@ -1617,7 +1652,7 @@ const lxBind = () => {
     });
     syncRadioTabindex(items, b => b.dataset[attr] === val);
   };
-  // 字号三档与另外四组同构（role="radio" + aria-checked + roving tabindex，TYPO-SPEC §1.2），
+  // 字号三档与另外四组同构（role="radio" + aria-checked + roving tabindex，见 DESIGN.md §3），
   // 直接复用 paintSeg，不再单独维护一套。
   // 声明在 paintUiState 之前：paintUiState 会调它，顺序反过来会踩 const 的 TDZ。
   const paintFontSizeSeg = () => paintSeg('#setFontSizeSeg [data-fontsize-seg]', 'fontsizeSeg', fontSize());
@@ -1853,6 +1888,63 @@ const lxBind = () => {
   // ---- 高级：服务端日志已独立成页（#/logs），这里只留一个入口 ----
   const goLogs = $('#goLogs');
   if (goLogs) goLogs.onclick = () => { location.hash = '#/logs'; };
+
+  // ---- 组件：内置源（musicdl）/ ffmpeg 都是按需安装，镜像里不带 ----
+  const mBadge = $('#setMusicdlBadge'), mBtn = $('#setMusicdlInstall');
+  const mState = $('#setMusicdlState'), mLog = $('#setMusicdlLog');
+  const fBadge = $('#setFfmpegBadge'), fBtn = $('#setFfmpegInstall'), fState = $('#setFfmpegState');
+  let toolsTimer = 0;
+  const setToolBadge = (el, ok, txt) => {
+    if (!el) return;
+    el.className = `badge ${ok ? 'ok' : 'mid'} set-inline-badge`;
+    el.textContent = txt;
+  };
+  const refreshTools = async () => {
+    if (toolsTimer) { clearTimeout(toolsTimer); toolsTimer = 0; }
+    const [tools, setup] = await Promise.all([
+      api('/api/tools').catch(() => null),
+      api('/api/online/setup').catch(() => null),
+    ]);
+
+    const ff = (tools && tools.ffmpeg) || {};
+    setToolBadge(fBadge, !!ff.installed, ff.installed ? '已安装' : (ff.installing ? '安装中…' : '未安装'));
+    if (fState) fState.textContent = ff.installed ? (ff.version || '') : (ff.error || '');
+    if (fBtn) fBtn.disabled = !!ff.installing;
+
+    const ok = !!(setup && setup.installed);
+    setToolBadge(mBadge, ok, setup
+      ? (ok ? `已安装 ${setup.version || ''}` : (setup.installing ? '安装中…' : '未安装'))
+      : '在线服务未配置');
+    if (mState) mState.textContent = setup ? (setup.error || (ok ? `源 ${setup.sources} 个` : '搜歌前必须装')) : '';
+    if (mBtn) mBtn.disabled = !!(setup && setup.installing);
+    if (mLog) {
+      const log = setup && setup.log ? String(setup.log).slice(-3000) : '';
+      mLog.hidden = !log;
+      mLog.textContent = log;
+      if (log) mLog.scrollTop = mLog.scrollHeight;
+    }
+
+    // 装的过程中每 2 秒刷一次，装完自然停
+    if ((setup && setup.installing) || ff.installing) toolsTimer = setTimeout(refreshTools, 2000);
+  };
+
+  if (mBtn) mBtn.onclick = async () => {
+    mBtn.disabled = true;
+    try {
+      await api('/api/online/setup/install', { method: 'POST' });
+      toast('开始安装内置源组件，约 1 分钟');
+    } catch (e) { toast(e.message); }
+    refreshTools();
+  };
+  if (fBtn) fBtn.onclick = async () => {
+    fBtn.disabled = true;
+    try {
+      await api('/api/tools/install', { method: 'POST' });
+      toast('开始下载 ffmpeg（约 28MB）');
+    } catch (e) { toast(e.message); }
+    refreshTools();
+  };
+  if (mBadge || fBadge) refreshTools();
 
   /* ---- 曲库：入库与刮削（文件名兜底规则 / 封面与歌词补全开关） ---- */
   const saveEnrich = $('#setSaveEnrich');

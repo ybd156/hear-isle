@@ -24,7 +24,7 @@ tingyu/data/
 **/tingyu.log
 **/*.log
 
-# ---- 曲库夹具（73MB 音频，测试用，重建方式见 docs/tingyu/SUBMIT-CHECKLIST.md）----
+# ---- 曲库夹具（73MB 音频，测试用；用 media-test/ 自建，不进库）----
 media-test/
 
 # ---- 依赖树 ----
@@ -56,3 +56,6 @@ docs/legacy/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# 交叉编译产物（构建机生成，别进库）
+tingyu-linux-amd64

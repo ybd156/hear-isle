@@ -23,7 +23,7 @@ import (
 	"time"
 )
 
-const appVersion = "1.2.10"
+const appVersion = "1.2.11"
 
 // buildStamp 由 build.bat 通过 -ldflags "-X main.buildStamp=<时间戳>" 注入；
 // 直接 go run / go test 时停在这个值上，也是「不是正式构建」的标志。
@@ -184,6 +184,9 @@ func loadConfig() config {
 	if c.FFmpeg == "" {
 		if p, err := exec.LookPath("ffmpeg"); err == nil {
 			c.FFmpeg = p
+		} else if st, err := os.Stat(filepath.Join(c.Data, "tools", "ffmpeg")); err == nil && !st.IsDir() {
+			// 用户在设置页装到 <data>/tools 的那份（镜像里不带 ffmpeg）
+			c.FFmpeg = filepath.Join(c.Data, "tools", "ffmpeg")
 		}
 	}
 	return c

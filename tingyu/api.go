@@ -124,6 +124,9 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("GET /api/net", a.auth(a.handleNet))
 	mux.HandleFunc("GET /api/net/listen", a.auth(a.handleNetListenGet))
 	mux.HandleFunc("POST /api/net/listen", a.auth(a.requireAdmin(a.handleNetListenSet)))
+	// 可选组件：ffmpeg 不随镜像分发（GPL 二进制），用户在设置页点了才装到 <data>/tools
+	mux.HandleFunc("GET /api/tools", a.auth(a.handleToolsStatus))
+	mux.HandleFunc("POST /api/tools/install", a.auth(a.requireAdmin(a.handleToolsInstall)))
 	mux.HandleFunc("POST /api/system/restart", a.auth(a.requireAdmin(a.handleSystemRestart)))
 	mux.HandleFunc("POST /api/auth/username", a.auth(a.handleRenameUser))
 	mux.HandleFunc("POST /api/auth/logout-all", a.auth(a.handleLogoutAll))
@@ -186,11 +189,16 @@ func (a *API) Routes() http.Handler {
 
 	// ---- 在线搜歌（musicdl sidecar 代理） ----
 	mux.HandleFunc("GET /api/online/health", a.auth(a.handleOnlineHealth))
+	// 内置源组件（musicdl）是按需安装的：查状态 / 触发安装，都转发给 sidecar
+	mux.HandleFunc("GET /api/online/setup", a.auth(a.handleOnlineSetup))
+	mux.HandleFunc("POST /api/online/setup/install", a.auth(a.requireAdmin(a.handleOnlineSetupInstall)))
 	mux.HandleFunc("GET /api/online/search", a.auth(a.handleOnlineSearch))
 	mux.HandleFunc("GET /api/online/artists", a.auth(a.handleOnlineArtists))
 	mux.HandleFunc("GET /api/online/search/stream", a.auth(a.handleOnlineSearchStream))
 	mux.HandleFunc("GET /api/online/alternatives", a.auth(a.handleOnlineAlternatives))
 	mux.HandleFunc("POST /api/online/download", a.auth(a.handleOnlineDownload))
+	// 整单下载：先把每首都登记成「排队中」，再由固定数量的 worker 依次开始。
+	mux.HandleFunc("POST /api/online/download/batch", a.auth(a.handleDownloadBatch))
 	mux.HandleFunc("POST /api/online/probe", a.auth(a.handleOnlineProbe))
 	mux.HandleFunc("POST /api/online/meta", a.auth(a.handleOnlineMeta))
 	mux.HandleFunc("GET /api/online/preview", a.auth(a.handleOnlinePreview))
@@ -206,6 +214,8 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("GET /api/downloads", a.auth(a.handleDownloads))
 	mux.HandleFunc("DELETE /api/downloads", a.auth(a.handleClearDownloads))
 	mux.HandleFunc("DELETE /api/downloads/{id}", a.auth(a.handleDeleteDownload))
+	// 取消排队中/下载中的任务（记录删除走上面那条，id 前缀不同）
+	mux.HandleFunc("DELETE /api/downloads/task/{id}", a.auth(a.handleDownloadCancel))
 	mux.HandleFunc("POST /api/downloads/batch-delete", a.auth(a.handleBatchDeleteDownloads))
 	mux.HandleFunc("POST /api/online/playlist/import", a.auth(a.handlePlaylistImport))
 	mux.HandleFunc("GET /api/online/playlist/import/{id}", a.auth(a.handlePlaylistImportStatus))
@@ -760,8 +770,8 @@ func (a *API) handleSettings(w http.ResponseWriter, r *http.Request) {
 		// 或直接改 data 目录换库，这个值都要跟着变。
 		"weakPassword": a.weakAdminPassword(),
 		"dataDir":      a.db.Dir(),
-		"ffmpeg":       a.ffmpeg,
-		"transcode":    a.ffmpeg != "",
+		"ffmpeg":       a.ff(),
+		"transcode":    a.ff() != "",
 		"online":       online,
 		"stats": map[string]any{
 			"tracks": len(tracks), "albums": len(albums), "artists": len(artists),
@@ -1332,14 +1342,14 @@ func (a *API) serveFile(w http.ResponseWriter, r *http.Request, t *Track) {
 		return
 	}
 	// 浏览器放不了的格式（ape/wma/dsf…）可请求 ?format=mp3 走 ffmpeg 实时转码
-	if f := r.URL.Query().Get("format"); f != "" && a.ffmpeg != "" && !strings.EqualFold(f, t.Format) {
+	if f := r.URL.Query().Get("format"); f != "" && a.ff() != "" && !strings.EqualFold(f, t.Format) {
 		a.serveTranscode(w, r, t, f)
 		return
 	}
 	// 没点名格式时按容器自动判断：源文件原样发给能放的浏览器，
 	// 浏览器放不了的（ape/wma/dsf/dff/wv/tak）现场转成 mp3 再发。
 	// 下载（download=1）永远给原文件，转码只服务于「播放」。
-	if a.ffmpeg != "" && r.URL.Query().Get("download") != "1" && !webPlayableFormat(t.Path, t.Format) {
+	if a.ff() != "" && r.URL.Query().Get("download") != "1" && !webPlayableFormat(t.Path, t.Format) {
 		if _, ok := a.db.TokenUser(tokenFrom(r)); ok {
 			logf("[transcode] %s 是 %s，浏览器放不了，按播放转码", t.Title, firstNonEmpty(t.Format, filepath.Ext(t.Path)))
 		}
@@ -1415,7 +1425,7 @@ func (a *API) serveTranscode(w http.ResponseWriter, r *http.Request, t *Track, f
 		return
 	}
 
-	cmd := exec.CommandContext(r.Context(), a.ffmpeg, args...)
+	cmd := exec.CommandContext(r.Context(), a.ff(), args...)
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()

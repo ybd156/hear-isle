@@ -95,6 +95,10 @@ func newDownloadClient() *http.Client {
 
 var errOnlineDisabled = errors.New("在线音乐服务未配置")
 
+// errLXOnly 是「只用自定义源取链」打开后，非自定义源通路统一返回的错误。
+// 单列一个变量：上层要靠它区分「所有源都试过了」和「按设置不许试」。
+var errLXOnly = errors.New("已开启「只用自定义源取链」")
+
 func (c *onlineClient) do(ctx context.Context, method, path string, query url.Values, body any, out any) error {
 	if c == nil {
 		return errOnlineDisabled
@@ -165,6 +169,32 @@ func (a *API) handleOnlineHealth(w http.ResponseWriter, r *http.Request) {
 	var out map[string]any
 	if err := a.online.do(r.Context(), "GET", "/healthz", nil, nil, &out); err != nil {
 		writeErr(w, 502, "在线服务不可用："+err.Error())
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
+// handleOnlineSetup 透出 sidecar 的「内置源组件」状态：装没装、什么版本、正在装没有。
+func (a *API) handleOnlineSetup(w http.ResponseWriter, r *http.Request) {
+	if !a.onlineOrFail(w) {
+		return
+	}
+	var out map[string]any
+	if err := a.online.do(r.Context(), "GET", "/setup/status", nil, nil, &out); err != nil {
+		writeErr(w, 502, "在线服务不可用："+err.Error())
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
+// handleOnlineSetupInstall 让 sidecar 在后台 pip 装 musicdl（非商业许可，不随镜像分发）。
+func (a *API) handleOnlineSetupInstall(w http.ResponseWriter, r *http.Request) {
+	if !a.onlineOrFail(w) {
+		return
+	}
+	var out map[string]any
+	if err := a.online.do(r.Context(), "POST", "/setup/install", nil, nil, &out); err != nil {
+		writeErr(w, 502, err.Error())
 		return
 	}
 	writeJSON(w, 200, out)
@@ -522,6 +552,11 @@ func (a *API) downloadOnlineInner(ctx context.Context, meta downloadMeta, prefer
 			return out, nil
 		}
 	}
+	// 只用自定义源：Go 源那条已在 goDownloadOnline 里按同一条开关拒绝过，
+	// 这里不能再退回 sidecar，否则开关等于没开。
+	if a.lxOnlyFor(meta.Source) {
+		return nil, errors.New("已开启「只用自定义源取链」：脚本没有给出可用的直链")
+	}
 	if a.online == nil {
 		return nil, errors.New("未配置在线音乐服务")
 	}
@@ -549,6 +584,129 @@ func (a *API) downloadOnlineInner(ctx context.Context, meta downloadMeta, prefer
 		}
 	}
 	return out, nil
+}
+
+// lxOnlyFor 判断这个源是否「只用自定义源取链」：
+// 设置里开了开关、且该源确实启用了洛雪脚本时才生效；没配脚本的源照旧走原有兜底链，
+// 否则打开开关会让没装脚本的源一首歌都播不出来。
+func (a *API) lxOnlyFor(source string) bool {
+	if a == nil || a.db == nil || !a.db.Settings().LXOnly || a.lx == nil {
+		return false
+	}
+	src := lxSourceKey(source)
+	if src == "" {
+		return false
+	}
+	_, _, on := a.lx.enabledFor(src)
+	return on
+}
+
+// ---- 批量下载队列 ----
+//
+// 「下载全部」以前是前端一首一首串行发请求：界面上只有正在下的那一首，其余的
+// 既不在「正在下载」里、也不在任何列表里，看到的就是「点了 22 首只剩 1 个任务」。
+// 这里把整单先登记成 pending（下载页立刻能看到全部），再由固定数量的 worker
+// 依次转成 running。
+
+// downloadWorkers 同时下载的条数：源站对并发取流很敏感（同一 IP 连开三四条
+// 网易云就 403），完全串行又太慢。默认 2，可用 SY_DOWNLOAD_WORKERS 调（1~8）。
+func downloadWorkers() int {
+	n := envInt("SY_DOWNLOAD_WORKERS", 2)
+	if n < 1 {
+		n = 1
+	}
+	if n > 8 {
+		n = 8
+	}
+	return n
+}
+
+type dlQueued struct {
+	task *dlTask
+	meta downloadMeta
+}
+
+// handleDownloadBatch 接受整单下载（POST /api/online/download/batch）。
+func (a *API) handleDownloadBatch(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Items        []downloadMeta `json:"items"`
+		PreferSource string         `json:"prefer_source"`
+		PreferFormat string         `json:"prefer_format"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&in); err != nil {
+		writeErr(w, 400, "参数错误")
+		return
+	}
+	if len(in.Items) == 0 {
+		writeErr(w, 400, "没有要下载的曲目")
+		return
+	}
+	if len(in.Items) > 200 {
+		writeErr(w, 400, "一次最多下 200 首，请分批")
+		return
+	}
+	queue := make([]dlQueued, 0, len(in.Items))
+	ids := make([]string, 0, len(in.Items))
+	for _, m := range in.Items {
+		if strings.TrimSpace(m.Source) == "" || strings.TrimSpace(m.ID) == "" {
+			continue
+		}
+		t := dlReg.Enqueue(m)
+		queue = append(queue, dlQueued{task: t, meta: m})
+		ids = append(ids, t.ID)
+	}
+	if len(queue) == 0 {
+		writeErr(w, 400, "没有有效的曲目")
+		return
+	}
+	go a.runDownloadQueue(queue, in.PreferSource, in.PreferFormat)
+	logf("[download] 队列接收 %d 首（并发 %d）", len(queue), downloadWorkers())
+	writeJSON(w, 200, map[string]any{"ok": true, "queued": len(queue), "tasks": ids})
+}
+
+// runDownloadQueue 用固定数量的 worker 依次处理整单。
+// 上下文用 Background：批量下载不该因为发起请求的那次连接断开就整单停掉。
+func (a *API) runDownloadQueue(queue []dlQueued, preferSource, preferFormat string) {
+	ch := make(chan dlQueued)
+	var wg sync.WaitGroup
+	for i := 0; i < downloadWorkers(); i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for it := range ch {
+				if it.task.isCancelled() {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+				it.task.setCancel(cancel)
+				if !dlReg.promote(it.task) {
+					// 排队期间被取消：promote 失败，跳过这首。
+					cancel()
+					it.task.clearCancel()
+					continue
+				}
+				ctx = withDLTask(ctx, it.task)
+				out, err := a.downloadOnlineInner(ctx, it.meta, preferSource, preferFormat)
+				if err != nil {
+					it.task.fail(err)
+				} else {
+					path, _ := out["path"].(string)
+					var size int64
+					if v, ok := out["bytes"].(float64); ok {
+						size = int64(v)
+					}
+					it.task.done(path, size)
+				}
+				cancel()
+				it.task.clearCancel()
+			}
+		}()
+	}
+	for _, it := range queue {
+		ch <- it
+	}
+	close(ch)
+	wg.Wait()
 }
 
 // ---- 可播性探测（探活 + 试听碎片判定）----
@@ -918,17 +1076,28 @@ func (a *API) handleDownloads(w http.ResponseWriter, r *http.Request) {
 	items := a.db.Downloads(limit)
 	total, ok, failed := a.db.DownloadStats()
 	running := dlReg.Running()
+	pending := dlReg.Pending()
 	writeJSON(w, 200, map[string]any{
 		"total": len(items),
 		"items": items,
-		// counts 给下载页顶部那排数字用：任务数 = 进行中 + 记录数
+		// counts 给下载页顶部那排数字用：任务数 = 排队中 + 下载中 + 记录数
 		"counts": map[string]any{
-			"running": running, "done": ok, "failed": failed,
-			"records": total, "tasks": running + total,
+			"pending": pending, "running": running, "done": ok, "failed": failed,
+			"records": total, "tasks": pending + running + total,
 		},
 		// tasks 是本次进程内的任务（含刚结束的），带实时字节数
 		"tasks": dlReg.List(),
 	})
+}
+
+// handleDownloadCancel 取消排队中/下载中的任务（DELETE /api/downloads/task/{id}）。
+// 下载记录的删除走 /api/downloads/{id}，两者 id 前缀不同（t… vs dl…），不会撞。
+func (a *API) handleDownloadCancel(w http.ResponseWriter, r *http.Request) {
+	if !dlReg.Cancel(r.PathValue("id")) {
+		writeErr(w, 404, "任务不存在或已结束")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 func (a *API) handleClearDownloads(w http.ResponseWriter, r *http.Request) {
@@ -1122,7 +1291,7 @@ func (a *API) handleOnlinePreview(w http.ResponseWriter, r *http.Request) {
 	// 点播放会停在 502。这里在请求 sidecar 的同时按歌名去别的源并行备一条直链，
 	// 只有后面三步（sidecar / 自定义源 / Go 源）全失败才用它——正常曲目零额外延迟。
 	var crossCh chan map[string]any
-	if strings.EqualFold(q.Get("source"), "netease") && strings.TrimSpace(q.Get("name")) != "" && onlineGoEnabled() {
+	if strings.EqualFold(q.Get("source"), "netease") && strings.TrimSpace(q.Get("name")) != "" && onlineGoEnabled() && !a.lxOnlyFor(q.Get("source")) {
 		if co := a.crossOptionsOf(); co.Enabled {
 			crossCh = make(chan map[string]any, 1)
 			crossName, crossSinger := q.Get("name"), q.Get("singer")
@@ -1204,6 +1373,11 @@ func (a *API) handleOnlinePreview(w http.ResponseWriter, r *http.Request) {
 			// 直接命中缓存，不再回源解析，否则每次都要等 1~20 秒。
 			directCachePut(directCacheKey(q.Get("source"), q.Get("id")), rawURL, directHost)
 			return resp, nil
+		}
+		// 只用自定义源取链时不回 sidecar：脚本全挂就照实报错，
+		// 让用户看到「为什么没取到」，而不是悄悄换内置源。
+		if a.lxOnlyFor(q.Get("source")) {
+			return nil, errLXOnly
 		}
 		if a.online == nil {
 			// 直链兜底把 direct 放开后才会走到这里：sidecar 没配就明确报错，别空指针。
@@ -1293,6 +1467,9 @@ func (a *API) handleOnlinePreview(w http.ResponseWriter, r *http.Request) {
 	goRetry := func() (*http.Response, error) {
 		if direct || q.Get("source") == "" {
 			return nil, fmt.Errorf("没有可用的 Go 源")
+		}
+		if a.lxOnlyFor(q.Get("source")) {
+			return nil, errLXOnly
 		}
 		// SY_ONLINE_GO=off 是文档里的总开关（排障时退回纯 sidecar）。
 		// 这里以前漏了这个判断：开关关掉了，preview 仍旧拿 Go 源去解析。
@@ -3131,6 +3308,7 @@ func (a *API) goDownloadOnline(ctx context.Context, meta downloadMeta) (map[stri
 	}
 	// 该源启用了 LX 自定义源脚本时同样优先走脚本取链，
 	// 保证「试听能播」和「下载能下」用的是同一条链路。
+	lxOnly := a.lxOnlyFor(meta.Source)
 	if a.lx != nil && len(primary) > 0 {
 		if _, _, on := a.lx.enabledFor(lxSourceKey(meta.Source)); on {
 			lctx, lcancel := context.WithTimeout(ctx, 20*time.Second)
@@ -3145,11 +3323,20 @@ func (a *API) goDownloadOnline(ctx context.Context, meta downloadMeta) (map[stri
 			if lerr == nil {
 				if out, serr := a.saveDirectLink(ctx, link.URL, meta); serr == nil {
 					return out, nil
+				} else if lxOnly {
+					// 只用自定义源：直链拿到了却下不动，也不再换别的源重试。
+					return nil, serr
 				}
+			} else if lxOnly {
+				return nil, fmt.Errorf("%w：脚本取链失败（%v）", errLXOnly, lerr)
 			} else {
 				logf("[lx] 下载走自定义源失败，落回 Go 源：%v", lerr)
 			}
 		}
+	}
+	if lxOnly {
+		// 开关打开但该源一个脚本都没启用：直接说清楚，别悄悄回落到 Go 源。
+		return nil, fmt.Errorf("%w：源 %s 没有启用任何脚本", errLXOnly, meta.Source)
 	}
 	// 先只解析用户点的那一首：主源能出直链就别等跨源重搜，一次下载不该先花 10s 搜索。
 	if len(primary) > 0 {

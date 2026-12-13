@@ -1,21 +1,11 @@
-# docs 目录
+# 文档
 
-## tingyu/ — 听屿项目文档
-- `DESIGN.md` 前端设计规范（配色/组件/交互，源自 stitch 设计稿）
-- `home.html` 设计参考稿（stitch 产出）
-- `code-map.md` 后端代码地图（63 个 Go 文件 / 20 个域，自动生成；计数以 `tools/gates/check_docs_counts.mjs` 实跑为准）
+面向使用者的说明在仓库根 `README.md`；这里只放开发时需要的两份参考。
 
-## legacy/ — 历史项目文档（非听屿，仅存档）
-| 目录 | 内容 | 文件数 |
-|---|---|---|
-| app-android | 飞牛音乐 App 的 Android 构建/HTTPS 固定/真机验证 | 4 |
-| app-appcenter | AppCenter 上架与生命周期 | 7 |
-| app-update | 0.1.x 版本更新说明 | 67 |
-| audio-fn | fnAudio / FNOS / FN_CONNECT 连接协议与审核对照 | 17 |
-| nas-changes | NAS 端 v76~v87 变更说明 | 12 |
-| nas-ops | 架构/审计/部署/决策等运维文档 | 10 |
-| playback-library | 播放器、媒体库、MPD、真机验收 | 26 |
-| trim-series | 各模块 trim 瘦身方案 | 13 |
-| misc | 其余零散文档 | 53 |
+| 文件 | 内容 |
+|---|---|
+| `tingyu/code-map.md` | 后端代码地图：Go 文件按域分组、每个文件负责什么、路由归属。顶部有一段自动维护的计数块，改代码后用 `node tingyu/tools/gates/check_docs_counts.mjs --fix` 重算，别手改。 |
+| `tingyu/DESIGN.md` | 前端设计规范：配色、字号、间距、组件与动效的「意图 → 代码值」对照表。取值以 `tingyu/web/css/tokens.css` 为准。 |
+| `tingyu/musicdl-sources.md` | 在线搜歌各音源的字段差异、取流方式与已知坑（改 sidecar 解析时先看这份）。 |
 
-听屿项目请只看 `tingyu/`；`legacy/` 里任何内容都不适用于当前架构。
+门禁与验收脚本的用法见 `tingyu/tools/gates/README.md`。

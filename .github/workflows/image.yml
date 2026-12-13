@@ -1,0 +1,94 @@
+name: image
+
+# 在 GitHub 的 Linux 机器上构建 linux/amd64 镜像，产出两样东西：
+#   1) 推到 ghcr.io（以后 NAS 上可以直接 docker pull 更新）
+#   2) 打成一个 tar.gz 作为 artifact（NAS 不能连 ghcr 时，下载后 docker load 也能用）
+# 本机是 Windows、没有 Linux 容器运行时；NAS 上又不想跑构建，所以构建放在这里。
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "tingyu/**"
+      - "online/**"
+      - "deploy-tingyu/**"
+      - ".github/workflows/image.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      OWNER: ${{ github.repository_owner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tingyu/go.mod
+          cache-dependency-path: tingyu/go.sum
+
+      # 交叉编译静态二进制：deploy-tingyu/Dockerfile 只负责把它装进镜像，不在镜像里编译。
+      - name: build linux binary
+        working-directory: tingyu
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -trimpath -ldflags "-s -w" -o ../deploy-tingyu/tingyu-linux-amd64 .
+          ls -lh ../deploy-tingyu/tingyu-linux-amd64
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: build app image
+        run: |
+          set -euo pipefail
+          docker buildx build --platform linux/amd64 \
+            -t "ghcr.io/$OWNER/tingyu:latest" -t "ghcr.io/$OWNER/tingyu:${GITHUB_SHA::12}" \
+            --load deploy-tingyu
+
+      - name: build sidecar image
+        run: |
+          set -euo pipefail
+          docker buildx build --platform linux/amd64 \
+            -t "ghcr.io/$OWNER/tingyu-online:latest" -t "ghcr.io/$OWNER/tingyu-online:${GITHUB_SHA::12}" \
+            --load deploy-tingyu/online
+
+      - name: push
+        run: |
+          set -euo pipefail
+          docker push "ghcr.io/$OWNER/tingyu:latest"
+          docker push "ghcr.io/$OWNER/tingyu:${GITHUB_SHA::12}"
+          docker push "ghcr.io/$OWNER/tingyu-online:latest"
+          docker push "ghcr.io/$OWNER/tingyu-online:${GITHUB_SHA::12}"
+
+      # 离线兜底：整个 tar.gz 作为 artifact，下载后 scp 到 NAS 上 docker load。
+      - name: save images
+        run: |
+          set -euo pipefail
+          docker save \
+            "ghcr.io/$OWNER/tingyu:latest" "ghcr.io/$OWNER/tingyu:${GITHUB_SHA::12}" \
+            "ghcr.io/$OWNER/tingyu-online:latest" "ghcr.io/$OWNER/tingyu-online:${GITHUB_SHA::12}" \
+            | gzip -1 > tingyu-images.tar.gz
+          ls -lh tingyu-images.tar.gz
+          sha256sum tingyu-images.tar.gz | tee tingyu-images.tar.gz.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tingyu-images
+          path: |
+            tingyu-images.tar.gz
+            tingyu-images.tar.gz.sha256
+          retention-days: 14

@@ -888,37 +888,17 @@ func (h *lxHost) startLocked() error {
 	if err != nil {
 		return err
 	}
-	args := append(lxSandboxArgs(node, hostScript), hostScript, "--serve", "--port", strconv.Itoa(h.port))
-	cmd := lxCommand(node, args...)
-	lxApplyHidden(cmd)
-	stdout, err := cmd.StdoutPipe()
+	// 沙箱参数先带着起；宿主如果因为不认这个参数而秒退，去掉沙箱再起一次。
+	// vm 隔离始终在（见 host.mjs 的 codeGeneration:false），进程级沙箱只是第二层，
+	// 不能为了它把整个自定义源功能拖死。
+	sandbox := lxSandboxArgs(node, hostScript)
+	cmd, stdout, ready, err := h.spawnLocked(node, hostScript, sandbox)
+	if err != nil && len(sandbox) > 0 {
+		logf("[lx] 带沙箱参数启动失败（%v），改为只做 vm 隔离后重试", err)
+		cmd, stdout, ready, err = h.spawnLocked(node, hostScript, nil)
+	}
 	if err != nil {
 		return err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return err
-	}
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("启动自定义源宿主失败（%s）: %w", node, err)
-	}
-	trackChild(cmd)
-	go lxPumpLog(stderr)
-
-	ready, err := lxWaitReady(stdout)
-	if err != nil {
-		lxKillProcess(cmd)
-		go func() { _ = cmd.Wait() }()
-		return err
-	}
-	if !ready.Ok {
-		stage := ready.Stage
-		if stage == "" {
-			stage = "init"
-		}
-		lxKillProcess(cmd)
-		go func() { _ = cmd.Wait() }()
-		return fmt.Errorf("自定义源宿主启动失败（%s）: %s", stage, lxFallback(ready.Error, "未知错误"))
 	}
 	// --port 0：真实端口由宿主分配，只能从 ready 行读回
 	if h.port == 0 {
@@ -946,6 +926,44 @@ func (h *lxHost) startLocked() error {
 		}
 	}()
 	return nil
+}
+
+// spawnLocked 起一次宿主进程并等它的 ready 行；sandbox 为 nil 表示不加进程级沙箱。
+// 失败时会自己回收子进程，调用方只需要决定要不要换个参数再试。
+func (h *lxHost) spawnLocked(node, hostScript string, sandbox []string) (*exec.Cmd, io.ReadCloser, *lxHostResponse, error) {
+	args := append(append([]string(nil), sandbox...), hostScript, "--serve", "--port", strconv.Itoa(h.port))
+	cmd := lxCommand(node, args...)
+	lxApplyHidden(cmd)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, nil, nil, fmt.Errorf("启动自定义源宿主失败（%s）: %w", node, err)
+	}
+	trackChild(cmd)
+	go lxPumpLog(stderr)
+
+	ready, err := lxWaitReady(stdout)
+	if err != nil {
+		lxKillProcess(cmd)
+		go func() { _ = cmd.Wait() }()
+		return nil, nil, nil, err
+	}
+	if !ready.Ok {
+		stage := ready.Stage
+		if stage == "" {
+			stage = "init"
+		}
+		lxKillProcess(cmd)
+		go func() { _ = cmd.Wait() }()
+		return nil, nil, nil, fmt.Errorf("自定义源宿主启动失败（%s）: %s", stage, lxFallback(ready.Error, "未知错误"))
+	}
+	return cmd, stdout, ready, nil
 }
 
 // ping 探活 /health。
@@ -1139,7 +1157,7 @@ var (
 	lxAllowDirs []string
 
 	lxPermOnce sync.Once
-	lxPermOK   bool
+	lxPermFlag string
 )
 
 // lxRegisterReadDir 登记脚本沙箱允许读取的目录（幂等，重复登记会被忽略）。
@@ -1170,10 +1188,13 @@ func lxReadDirs() []string {
 	return append([]string(nil), lxAllowDirs...)
 }
 
-// lxPermissionSupported 判断 node 是否支持 --permission（Node >= 20）。
-// 先读版本号再决定：直接拿 --permission 试跑的话，老版本 node 会当成未知参数退出，
-// 日志里就是一句「signal: killed」，看着像出错，其实只是降级到 vm 隔离（功能照常）。
-func lxPermissionSupported(node string) bool {
+// lxPermissionFlag 探测这个 node 到底认哪个权限开关，返回要加的参数（空 = 不支持）。
+//
+// 不能只看版本号：Node 20/22 认的是 --experimental-permission，--permission 是 Node 23
+// 才有的名字。容器里是 Alpine 的 node 20.15.1，按「>=20 就加 --permission」会直接
+// 报 `bad option: --permission`，宿主进程一起退，自定义源全线取链失败。
+// 所以两个候选各试一次（`-e 0` 立刻退出），记住认的那个。
+func lxPermissionFlag(node string) string {
 	lxPermOnce.Do(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
@@ -1196,17 +1217,28 @@ func lxPermissionSupported(node string) bool {
 			logf("[lx] node %s 低于 20：自定义源脚本只有 vm 隔离（功能不受影响，升级 node 可加进程级沙箱）", ver)
 			return
 		}
-		lxPermOK = true
+		// 顺序有意义：先试新名字，认不出再试实验名。
+		for _, flag := range []string{"--permission", "--experimental-permission"} {
+			probe := lxCommandContext(ctx, node, flag, "-e", "0")
+			lxApplyHidden(probe)
+			if err := probe.Run(); err == nil {
+				lxPermFlag = flag
+				logf("[lx] node %s 进程级沙箱可用（%s）", ver, flag)
+				return
+			}
+		}
+		logf("[lx] node %s 不支持权限开关：自定义源脚本只有 vm 隔离", ver)
 	})
-	return lxPermOK
+	return lxPermFlag
 }
 
 // lxSandboxArgs 生成宿主进程的沙箱参数；extra 是本次额外要放行读取的目录。
 func lxSandboxArgs(node, hostScript string, extra ...string) []string {
-	if !lxPermissionSupported(node) {
+	flag := lxPermissionFlag(node)
+	if flag == "" {
 		return nil
 	}
-	args := []string{"--permission", "--allow-fs-read=" + filepath.Dir(hostScript)}
+	args := []string{flag, "--allow-fs-read=" + filepath.Dir(hostScript)}
 	seen := map[string]bool{}
 	for _, d := range append(lxReadDirs(), extra...) {
 		if d == "" || seen[d] {

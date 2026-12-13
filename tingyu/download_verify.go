@@ -67,7 +67,7 @@ func looksLikeFragmentName(name string) bool {
 //
 // 返回 (是否片段, 实际时长)。ffmpeg 读不出时长时一律返回 false。
 func (a *API) audioLooksTruncated(ctx context.Context, path, name string, expect int) (bool, float64) {
-	dur := readAudioDuration(ctx, a.ffmpeg, path)
+	dur := readAudioDuration(ctx, a.ff(), path)
 	if dur <= 0 {
 		return false, 0
 	}

@@ -14,8 +14,8 @@
 //      带这些关键字（`if (x) process.exit(0);` 这种无花括号写法）。裸在顶层、
 //      或在 try / catch / for / while / do 里直接 exit(0) 都算吞失败 —— 因为失败状态
 //      还没被反映到退出码，脚本就已经「成功」退出了。
-//   6. 扫描范围含 tools/debug（t56：调试脚本同样会被当成证据，t52 已修过其中 9 个
-//      的 exit(0) 假绿，但门禁一直没覆盖这个目录）。
+//   6. 扫描范围是 tools/acceptance 与 tools/gates 两个目录；一次性调试脚本已清理，
+//      新加的验收脚本同样必须满足上面五条。
 //
 // 脱敏口径（t65）：注释、普通字符串、模板串的字面段、正则字面量一律抹成空格；
 // 模板串的 ${…} 插值是代码，保留（并递归脱敏）。正则字面量必须识别，否则 `/}/`
@@ -25,7 +25,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const DIRS = ["tools/acceptance", "tools/gates", "tools/debug"];
+const DIRS = ["tools/acceptance", "tools/gates"];
 const SELF = "check_acceptance.mjs";
 const fails = [];
 let scanned = 0;

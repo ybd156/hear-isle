@@ -1,0 +1,63 @@
+# 本机（飞牛 NAS，192.168.150.100）的实际部署文件：直接用 GitHub Actions 构建好的镜像，
+# 不在 NAS 上构建。镜像由 .github/workflows/image.yml 产出，两种取法：
+#   1) 离线：下载 tingyu-images.tar.gz → docker load（NAS 连不上 ghcr 时用这个）
+#   2) 在线：docker pull ghcr.io/ybd156/tingyu:latest / ghcr.io/ybd156/tingyu-online:latest
+#
+# 用法：cd /opt/tingyu/deploy && docker compose -f docker-compose.nas.yml up -d
+services:
+  tingyu:
+    image: ghcr.io/ybd156/tingyu:latest
+    container_name: tingyu
+    restart: unless-stopped
+    ports:
+      # 反代（1Panel openresty）在同一台机器上，只绑回环
+      - "127.0.0.1:52100:52100"
+    environment:
+      SY_LIBRARY: /music
+      SY_DATA: /data
+      SY_ADMIN_USER: admin
+      SY_ADMIN_PASS: "${SY_ADMIN_PASS:?请在 .env 里设置 SY_ADMIN_PASS（至少 8 位；已有管理员时只是占位，不会改口令）}"
+      SY_SCAN_INTERVAL: 30m
+      SY_ONLINE_URL: http://online:53000
+      SY_ONLINE_AUTOSTART: "0"
+      SY_ONLINE_TOKEN: "${ONLINE_API_TOKEN:?请在 .env 里设置 ONLINE_API_TOKEN，需与 sidecar 一致}"
+      SY_TRUST_PROXY: "1"
+      TZ: Asia/Shanghai
+    volumes:
+      - /music:/music:ro
+      - /opt/tingyu/data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    depends_on:
+      - online
+
+  online:
+    image: ghcr.io/ybd156/tingyu-online:latest
+    container_name: tingyu-online
+    restart: unless-stopped
+    environment:
+      DOWNLOAD_DIR: /downloads
+      SOURCES: netease,kuwo,migu,qq
+      LIMIT_DEFAULT: "20"
+      PORT: "53000"
+      HTTP_TIMEOUT: "20"
+      MAX_CONCURRENCY: "3"
+      LISTEN_HOST: 0.0.0.0
+      API_TOKEN: "${ONLINE_API_TOKEN:?请在 .env 里设置 ONLINE_API_TOKEN}"
+      # 内置源组件（musicdl）装在 /deps 持久卷里，镜像不带（非商业许可不允许分发）
+      PIP_TARGET: /deps
+      MUSICDL_PIN: "${MUSICDL_PIN:-2.14.2}"
+      TZ: Asia/Shanghai
+    volumes:
+      - /music/在线:/downloads
+      - /opt/tingyu/deps:/deps
+    expose:
+      - "53000"
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
