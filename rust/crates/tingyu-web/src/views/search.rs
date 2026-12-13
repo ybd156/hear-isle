@@ -1,0 +1,128 @@
+//! 搜索结果页（曲目 / 专辑 / 艺术家）。
+
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+
+use crate::api::SearchResult;
+use crate::components::cards::{AlbumCard, ArtistCard};
+use crate::components::icons::Icon;
+use crate::components::tracklist::TrackTable;
+use crate::state::store;
+use crate::util::navigate;
+use crate::views::{Empty, ErrLine, Spinner};
+
+#[component]
+pub fn SearchPage(#[prop(into, default = String::new())] q: String) -> impl IntoView {
+    let s = store();
+    let kw = RwSignal::new(q.clone());
+    let res = RwSignal::new(SearchResult {
+        tracks: Vec::new(),
+        albums: Vec::new(),
+        artists: Vec::new(),
+    });
+    let err = RwSignal::new(String::new());
+    let loading = RwSignal::new(true);
+    let done = RwSignal::new(false);
+    let tracks = RwSignal::new(Vec::new());
+
+    Effect::new(move |_| {
+        let _ = s.reload.get();
+        let term = kw.get();
+        if term.trim().is_empty() {
+            loading.set(false);
+            done.set(false);
+            return;
+        }
+        loading.set(true);
+        spawn_local(async move {
+            match crate::api::search(term.trim()).await {
+                Ok(v) => {
+                    tracks.set(v.tracks.clone());
+                    res.set(v);
+                    done.set(true);
+                }
+                Err(e) => err.set(e),
+            }
+            loading.set(false);
+        });
+    });
+
+    let albums = move || {
+        res.get()
+            .albums
+            .into_iter()
+            .map(|a| view! { <AlbumCard album=a /> })
+            .collect_view()
+    };
+    let artists = move || {
+        res.get()
+            .artists
+            .into_iter()
+            .map(|a| view! { <ArtistCard artist=a /> })
+            .collect_view()
+    };
+    let total = move || {
+        let r = res.get();
+        r.tracks.len() + r.albums.len() + r.artists.len()
+    };
+
+    view! {
+        <div class="ty-page">
+            <header class="ty-page-head">
+                <h1>"搜索"</h1>
+                <p class="dim">{move || format!("“{}” 共 {} 条结果", kw.get(), total())}</p>
+            </header>
+            <div class="ty-toolbar">
+                <div class="ty-search inline">
+                    <Icon name="i-search" />
+                    <input
+                        type="search"
+                        placeholder="搜索曲目 / 专辑 / 艺术家…"
+                        prop:value=move || kw.get()
+                        on:input=move |ev| kw.set(event_target_value(&ev))
+                        on:keydown=move |ev| {
+                            if ev.key() == "Enter" {
+                                let v = kw.get();
+                                navigate(&format!("#/search?q={}", crate::util::enc(v.trim())));
+                            }
+                        }
+                    />
+                </div>
+            </div>
+            <ErrLine err=err />
+            <Show when=move || loading.get() fallback=|| ()>
+                <Spinner text="搜索中…" />
+            </Show>
+            <Show when=move || done.get() fallback=|| ()>
+                <Show
+                    when=move || { total() > 0 }
+                    fallback=|| view! { <Empty text="没有匹配的结果" /> }
+                >
+                    <section class="ty-sec">
+                        <div class="ty-sec-head">
+                            <h2>"曲目"</h2>
+                            <span class="dim">{move || res.get().tracks.len()}</span>
+                        </div>
+                        <Show when=move || !tracks.get().is_empty() fallback=|| ()>
+                            <TrackTable tracks=tracks />
+                        </Show>
+                    </section>
+                    <section class="ty-sec">
+                        <div class="ty-sec-head">
+                            <h2>"专辑"</h2>
+                            <span class="dim">{move || res.get().albums.len()}</span>
+                        </div>
+                        <div class="grid-cards">{albums}</div>
+                    </section>
+                    <section class="ty-sec">
+                        <div class="ty-sec-head">
+                            <h2>"艺术家"</h2>
+                            <span class="dim">{move || res.get().artists.len()}</span>
+                        </div>
+                        <div class="grid-cards">{artists}</div>
+                    </section>
+                </Show>
+            </Show>
+        </div>
+    }
+}

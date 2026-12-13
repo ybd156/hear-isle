@@ -1,0 +1,61 @@
+[package]
+name = "tingyu-web"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+description = "听屿 Web 前端（Leptos 0.7 CSR / WASM）"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+leptos = { version = "0.7", features = ["csr"] }
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+console_error_panic_hook = "0.1"
+gloo-net = { version = "0.6", default-features = false, features = ["http"] }
+gloo-timers = { version = "0.3", features = ["futures"] }
+
+[dependencies.web-sys]
+version = "0.3"
+features = [
+    "Window",
+    "Document",
+    "Element",
+    "HtmlElement",
+    "HtmlInputElement",
+    "HtmlTextAreaElement",
+    "HtmlSelectElement",
+    "HtmlAudioElement",
+    "HtmlMediaElement",
+    "HtmlImageElement",
+    "HtmlScriptElement",
+    "Location",
+    "History",
+    "Storage",
+    "Navigator",
+    "Event",
+    "EventTarget",
+    "KeyboardEvent",
+    "MouseEvent",
+    "CustomEvent",
+    "MediaQueryList",
+    "console",
+    "DomTokenList",
+    "Node",
+    "NodeList",
+    "UrlSearchParams",
+    "Performance",
+    "PerformanceTiming",
+    "CssStyleDeclaration",
+    "HtmlCollection",
+    "DomRect",
+    "MediaSession",
+    "MediaMetadata",
+    "MediaSessionAction",
+    "MediaSessionPlaybackState",
+]

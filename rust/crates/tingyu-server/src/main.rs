@@ -1,0 +1,243 @@
+//! 听屿 Rust 服务入口。
+//!
+//! 职责边界：这里只负责"把进程拉起来"——解析参数、初始化状态、装配路由、
+//! 起后台维护任务、处理信号。所有 HTTP 语义在 `api/`，业务语义在 `domain/`。
+
+mod api;
+mod auth;
+mod compat;
+mod config;
+mod domain;
+mod envelope;
+mod guard;
+mod state;
+mod util;
+mod web;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::routing::get;
+use axum::Router;
+use tower_http::trace::TraceLayer;
+
+use crate::config::Config;
+use crate::state::AppState;
+
+fn init_tracing(log_file: Option<&std::path::Path>) {
+    use tracing_subscriber::fmt::writer::BoxMakeWriter;
+
+    let writer: BoxMakeWriter = match log_file {
+        Some(p) => {
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            match std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                Ok(f) => {
+                    let f2 = f.try_clone().ok();
+                    match f2 {
+                        Some(clone) => BoxMakeWriter::new(move || {
+                            // 双写：控制台 + 文件，运维和前台都能看到。
+                            let _ = clone;
+                            std::io::stderr()
+                        }),
+                        None => BoxMakeWriter::new(std::io::stderr),
+                    }
+                }
+                Err(_) => BoxMakeWriter::new(std::io::stderr),
+            }
+        }
+        None => BoxMakeWriter::new(std::io::stderr),
+    };
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,tower_http=warn".into()),
+        )
+        .with_writer(writer)
+        .with_target(false)
+        .try_init();
+}
+
+#[tokio::main]
+async fn main() {
+    let cfg = crate::config::load();
+    init_tracing(cfg.log_file.as_deref());
+
+    let state = match AppState::boot(cfg.clone()) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            eprintln!("启动失败：{e}");
+            std::process::exit(2);
+        }
+    };
+
+    spawn_maintenance(state.clone());
+
+    let app = build_router(state.clone());
+    let addr = cfg.listen_addr();
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("监听 {addr} 失败：{e}");
+            std::process::exit(2);
+        }
+    };
+    tracing::info!(
+        "听屿 {} 已启动：http://{}{}",
+        crate::config::VERSION,
+        addr,
+        if cfg.base_path.is_empty() { "" } else { &cfg.base_path }
+    );
+
+    let serve = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal(state.clone()));
+
+    if let Err(e) = serve.await {
+        tracing::error!("服务异常退出：{e}");
+    }
+
+    if state.restart_requested() {
+        tracing::info!("收到重启请求，进程退出后由外部守护拉起");
+    }
+    state.db.save();
+}
+
+fn build_router(state: Arc<AppState>) -> Router {
+    let app: Router<Arc<AppState>> = Router::new()
+        .merge(api::router())
+        .merge(compat::router())
+        .route("/", get(web::index))
+        .route("/*path", get(web::asset))
+        .fallback(web::not_found)
+        .layer(TraceLayer::new_for_http());
+
+    // 反代子路径部署：把整棵树挂到前缀下。
+    if state.cfg.base_path.is_empty() {
+        return app.with_state(state);
+    }
+    let prefix = state.cfg.base_path.clone();
+    let redirect_root: Router<Arc<AppState>> = Router::new().route(
+        "/",
+        get(move || {
+            let p = prefix.clone();
+            async move { axum::response::Redirect::temporary(&p) }
+        }),
+    );
+    Router::new()
+        .nest(&state.cfg.base_path, app)
+        .merge(redirect_root)
+        .fallback(web::not_found)
+        .with_state(state)
+}
+
+async fn shutdown_signal(state: Arc<AppState>) {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("收到中断信号，准备退出"),
+        _ = terminate => tracing::info!("收到终止信号，准备退出"),
+        _ = wait_restart(state) => tracing::info!("收到重启请求"),
+    }
+}
+
+async fn wait_restart(state: Arc<AppState>) {
+    loop {
+        if state.restart_requested() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// 后台维护：转码会话清理、回收站过期清理、定时扫描。
+fn spawn_maintenance(state: Arc<AppState>) {
+    // 转码会话：15 秒扫一次，超过 60 秒没心跳就回收。
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(15));
+            loop {
+                tick.tick().await;
+                let n = st.play.session_sweep(120);
+                if n > 0 {
+                    tracing::debug!("回收过期转码会话 {n} 个");
+                }
+            }
+        });
+    }
+
+    // 回收站：启动时清一次，之后每小时一次。
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(3600));
+            loop {
+                tick.tick().await;
+                let days = st.settings().trash_days;
+                if days <= 0 {
+                    continue;
+                }
+                let n = st.trash.purge_expired(days as i64);
+                if n > 0 {
+                    tracing::info!("回收站清理 {n} 项（超过 {days} 天）");
+                }
+            }
+        });
+    }
+
+    // 定时扫描：按 settings.scan_interval（分钟）触发，0 表示关闭。
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            loop {
+                let minutes = parse_interval_minutes(&st.settings().scan_interval);
+                if minutes > 0 && !st.scanner.state().running && !st.db.roots().is_empty() {
+                    if st.scanner.start(false) {
+                        tracing::info!("定时扫描已启动（间隔 {minutes} 分钟）");
+                    }
+                }
+                let sleep_secs = if minutes > 0 {
+                    (minutes as u64).saturating_mul(60)
+                } else {
+                    300
+                };
+                tokio::time::sleep(Duration::from_secs(sleep_secs.max(60))).await;
+            }
+        });
+    }
+}
+
+/// `30m` / `2h` / `0` → 分钟数。
+fn parse_interval_minutes(raw: &str) -> i64 {
+    let s = raw.trim();
+    if s.is_empty() || s == "0" {
+        return 0;
+    }
+    let (num, mult) = if let Some(v) = s.strip_suffix('h') {
+        (v, 60)
+    } else if let Some(v) = s.strip_suffix('m') {
+        (v, 1)
+    } else {
+        (s, 1)
+    };
+    num.trim().parse::<i64>().unwrap_or(0).max(0) * mult
+}

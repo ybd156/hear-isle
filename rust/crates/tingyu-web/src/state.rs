@@ -1,0 +1,362 @@
+//! 全局 store：登录态、曲库快照、播放队列、设置、toast。
+
+use leptos::prelude::*;
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use crate::api::{self, Settings, Track};
+use crate::router::Route;
+use crate::util::{ls_del, ls_get, ls_set};
+
+pub const TOKEN_KEY: &str = "ty_token";
+pub const VOL_KEY: &str = "ty_volume";
+
+pub type Act = Arc<dyn Fn() + Send + Sync>;
+pub type ActStr = Arc<dyn Fn(String) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct Confirm {
+    pub title: String,
+    pub body: String,
+    pub ok: String,
+    pub danger: bool,
+    pub on_ok: Act,
+}
+
+#[derive(Clone)]
+pub struct Prompt {
+    pub title: String,
+    pub body: String,
+    pub value: String,
+    pub placeholder: String,
+    pub ok: String,
+    pub on_ok: ActStr,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlayMode {
+    Loop,
+    One,
+    Shuffle,
+}
+
+impl PlayMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlayMode::Loop => "loop",
+            PlayMode::One => "one",
+            PlayMode::Shuffle => "shuffle",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "one" => PlayMode::One,
+            "shuffle" => PlayMode::Shuffle,
+            _ => PlayMode::Loop,
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            PlayMode::Loop => PlayMode::One,
+            PlayMode::One => PlayMode::Shuffle,
+            PlayMode::Shuffle => PlayMode::Loop,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            PlayMode::Loop => "列表循环",
+            PlayMode::One => "单曲循环",
+            PlayMode::Shuffle => "随机播放",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Store {
+    pub user: RwSignal<Option<String>>,
+    pub admin: RwSignal<bool>,
+    pub route: RwSignal<Route>,
+    pub queue: RwSignal<Vec<Track>>,
+    pub qindex: RwSignal<i32>,
+    pub playing: RwSignal<bool>,
+    pub pos: RwSignal<f64>,
+    pub dur: RwSignal<f64>,
+    pub volume: RwSignal<f64>,
+    pub muted: RwSignal<bool>,
+    pub mode: RwSignal<PlayMode>,
+    pub favs: RwSignal<HashSet<String>>,
+    pub settings: RwSignal<Settings>,
+    pub toast: RwSignal<Option<String>>,
+    pub sidebar: RwSignal<bool>,
+    pub lyrics_open: RwSignal<bool>,
+    pub queue_open: RwSignal<bool>,
+    pub lyric_lines: RwSignal<Vec<(f64, String)>>,
+    pub lyric_idx: RwSignal<i32>,
+    pub lyric_for: RwSignal<String>,
+    pub autosave: RwSignal<bool>,
+    pub confirm: RwSignal<Option<Confirm>>,
+    pub prompt: RwSignal<Option<Prompt>>,
+    /// 待加入歌单的曲目 id（非空时弹出歌单选择器）
+    pub pl_pick: RwSignal<Option<Vec<String>>>,
+    /// 递增计数：任何需要整页重取的数据都靠它触发
+    pub reload: RwSignal<u32>,
+}
+
+impl Store {
+    fn new() -> Self {
+        let vol = ls_get(VOL_KEY)
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.85);
+        Store {
+            user: RwSignal::new(None),
+            admin: RwSignal::new(false),
+            route: RwSignal::new(Route::Home),
+            queue: RwSignal::new(Vec::new()),
+            qindex: RwSignal::new(-1),
+            playing: RwSignal::new(false),
+            pos: RwSignal::new(0.0),
+            dur: RwSignal::new(0.0),
+            volume: RwSignal::new(vol.clamp(0.0, 1.0)),
+            muted: RwSignal::new(false),
+            mode: RwSignal::new(PlayMode::Loop),
+            favs: RwSignal::new(HashSet::new()),
+            settings: RwSignal::new(Settings::default()),
+            toast: RwSignal::new(None),
+            sidebar: RwSignal::new(false),
+            lyrics_open: RwSignal::new(false),
+            queue_open: RwSignal::new(false),
+            lyric_lines: RwSignal::new(Vec::new()),
+            lyric_idx: RwSignal::new(-1),
+            lyric_for: RwSignal::new(String::new()),
+            autosave: RwSignal::new(true),
+            confirm: RwSignal::new(None),
+            prompt: RwSignal::new(None),
+            pl_pick: RwSignal::new(None),
+            reload: RwSignal::new(0),
+        }
+    }
+
+    pub fn toast(&self, msg: impl Into<String>) {
+        self.toast.set(Some(msg.into()));
+        let t = self.toast;
+        leptos::task::spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(2200).await;
+            t.set(None);
+        });
+    }
+
+    pub fn current(&self) -> Option<Track> {
+        let q = self.queue.get();
+        let i = self.qindex.get();
+        if i < 0 {
+            return None;
+        }
+        q.get(i as usize).cloned()
+    }
+
+    pub fn is_fav(&self, id: &str) -> bool {
+        self.favs.get().contains(id)
+    }
+
+    /// 播放整个列表（`start` 越界时归零）
+    pub fn play_list(&self, list: Vec<Track>, start: usize) {
+        if list.is_empty() {
+            return;
+        }
+        let i = if start < list.len() { start } else { 0 };
+        self.queue.set(list);
+        self.qindex.set(i as i32);
+        crate::player::load_current(*self);
+    }
+
+    pub fn enqueue(&self, mut list: Vec<Track>, play_now: bool) {
+        if list.is_empty() {
+            return;
+        }
+        if play_now {
+            let first = list.remove(0);
+            let mut q = self.queue.get();
+            let at = if self.qindex.get() < 0 {
+                q.len()
+            } else {
+                (self.qindex.get() as usize + 1).min(q.len())
+            };
+            q.insert(at, first.clone());
+            q.extend(list);
+            self.queue.set(q);
+            self.qindex.set(at as i32);
+            crate::player::load_current(*self);
+        } else {
+            let mut q = self.queue.get();
+            q.append(&mut list);
+            self.queue.set(q);
+            if self.qindex.get() < 0 {
+                self.qindex.set(0);
+                crate::player::load_current(*self);
+            }
+        }
+    }
+
+    pub fn set_volume(&self, v: f64) {
+        let v = v.clamp(0.0, 1.0);
+        self.volume.set(v);
+        self.muted.set(false);
+        ls_set(VOL_KEY, &format!("{v:.2}"));
+        crate::player::apply_volume(*self);
+    }
+
+    pub fn toggle_fav(&self, id: &str) {
+        let on = !self.is_fav(id);
+        let id = id.to_string();
+        let me = *self;
+        leptos::task::spawn_local(async move {
+            let body = serde_json::json!({ "trackId": id, "on": on }).to_string();
+            match api::post_json::<serde_json::Value>("/api/favorite", &body).await {
+                Ok(_) => {
+                    let mut set = me.favs.get();
+                    if on {
+                        set.insert(id);
+                    } else {
+                        set.remove(&id);
+                    }
+                    me.favs.set(set);
+                }
+                Err(e) => me.toast(e),
+            }
+        });
+    }
+
+    pub fn logout(&self, expired: bool) {
+        api::set_token("");
+        ls_del(TOKEN_KEY);
+        self.user.set(None);
+        self.admin.set(false);
+        self.queue.set(Vec::new());
+        self.qindex.set(-1);
+        self.playing.set(false);
+        if let Some(a) = crate::player::audio() {
+            a.pause().ok();
+        }
+        self.toast(if expired { "登录已过期，请重新登录" } else { "已退出登录" });
+        crate::util::navigate("#/login");
+    }
+
+    pub fn confirm(
+        &self,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        ok: impl Into<String>,
+        danger: bool,
+        on_ok: impl Fn() + Send + Sync + 'static,
+    ) {
+        self.confirm.set(Some(Confirm {
+            title: title.into(),
+            body: body.into(),
+            ok: ok.into(),
+            danger,
+            on_ok: Arc::new(on_ok),
+        }));
+    }
+
+    pub fn prompt(
+        &self,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        value: impl Into<String>,
+        placeholder: impl Into<String>,
+        ok: impl Into<String>,
+        on_ok: impl Fn(String) + Send + Sync + 'static,
+    ) {
+        self.prompt.set(Some(Prompt {
+            title: title.into(),
+            body: body.into(),
+            value: value.into(),
+            placeholder: placeholder.into(),
+            ok: ok.into(),
+            on_ok: Arc::new(on_ok),
+        }));
+    }
+}
+
+thread_local! {
+    static CTX: RefCell<Option<Store>> = const { RefCell::new(None) };
+}
+
+fn set_store(s: Store) {
+    CTX.with(|c| *c.borrow_mut() = Some(s));
+}
+
+pub fn store() -> Store {
+    CTX.with(|c| c.borrow().expect("store 未初始化"))
+}
+
+pub fn try_store() -> Option<Store> {
+    CTX.with(|c| *c.borrow())
+}
+
+pub fn toast(msg: &str) {
+    if let Some(s) = try_store() {
+        s.toast(msg);
+    }
+}
+
+pub fn toast_err(e: &str) {
+    if let Some(s) = try_store() {
+        s.toast(e);
+    }
+}
+
+/// 401 时由 api 层调用：清 token、回登录页，不弹二次提示
+pub fn force_logout() {
+    api::set_token("");
+    ls_del(TOKEN_KEY);
+    if let Some(s) = try_store() {
+        s.user.set(None);
+        s.admin.set(false);
+    }
+    if !crate::util::current_hash().starts_with("#/login") {
+        crate::util::navigate("#/login");
+    }
+}
+
+/// 建 store（泄漏 owner，保证信号生命周期与页面一致）
+pub fn init() -> Store {
+    let owner = Owner::new();
+    let s = owner.with(Store::new);
+    std::mem::forget(owner);
+    set_store(s);
+    s
+}
+
+/// 启动引导：恢复 token → 拉 me / settings / favorites
+pub fn bootstrap(s: Store) {
+    api::set_token(&ls_get(TOKEN_KEY).unwrap_or_default());
+    let has_token = api::token().map(|t| !t.is_empty()).unwrap_or(false);
+    leptos::task::spawn_local(async move {
+        if has_token {
+            match api::get_json::<api::Me>("/api/auth/me").await {
+                Ok(me) => {
+                    s.user.set(Some(me.user));
+                    s.admin.set(me.admin);
+                }
+                Err(_) => {
+                    api::set_token("");
+                    ls_del(TOKEN_KEY);
+                }
+            }
+        }
+        if let Ok(r) = api::get_json::<api::SettingsResp>("/api/settings").await {
+            s.autosave.set(r.settings.autosave_preview);
+            s.settings.set(r.settings);
+        }
+        if let Ok(f) = api::get_json::<api::FavoritesResp>("/api/favorites").await {
+            let set: HashSet<String> = f.list().into_iter().map(|t| t.id).collect();
+            s.favs.set(set);
+        }
+        if let Some(a) = crate::player::audio() {
+            a.set_volume(s.volume.get_untracked());
+        }
+        crate::player::install_media_session(s);
+    });
+}

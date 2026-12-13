@@ -1,0 +1,427 @@
+/* ==========================================================================
+   听屿 Tingyu · 布局层 layout.css
+   职责：.app / .sidebar / .main / .topbar / .view / .player 骨架与浮条几何。
+   依赖：tokens.css → base.css → 本文件（不得反向依赖 components/views）。
+   约定：本文件不得出现任何 --x: 赋值（token 只在 tokens.css）。
+   ========================================================================== */
+
+/* --------------------------------------------------------------- 3. shell */
+.app {
+  display: grid;
+  grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+  height: 100vh;
+  height: 100dvh;
+}
+
+
+/* ---- 3.1 侧栏 ---------------------------------------------------------- */
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  padding: var(--sp-3) var(--sp-2) var(--sp-2);
+  background: var(--surface-sunken);
+  border-right: 1px solid var(--line);
+  overflow-y: auto;
+  z-index: var(--z-sidebar);
+}
+
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px var(--sp-4);
+  font-size: var(--fs-title);
+  font-weight: 600;
+  letter-spacing: var(--ls-label);
+}
+
+.brand-dot {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border-radius: 9px;
+  background: linear-gradient(150deg, var(--brand-a), var(--brand-b));
+  box-shadow: var(--shadow-1);
+}
+
+.brand-dot svg { width: 20px; height: 20px; display: block; }
+
+/* 品牌墨色走 token：SVG presentation attribute 不支持 var()（写了会被判无效、stroke 退回 none、
+   fill 退回 black），所以静态品牌 SVG 上不写 stroke/fill 属性，改由这两条规则着色。 */
+.brand-dot svg path { stroke: var(--brand-ink); }
+.brand-dot svg circle { fill: var(--brand-ink); }
+
+.brand em {
+  font-style: normal;
+  font-weight: 400;
+  font-size: var(--fs-caption);
+  color: var(--content-secondary);
+  margin-left: 8px;
+}
+
+.brand.big { padding: 0 0 var(--sp-2); font-size: var(--fs-title); }
+
+.brand.big .brand-dot { width: 34px; height: 34px; border-radius: 10px; }
+
+.brand.big .brand-dot svg { width: 24px; height: 24px; }
+
+
+.nav { display: flex; flex-direction: column; gap: 1px; }
+
+
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+  padding: 0 10px;
+  border-radius: var(--r-sm);
+  color: var(--content);
+  font-size: var(--fs-label);
+  line-height: var(--lh-snug);
+  cursor: pointer;
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nav-item i,
+.nav-item .ico {
+  font-style: normal;
+  width: 16px;
+  flex: none;
+  text-align: center;
+  color: var(--content-secondary);
+  transition: color var(--dur-1) var(--ease);
+}
+
+.nav-item .ico { width: var(--ico-sm); height: var(--ico-sm); }
+
+.nav-item:hover { background: var(--row-hover); }
+
+.nav-item:active { background: var(--row-active); }
+
+/* 当前导航：底色 + 字重 + 图标染色，三重信号（不只靠颜色） */
+.nav-item.active {
+  background: var(--accent-soft);
+  font-weight: 600;
+}
+
+.nav-item.active i { color: var(--accent); }
+
+
+.side-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  margin: var(--sp-4) 0 var(--sp-1);
+  padding: 0 10px;
+  font-size: var(--fs-caption);
+  font-weight: 600;
+  letter-spacing: var(--ls-caption);
+  color: var(--content-secondary);
+}
+
+
+.playlists { display: flex; flex-direction: column; gap: 1px; }
+
+.playlists .nav-item { color: var(--content-secondary); }
+
+.playlists .nav-item.active { color: var(--content); }
+
+/* 侧栏歌单链接触达补齐（t58）：#sidePlaylists 里的 <a> 无 class、行内 display:flex，
+   高度由 22px 封面与 --fs-body×--lh-body 文本行盒（24px）决定，不达 32/44px 阈值。
+   只加 min-height；配色 / 字号 / 内边距 / 文字一律不动（加 .nav-item 类会连带继承其
+   配色与内边距，属视觉变更）。特异 (1,0,1) 无竞争规则。 */
+#sidePlaylists a { min-height: var(--hit); }
+
+
+.side-foot {
+  margin-top: auto;
+  padding: var(--sp-3) 10px var(--sp-1);
+  border-top: 1px solid var(--line);
+  color: var(--content-secondary);
+  font-size: var(--fs-caption);
+  line-height: var(--lh-caption);
+  word-break: break-all;
+}
+
+
+/* ---- 3.2 主区 ---------------------------------------------------------- */
+.main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--surface);
+}
+
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-sticky);
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  height: var(--topbar-h);
+  flex: none;
+  padding: 0 var(--sp-7);
+  background: var(--veil);
+  border-bottom: 1px solid var(--line);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  backdrop-filter: saturate(180%) blur(20px);
+}
+
+
+/* 搜索：输入提示 + 原生清除按钮 + Esc 清空（type=search 自带） */
+.search {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 1 340px;
+  min-width: 0;
+  min-height: var(--hit);
+  padding: 0 0 0 10px;
+  background: var(--surface-sunken);
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
+  transition: border-color var(--dur-1) var(--ease), background-color var(--dur-1) var(--ease);
+}
+
+.search:hover { border-color: var(--line-strong); }
+
+.search:focus-within {
+  background: var(--surface-raised);
+  border-color: var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.search input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  /* 触达补齐：height: 100% 在父级只有 min-height（无确定高度）时回落 auto，
+     实测 #searchInput 只有 16–19px。min-height 抬到 var(--hit)，
+     胶囊 .search 因 align-items: center 随之长高 2px（border 1px×2）。 */
+  min-height: var(--hit);
+  border: 0;
+  background: transparent;
+  color: var(--content);
+  font-size: var(--fs-label);
+  outline: 2px solid transparent;  /* 焦点指示由胶囊外圈统一表达（等价替代，非裸 none） */
+  outline-offset: 2px;
+}
+
+.search input::placeholder { color: var(--content-secondary); }
+
+.search input::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-right: 2px;
+  background: currentColor;
+  color: var(--content-secondary);
+  opacity: 0.75;
+  cursor: pointer;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4.5 4.5l7 7M11.5 4.5l-7 7' stroke='%23000' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E") center / 12px 12px no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4.5 4.5l7 7M11.5 4.5l-7 7' stroke='%23000' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E") center / 12px 12px no-repeat;
+}
+
+.search input::-webkit-search-cancel-button:hover { opacity: 1; color: var(--content); }
+
+
+/* 胶囊本身就是「输入框」：内层 input 只负责打字，不再叠第二层白底。
+   通用 input 规则用两个 :not() 抬高了特异性，这里用 .topbar 前缀把层级拉回来。 */
+.topbar .search input[type="search"] {
+  height: 100%;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+
+
+.top-actions { display: flex; align-items: center; gap: var(--sp-2); margin-left: auto; }
+
+
+.view {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: var(--sp-6) var(--sp-7) calc(var(--player-h) + var(--player-inset) + var(--sp-6));
+  padding-right: calc(var(--sp-7) - 10px);   /* 10px 是滚动条占位：右侧视觉边距与左侧 32 对齐 */
+  scroll-padding-top: var(--sp-4);
+}
+
+.view > * { max-width: var(--content-max); }  /* 1281 以上由 19.1 把该 token 改为 none */
+
+
+/* ------------------------------------------------------------ 12. 播放条 */
+.player {
+  position: fixed;
+  /* 浮条：起点让开侧栏，占的是内容区，不压侧栏底部的扫描状态与「收起」 */
+  left: calc(var(--sidebar-w) + var(--sp-3));
+  right: var(--sp-3);
+  bottom: var(--player-inset);
+  z-index: var(--z-player);
+  display: grid;
+  /* 四段：曲目 / 逐行歌词 / 主控 / 次要操作。
+     主控列固定 280–340，右列给到 1.9fr —— 只有左右两侧占掉的宽度相近，
+     主控才会落在视觉中线附近；右列还要塞收藏 / 歌词 / 队列 / 音量。 */
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(280px, 340px) minmax(0, 1.9fr);
+  grid-template-areas: "left lyric center right";
+  align-items: center;
+  gap: var(--sp-4);
+  height: var(--player-h);
+  padding: 0 var(--sp-4) env(safe-area-inset-bottom);
+  background: var(--veil-raised);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-2);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  backdrop-filter: saturate(180%) blur(20px);
+}
+
+
+.p-left { grid-area: left; }
+
+.p-lyric { grid-area: lyric; }
+
+.p-center { grid-area: center; justify-self: center; width: 100%; }
+
+.p-right { grid-area: right; }
+
+
+.p-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+
+.p-cover {
+  width: 48px;
+  height: 48px;
+  flex: none;
+  border-radius: var(--r-sm);
+  overflow: hidden;
+  background: var(--surface-sunken);
+  box-shadow: var(--shadow-1);
+}
+
+.p-cover img { width: 100%; height: 100%; object-fit: cover; }
+
+.p-meta { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+
+.p-title {
+  font-size: var(--fs-label);
+  font-weight: 600;
+  line-height: var(--lh-tight);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.p-sub {
+  font-size: var(--fs-caption);
+  color: var(--content-secondary);
+  line-height: var(--lh-tight);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+
+.p-lyric {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 1px;
+  min-width: 0;
+  /* 触达补齐：无歌词时三个空 span 是零高 flex item，整盒只剩 2px（qa 实测 153×2）。
+     min-height 只在空态生效 —— 有歌词时内容高 3×18px + 2×1px = 56px（small 档 3×16.2+2=50.6px）
+     已远超 var(--hit)，布局不变。 */
+  min-height: var(--hit);
+  padding: 0 var(--sp-2);
+  cursor: pointer;
+  border-radius: var(--r-sm);
+  transition: background-color var(--dur-1) var(--ease);
+}
+
+.p-lyric:hover { background: var(--row-hover); }
+
+.p-lyric span {
+  font-size: var(--fs-caption);
+  line-height: var(--lh-snug);
+  color: var(--content-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0.55;
+}
+
+.p-lyric span.cur { color: var(--content); opacity: 1; font-weight: 500; }
+
+
+.p-center { display: flex; flex-direction: column; align-items: center; gap: 2px; min-width: 0; }
+
+.p-controls { display: flex; align-items: center; justify-content: center; gap: var(--sp-1); }
+
+
+.p-progress {
+  display: grid;
+  grid-template-columns: minmax(48px, max-content) minmax(0, 1fr) minmax(48px, max-content);
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  max-width: 520px;
+}
+
+.p-progress span {
+  font-family: var(--font-num);
+  font-size: var(--fs-caption);
+  color: var(--content-secondary);
+  line-height: 1;
+}
+
+.p-progress #curTime { text-align: right; }
+
+.p-progress #durTime { text-align: left; }
+
+
+.p-right { display: flex; align-items: center; justify-content: flex-end; gap: 2px; min-width: 0; }
+
+.p-right .vol { width: 92px; margin-left: var(--sp-2); flex: none; }
+
+
+/* ---- 18.6 播放条浮条几何已并入上方 .player（单一来源，见 §3.10） -------- */
+
+
+/* ---- 18.7 侧栏：收起 / 展开 -------------------------------------------- */
+.side-collapse {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: var(--hit);
+  flex: none;
+  padding: 0 10px;
+  border-radius: var(--r-sm);
+  color: var(--content-secondary);
+  font-size: var(--fs-caption);
+  text-align: left;
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+
+.side-collapse:hover { background: var(--row-hover); color: var(--content); }
+
+.side-expand { display: none; }
+
+/* ---- 数字对齐：播放条时间（通用 .num 在 base.css） ---- */
+.p-progress span { font-variant-numeric: tabular-nums; }

@@ -1,0 +1,72 @@
+use leptos::prelude::*;
+
+use crate::api::{self, Me};
+use crate::state::{Store, TOKEN_KEY};
+use crate::util::{ls_del, ls_set, navigate};
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+pub struct LoginResp {
+    pub token: String,
+    pub user: String,
+    pub admin: bool,
+    #[serde(rename = "weakPw")]
+    pub weak_pw: bool,
+}
+
+pub fn login(s: Store, user: String, pw: String) {
+    let user = user.trim().to_string();
+    if user.is_empty() || pw.is_empty() {
+        s.toast("账号和密码都要填");
+        return;
+    }
+    leptos::task::spawn_local(async move {
+        let body = serde_json::json!({ "user": user, "password": pw }).to_string();
+        match api::post::<_, LoginResp>("/api/auth/login", &body).await {
+            Ok(r) => {
+                api::set_token(&r.token);
+                ls_set(TOKEN_KEY, &r.token);
+                s.user.set(Some(if r.user.is_empty() {
+                    user.clone()
+                } else {
+                    r.user
+                }));
+                s.admin.set(r.admin);
+                s.toast(if r.weak_pw {
+                    "登录成功，建议尽快改密码"
+                } else {
+                    "欢迎回来"
+                });
+                navigate("#/home");
+                if let Ok(f) = crate::logic::library::favorites().await {
+                    s.favs.set(f.into_iter().map(|t| t.id).collect());
+                }
+            }
+            Err(e) => s.toast(e),
+        }
+    });
+}
+
+pub fn logout(s: Store) {
+    leptos::task::spawn_local(async move {
+        let _ = api::logout().await;
+        api::clear_token();
+        ls_del(TOKEN_KEY);
+        s.user.set(None);
+        s.admin.set(false);
+        navigate("#/login");
+    });
+}
+
+pub async fn me() -> Result<Me, String> {
+    api::me().await
+}
+
+pub fn change_pw(s: Store, old: String, new: String) {
+    leptos::task::spawn_local(async move {
+        match api::change_password(&old, &new).await {
+            Ok(_) => s.toast("密码已更新"),
+            Err(e) => s.toast(e),
+        }
+    });
+}

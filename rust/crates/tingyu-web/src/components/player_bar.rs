@@ -1,0 +1,149 @@
+use leptos::prelude::*;
+
+use crate::components::icons::Icon;
+use crate::player;
+use crate::state::{store, PlayMode};
+use crate::util::{fmt_dur, track_cover};
+
+#[component]
+pub fn PlayerBar() -> impl IntoView {
+    let s = store();
+    let cur = move || s.current();
+    let cover = move || cur().map(|t| track_cover(&t)).unwrap_or_default();
+    let title = move || {
+        cur()
+            .map(|t| t.title)
+            .unwrap_or_else(|| "未在播放".to_string())
+    };
+    let sub = move || {
+        cur()
+            .map(|t| {
+                if t.artist.is_empty() {
+                    t.album
+                } else {
+                    format!("{} · {}", t.artist, t.album)
+                }
+            })
+            .unwrap_or_default()
+    };
+    let pct = move || {
+        let d = s.dur.get();
+        if d > 0.0 {
+            (s.pos.get() / d * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        }
+    };
+    let seek = move |ev: web_sys::Event| {
+        let v = event_target_value(&ev).parse::<f64>().unwrap_or(0.0);
+        let d = s.dur.get_untracked();
+        player::seek(s, d * v / 100.0);
+    };
+    let vol = move |ev: web_sys::Event| {
+        let v = event_target_value(&ev).parse::<f64>().unwrap_or(0.0);
+        s.set_volume(v / 100.0);
+    };
+    let is_fav = move || cur().map(|t| s.is_fav(&t.id)).unwrap_or(false);
+    let muted = move || s.muted.get() || s.volume.get() <= 0.001;
+
+    view! {
+        <footer class="player">
+            <div class="pl-left">
+                <div class="pl-cover">
+                    <img src=cover alt="" loading="lazy" />
+                </div>
+                <div class="pl-meta">
+                    <div class="pl-title" title=title>{title}</div>
+                    <div class="pl-sub" title=sub>{sub}</div>
+                </div>
+                <button
+                    class="icon-btn fav"
+                    class:on=is_fav
+                    title="收藏"
+                    on:click=move |_| {
+                        if let Some(t) = s.current() {
+                            s.toggle_fav(&t.id);
+                        }
+                    }
+                >
+                    <span class="ico" class:hidden=move || !is_fav()><Icon name="i-heart-fill" /></span>
+                    <span class="ico" class:hidden=is_fav><Icon name="i-heart" /></span>
+                </button>
+            </div>
+
+            <div class="pl-center">
+                <div class="pl-btns">
+                    <button class="icon-btn" title="播放模式" on:click=move |_| player::cycle_mode(s)>
+                        <span class="ico" class:hidden=move || s.mode.get() != PlayMode::Loop>
+                            <Icon name="i-mode-loop" />
+                        </span>
+                        <span class="ico" class:hidden=move || s.mode.get() != PlayMode::One>
+                            <Icon name="i-mode-one" />
+                        </span>
+                        <span class="ico" class:hidden=move || s.mode.get() != PlayMode::Shuffle>
+                            <Icon name="i-mode-shuffle" />
+                        </span>
+                    </button>
+                    <button class="icon-btn" title="上一首" on:click=move |_| player::back(s)>
+                        <Icon name="i-prev" />
+                    </button>
+                    <button class="icon-btn play" title="播放/暂停" on:click=move |_| player::toggle(s)>
+                        <span class="ico" class:hidden=move || s.playing.get()><Icon name="i-play" /></span>
+                        <span class="ico" class:hidden=move || !s.playing.get()><Icon name="i-pause" /></span>
+                    </button>
+                    <button class="icon-btn" title="下一首" on:click=move |_| player::advance(s, false)>
+                        <Icon name="i-next" />
+                    </button>
+                    <button
+                        class="icon-btn"
+                        title="播放队列"
+                        class:on=move || s.queue_open.get()
+                        on:click=move |_| s.queue_open.update(|v| *v = !*v)
+                    >
+                        <Icon name="i-queue" />
+                    </button>
+                </div>
+                <div class="pl-seek">
+                    <span class="t num">{move || fmt_dur(s.pos.get())}</span>
+                    <input
+                        class="range"
+                        type="range"
+                        min="0"
+                        max="100"
+                        step="0.1"
+                        prop:value=move || format!("{:.2}", pct())
+                        on:input=seek
+                    />
+                    <span class="t num">{move || fmt_dur(s.dur.get())}</span>
+                </div>
+            </div>
+
+            <div class="pl-right">
+                <button
+                    class="icon-btn"
+                    title="歌词"
+                    class:on=move || s.lyrics_open.get()
+                    on:click=move |_| s.lyrics_open.update(|v| *v = !*v)
+                >
+                    <Icon name="i-lyrics" />
+                </button>
+                <button class="icon-btn" title="静音" on:click=move |_| player::toggle_mute(s)>
+                    <span class="ico" class:hidden=muted><Icon name="i-volume" /></span>
+                    <span class="ico" class:hidden=move || !muted()><Icon name="i-volume-off" /></span>
+                </button>
+                <input
+                    class="range vol"
+                    type="range"
+                    min="0"
+                    max="100"
+                    step="1"
+                    prop:value=move || {
+                        let v = if s.muted.get() { 0.0 } else { s.volume.get() };
+                        format!("{:.0}", v * 100.0)
+                    }
+                    on:input=vol
+                />
+            </div>
+        </footer>
+    }
+}

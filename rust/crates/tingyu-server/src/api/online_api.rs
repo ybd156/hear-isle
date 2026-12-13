@@ -1,0 +1,224 @@
+//! 在线音源相关路由：只做参数整理与信封，业务在 `domain::online::OnlineBackend`。
+
+use std::collections::HashMap;
+
+use axum::body::Bytes;
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde_json::{json, Value};
+
+use super::{auth, json_body, St};
+use crate::envelope::{ok, ApiError};
+
+fn map_err(e: String) -> ApiError {
+    if e == crate::domain::online::NOT_CONFIGURED {
+        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, e)
+    } else {
+        ApiError::bad_request(e)
+    }
+}
+
+pub async fn status(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let mut v = st.online.status();
+    if let Some(m) = v.as_object_mut() {
+        m.insert("lxEnabled".into(), json!(false));
+        m.insert(
+            "downloads".into(),
+            serde_json::to_value(st.downloads.stats()).unwrap_or(json!({})),
+        );
+    }
+    Ok(ok(v))
+}
+
+pub async fn search(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let term = crate::util::q_first(&q, &["q", "keyword", "name"]);
+    if term.is_empty() {
+        return Err(ApiError::bad_request("缺少搜索关键词"));
+    }
+    let kind = crate::util::q_first_or(&q, &["type", "kind"], "track");
+    let limit = crate::util::q_int_opt(&q, "limit").unwrap_or(20).clamp(1, 100) as usize;
+    st.online.search(&term, &kind, limit).map(ok).map_err(map_err)
+}
+
+pub async fn url(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let id = crate::util::q_first(&q, &["id", "trackId", "onlineId"]);
+    if id.is_empty() {
+        return Err(ApiError::bad_request("缺少 id"));
+    }
+    let quality = crate::util::q_trim(&q, "quality").to_string();
+    st.online.url(&id, &quality).map(ok).map_err(map_err)
+}
+
+pub async fn cover(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let id = crate::util::q_first(&q, &["id", "cover"]);
+    if id.is_empty() {
+        return Err(ApiError::bad_request("缺少 id"));
+    }
+    let size = crate::util::q_int_opt(&q, "size").unwrap_or(0) as i64;
+    match st.online.cover(&id, size) {
+        Ok(bytes) => {
+            let ext = tingyu_core::media::cover::sniff_ext(&bytes);
+            let mime = crate::util::mime_for_ext(ext);
+            let mime = if mime.starts_with("image/") { mime } else { "image/jpeg" };
+            let mut resp = Response::new(axum::body::Body::from(bytes));
+            if let Ok(v) = header::HeaderValue::from_str(mime) {
+                resp.headers_mut().insert(header::CONTENT_TYPE, v);
+            }
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("public, max-age=86400"),
+            );
+            Ok(resp)
+        }
+        Err(e) => Ok(map_err(e).into_response()),
+    }
+}
+
+pub async fn lyric(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let id = crate::util::q_first(&q, &["id", "trackId"]);
+    if id.is_empty() {
+        return Err(ApiError::bad_request("缺少 id"));
+    }
+    st.online.lyric(&id).map(ok).map_err(map_err)
+}
+
+pub async fn charts(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let kind = crate::util::q_first_or(&q, &["type", "kind"], "hot");
+    let limit = crate::util::q_int_opt(&q, "limit").unwrap_or(20).clamp(1, 100) as usize;
+    st.online.charts(&kind, limit).map(ok).map_err(map_err)
+}
+
+pub async fn download(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let req: Value = if body.is_empty() {
+        json!({})
+    } else {
+        json_body(&body, 1 << 20, "参数错误")?
+    };
+    st.online.download(&req).map(ok).map_err(map_err)
+}
+
+pub async fn cover_backfill(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let limit = crate::util::q_int_opt(&q, "limit").unwrap_or(50).clamp(1, 500) as usize;
+    st.online.cover_backfill(limit).map(ok).map_err(map_err)
+}
+
+pub async fn covers_enrich(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let _ = body;
+    let limit = crate::util::q_int_opt(&q, "limit").unwrap_or(50).clamp(1, 500) as usize;
+    st.online.covers_enrich(limit).map(ok).map_err(map_err)
+}
+
+pub async fn scrape(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let req: Value = if body.is_empty() {
+        json!({})
+    } else {
+        json_body(&body, 1 << 20, "参数错误")?
+    };
+    st.online.scrape(&req).map(ok).map_err(map_err)
+}
+
+pub async fn lx_status(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    Ok(ok(json!({"enabled": false, "sources": [], "note": "洛雪源未配置"})))
+}
+
+pub async fn lx_search(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let req: Value = if body.is_empty() {
+        json!({})
+    } else {
+        json_body(&body, 1 << 20, "参数错误")?
+    };
+    st.online.lx_search(&req).map(ok).map_err(map_err)
+}
+
+pub async fn lx_play(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let req: Value = if body.is_empty() {
+        json!({})
+    } else {
+        json_body(&body, 1 << 20, "参数错误")?
+    };
+    st.online.lx_play(&req).map(ok).map_err(map_err)
+}

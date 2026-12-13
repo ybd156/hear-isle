@@ -1,0 +1,372 @@
+/* 听屿 · 设计 token（唯一变量表）
+   规范：docs/tingyu/DESIGN.md §2。
+   本文件是全站唯一允许出现 `--x:` 赋值的位置。
+   块顺序固定：浅色 → 深色 → 强调色预设 → 色点 → 断点覆盖 → 密度 → 高对比。
+   没有任何 @media (prefers-color-scheme) 兜底（§3.2）：主题由 index.html 首帧脚本写 data-theme。 */
+
+/* ---------------------------------------------------------------- 1. 浅色档 */
+:root,
+html[data-theme="light"] {
+  color-scheme: light;
+
+  /* role: surface */
+  --surface: #EFE9DF;
+  --surface-raised: #FAF6EF;
+  --surface-sunken: #E2DACD;
+  --surface-overlay: #FFFDF8;
+
+  /* role: content */
+  --content: #1F1A14;
+  --content-secondary: #5E5446;
+  /* 兼容别名：JS 内联样式仍在用的旧变量名（views-library.js / views-online.js），
+     指向既有语义 token，不新增颜色值；随本域 --content-secondary 自动跟随 */
+  --ink-3: var(--content-secondary);
+  --muted: var(--content-secondary);
+
+  /* role: accent（默认档 = orange 琥珀，见 §3.4） */
+  --accent: #744A0D;
+  --accent-ink: #FFFDF8;
+  --accent-wash: rgba(116, 74, 13, 0.06);
+  --accent-wash-strong: rgba(116, 74, 13, 0.12);
+  --accent-soft: rgba(116, 74, 13, 0.11);
+  --accent-ring: rgba(116, 74, 13, 0.26);
+
+  /* role: signal */
+  --signal: #A63A28;
+  --signal-wash: rgba(166, 58, 40, 0.08);
+  /* 实心危险底上的文字色。取值对齐 --accent-ink 惯例（暖白），与 --signal 配对 6.34:1 */
+  --signal-ink: #FFFDF8;
+
+  /* 分隔与控件描边 */
+  --line: #D6CCBC;
+  --line-strong: #7E7364;
+  --track: #7E7364;
+  --thumb-halo: rgba(255, 253, 248, 0.95);
+
+  /* 半透明层 */
+  --veil: rgba(239, 233, 223, 0.82);
+  --veil-raised: rgba(250, 246, 239, 0.90);
+  --scrim: rgba(31, 26, 20, 0.42);
+  --row-hover: rgba(31, 26, 20, 0.05);
+  --row-active: rgba(31, 26, 20, 0.085);
+
+  /* 阴影 */
+  --shadow-1: 0 1px 2px rgba(31, 26, 20, 0.08), 0 0 0 0.5px rgba(31, 26, 20, 0.06);
+  --shadow-2: 0 12px 32px rgba(31, 26, 20, 0.18), 0 2px 8px rgba(31, 26, 20, 0.10);
+  --shadow-3: 0 24px 64px rgba(31, 26, 20, 0.24);
+
+  /* 品牌标记（只用于 logo 渐变与图形墨色） */
+  --brand-a: #E8B45C;
+  --brand-b: #C97A3C;
+  --brand-ink: #14110E;
+
+  /* 歌词页（两种主题下都是沉浸深色；--ly-accent 跟随预设） */
+  --ly-bg: #14110E;
+  --ly-ink: #F2EDE6;
+  --ly-ink-2: #A99E90;
+  --ly-accent: #E0A33E;
+  --ly-signal: #E8735A;
+  --ly-line: #3A332B;
+  --ly-track: #756A5B;
+
+  /* 字体：只用系统栈，离线可用 */
+  --font-display: ui-serif, "Songti SC", "Source Han Serif SC", "Noto Serif CJK SC", "STSong", "SimSun", "NSimSun", "Cambria", Georgia, "Times New Roman", serif;
+  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text",
+    "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei",
+    "Source Han Sans SC", "Noto Sans CJK SC", sans-serif;
+  --font-num: ui-monospace, "SF Mono", "Cascadia Mono", "Roboto Mono", Menlo, Consolas,
+    "PingFang SC", "Microsoft YaHei UI", monospace;
+
+  /* 类型比例：字号 / 行高由下方三档块承载（见 DESIGN.md §3），本块不声明 --fs-* / --lh-*；字距三档不变，留在 :root。 */
+  --ls-display: -0.012em;
+  --ls-label: 0.01em;
+  --ls-caption: 0.02em;
+
+  /* 间距：4 的倍数 */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-7: 32px;
+  --sp-8: 40px;
+
+  /* 圆角 */
+  --r-xs: 4px;
+  --r-sm: 6px;
+  --r-md: 8px;
+  --r-lg: 16px;
+  --r-pill: 999px;
+
+  /* 触达区与行高 */
+  --hit: 32px;
+  --row-h: 48px;
+
+  /* 布局尺寸 */
+  --sidebar-w: 236px;
+  --topbar-h: 56px;
+  --player-h: 84px;
+  --player-inset: var(--sp-3);
+  --content-max: 1080px;
+
+  /* 图标尺寸档 */
+  --ico-sm: 16px;
+  --ico-md: 20px;
+  --ico-lg: 24px;
+
+  /* 层级阶梯（所有 z-index 必须用这些变量） */
+  --z-sticky: 20;
+  --z-player: 30;
+  --z-scrim: 40;
+  --z-sidebar: 45;
+  --z-drawer: 50;
+  --z-lyrics: 60;
+  --z-modal: 70;
+  --z-toast: 80;
+
+  /* 动效：只保留两个时长与一条缓动 */
+  --dur-1: 120ms;
+  --dur-2: 240ms;
+  --ease: cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+/* ------------------------------------------------- 1b. 字号与行高三档（见 DESIGN.md §3）
+   紧跟 :root 之后、html.dark 之前；浅 / 深 / 高对比均不覆盖（§7.3）。
+   small = t3 现状（兼容档 / 回归基线），normal = 新默认，large = 舒适档。
+   每块单行，声明不落在行首（§3.1 的 grep -nE '^\s*--[a-z0-9-]+\s*:' 机械核对）。 */
+html[data-fontsize="small"] { --fs-display: 26px; --fs-title: 17px; --fs-body: 13px; --fs-label: 12px; --fs-caption: 11px; --lh-body: 1.6; --lh-tight: 1.32; --lh-caption: 1.45; --lh-snug: 1.35; --lh-loose: 1.4; --lh-display: 1.25; --lh-prose: 1.5; }
+html[data-fontsize="normal"] { --fs-display: 28px; --fs-title: 18px; --fs-body: 15px; --fs-label: 13px; --fs-caption: 12px; --lh-body: 1.6; --lh-tight: 1.35; --lh-caption: 1.5; --lh-snug: 1.45; --lh-loose: 1.6; --lh-display: 1.3; --lh-prose: 1.6; }
+html[data-fontsize="large"] { --fs-display: 32px; --fs-title: 21px; --fs-body: 17px; --fs-label: 15px; --fs-caption: 13px; --lh-body: 1.65; --lh-tight: 1.35; --lh-caption: 1.5; --lh-snug: 1.5; --lh-loose: 1.65; --lh-display: 1.3; --lh-prose: 1.65; }
+/* 兜底（§1.3）：未带 data-fontsize 时按 normal 渲染。必须排在三档块之后（两者特异性同为 0,1,1，后声明者胜）。 */
+html:not([data-fontsize]) { --fs-display: 28px; --fs-title: 18px; --fs-body: 15px; --fs-label: 13px; --fs-caption: 12px; --lh-body: 1.6; --lh-tight: 1.35; --lh-caption: 1.5; --lh-snug: 1.45; --lh-loose: 1.6; --lh-display: 1.3; --lh-prose: 1.6; }
+
+/* ------------------------------------------------------------- 1c. 密度三档（§7.3 优先级链：兜底块之后、深色块之前） */
+html[data-density="compact"] { --row-h: 38px; }
+html[data-density="cozy"] { --row-h: 58px; }
+/* ---------------------------------------------------------------- 2. 深色档
+   只覆盖颜色类 token（见 DESIGN.md §2.4）：排版 / 布局 / 层级 / 动效 token 只在 :root 定义一次。 */
+html.dark,
+html[data-theme="dark"] {
+  color-scheme: dark;
+
+  --surface: #14110E;
+  --surface-raised: #1E1A16;
+  --surface-sunken: #0D0B09;
+  --surface-overlay: #241F1A;
+
+  --content: #F2EDE6;
+  --content-secondary: #A99E90;
+  /* 兼容别名（说明见浅色档） */
+  --ink-3: var(--content-secondary);
+  --muted: var(--content-secondary);
+
+  --accent: #E0A33E;
+  --accent-ink: #14110E;
+  --accent-wash: rgba(224, 163, 62, 0.10);
+  --accent-wash-strong: rgba(224, 163, 62, 0.14);
+  --accent-soft: rgba(224, 163, 62, 0.12);
+  --accent-ring: rgba(224, 163, 62, 0.30);
+
+  --signal: #E8735A;
+  --signal-wash: rgba(232, 115, 90, 0.10);
+  /* 对齐 --accent-ink 深色惯例（暖黑），与 --signal 配对 6.30:1 */
+  --signal-ink: #14110E;
+
+  --line: #3A332B;
+  --line-strong: #857A6A;
+  --track: #756A5B;
+  --thumb-halo: rgba(20, 17, 14, 0.95);
+
+  --veil: rgba(20, 17, 14, 0.80);
+  --veil-raised: rgba(30, 26, 22, 0.90);
+  --scrim: rgba(5, 4, 3, 0.62);
+  --row-hover: rgba(242, 237, 230, 0.05);
+  --row-active: rgba(242, 237, 230, 0.09);
+
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.42), 0 0 0 0.5px rgba(0, 0, 0, 0.30);
+  --shadow-2: 0 12px 32px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.36);
+  --shadow-3: 0 24px 64px rgba(0, 0, 0, 0.62);
+
+  --brand-a: #E8B45C;
+  --brand-b: #C97A3C;
+  --brand-ink: #14110E;
+
+  --ly-bg: #14110E;
+  --ly-ink: #F2EDE6;
+  --ly-ink-2: #A99E90;
+  --ly-accent: #E0A33E;
+  --ly-signal: #E8735A;
+  --ly-line: #3A332B;
+  --ly-track: #756A5B;
+}
+
+/* ---------------------------------------------------- 3. 强调色四档（§3.4）
+   键名冻结：cyan | blue | purple | orange；orange 为默认档。
+   JS 只写 data-accent，颜色真相只在这里。 */
+html[data-accent="orange"] {
+  --accent: #744A0D;
+  --accent-ink: #FFFDF8;
+  --accent-wash: rgba(116, 74, 13, 0.06);
+  --accent-wash-strong: rgba(116, 74, 13, 0.12);
+  --accent-soft: rgba(116, 74, 13, 0.11);
+  --accent-ring: rgba(116, 74, 13, 0.26);
+  --ly-accent: #E0A33E;
+}
+html[data-accent="cyan"] {
+  --accent: #075A51;
+  --accent-ink: #FFFDF8;
+  --accent-wash: rgba(7, 90, 81, 0.06);
+  --accent-wash-strong: rgba(7, 90, 81, 0.12);
+  --accent-soft: rgba(7, 90, 81, 0.11);
+  --accent-ring: rgba(7, 90, 81, 0.26);
+  --ly-accent: #4FD2BE;
+}
+html[data-accent="blue"] {
+  --accent: #09528E;
+  --accent-ink: #FFFDF8;
+  --accent-wash: rgba(9, 82, 142, 0.06);
+  --accent-wash-strong: rgba(9, 82, 142, 0.12);
+  --accent-soft: rgba(9, 82, 142, 0.11);
+  --accent-ring: rgba(9, 82, 142, 0.26);
+  --ly-accent: #63B3ED;
+}
+html[data-accent="purple"] {
+  --accent: #5A3FA0;
+  --accent-ink: #FFFDF8;
+  --accent-wash: rgba(90, 63, 160, 0.06);
+  --accent-wash-strong: rgba(90, 63, 160, 0.12);
+  --accent-soft: rgba(90, 63, 160, 0.11);
+  --accent-ring: rgba(90, 63, 160, 0.26);
+  --ly-accent: #B39DFF;
+}
+html.dark[data-accent="orange"] {
+  --accent: #E0A33E;
+  --accent-ink: #14110E;
+  --accent-wash: rgba(224, 163, 62, 0.10);
+  --accent-wash-strong: rgba(224, 163, 62, 0.14);
+  --accent-soft: rgba(224, 163, 62, 0.12);
+  --accent-ring: rgba(224, 163, 62, 0.30);
+  --ly-accent: #E0A33E;
+}
+html.dark[data-accent="cyan"] {
+  --accent: #4FD2BE;
+  --accent-ink: #14110E;
+  --accent-wash: rgba(79, 210, 190, 0.10);
+  --accent-wash-strong: rgba(79, 210, 190, 0.14);
+  --accent-soft: rgba(79, 210, 190, 0.12);
+  --accent-ring: rgba(79, 210, 190, 0.30);
+  --ly-accent: #4FD2BE;
+}
+html.dark[data-accent="blue"] {
+  --accent: #63B3ED;
+  --accent-ink: #14110E;
+  --accent-wash: rgba(99, 179, 237, 0.10);
+  --accent-wash-strong: rgba(99, 179, 237, 0.14);
+  --accent-soft: rgba(99, 179, 237, 0.12);
+  --accent-ring: rgba(99, 179, 237, 0.30);
+  --ly-accent: #63B3ED;
+}
+html.dark[data-accent="purple"] {
+  --accent: #B39DFF;
+  --accent-ink: #14110E;
+  --accent-wash: rgba(179, 157, 255, 0.10);
+  --accent-wash-strong: rgba(179, 157, 255, 0.14);
+  --accent-soft: rgba(179, 157, 255, 0.12);
+  --accent-ring: rgba(179, 157, 255, 0.30);
+  --ly-accent: #B39DFF;
+}
+
+/* 设置页色点：颜色来自 CSS，替代 JS 里的 hex（§3.4 / §8-12）。
+   浅/深两套共 8 条：色点显示的是「该预设在当前主题下的强调色」。 */
+.acc-dot[data-accent-key="orange"] { --dot: #744A0D; --dot-ink: #FFFDF8; }
+.acc-dot[data-accent-key="cyan"] { --dot: #075A51; --dot-ink: #FFFDF8; }
+.acc-dot[data-accent-key="blue"] { --dot: #09528E; --dot-ink: #FFFDF8; }
+.acc-dot[data-accent-key="purple"] { --dot: #5A3FA0; --dot-ink: #FFFDF8; }
+
+html.dark .acc-dot[data-accent-key="orange"],
+html[data-theme="dark"] .acc-dot[data-accent-key="orange"] { --dot: #E0A33E; --dot-ink: #14110E; }
+html.dark .acc-dot[data-accent-key="cyan"],
+html[data-theme="dark"] .acc-dot[data-accent-key="cyan"] { --dot: #4FD2BE; --dot-ink: #14110E; }
+html.dark .acc-dot[data-accent-key="blue"],
+html[data-theme="dark"] .acc-dot[data-accent-key="blue"] { --dot: #63B3ED; --dot-ink: #14110E; }
+html.dark .acc-dot[data-accent-key="purple"],
+html[data-theme="dark"] .acc-dot[data-accent-key="purple"] { --dot: #B39DFF; --dot-ink: #14110E; }
+
+/* ------------------------------------------------------- 4. 断点 token 覆盖
+   §9.2 要求所有宽度断点只出现在 css/responsive.css，故本文件的断点覆盖已迁到
+   responsive.css 顶部（单行块，声明不落在行首，同时满足 §3.1 的
+   `grep -nE '^\s*--[a-z0-9-]+\s*:'` 机械核对）。本文件只保留主题级赋值。 */
+
+/* ------------------------------------------------------------- 6. 高对比档
+   §3.8：浅 / 深两套；--ly-* 取深色高对比值（歌词页在两种主题下都是沉浸深色）。 */
+@media (prefers-contrast: more) {
+  :root,
+  html[data-theme="light"] {
+    --surface: #FFFDF8;
+    --surface-raised: #FFFFFF;
+    --surface-sunken: #F2ECE2;
+    --surface-overlay: #FFFFFF;
+    --content: #000000;
+    --content-secondary: #3A3229;
+    --ink-3: var(--content-secondary);
+    --muted: var(--content-secondary);
+    --accent: #6B430A;
+    --accent-ink: #FFFFFF;
+    --accent-wash: rgba(107, 67, 10, 0.06);
+    --accent-wash-strong: rgba(107, 67, 10, 0.12);
+    --accent-soft: rgba(107, 67, 10, 0.11);
+    --accent-ring: rgba(107, 67, 10, 0.30);
+    --signal: #8A2A1A;
+    --signal-wash: rgba(138, 42, 26, 0.10);
+    /* 对齐 --accent-ink 高对比浅色惯例，与 --signal 配对 8.65:1 */
+    --signal-ink: #FFFFFF;
+    --line: #A89C8A;
+    --line-strong: #5E5446;
+    --track: #5E5446;
+    --veil: #FFFDF8;
+    --veil-raised: #FFFFFF;
+    --scrim: rgba(0, 0, 0, 0.62);
+    --ly-bg: #000000;
+    --ly-ink: #FFFFFF;
+    --ly-ink-2: #E6DED2;
+    --ly-accent: #FFC860;
+    --ly-signal: #FF9A85;
+    --ly-line: #5E5446;
+    --ly-track: #8A7E6E;
+  }
+  html.dark,
+  html[data-theme="dark"] {
+    --surface: #0A0806;
+    --surface-raised: #14110E;
+    --surface-sunken: #000000;
+    --surface-overlay: #1E1A16;
+    --content: #FFFFFF;
+    --content-secondary: #E6DED2;
+    --ink-3: var(--content-secondary);
+    --muted: var(--content-secondary);
+    --accent: #FFC860;
+    --accent-ink: #0A0806;
+    --accent-wash: rgba(255, 200, 96, 0.10);
+    --accent-wash-strong: rgba(255, 200, 96, 0.14);
+    --accent-soft: rgba(255, 200, 96, 0.12);
+    --accent-ring: rgba(255, 200, 96, 0.34);
+    --signal: #FF9A85;
+    --signal-wash: rgba(255, 154, 133, 0.12);
+    /* 对齐 --accent-ink 高对比深色惯例，与 --signal 配对 9.72:1 */
+    --signal-ink: #0A0806;
+    --line: #5E554A;
+    --line-strong: #8A7E6E;
+    --track: #8A7E6E;
+    --veil: #0A0806;
+    --veil-raised: #1E1A16;
+    --scrim: rgba(0, 0, 0, 0.72);
+    --ly-bg: #000000;
+    --ly-ink: #FFFFFF;
+    --ly-ink-2: #E6DED2;
+    --ly-accent: #FFC860;
+    --ly-signal: #FF9A85;
+    --ly-line: #8A7E6E;
+    --ly-track: #8A7E6E;
+  }
+}

@@ -1,0 +1,793 @@
+//! 系统与维护类接口：网络信息、监听地址、重启、外部工具、开机自启、
+//! 缓存清理、用户权限。
+//!
+//! 这些 handler 与飞牛兼容层无关（`/music/api/v1/*` 不暴露它们），所以
+//! 业务逻辑留在本文件里；只有真正被两边共用的能力才下沉到 `domain`。
+
+use std::collections::HashMap;
+use std::net::UdpSocket;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
+
+use axum::body::Bytes;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, Method};
+use axum::response::Response;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::api::{admin, auth, json_body, ok, St};
+use crate::envelope::ApiError;
+use crate::util::{human_bytes, now_unix, q_trim};
+
+// ── 网络信息 ──────────────────────────────────────────────────────────────
+
+/// 取本机对外 IPv4：连一个外部地址但不发数据，只为让内核选出出口网卡。
+fn local_ipv4() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for probe in ["8.8.8.8:80", "114.114.114.114:80", "223.5.5.5:80"] {
+        let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        if sock.connect(probe).is_err() {
+            continue;
+        }
+        let Ok(addr) = sock.local_addr() else {
+            continue;
+        };
+        let ip = addr.ip().to_string();
+        if ip != "0.0.0.0" && !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    if out.is_empty() {
+        out.push("127.0.0.1".to_string());
+    }
+    out
+}
+
+fn port_of(addr: &str, def: &str) -> String {
+    match addr.rsplit_once(':') {
+        Some((_, p)) if !p.is_empty() => p.to_string(),
+        _ => def.to_string(),
+    }
+}
+
+pub async fn net(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let addr = st.cfg.listen_addr();
+    let port = port_of(&addr, "52100");
+    let ips = local_ipv4();
+    let mut urls: Vec<Value> = Vec::new();
+    for ip in ips.iter() {
+        urls.push(json!({
+            "label": if ip == "127.0.0.1" { "本机（HTTP）" } else { "浏览器（HTTP）" },
+            "url": format!("http://{ip}:{port}"),
+            "ip": ip,
+        }));
+    }
+    Ok(ok(json!({
+        "httpAddr": addr,
+        "httpPort": port,
+        "ips": ips,
+        "urls": urls,
+    })))
+}
+
+// ── 监听地址（runtime.json） ──────────────────────────────────────────────
+
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
+struct RuntimeConfig {
+    #[serde(default)]
+    addr: String,
+}
+
+fn runtime_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("runtime.json")
+}
+
+fn load_runtime(data_dir: &Path) -> RuntimeConfig {
+    std::fs::read(runtime_path(data_dir))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_runtime(data_dir: &Path, rc: &RuntimeConfig) -> Result<(), String> {
+    std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+    let body = serde_json::to_vec_pretty(rc).map_err(|e| e.to_string())?;
+    let path = runtime_path(data_dir);
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &body).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+/// `:52100`、`0.0.0.0:52100`、`[::]:52100`、`1.2.3.4:80` 都算合法。
+fn valid_listen(addr: &str) -> bool {
+    let addr = addr.trim();
+    if addr.is_empty() || addr.len() > 64 {
+        return false;
+    }
+    if !addr.contains(':') {
+        return false;
+    }
+    let port = port_of(addr, "");
+    match port.parse::<u32>() {
+        Ok(n) => (1..65536).contains(&n),
+        Err(_) => false,
+    }
+}
+
+pub async fn net_listen_get(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let saved = load_runtime(st.data_dir());
+    Ok(ok(json!({
+        "running": { "addr": st.cfg.listen_addr() },
+        "saved": { "addr": saved.addr },
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct AddrBody {
+    #[serde(default)]
+    pub addr: String,
+}
+
+pub async fn net_listen_set(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    admin(&st, &headers, &method, &q)?;
+    let b: AddrBody = json_body(&body, 1 << 14, "请求体不是合法 JSON")?;
+    let addr = b.addr.trim().to_string();
+    if !valid_listen(&addr) {
+        return Err(ApiError::bad_request(
+            "HTTP 监听地址格式不对，应形如 :52100 或 0.0.0.0:52100",
+        ));
+    }
+    save_runtime(st.data_dir(), &RuntimeConfig { addr: addr.clone() })
+        .map_err(|e| ApiError::internal(format!("写入 runtime.json 失败: {e}")))?;
+    Ok(ok(json!({
+        "addr": addr,
+        "saved": true,
+        "restartRequired": true,
+        "restartUrl": "/api/system/restart",
+    })))
+}
+
+// ── 重启 ──────────────────────────────────────────────────────────────────
+
+pub async fn system_restart(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    admin(&st, &headers, &method, &q)?;
+    if st.restart_requested() {
+        return Err(ApiError::new(
+            axum::http::StatusCode::CONFLICT,
+            "重启已在执行中，请等几秒再刷新",
+        ));
+    }
+    let exe = std::env::current_exe()
+        .map_err(|e| ApiError::internal(format!("取不到的当前程序路径: {e}")))?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    st.request_restart();
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(&args);
+    if let Some(dir) = exe.parent() {
+        cmd.current_dir(dir);
+    }
+    // 先落盘再起新进程：新进程会立刻抢端口，旧进程必须已经不再监听。
+    st.db.save();
+    match cmd.spawn() {
+        Ok(child) => {
+            let pid = child.id() as i64;
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(600));
+                std::process::exit(0);
+            });
+            Ok(ok(json!({ "restarting": true, "pid": pid })))
+        }
+        Err(e) => {
+            st.db.save();
+            Err(ApiError::internal(format!(
+                "启动新进程失败: {e}（服务已停止，请手动启动）"
+            )))
+        }
+    }
+}
+
+// ── 外部工具（ffmpeg / node） ─────────────────────────────────────────────
+
+const FFMPEG_URL: &str =
+    "https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-win32-x64.gz";
+
+fn tools_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("tools")
+}
+
+fn which(name: &str) -> String {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let exts: Vec<String> = if cfg!(windows) {
+        vec![
+            "exe".to_string(),
+            "cmd".to_string(),
+            "bat".to_string(),
+            String::new(),
+        ]
+    } else {
+        vec![String::new()]
+    };
+    for dir in std::env::split_paths(&path) {
+        for ext in exts.iter() {
+            let cand = if ext.is_empty() {
+                dir.join(name)
+            } else {
+                dir.join(format!("{name}.{ext}"))
+            };
+            if cand.is_file() {
+                return cand.to_string_lossy().to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn ffmpeg_path(data_dir: &Path) -> String {
+    let local = tools_dir(data_dir).join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+    if local.is_file() {
+        return local.to_string_lossy().to_string();
+    }
+    which("ffmpeg")
+}
+
+/// 取工具版本的第一行，最长 120 字符（Go 版同样截断）。
+fn tool_version(exe: &str, flag: &str) -> String {
+    if exe.is_empty() {
+        return String::new();
+    }
+    let out = std::process::Command::new(exe).arg(flag).output();
+    let Ok(out) = out else {
+        return String::new();
+    };
+    let text = if out.stdout.is_empty() {
+        String::from_utf8_lossy(&out.stderr).to_string()
+    } else {
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    let line = text.lines().next().unwrap_or("").trim().to_string();
+    line.chars().take(120).collect()
+}
+
+struct InstallState {
+    running: bool,
+    error: String,
+}
+
+static INSTALL: Mutex<InstallState> = Mutex::new(InstallState {
+    running: false,
+    error: String::new(),
+});
+
+pub async fn tools(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let ff = ffmpeg_path(st.data_dir());
+    let node = which("node");
+    let (installing, err) = {
+        let g = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
+        (g.running, g.error.clone())
+    };
+    Ok(ok(json!({
+        "ffmpeg": {
+            "installed": !ff.is_empty(),
+            "path": ff,
+            "version": tool_version(&ff, "-version"),
+            "installing": installing,
+            "error": err,
+            "url": FFMPEG_URL,
+            "note": "转码 APE/WMA/DSF 等浏览器放不了的格式要用它；不装也能听 flac/mp3",
+        },
+        "node": {
+            "installed": !node.is_empty(),
+            "path": node,
+            "version": tool_version(&node, "-v"),
+            "note": "洛雪自定义源脚本要靠 node 跑；内置源不需要",
+        },
+    })))
+}
+
+pub async fn tools_install(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    admin(&st, &headers, &method, &q)?;
+    {
+        let mut g = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
+        if g.running {
+            return Err(ApiError::new(
+                axum::http::StatusCode::CONFLICT,
+                "正在安装中，请稍候",
+            ));
+        }
+        g.running = true;
+        g.error.clear();
+    }
+    let dir = tools_dir(st.data_dir());
+    tokio::spawn(async move {
+        let result = download_ffmpeg(&dir).await;
+        let mut g = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
+        g.running = false;
+        g.error = match result {
+            Ok(()) => String::new(),
+            Err(e) => e,
+        };
+    });
+    Ok(ok(json!({ "started": true })))
+}
+
+/// 拉静态构建、解 gzip、落到 `<dir>/ffmpeg`（先写临时文件再改名，避免半截文件）。
+async fn download_ffmpeg(dir: &Path) -> Result<(), String> {
+    use std::io::Read;
+    std::fs::create_dir_all(dir).map_err(|e| format!("建目录失败：{e}"))?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(600))
+        .build()
+        .map_err(|e| format!("建客户端失败：{e}"))?;
+    let resp = client
+        .get(FFMPEG_URL)
+        .send()
+        .await
+        .map_err(|e| format!("下载失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("下载失败：HTTP {}", resp.status().as_u16()));
+    }
+    let raw = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("下载失败：{e}"))?;
+    let mut gz = flate2::read::GzDecoder::new(raw.as_ref());
+    let mut buf: Vec<u8> = Vec::new();
+    gz.read_to_end(&mut buf)
+        .map_err(|e| format!("解压失败：{e}"))?;
+    let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let tmp = dir.join("ffmpeg.tmp");
+    std::fs::write(&tmp, &buf).map_err(|e| format!("写入失败：{e}"))?;
+    let final_path = dir.join(name);
+    if final_path.exists() {
+        let _ = std::fs::remove_file(&final_path);
+    }
+    std::fs::rename(&tmp, &final_path).map_err(|e| format!("写入失败：{e}"))?;
+    Ok(())
+}
+
+// ── 开机自启（Windows 写 HKCU Run） ───────────────────────────────────────
+
+const AUTOSTART_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const AUTOSTART_VALUE: &str = "tingyu";
+
+fn autostart_supported() -> bool {
+    cfg!(windows)
+}
+
+fn autostart_command() -> String {
+    let Ok(exe) = std::env::current_exe() else {
+        return String::new();
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        format!("\"{}\"", exe.display())
+    } else {
+        format!("\"{}\" {}", exe.display(), args.join(" "))
+    }
+}
+
+fn autostart_state() -> (bool, String) {
+    if !cfg!(windows) {
+        return (false, String::new());
+    }
+    let out = std::process::Command::new("reg")
+        .args(["query", AUTOSTART_KEY, "/v", AUTOSTART_VALUE])
+        .output();
+    let Ok(out) = out else {
+        return (false, String::new());
+    };
+    if !out.status.success() {
+        return (false, String::new());
+    }
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    // 输出形如：  tingyu    REG_SZ    "C:\path\tingyu.exe" -data ...
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix(AUTOSTART_VALUE) {
+            if let Some(idx) = rest.find("REG_SZ") {
+                return (true, rest[idx + "REG_SZ".len()..].trim().to_string());
+            }
+        }
+    }
+    (true, String::new())
+}
+
+fn autostart_set(on: bool) -> Result<(), String> {
+    if on {
+        let cmd = autostart_command();
+        if cmd.is_empty() {
+            return Err("取不到的当前程序路径".to_string());
+        }
+        let out = std::process::Command::new("reg")
+            .args([
+                "add",
+                AUTOSTART_KEY,
+                "/v",
+                AUTOSTART_VALUE,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &cmd,
+                "/f",
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(())
+    } else {
+        let out = std::process::Command::new("reg")
+            .args(["delete", AUTOSTART_KEY, "/v", AUTOSTART_VALUE, "/f"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            // 值本来就不存在：删不掉的报错等于「已经是关的」，不当失败。
+            if err.contains("找不到") || err.to_lowercase().contains("unable to find") {
+                return Ok(());
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+pub async fn autostart_get(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let (enabled, cmd) = autostart_state();
+    Ok(ok(json!({
+        "supported": autostart_supported(),
+        "enabled": enabled,
+        "command": cmd,
+        "want": autostart_command(),
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct EnabledBody {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+pub async fn autostart_set_handler(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    admin(&st, &headers, &method, &q)?;
+    if !autostart_supported() {
+        return Err(ApiError::bad_request("当前系统不支持在应用内设置开机自启"));
+    }
+    let b: EnabledBody = json_body(&body, 1 << 14, "请求体不是合法 JSON")?;
+    autostart_set(b.enabled).map_err(ApiError::internal)?;
+    let (enabled, cmd) = autostart_state();
+    Ok(ok(json!({
+        "supported": true,
+        "enabled": enabled,
+        "command": cmd,
+    })))
+}
+
+// ── 缓存与临时文件 ────────────────────────────────────────────────────────
+
+#[cfg(windows)]
+fn disk_free(path: &Path) -> i64 {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            dir: *const u16,
+            free_to_caller: *mut u64,
+            total: *mut u64,
+            total_free: *mut u64,
+        ) -> i32;
+    }
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut free_to_caller: u64 = 0;
+    let mut total: u64 = 0;
+    let mut total_free: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_to_caller,
+            &mut total,
+            &mut total_free,
+        )
+    };
+    if ok == 0 {
+        0
+    } else {
+        free_to_caller as i64
+    }
+}
+
+#[cfg(not(windows))]
+fn disk_free(_path: &Path) -> i64 {
+    0
+}
+
+struct DirStat {
+    files: usize,
+    bytes: i64,
+    oldest: i64,
+    newest: i64,
+}
+
+fn stat_dir(dir: &Path) -> DirStat {
+    let mut st = DirStat {
+        files: 0,
+        bytes: 0,
+        oldest: 0,
+        newest: 0,
+    };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return st;
+    };
+    for e in rd.flatten() {
+        let Ok(md) = e.metadata() else { continue };
+        if !md.is_file() {
+            continue;
+        }
+        st.files += 1;
+        st.bytes += md.len() as i64;
+        let mtime = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if mtime > 0 {
+            if st.oldest == 0 || mtime < st.oldest {
+                st.oldest = mtime;
+            }
+            if mtime > st.newest {
+                st.newest = mtime;
+            }
+        }
+    }
+    st
+}
+
+/// 按「先删超过 min_age 的，再按最旧优先压到 max_bytes 以内」清理目录。
+fn prune_dir(dir: &Path, max_bytes: i64, min_age: Duration) -> (usize, i64) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let now = SystemTime::now();
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total: i64 = 0;
+    for e in rd.flatten() {
+        let Ok(md) = e.metadata() else { continue };
+        if !md.is_file() {
+            continue;
+        }
+        let mtime = md.modified().unwrap_or(now);
+        total += md.len() as i64;
+        files.push((mtime, md.len(), e.path()));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut removed = 0usize;
+    let mut freed = 0i64;
+    let mut keep: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    for (mtime, len, path) in files {
+        let expired = now
+            .duration_since(mtime)
+            .map(|age| age > min_age)
+            .unwrap_or(false);
+        if expired {
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+                freed += len as i64;
+                total -= len as i64;
+            }
+            continue;
+        }
+        keep.push((mtime, len, path));
+    }
+    for (_mtime, len, path) in keep {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+            freed += len as i64;
+            total -= len as i64;
+        }
+    }
+    (removed, freed)
+}
+
+fn tee_dir(st: &crate::state::AppState) -> PathBuf {
+    st.data_dir().join("tee")
+}
+
+pub async fn cache_stats(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let dir = st.covers_dir();
+    let s = stat_dir(&dir);
+    let free = disk_free(st.data_dir());
+    Ok(ok(json!({
+        "cover": {
+            "files": s.files,
+            "bytes": s.bytes,
+            "bytesTxt": human_bytes(s.bytes),
+            "oldest": crate::util::rfc3339(s.oldest),
+            "newest": crate::util::rfc3339(s.newest),
+        },
+        "teeDir": tee_dir(&st).to_string_lossy(),
+        "diskFree": free,
+        "diskFreeTxt": human_bytes(free),
+        "skipped": 0,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct PruneBody {
+    #[serde(default, rename = "maxMB")]
+    pub max_mb: i64,
+    #[serde(default, rename = "minAgeMin")]
+    pub min_age_min: i64,
+}
+
+pub async fn cache_prune(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    admin(&st, &headers, &method, &q)?;
+    let mut b: PruneBody = if body.is_empty() {
+        PruneBody::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    if b.max_mb <= 0 {
+        b.max_mb = 512;
+    }
+    if b.min_age_min <= 0 {
+        b.min_age_min = 30;
+    }
+    let (removed, freed) = prune_dir(
+        &st.covers_dir(),
+        b.max_mb.saturating_mul(1 << 20),
+        Duration::from_secs((b.min_age_min as u64).saturating_mul(60)),
+    );
+    Ok(ok(json!({
+        "removed": removed,
+        "freed": freed,
+        "freedTxt": human_bytes(freed),
+    })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct TeeBody {
+    #[serde(default, rename = "olderMin")]
+    pub older_min: i64,
+}
+
+pub async fn cache_clean_tee(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    admin(&st, &headers, &method, &q)?;
+    let mut b: TeeBody = if body.is_empty() {
+        TeeBody::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    if b.older_min <= 0 {
+        b.older_min = 60;
+    }
+    let dir = tee_dir(&st);
+    let (removed, freed) = prune_dir(
+        &dir,
+        0,
+        Duration::from_secs((b.older_min as u64).saturating_mul(60)),
+    );
+    Ok(ok(json!({
+        "removed": removed,
+        "freed": freed,
+        "freedTxt": human_bytes(freed),
+    })))
+}
+
+// ── 用户权限 ──────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct AdminBody {
+    #[serde(default)]
+    pub admin: bool,
+}
+
+pub async fn set_user_admin(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    admin(&st, &headers, &method, &q)?;
+    let b: AdminBody = json_body(&body, 1 << 20, "参数错误")?;
+    let name = name.trim().to_string();
+    let Some(mut user) = st.db.user(&name) else {
+        return Err(ApiError::not_found("用户不存在"));
+    };
+    if user.admin && !b.admin {
+        let admins = st.db.users().iter().filter(|u| u.admin).count();
+        if admins <= 1 {
+            return Err(ApiError::bad_request("至少要保留一个管理员"));
+        }
+    }
+    user.admin = b.admin;
+    st.db.put_user(user);
+    st.db.save();
+    Ok(ok(json!({ "ok": true, "admin": b.admin })))
+}
+
+/// `/healthz`：不需要鉴权，给探活用。
+pub async fn healthz() -> Response {
+    ok(json!({ "ok": true, "time": now_unix() }))
+}
+
+/// 兼容层/前端都可能带 `?addr=`：这里只做参数存在性校验的占位实现，
+/// 避免 handler 签名各处不一致（Go 版没有这个查询参数）。
+pub fn _unused_addr(q: &HashMap<String, String>) -> String {
+    q_trim(q, "addr")
+}

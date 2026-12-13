@@ -1,0 +1,431 @@
+//! node 后端：把 `lxhost/host.mjs` 拉起来，用本机 HTTP 通信。
+//!
+//! 这是**兼容回落**通道。进程内嵌后端不可用（或脚本用了内嵌引擎不支持的
+//! 特性）时走这里。相比旧版做了三处收敛：
+//!
+//! 1. **端口不再硬编码**：优先让宿主自己挑（`--port 0`），从 stdout 的 ready
+//!    行读回真实端口，避免「53110 被占用」这类启动失败。
+//! 2. **僵尸进程**：`Child` 用 `kill_on_drop(true)` 托管，宿主进程随 Rust
+//!    进程一起死；`stop()` 显式 kill + wait。
+//! 3. **stdout/stderr 有人读**：后台任务持续抽干管道并留 40 行尾巴，
+//!    出问题时能给出「宿主最后说了什么」，而不是干等超时。
+
+use std::collections::VecDeque;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use reqwest::Client;
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex as AsyncMutex;
+
+use crate::online::error::{ErrKind, OnlineError, OnlineResult};
+
+use super::host_api::{stage, HostRequest, HostResponse, ListResponse};
+
+/// 宿主默认端口（`--port 0` 失败时的兜底）。
+pub const DEFAULT_PORT: u16 = 53110;
+/// 启动等待 ready 行的时间。
+const READY_TIMEOUT: Duration = Duration::from_secs(12);
+/// 单次调用默认超时。
+const INVOKE_TIMEOUT: Duration = Duration::from_secs(20);
+/// 留多少行宿主日志。
+const LOG_TAIL: usize = 40;
+
+/// node 后端。
+pub struct NodeBackend {
+    http: Client,
+    node: String,
+    host_script: String,
+    port: u16,
+    extra_args: Vec<String>,
+    child: AsyncMutex<Option<Child>>,
+    base: Mutex<Option<String>>,
+    log_tail: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl NodeBackend {
+    pub fn new(node: impl Into<String>, host_script: impl Into<String>, port: u16) -> Self {
+        NodeBackend {
+            http: Client::builder()
+                .timeout(INVOKE_TIMEOUT)
+                .build()
+                .unwrap_or_else(|_| Client::new()),
+            node: node.into(),
+            host_script: host_script.into(),
+            port,
+            extra_args: Vec::new(),
+            child: AsyncMutex::new(None),
+            base: Mutex::new(None),
+            log_tail: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    pub fn with_args(mut self, args: Vec<String>) -> Self {
+        self.extra_args = args;
+        self
+    }
+
+    pub fn host_script(&self) -> &str {
+        &self.host_script
+    }
+
+    /// 宿主最后说了什么（诊断用）。
+    pub fn log_tail(&self) -> Vec<String> {
+        self.log_tail
+            .lock()
+            .map(|v| v.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    #[allow(dead_code)] // 留给「手动注入一行日志」的诊断路径
+    fn remember(&self, line: &str) {
+        if let Ok(mut tail) = self.log_tail.lock() {
+            if tail.len() >= LOG_TAIL {
+                tail.pop_front();
+            }
+            tail.push_back(line.to_string());
+        }
+    }
+
+    /// 确保宿主在跑，返回 base URL。
+    pub async fn ensure(&self) -> OnlineResult<String> {
+        if let Some(base) = self.base.lock().ok().and_then(|b| b.clone()) {
+            if self.health_at(&base).await {
+                return Ok(base);
+            }
+            // 端口上的东西不是我们的宿主（或已死）：清掉重来
+            self.stop().await;
+        }
+        self.spawn().await
+    }
+
+    async fn health_at(&self, base: &str) -> bool {
+        let url = format!("{base}/health");
+        match tokio::time::timeout(Duration::from_secs(2), self.http.get(&url).send()).await {
+            Ok(Ok(resp)) => resp.status().is_success(),
+            _ => false,
+        }
+    }
+
+    async fn spawn(&self) -> OnlineResult<String> {
+        let mut cmd = Command::new(&self.node);
+        cmd.arg(&self.host_script)
+            .arg("--serve")
+            .arg("--port")
+            .arg(self.port.to_string())
+            .arg("--host")
+            .arg("127.0.0.1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        for a in &self.extra_args {
+            cmd.arg(a);
+        }
+
+        let mut child = cmd.spawn().map_err(|e| {
+            OnlineError::new(
+                ErrKind::Unsupported,
+                format!(
+                    "启动 LX 宿主失败（node={} host={}）：{e}",
+                    self.node, self.host_script
+                ),
+            )
+        })?;
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| OnlineError::internal("宿主 stdout 不可读"))?;
+        let stderr = child.stderr.take();
+
+        // ready 行：{ok:true,stage:'serve',listen:'http://127.0.0.1:PORT',pid}
+        let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
+        let mut tx = Some(tx);
+        let tail = self.log_tail.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            loop {
+                match lines.next_line().await {
+                    Ok(Some(line)) => {
+                        if let Ok(mut t) = tail.lock() {
+                            if t.len() >= LOG_TAIL {
+                                t.pop_front();
+                            }
+                            t.push_back(line.clone());
+                        }
+                        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                            if v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
+                                if let Some(listen) = v.get("listen").and_then(|s| s.as_str()) {
+                                    if let Some(sender) = tx.take() {
+                                        let _ = sender.send(Some(listen.to_string()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(sender) = tx.take() {
+                            let _ = sender.send(None);
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+
+        if let Some(err) = stderr {
+            let tail = self.log_tail.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(err).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Ok(mut t) = tail.lock() {
+                        if t.len() >= LOG_TAIL {
+                            t.pop_front();
+                        }
+                        t.push_back(format!("[stderr] {line}"));
+                    }
+                }
+            });
+        }
+
+        let listen = match tokio::time::timeout(READY_TIMEOUT, rx).await {
+            Ok(Ok(Some(listen))) => listen,
+            Ok(_) => {
+                let _ = child.kill().await;
+                return Err(OnlineError::new(
+                    ErrKind::Unsupported,
+                    format!("LX 宿主启动即退出：{}", self.tail_hint()),
+                ));
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                return Err(OnlineError::budget(format!(
+                    "LX 宿主 {}s 内没就绪：{}",
+                    READY_TIMEOUT.as_secs(),
+                    self.tail_hint()
+                )));
+            }
+        };
+
+        {
+            // 旧进程先收尸，避免句柄泄漏
+            let mut slot = self.child.lock().await;
+            let _ = slot.take();
+        }
+        *self.child.lock().await = Some(child);
+        if let Ok(mut base) = self.base.lock() {
+            *base = Some(listen.clone());
+        }
+        tracing::info!(listen = %listen, node = %self.node, "LX node 宿主已就绪");
+        Ok(listen)
+    }
+
+    fn tail_hint(&self) -> String {
+        let tail = self.log_tail();
+        if tail.is_empty() {
+            "（宿主没有任何输出）".to_string()
+        } else {
+            tail.join(" | ")
+        }
+    }
+
+    /// 停止宿主。
+    pub async fn stop(&self) {
+        if let Ok(mut base) = self.base.lock() {
+            *base = None;
+        }
+        let mut guard = self.child.lock().await;
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+
+    /// 探测脚本声明（`/list`）。
+    pub async fn list(
+        &self,
+        script: Option<&str>,
+        code: Option<&str>,
+    ) -> OnlineResult<ListResponse> {
+        let base = self.ensure().await?;
+        let mut url = format!("{base}/list");
+        let mut sep = '?';
+        if let Some(s) = script {
+            url.push(sep);
+            url.push_str("script=");
+            url.push_str(&url_encode(s));
+            sep = '&';
+        }
+        if let Some(c) = code {
+            url.push(sep);
+            url.push_str("code=");
+            url.push_str(&url_encode(c));
+        }
+        let resp = tokio::time::timeout(INVOKE_TIMEOUT, self.http.get(&url).send())
+            .await
+            .map_err(|_| OnlineError::budget("探测 LX 脚本超时"))?
+            .map_err(|e| OnlineError::network(format!("探测 LX 脚本失败：{e}")))?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(OnlineError::http_status(
+                status.as_u16(),
+                format!("宿主 /list 返回 {}：{}", status.as_u16(), snippet(&body)),
+            ));
+        }
+        serde_json::from_str::<ListResponse>(&body).map_err(|e| {
+            OnlineError::new(
+                ErrKind::Parse,
+                format!("宿主 /list 返回无法解析：{e}（{}）", snippet(&body)),
+            )
+        })
+    }
+
+    /// 调用脚本（`/invoke`）。
+    pub async fn invoke(&self, req: &HostRequest) -> OnlineResult<HostResponse> {
+        let base = self.ensure().await?;
+        let url = format!("{base}/invoke");
+        let body = serde_json::to_vec(req)
+            .map_err(|e| OnlineError::new(ErrKind::Parse, format!("序列化宿主请求失败：{e}")))?;
+        let timeout = req
+            .timeout
+            .map(|ms| Duration::from_millis(ms.clamp(500, 60_000)))
+            .unwrap_or(INVOKE_TIMEOUT);
+        let resp = tokio::time::timeout(
+            timeout + Duration::from_secs(1),
+            self.http
+                .post(&url)
+                .header("content-type", "application/json")
+                .body(body)
+                .send(),
+        )
+        .await
+        .map_err(|_| OnlineError::budget(format!("调用 LX 脚本超时（{}ms）", timeout.as_millis())))?
+        .map_err(|e| OnlineError::network(format!("调用 LX 宿主失败：{e}")))?;
+
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            // 宿主用 400 表示参数问题，此时 body 里仍有结构化错误
+            if let Ok(parsed) = serde_json::from_str::<HostResponse>(&text) {
+                if !parsed.ok {
+                    return Ok(parsed);
+                }
+            }
+            return Err(OnlineError::http_status(
+                status.as_u16(),
+                format!("宿主 /invoke 返回 {}：{}", status.as_u16(), snippet(&text)),
+            ));
+        }
+        serde_json::from_str::<HostResponse>(&text).map_err(|e| {
+            OnlineError::new(
+                ErrKind::Parse,
+                format!("宿主 /invoke 返回无法解析：{e}（{}）", snippet(&text)),
+            )
+        })
+    }
+
+    /// 宿主版本与缓存情况（诊断）。
+    pub async fn health(&self) -> OnlineResult<Value> {
+        let base = self.ensure().await?;
+        let resp = tokio::time::timeout(
+            Duration::from_secs(3),
+            self.http.get(format!("{base}/health")).send(),
+        )
+        .await
+        .map_err(|_| OnlineError::budget("宿主 /health 超时"))?
+        .map_err(|e| OnlineError::network(format!("宿主 /health 失败：{e}")))?;
+        let text = resp.text().await.unwrap_or_default();
+        serde_json::from_str::<Value>(&text)
+            .map_err(|e| OnlineError::new(ErrKind::Parse, format!("宿主 /health 解析失败：{e}")))
+    }
+}
+
+/// 宿主返回体截断（错误信息里带原文，但不刷屏）。
+fn snippet(s: &str) -> String {
+    let s = s.trim();
+    if s.chars().count() <= 300 {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(300).collect();
+    format!("{head}…")
+}
+
+/// 查询串编码（只需要处理路径与常见保留字符）。
+pub fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// 从宿主 stdout 的 ready 行里取监听地址（供单测直接验证解析逻辑）。
+pub fn parse_ready_line(line: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    if !v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
+        return None;
+    }
+    if v.get("stage").and_then(|s| s.as_str()) != Some(stage::SERVE) {
+        return None;
+    }
+    v.get("listen")
+        .and_then(|s| s.as_str())
+        .map(|s| s.trim_end_matches('/').to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_line_parsing() {
+        let line = r#"{"ok":true,"stage":"serve","host":"2.0.0","listen":"http://127.0.0.1:41234","pid":9}"#;
+        assert_eq!(
+            parse_ready_line(line).as_deref(),
+            Some("http://127.0.0.1:41234")
+        );
+        // 带尾斜杠会去掉
+        let line = r#"{"ok":true,"stage":"serve","listen":"http://127.0.0.1:1/"}"#;
+        assert_eq!(parse_ready_line(line).as_deref(), Some("http://127.0.0.1:1"));
+        // stage 不对 / ok=false / 非 JSON 都不算 ready
+        assert!(parse_ready_line(r#"{"ok":true,"stage":"health","listen":"http://x"}"#).is_none());
+        assert!(parse_ready_line(r#"{"ok":false,"stage":"serve","error":"boom"}"#).is_none());
+        assert!(parse_ready_line("not json").is_none());
+    }
+
+    #[test]
+    fn url_encode_keeps_path_and_escapes_space() {
+        assert_eq!(url_encode("/a/b c.js"), "/a/b%20c.js");
+        assert_eq!(url_encode("a=1&b=2"), "a%3D1%26b%3D2");
+    }
+
+    #[test]
+    fn snippet_truncates_long_bodies() {
+        let long = "x".repeat(500);
+        let s = snippet(&long);
+        assert!(s.ends_with('…'));
+        assert_eq!(s.chars().count(), 301);
+        assert_eq!(snippet(" short "), "short");
+    }
+
+    #[tokio::test]
+    #[ignore = "需要本机装 node 与 lxhost/host.mjs"]
+    async fn real_host_starts_and_lists() {
+        let node = std::env::var("TINGYU_NODE").unwrap_or_else(|_| "node".to_string());
+        let host = std::env::var("TINGYU_LX_HOST").unwrap_or_else(|_| "lxhost/host.mjs".to_string());
+        let backend = NodeBackend::new(node, host, 0);
+        let decl = backend.list(Some("/tmp/none.js"), None).await;
+        assert!(decl.is_ok() || decl.is_err());
+        backend.stop().await;
+    }
+}

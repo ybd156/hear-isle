@@ -1,0 +1,34 @@
+[package]
+name = "tingyu-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+hex.workspace = true
+# media 模块（cover_backfill / cover_enrich / lyricfetch / bench）依赖
+# BoxFuture、StreamExt、select!、executor::block_on，不能删。
+futures = "0.3"
+rand.workspace = true
+lofty.workspace = true
+walkdir.workspace = true
+tracing.workspace = true
+
+# 在线源 / 下载队列 / LX 宿主：async 运行时、取消令牌、HTTP 客户端。
+tokio.workspace = true
+tokio-util.workspace = true
+reqwest.workspace = true
+
+# 内置在线源（网易云/酷我/咪咕/酷狗）的检索与取链实现。
+tingyu-sources = { path = "../tingyu-sources" }
+
+[features]
+default = []
+# 进程内嵌 LX 脚本引擎（rquickjs）。当前离线 registry 里没有 rquickjs，
+# 打开这个 feature 需要在有网环境补依赖；关闭时 `--lx-backend=auto`
+# 会直接降级到 node 后端（见 online::lx::embedded 的说明）。
+lx-embedded = []

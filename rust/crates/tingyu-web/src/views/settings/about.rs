@@ -1,0 +1,229 @@
+//! 设置 · 关于：版本、运行状态、扫描进度。
+
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+
+use crate::api::{self, ScanState, SettingsResp};
+use crate::components::icons::Icon;
+use crate::logic::{library, settings as settings_logic};
+use crate::state::store;
+use crate::views::{ErrLine, Spinner};
+
+#[component]
+pub fn About() -> impl IntoView {
+    let s = store();
+    let resp = RwSignal::new(Option::<SettingsResp>::None);
+    let scan = RwSignal::new(Option::<ScanState>::None);
+    let err = RwSignal::new(String::new());
+    let loading = RwSignal::new(true);
+
+    Effect::new(move |_| {
+        let _ = s.reload.get();
+        loading.set(true);
+        spawn_local(async move {
+            match settings_logic::load().await {
+                Ok(v) => resp.set(Some(v)),
+                Err(e) => err.set(e),
+            }
+            match api::scan_state().await {
+                Ok(v) => scan.set(Some(v)),
+                Err(e) => err.set(e),
+            }
+            loading.set(false);
+        });
+    });
+
+    let scan_pct = move || {
+        scan.get()
+            .filter(|s| s.total > 0)
+            .map(|s| (s.done as f64 / s.total as f64 * 100.0).min(100.0))
+            .unwrap_or(0.0)
+    };
+
+    view! {
+        <div class="ty-settings">
+            <ErrLine err=err />
+            <Show when=move || loading.get() fallback=|| ()>
+                <Spinner />
+            </Show>
+
+            <section class="ty-card">
+                <h2>"版本"</h2>
+                <div class="ty-row">
+                    <span class="name">"听屿"</span>
+                    <span class="dim">
+                        {move || resp.get().map(|r| r.version).unwrap_or_default()}
+                    </span>
+                </div>
+                <div class="ty-row">
+                    <span class="name">"当前用户"</span>
+                    <span class="dim">
+                        {move || resp.get().map(|r| r.user).unwrap_or_default()}
+                    </span>
+                </div>
+                <div class="ty-row">
+                    <span class="name">"数据目录"</span>
+                    <span class="dim small">
+                        {move || resp.get().map(|r| r.data_dir).unwrap_or_default()}
+                    </span>
+                </div>
+                <div class="ty-row">
+                    <span class="name">"FFmpeg"</span>
+                    <span class="dim small">
+                        {move || resp.get().map(|r| r.ffmpeg).unwrap_or_default()}
+                    </span>
+                </div>
+                <div class="ty-row">
+                    <span class="name">"在线音源"</span>
+                    <span class="dim">
+                        {move || {
+                            resp.get()
+                                .map(|r| {
+                                    if r.online.configured {
+                                        if r.online.healthy { "已配置 · 正常".to_string() }
+                                        else { format!("已配置 · 异常：{}", r.online.error) }
+                                    } else {
+                                        "未配置".to_string()
+                                    }
+                                })
+                                .unwrap_or_default()
+                        }}
+                    </span>
+                </div>
+            </section>
+
+            <section class="ty-card">
+                <h2>"曲库统计"</h2>
+                <div class="ty-stat-row">
+                    <div class="ty-stat">
+                        <span class="num">
+                            {move || resp.get().map(|r| r.stats.tracks).unwrap_or(0)}
+                        </span>
+                        <span class="lbl">"曲目"</span>
+                    </div>
+                    <div class="ty-stat">
+                        <span class="num">
+                            {move || resp.get().map(|r| r.stats.albums).unwrap_or(0)}
+                        </span>
+                        <span class="lbl">"专辑"</span>
+                    </div>
+                    <div class="ty-stat">
+                        <span class="num">
+                            {move || resp.get().map(|r| r.stats.artists).unwrap_or(0)}
+                        </span>
+                        <span class="lbl">"艺术家"</span>
+                    </div>
+                    <div class="ty-stat">
+                        <span class="num">
+                            {move || resp.get().map(|r| r.stats.hidden).unwrap_or(0)}
+                        </span>
+                        <span class="lbl">"已隐藏"</span>
+                    </div>
+                </div>
+            </section>
+
+            <section class="ty-card">
+                <div class="ty-sec-head">
+                    <h2>"扫描状态"</h2>
+                    <div class="ty-actions">
+                        <button class="ty-btn ghost" on:click=move |_| library::rescan(s, false)>
+                            <Icon name="i-sparkle" />
+                            "增量扫描"
+                        </button>
+                        <button class="ty-btn ghost" on:click=move |_| library::rescan(s, true)>
+                            <Icon name="i-swap" />
+                            "全量重扫"
+                        </button>
+                        <Show
+                            when=move || scan.get().map(|x| x.running).unwrap_or(false)
+                            fallback=|| ()
+                        >
+                            <button
+                                class="ty-btn ghost"
+                                on:click=move |_| {
+                                    spawn_local(async move {
+                                        match api::scan_stop().await {
+                                            Ok(_) => crate::state::toast("正在停止…"),
+                                            Err(e) => crate::state::toast_err(&e),
+                                        }
+                                    });
+                                }
+                            >
+                                <Icon name="i-close" />
+                                "停止"
+                            </button>
+                        </Show>
+                    </div>
+                </div>
+                <p class="dim">
+                    {move || {
+                        scan.get()
+                            .map(|x| {
+                                if x.running {
+                                    format!(
+                                        "扫描中 {}/{} · 新增 {} · 更新 {} · 移除 {} · 失败 {}",
+                                        x.done, x.total, x.added, x.updated, x.removed, x.failed
+                                    )
+                                } else if x.error.is_empty() {
+                                    "空闲".to_string()
+                                } else {
+                                    format!("上次扫描出错：{}", x.error)
+                                }
+                            })
+                            .unwrap_or_else(|| "空闲".to_string())
+                    }}
+                </p>
+                <div class="ty-progress">
+                    <span style=move || format!("width:{:.0}%", scan_pct())></span>
+                </div>
+            </section>
+
+            <section class="ty-card">
+                <h2>"快捷键"</h2>
+                <div class="ty-kbd-list">
+                    <div><kbd>"Space"</kbd><span>"播放 / 暂停"</span></div>
+                    <div><kbd>"←"</kbd><span>"后退 5 秒"</span></div>
+                    <div><kbd>"→"</kbd><span>"前进 5 秒"</span></div>
+                    <div><kbd>"J"</kbd><span>"上一首"</span></div>
+                    <div><kbd>"K"</kbd><span>"下一首"</span></div>
+                    <div><kbd>"L"</kbd><span>"显示歌词"</span></div>
+                    <div><kbd>"Q"</kbd><span>"播放队列"</span></div>
+                </div>
+            </section>
+
+            <section class="ty-card">
+                <h2>"日志与诊断"</h2>
+                <div class="ty-actions">
+                    <a class="ty-btn ghost" href="#/logs">
+                        <Icon name="i-info" />
+                        "查看运行日志"
+                    </a>
+                    <button
+                        class="ty-btn ghost"
+                        on:click=move |_| {
+                            let ok = move || {
+                                spawn_local(async move {
+                                    match api::downloads_clear(false).await {
+                                        Ok(_) => crate::state::toast("已清空下载记录（文件保留）"),
+                                        Err(e) => crate::state::toast_err(&e),
+                                    }
+                                });
+                            };
+                            s.confirm(
+                                "清空下载记录",
+                                "只删记录，已下载的文件留在磁盘上。",
+                                "清空",
+                                true,
+                                ok,
+                            );
+                        }
+                    >
+                        <Icon name="i-close" />
+                        "清空下载记录"
+                    </button>
+                </div>
+                <p class="dim small">"日志里带请求路径与耗时，排查白屏、接口 500 先看这里。"</p>
+            </section>
+        </div>
+    }
+}
