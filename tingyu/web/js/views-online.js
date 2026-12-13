@@ -1088,6 +1088,13 @@ function itemQuality(it) {
   const q = (it && it.quality) ? String(it.quality).trim() : '';
   if (!q) return '-';
   const f = q.split(/\s+/);
+  const last = f[f.length - 1].toLowerCase();
+  // 档位就三种：128k / 320k / 无损。脚本常把**容器格式**塞进 quality（"flac"），
+  // 而格式列另有一份（"MP3"），直接透传就会出现「格式 MP3、音质 flac」这种自相矛盾。
+  if (/^\d{2,4}k$/.test(last)) return last;
+  if (/^(flac|alac|wav|ape|dsf|dff|lossless|hires|sq)$/.test(last)) return '无损';
+  // 纯容器格式名说明这一行没报档位：交给懒补全的码率去填，这里先留空。
+  if (/^(mp3|m4a|aac|ogg|opus|wma)$/.test(last)) return '-';
   return f.length > 1 ? f[f.length - 1] : q;
 }
 

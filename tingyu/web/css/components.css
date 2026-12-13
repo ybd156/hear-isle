@@ -325,27 +325,36 @@ input[type="range"]::-moz-range-thumb {
 
 /* 本地列表（歌单/专辑/搜索结果）：多余宽度全部留给「标题」。
    以前专辑列跟着一起被撑宽，短专辑名下就是一大片空白，看着像少了一列。
-   注意列序：勾选框(1) / 序号(2) / 标题(3) / 专辑(4) / 格式(5) / 时长(6) / 操作(7)。 */
-.tracks-wrap:not([data-kind]) .tracks thead th:nth-child(4) {
+   注意列序：勾选框(1) / 序号(2) / 标题(3) / 歌手(4) / 专辑(5) / 格式(6) / 时长(7) / 操作(8)。 */
+.tracks-wrap:not([data-kind]) .tracks thead th:nth-child(5) {
   width: 1%;
   white-space: nowrap;
 }
 
-.tracks-wrap:not([data-kind]) .tracks tbody td:nth-child(4) { white-space: nowrap; }
+.tracks-wrap:not([data-kind]) .tracks tbody td:nth-child(5) { white-space: nowrap; }
 
 /* 格式/来源列按内容宽度走：宽度压到 1% 会让「网易云」竖着折行。 */
-.tracks-wrap:not([data-kind]) .tracks thead th:nth-child(5),
-.tracks-wrap:not([data-kind]) .tracks tbody td:nth-child(5) {
+.tracks-wrap:not([data-kind]) .tracks thead th:nth-child(6),
+.tracks-wrap:not([data-kind]) .tracks tbody td:nth-child(6) {
   width: 1%;
   white-space: nowrap;
   padding-right: var(--sp-4);
 }
 
 /* 时长列同理：它是右对齐的，宽度一宽，数字左边就是一条空带。 */
-.tracks-wrap:not([data-kind]) .tracks thead th:nth-child(6),
-.tracks-wrap:not([data-kind]) .tracks tbody td:nth-child(6) {
+.tracks-wrap:not([data-kind]) .tracks thead th:nth-child(7),
+.tracks-wrap:not([data-kind]) .tracks tbody td:nth-child(7) {
   width: 1%;
   white-space: nowrap;
+}
+
+/* 歌手列：单独一列、不折行太长就省略，鼠标悬停给全名（title 已带） */
+.tracks .art {
+  width: 1%;
+  max-width: 14em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* 勾选列：只放一个复选框，宽度压到最窄，别抢标题的位置 */

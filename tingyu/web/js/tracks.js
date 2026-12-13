@@ -67,10 +67,12 @@ function trackRow(t, i, ctx) {
         ? `<img loading="lazy" src="${esc(trackCoverSrc(t))}" alt="">` : BRAND_SVG}</span>
         <div class="tt-txt">
           <span class="link" data-act="play" data-idx="${i}">${esc(t.title)}</span>
-          <small><span class="link" data-act="artist" data-id="${esc(t.artistId)}">${esc(t.artist)}</span>${spec ? ' · ' + esc(spec) : ''}</small>
+          ${spec ? `<small>${esc(spec)}</small>` : ''}
         </div>
       </div>
     </td>
+    <td class="hide-m art"><span class="link" data-act="artist" data-id="${esc(t.artistId)}"
+      title="${esc(t.artist)}">${esc(t.artist)}</span></td>
     <td class="hide-m"><span class="link" data-act="album" data-id="${esc(t.albumId)}">${esc(t.album)}</span></td>
     <td class="hide-m">${t.onlineSource
       ? `<span class="tag src" title="在线播放：音频实时取自 ${esc(window.TY.srcLabel(t.onlineSource))}">${esc(window.TY.srcLabel(t.onlineSource))}</span>`
@@ -115,7 +117,7 @@ function trackTable(tracks, ctxName) {
   // data-ctxname 是给翻页用的显式域名：ctx 键里带首曲 id，靠 split(':') 猜域名
   // 一旦域名自身含冒号（搜索词、文件夹路径）就会猜错，翻页后整张表退化成 all。
   return `<div class="tracks-wrap" data-ctx="${esc(key)}" data-ctxname="${esc(ctxName || '')}">${selBar()}<table class="tracks">
-    <thead><tr><th class="sel"><input type="checkbox" class="sel-all" data-sel-all aria-label="全选本页"></th><th></th><th>标题</th><th class="hide-m">专辑</th><th class="hide-m">格式</th><th class="num">时长</th><th class="act"></th></tr></thead>
+    <thead><tr><th class="sel"><input type="checkbox" class="sel-all" data-sel-all aria-label="全选本页"></th><th></th><th>标题</th><th class="hide-m art">歌手</th><th class="hide-m">专辑</th><th class="hide-m">格式</th><th class="num">时长</th><th class="act"></th></tr></thead>
     <tbody>${slice.map((t, i) => trackRow(t, start + i, ctxName)).join('')}</tbody></table>${pager}</div>`;
 }
 

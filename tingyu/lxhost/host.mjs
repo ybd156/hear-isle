@@ -347,6 +347,17 @@ function makeUtils() {
       },
       concat: (list, len) => Buffer.concat(list.map(toBuf), len),
       isBuffer: (b) => Buffer.isBuffer(b),
+      // 洛雪官方源（网易云/QQ 等）大量用 utils.buffer.bufToString 解响应体，
+      // 缺了它整份脚本第一句就抛 "bufToString is not a function"，等于该源全废。
+      bufToString: (b, encoding) => {
+        if (b == null) return '';
+        const enc = encoding || 'utf8';
+        if (typeof b === 'string') return b;
+        if (Buffer.isBuffer(b)) return b.toString(enc);
+        if (b instanceof ArrayBuffer) return Buffer.from(b).toString(enc);
+        if (ArrayBuffer.isView(b)) return Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString(enc);
+        return Buffer.from(b).toString(enc);
+      },
     },
     crypto: {
       md5: (data) => crypto.createHash('md5').update(toBuf(data)).digest('hex'),
