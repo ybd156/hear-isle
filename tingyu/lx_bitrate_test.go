@@ -107,6 +107,28 @@ func TestLXScriptDeadRecent(t *testing.T) {
 	}
 }
 
+func TestLXLinkMemo(t *testing.T) {
+	lxLinkCache.Delete("wy\x00memo1")
+	if _, ok := lxMemoGet("wy", "memo1"); ok {
+		t.Fatal("空缓存不该命中")
+	}
+	lxMemoPut("wy", "memo1", lxLink{URL: "https://x/1.flac"})
+	got, ok := lxMemoGet("wy", "memo1")
+	if !ok || got.URL != "https://x/1.flac" {
+		t.Fatalf("刚写入的直链应命中，实际 ok=%v url=%q", ok, got.URL)
+	}
+	// 空 URL 不写缓存，否则「取链失败」会被当成结果缓存下来
+	lxMemoPut("wy", "memo2", lxLink{})
+	if _, ok := lxMemoGet("wy", "memo2"); ok {
+		t.Fatal("空直链不该进缓存")
+	}
+	// 过期即失效
+	lxLinkCache.Store("wy\x00memo3", lxLinkMemo{link: lxLink{URL: "https://x/3.flac"}, at: time.Now().Add(-lxLinkMemoTTL - time.Minute)})
+	if _, ok := lxMemoGet("wy", "memo3"); ok {
+		t.Fatal("超过 TTL 的直链应失效")
+	}
+}
+
 // 「15 个脚本全报 context deadline exceeded」的根因是整条链共用一个 deadline，
 // 一个卡死的中转域名就能把后面全部饿死。改成按波并发后，判据变成「剩余预算」。
 func TestLXRemaining(t *testing.T) {
