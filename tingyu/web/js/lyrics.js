@@ -5,12 +5,16 @@
 
 function parseLRC(text) {
   const out = [];
+  // LRC 里的 [offset:±毫秒] 是全局偏移：正值=歌词整体提前，负值=延后。
+  // 以前直接丢掉它，带 offset 的歌词就会整段偏几百毫秒，看起来「不同步」。
+  const om = text.match(/\[offset:\s*([+-]?\d+)\s*\]/i);
+  const shift = om ? -parseInt(om[1], 10) / 1000 : 0;
   text.split(/\r?\n/).forEach(line => {
     const m = line.match(/\[(\d{1,2}):(\d{1,2})(?:[.:](\d{1,3}))?\](.*)/);
     if (m) {
       const t = parseInt(m[1]) * 60 + parseInt(m[2]) + (m[3] ? parseInt(m[3].padEnd(3, '0')) / 1000 : 0);
       const txt = m[4].trim();
-      if (txt) out.push({ t, txt });
+      if (txt) out.push({ t: Math.max(0, t + shift), txt });
     }
   });
   if (!out.length && text.trim()) {
