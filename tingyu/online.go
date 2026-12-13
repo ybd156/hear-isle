@@ -1443,10 +1443,10 @@ func (a *API) handleOnlinePreview(w http.ResponseWriter, r *http.Request) {
 		if _, _, on := a.lx.enabledFor(src); !on {
 			return nil, fmt.Errorf("源 %s 未启用自定义源脚本", src)
 		}
-		// 播放预算：脚本按波并发（一次 3 个），6 秒连第一波都跑不完——实测第一波里
-		// 一个脚本探中转镜像就吃掉 6 秒，后面 12 个脚本连 invoke 都发不出去，
-		// 用户看到的是「lx 全挂」。给到 12 秒，够跑 2~3 波；真要更慢就交给后面的兜底。
-		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+		// 播放预算：脚本按波并发（一次 3 个）。6 秒连第一波都跑不完（一个脚本探中转
+		// 镜像就能吃掉 6 秒），12 秒仍只够 2~3 波，靠后的脚本经常没被试到。
+		// 现按「宁可多等几秒也要拿到链」调到 20 秒；首字节慢一点好过整首放不出来。
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 		// 时长用来判「这条直链是不是 30 秒试听片段」（拿不到就不判）。
 		interval := 0
 		if t := a.db.Track(onlineTrackID(q.Get("source"), q.Get("id"))); t != nil {
