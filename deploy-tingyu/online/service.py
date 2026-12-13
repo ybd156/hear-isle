@@ -1615,6 +1615,66 @@ def stream_preview(song, handler) -> None:
         resp.close()
 
 
+# 歌单一次最多回多少首：够大（普通歌单几百首）又不至于把内存和界面拖垮。
+PLAYLIST_MAX_TRACKS = int(_env_float("PLAYLIST_MAX_TRACKS", 1000.0, 30.0))
+# 批量取单曲详情时每批多少个 id：URL 太长会被网关截断，100 实测稳。
+_SONG_DETAIL_BATCH = 100
+
+
+def _netease_song_row(t: dict, pl_cover: str = "") -> dict:
+    """网易单曲 → 统一行。v6 接口给 ar/al/dt，老接口给 artists/album/duration。"""
+    if not isinstance(t, dict):
+        return {}
+    ar = t.get("ar")
+    if not isinstance(ar, list):
+        ar = t.get("artists") or []
+    al = t.get("al")
+    if not isinstance(al, dict):
+        al = t.get("album") or {}
+    singers = ",".join([a.get("name", "") for a in ar if isinstance(a, dict)])
+    dt = t.get("dt") or t.get("duration") or 0
+    return {
+        "source": "netease",
+        "id": str(t.get("id") or ""),
+        "name": t.get("name") or "",
+        "singer": singers,
+        "album": al.get("name") or "",
+        # 单曲不一定带专辑图，退化成歌单封面，列表里至少不是空白
+        "cover": al.get("picUrl") or pl_cover,
+        "duration_s": int(dt / 1000),
+        "has_lyric": True,
+    }
+
+
+def _netease_songs_by_ids(ids: list, pl_cover: str = "") -> list:
+    """按 id 批量取单曲详情（歌单接口只回前 10 首时用来补齐）。单批失败不影响其它批。"""
+    import json as _json
+    import requests as _rq
+
+    out: list = []
+    for i in range(0, len(ids), _SONG_DETAIL_BATCH):
+        # 接口要数字 id（带引号的字符串也能解析，但没必要冒这个险）
+        chunk = [int(x) for x in ids[i:i + _SONG_DETAIL_BATCH] if str(x).isdigit()]
+        if not chunk:
+            continue
+        api = ("https://music.163.com/api/song/detail?ids="
+               + _json.dumps(chunk, separators=(",", ":")))
+        try:
+            resp = _rq.get(api, headers={"User-Agent": _PREVIEW_UA,
+                                         "Referer": "https://music.163.com/"},
+                           timeout=(10, max(20, int(HTTP_TIMEOUT))))
+            data = resp.json() or {}
+        except Exception as err:  # noqa: BLE001
+            LOG.warning("[playlist] 补曲目详情失败 ids=%d: %s: %s",
+                        len(chunk), type(err).__name__, err)
+            continue
+        for t in (data.get("songs") or []):
+            row = _netease_song_row(t, pl_cover)
+            if row.get("id"):
+                out.append(row)
+    return out
+
+
 def do_playlist(raw: str, source: str = "netease") -> dict:
     """解析歌单链接/ID，支持 netease / kuwo。"""
     import re as _re
@@ -1642,25 +1702,23 @@ def do_playlist(raw: str, source: str = "netease") -> dict:
     pl = (data or {}).get("playlist") or {}
     if not pl:
         raise ApiError(404, "playlist not found or private")
-    tracks = []
     pl_cover = pl.get("coverImgUrl") or ""
-    for t in (pl.get("tracks") or []):
-        if not isinstance(t, dict):
-            continue
-        ar = t.get("ar") or []
-        al = t.get("al") or {}
-        singers = ",".join([a.get("name", "") for a in ar if isinstance(a, dict)])
-        tracks.append({
-            "source": "netease",
-            "id": str(t.get("id") or ""),
-            "name": t.get("name") or "",
-            "singer": singers,
-            "album": al.get("name") or "",
-            # 单曲不一定带专辑图，退化成歌单封面，列表里至少不是空白
-            "cover": al.get("picUrl") or pl_cover,
-            "duration_s": int((t.get("dt") or 0) / 1000),
-            "has_lyric": True,
-        })
+    tracks = [_netease_song_row(t, pl_cover) for t in (pl.get("tracks") or [])]
+    tracks = [t for t in tracks if t.get("id")]
+    # 普通歌单的 detail 接口只回前 10 首（trackIds / trackCount 才是全量），
+    # 且 n=1000 这个参数早就不再生效；缺的部分按 id 批量补回来，否则界面永远只有 10 首。
+    ids = [str(x.get("id") or "") for x in (pl.get("trackIds") or []) if isinstance(x, dict)]
+    ids = [x for x in ids if x]
+    want = int(pl.get("trackCount") or len(ids) or 0)
+    if ids and len(tracks) < min(want or len(ids), PLAYLIST_MAX_TRACKS):
+        have = {t["id"] for t in tracks}
+        missing = [x for x in ids if x not in have][:max(0, PLAYLIST_MAX_TRACKS - len(tracks))]
+        extra = _netease_songs_by_ids(missing, pl_cover)
+        if extra:
+            pos = {x: i for i, x in enumerate(ids)}
+            tracks = sorted(tracks + extra, key=lambda t: pos.get(t["id"], len(pos)))
+            LOG.info("[playlist] %s 详情只给 %d 首，已按 trackIds 补到 %d 首",
+                     pid, len(have), len(tracks))
     return {"name": pl.get("name") or "", "cover": pl.get("coverImgUrl") or "",
             "count": len(tracks), "tracks": tracks}
 

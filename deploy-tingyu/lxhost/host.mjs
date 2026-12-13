@@ -21,6 +21,7 @@ import vm from 'node:vm';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import http from 'node:http';
+import { AsyncLocalStorage } from 'node:async_hooks';
 
 const HOST_VERSION = '0.1.0';
 const LX_VERSION = '2.0.0';
@@ -45,6 +46,25 @@ const log = (...a) => {
     process.stderr.write(`[lxhost] ${a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ')}\n`);
   } catch {}
 };
+
+// 取链请求的日志按「一次 invoke」缓冲：脚本普遍会并发打几个镜像、谁先回用谁，
+// 落选的请求在成功之后才收尾，直接写日志会让人以为「成功了还在往下试」。
+// 成功时整批丢弃（/invoke ok 那行已经说明结果），失败/超时时整批打出，调试不受影响。
+// 需要看每一次请求时设环境变量 LX_LOG_REQUESTS=1。
+const VERBOSE_REQ = process.env.LX_LOG_REQUESTS === '1';
+const reqLog = new AsyncLocalStorage();
+
+function noteReq(line) {
+  if (VERBOSE_REQ) return log(line);
+  const buf = reqLog.getStore();
+  if (buf) buf.push(line);
+  else log(line); // CLI 单次调用 / 非 invoke 路径：照常打
+}
+
+function flushReq(buf) {
+  for (const line of buf) log(line);
+  buf.length = 0;
+}
 
 const emit = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
 
@@ -283,12 +303,12 @@ function makeLxRequest(instanceName) {
         body: raw.toString('utf8'),
         raw,
       };
-      log(`[${instanceName}] lx.request ${method} ${url} -> ${res.status} ${raw.length}B ${Date.now() - started}ms`);
+      noteReq(`[${instanceName}] lx.request ${method} ${url} -> ${res.status} ${raw.length}B ${Date.now() - started}ms`);
       cb(null, resp);
     })().catch((err) => {
       const e = new Error(normalizeNetErr(err, options.timeout));
       e.name = (err && err.name) || 'Error';
-      log(`[${instanceName}] lx.request 失败 ${String(url)}: ${e.message}`);
+      noteReq(`[${instanceName}] lx.request 失败 ${String(url)}: ${e.message}`);
       try {
         cb(e);
       } catch (cbErr) {
@@ -885,10 +905,20 @@ async function startServe(args) {
         const quality = typeof body.quality === 'string' ? body.quality : null;
         const info = body.info && typeof body.info === 'object' ? body.info : {};
 
-        // 同一实例串行，避免脚本内部共享状态竞态
-        const run = inst.chain.then(() => inst.invoke({ source, action, quality, info }));
-        inst.chain = run.catch(() => {});
-        const result = await withTimeout(run, Number(body.timeout) > 0 ? Number(body.timeout) : requestTimeout, 'request');
+        // 同一实例串行，避免脚本内部共享状态竞态。
+        // 整段放进 reqLog.run，让脚本内部发出的 lx.request 日志落到本次调用的缓冲里。
+        const buf = [];
+        let result;
+        try {
+          result = await reqLog.run(buf, () => {
+            const run = inst.chain.then(() => inst.invoke({ source, action, quality, info }));
+            inst.chain = run.catch(() => {});
+            return withTimeout(run, Number(body.timeout) > 0 ? Number(body.timeout) : requestTimeout, 'request');
+          });
+        } catch (e) {
+          flushReq(buf); // 失败时把这次调用打过的请求全打出来，方便定位是哪个镜像挂了
+          throw e;
+        }
 
         log(`/invoke ${path.basename(inst.scriptPath)} ${source}/${action} ok ${Date.now() - started}ms`);
         return sendJson(res, 200, { ok: true, stage: 'request', source, action, quality, result: toJsonSafe(result) });
