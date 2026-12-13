@@ -784,6 +784,11 @@ const lxBind = () => {
                   <small>本源拿不到直链时，按下面的顺序去别的源找同名可播版本；找不到就用试听片段</small></span>
                 <input type="checkbox" id="setCrossOff" ${st.crossOff ? '' : 'checked'}>
               </label>
+              <label class="set-toggle">
+                <span class="set-toggle-txt">只用自定义源取链
+                  <small>开了以后，启用了洛雪脚本的源只认脚本给的直链：不再回落 Go 原生源、跨源兜底和内置解析，脚本全挂就直接报错。只想用自己挑的脚本时打开</small></span>
+                <input type="checkbox" id="setLXOnly" ${st.lxOnly ? 'checked' : ''}>
+              </label>
               <div class="co-head">
                 <span class="co-label">兜底顺序<span class="set-dim">越靠前越先尝试</span></span>
                 <button class="btn ghost small" type="button" id="setCrossReset"
@@ -1347,6 +1352,7 @@ const lxBind = () => {
           sourceLimit: $('#setSrcLimit') ? Number($('#setSrcLimit').value) : st.sourceLimit,
           previewQuality: $('#setPreviewQuality') ? $('#setPreviewQuality').value : st.previewQuality,
           lyricPrefer: $('#setLyricPrefer') ? $('#setLyricPrefer').value : st.lyricPrefer,
+          lxOnly: $('#setLXOnly') ? $('#setLXOnly').checked : st.lxOnly,
         },
       });
       toast('已保存');
@@ -1440,6 +1446,7 @@ const lxBind = () => {
           sourceLimit: Number(pick('#setSrcLimit', 50)),
           previewQuality: pick('#setPreviewQuality', 'auto'),
           lyricPrefer: pick('#setLyricPrefer', 'auto'),
+          lxOnly: $('#setLXOnly') ? $('#setLXOnly').checked : st.lxOnly,
         },
       });
       toast('已保存');

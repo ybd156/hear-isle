@@ -1702,22 +1702,23 @@ function rescueShortClip() {
 
 async function downloadAll(list) {
   if (!list.length) return;
-  let ok = 0, fail = 0;
-  for (let i = 0; i < list.length; i++) {
-    const it = list[i];
-    toast(`下载中 ${i + 1}/${list.length}：${it.name}`);
-    try {
-      await api('/api/online/download', {
-        method: 'POST',
-        body: { source: it.source, id: it.id, token: it.token, name: it.name, singer: it.singer, album: it.album, cover: it.cover || '' },
-      });
-      ok++;
-    } catch (e) {
-      fail++;
-    }
+  // 整单交给服务端排队：以前是一首一首串行等，界面上永远只有正在下的那一首，
+  // 后面的既不在「正在下载」里也没有任何提示，看起来就像点了没反应。
+  const items = list
+    .filter(it => it && it.source && it.id)
+    .map(it => ({
+      source: it.source, id: String(it.id), token: it.token || '',
+      name: it.name || '', singer: it.singer || '', album: it.album || '', cover: it.cover || '',
+    }));
+  if (!items.length) { toast('没有可下载的曲目'); return; }
+  try {
+    const r = await api('/api/online/download/batch', { method: 'POST', body: { items } });
+    toast(`已加入下载队列：${r.queued} 首，进度在下载页看`);
+    window.TY.pollScan();
+    location.hash = '#/downloads';
+  } catch (e) {
+    toast(humanErr(e));
   }
-  toast(`完成：成功 ${ok} 首${fail ? '，失败 ' + fail : ''}`);
-  window.TY.pollScan();
 }
 
 // 在线结果的按钮统一由 #view 的点击代理处理，这里保持空实现（避免重复绑定）。

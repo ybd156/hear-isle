@@ -19,6 +19,8 @@ services:
     environment:
       SY_LIBRARY: /music
       SY_DATA: /data
+      # 日志固定写到 /data/logs：与旧版直跑时的路径一致，历史日志不丢
+      SY_LOG_FILE: /data/logs/tingyu.log
       SY_ADMIN_USER: admin
       # 必填（至少 8 位）。用 ${VAR:?} 而不是写死默认值：
       # 变量没设时 compose 直接报错退出，而不是悄悄用一个人人都知道的密码起服务。

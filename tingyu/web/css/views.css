@@ -2856,7 +2856,7 @@ html[data-density="cozy"] .set-card { padding: var(--sp-5); }
    --accent / --surface-sunken，不引入新色；「已下载但未知总量」用
    .indet 走条纹动画，避免把不确定的总量画成 100%。 */
 .dl-stats {
-  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 10px; margin: 4px 0 18px;
 }
 .dl-stat {
@@ -2896,6 +2896,8 @@ html[data-density="cozy"] .set-card { padding: var(--sp-5); }
   display: inline-block; width: 8px; height: 8px; border-radius: 50%;
   background: var(--accent); animation: dl-pulse 1.4s ease-in-out infinite;
 }
+/* 排队中：不动、用弱色，和「正在下载」一眼区分开 */
+.dl-dot.wait { background: var(--muted); animation: none; }
 @keyframes dl-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
 .dl-err { color: var(--danger-ink, #A8321F); font-size: var(--fs-caption); }
 @media (prefers-reduced-motion: reduce) {

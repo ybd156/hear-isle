@@ -197,6 +197,8 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("GET /api/online/search/stream", a.auth(a.handleOnlineSearchStream))
 	mux.HandleFunc("GET /api/online/alternatives", a.auth(a.handleOnlineAlternatives))
 	mux.HandleFunc("POST /api/online/download", a.auth(a.handleOnlineDownload))
+	// 整单下载：先把每首都登记成「排队中」，再由固定数量的 worker 依次开始。
+	mux.HandleFunc("POST /api/online/download/batch", a.auth(a.handleDownloadBatch))
 	mux.HandleFunc("POST /api/online/probe", a.auth(a.handleOnlineProbe))
 	mux.HandleFunc("POST /api/online/meta", a.auth(a.handleOnlineMeta))
 	mux.HandleFunc("GET /api/online/preview", a.auth(a.handleOnlinePreview))
@@ -212,6 +214,8 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("GET /api/downloads", a.auth(a.handleDownloads))
 	mux.HandleFunc("DELETE /api/downloads", a.auth(a.handleClearDownloads))
 	mux.HandleFunc("DELETE /api/downloads/{id}", a.auth(a.handleDeleteDownload))
+	// 取消排队中/下载中的任务（记录删除走上面那条，id 前缀不同）
+	mux.HandleFunc("DELETE /api/downloads/task/{id}", a.auth(a.handleDownloadCancel))
 	mux.HandleFunc("POST /api/downloads/batch-delete", a.auth(a.handleBatchDeleteDownloads))
 	mux.HandleFunc("POST /api/online/playlist/import", a.auth(a.handlePlaylistImport))
 	mux.HandleFunc("GET /api/online/playlist/import/{id}", a.auth(a.handlePlaylistImportStatus))

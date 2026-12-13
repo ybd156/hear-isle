@@ -132,6 +132,9 @@ type Settings struct {
 	SourceLimit    int      `json:"sourceLimit"`    // 单源返回条数上限，0=默认 50
 	PreviewQuality string   `json:"previewQuality"` // 试听音质上限：auto / 320k / 128k
 	LyricPrefer    string   `json:"lyricPrefer"`    // 歌词源优先：auto / netease / qq / kugou / kuwo / migu
+	// LXOnly 取链只用洛雪自定义源：开了以后该源不再回落 Go 原生源、跨源兜底和 sidecar，
+	// 脚本全挂就直接报错。只想用自己挑的脚本、不接受别的源串味时打开。
+	LXOnly bool `json:"lxOnly"`
 
 	// ---- 删除与回收站 ----
 	DeleteMode string `json:"deleteMode"` // 删除文件时的默认选择：ask / lib / file
