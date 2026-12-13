@@ -4231,6 +4231,13 @@ func (a *API) fillLinkMeta(ctx context.Context, item map[string]any) {
 	if ext := extFromCtype(ctype); ext != "" {
 		item["ext"] = ext
 	}
+	// 有些中转（和洛雪脚本）把 flac 也标成 audio/mpeg，但音质字段会写 flac / flac24bit：
+	// 这种以音质为准把格式改回来，别让「格式 MP3、音质 无损」摆在一起。
+	if q := strings.ToLower(strings.TrimSpace(asStr(item["quality"]))); strings.HasPrefix(q, "flac") || strings.Contains(q, "lossless") {
+		if ext := strings.ToLower(strings.TrimSpace(asStr(item["ext"]))); ext == "" || ext == "mp3" {
+			item["ext"] = "flac"
+		}
+	}
 	if q := strings.TrimSpace(asStr(item["quality"])); q == "" {
 		if br := qualityFromSize(int64(itemNum(item, "size")), int64(itemNum(item, "duration"))); br != "" {
 			item["quality"] = br
