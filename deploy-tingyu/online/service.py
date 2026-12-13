@@ -2802,35 +2802,57 @@ def _kuwo_playlist_search(keyword: str, limit: int) -> dict:
 def _kuwo_playlist_detail(pid: str) -> dict:
     import requests as _rq
     api = "http://nplserver.kuwo.cn/pl.svc"
-    params = {"op": "getlistinfo", "pid": pid, "pn": 0, "rn": 200, "encode": "utf8",
-              "keyset": "pl2012", "identity": "kuwo", "pcmp4": 1, "vipver": "MUSIC_9.1.0"}
-    try:
-        resp = _rq.get(api, params=params, headers={"User-Agent": _PREVIEW_UA},
-                       timeout=(10, max(20, int(HTTP_TIMEOUT))), proxies=_KUWO_NO_PROXY)
+    base = {"op": "getlistinfo", "pid": pid, "encode": "utf8", "keyset": "pl2012",
+            "identity": "kuwo", "pcmp4": 1, "vipver": "MUSIC_9.1.0"}
+    page_size = 200
+    tracks, seen = [], set()
+    title, pl_cover, total = "", "", 0
+    # 接口一次最多回 page_size 首（rn 再大也不生效），超过就按 pn 翻页；
+    # 翻页语义不确定时靠「这一页没带来新歌」兜底退出，不会打成死循环。
+    for pn in range(0, 20):
+        params = dict(base, pn=pn, rn=page_size)
         try:
-            data = resp.json()
-        except Exception:  # noqa: BLE001
-            import ast as _ast
-            data = _ast.literal_eval(resp.text)
-    except Exception as err:  # noqa: BLE001
-        raise ApiError(502, f"kuwo playlist fetch failed: {type(err).__name__}: {err}")
-    tracks = []
-    pl_cover = data.get("pic") or ""
-    for m in (data.get("musiclist") or []):
-        if not isinstance(m, dict):
-            continue
-        tracks.append({
-            "source": "kuwo",
-            "id": str(m.get("id") or m.get("rid") or m.get("musicrid") or ""),
-            "name": m.get("name") or "",
-            "singer": m.get("artist") or "",
-            "album": m.get("album") or "",
-            # nplserver 的单曲没有 pic 字段，真正的专辑图在 albumpic（musicPic 常为空串）
-            "cover": m.get("pic") or m.get("albumpic") or m.get("musicPic") or pl_cover,
-            "duration_s": int(m.get("duration") or 0),
-            "has_lyric": True,
-        })
-    return {"name": data.get("title") or "", "cover": pl_cover, "count": len(tracks), "tracks": tracks}
+            resp = _rq.get(api, params=params, headers={"User-Agent": _PREVIEW_UA},
+                           timeout=(10, max(20, int(HTTP_TIMEOUT))), proxies=_KUWO_NO_PROXY)
+            try:
+                data = resp.json()
+            except Exception:  # noqa: BLE001
+                import ast as _ast
+                data = _ast.literal_eval(resp.text)
+        except Exception as err:  # noqa: BLE001
+            if pn == 0:
+                raise ApiError(502, f"kuwo playlist fetch failed: {type(err).__name__}: {err}")
+            LOG.warning("[playlist] 酷我翻页失败 pn=%d：%s: %s", pn, type(err).__name__, err)
+            break
+        if not isinstance(data, dict):
+            break
+        if pn == 0:
+            title = data.get("title") or ""
+            pl_cover = data.get("pic") or ""
+            total = int(data.get("total") or 0)
+        before = len(tracks)
+        for m in (data.get("musiclist") or []):
+            if not isinstance(m, dict):
+                continue
+            sid = str(m.get("id") or m.get("rid") or m.get("musicrid") or "")
+            if not sid or sid in seen:
+                continue
+            seen.add(sid)
+            tracks.append({
+                "source": "kuwo",
+                "id": sid,
+                "name": m.get("name") or "",
+                "singer": m.get("artist") or "",
+                "album": m.get("album") or "",
+                # nplserver 的单曲没有 pic 字段，真正的专辑图在 albumpic（musicPic 常为空串）
+                "cover": m.get("pic") or m.get("albumpic") or m.get("musicPic") or pl_cover,
+                "duration_s": int(m.get("duration") or 0),
+                "has_lyric": True,
+            })
+        if len(tracks) == before or (total and len(tracks) >= total):
+            break
+    return {"name": title, "cover": pl_cover, "count": len(tracks), "tracks": tracks,
+            "total": total}
 
 
 # 酷狗歌单：mobilecdn 的两个老接口至今还开着，不需要登录，也不需要 cookie。
@@ -2892,37 +2914,50 @@ def _kugou_split_filename(name: str) -> tuple[str, str]:
 def _kugou_playlist_detail(pid: str, limit: int = 200) -> dict:
     import requests as _rq
     api = "http://mobilecdn.kugou.com/api/v3/special/song"
-    params = {"format": "json", "specialid": pid, "page": 1, "pagesize": max(1, min(int(limit or 200), 500)),
-              "version": 9108, "area_code": 1, "plat": 0}
-    try:
-        resp = _rq.get(api, params=params, headers={"User-Agent": _KUGOU_PL_UA, "Referer": "https://www.kugou.com/"},
-                       timeout=(10, max(20, int(HTTP_TIMEOUT))))
-        data = resp.json()
-    except Exception as err:  # noqa: BLE001
-        raise ApiError(502, f"kugou playlist fetch failed: {type(err).__name__}: {err}")
-    body = (data or {}).get("data") or {}
-    tracks = []
-    for m in (body.get("info") or []):
-        if not isinstance(m, dict):
-            continue
-        h = str(m.get("hash") or "")
-        if not h:
-            continue
-        title, singer = _kugou_split_filename(m.get("filename") or m.get("songname") or "")
-        tracks.append({
-            # Go 侧酷狗取链只认 hash（kgcloudv2 的 key 是 md5(hash + "kgcloudv2")），所以 id 直接给 hash
-            "source": "kugou",
-            "id": h,
-            "name": title,
-            "singer": singer or str(m.get("singername") or ""),
-            "album": str(m.get("album_name") or ""),
-            "cover": "",
-            "duration_s": int(m.get("duration") or 0),
-            "has_lyric": True,
-            "ext": str(m.get("extname") or ""),
-        })
-    return {"name": "", "cover": "", "count": len(tracks), "tracks": tracks,
-            "total": int(body.get("total") or 0)}
+    page_size = max(1, min(int(limit or 200), 500))
+    tracks, seen = [], set()
+    total = 0
+    # 与酷我同理：一次最多 page_size 首，超出按 page 翻页，没新歌就停。
+    for page in range(1, 21):
+        params = {"format": "json", "specialid": pid, "page": page, "pagesize": page_size,
+                  "version": 9108, "area_code": 1, "plat": 0}
+        try:
+            resp = _rq.get(api, params=params,
+                           headers={"User-Agent": _KUGOU_PL_UA, "Referer": "https://www.kugou.com/"},
+                           timeout=(10, max(20, int(HTTP_TIMEOUT))))
+            data = resp.json()
+        except Exception as err:  # noqa: BLE001
+            if page == 1:
+                raise ApiError(502, f"kugou playlist fetch failed: {type(err).__name__}: {err}")
+            LOG.warning("[playlist] 酷狗翻页失败 page=%d：%s: %s", page, type(err).__name__, err)
+            break
+        body = (data or {}).get("data") or {}
+        if page == 1:
+            total = int(body.get("total") or 0)
+        before = len(tracks)
+        for m in (body.get("info") or []):
+            if not isinstance(m, dict):
+                continue
+            h = str(m.get("hash") or "")
+            if not h or h in seen:
+                continue
+            seen.add(h)
+            title, singer = _kugou_split_filename(m.get("filename") or m.get("songname") or "")
+            tracks.append({
+                # Go 侧酷狗取链只认 hash（kgcloudv2 的 key 是 md5(hash + "kgcloudv2")），所以 id 直接给 hash
+                "source": "kugou",
+                "id": h,
+                "name": title,
+                "singer": singer or str(m.get("singername") or ""),
+                "album": str(m.get("album_name") or ""),
+                "cover": "",
+                "duration_s": int(m.get("duration") or 0),
+                "has_lyric": True,
+                "ext": str(m.get("extname") or ""),
+            })
+        if len(tracks) == before or (total and len(tracks) >= total):
+            break
+    return {"name": "", "cover": "", "count": len(tracks), "tracks": tracks, "total": total}
 
 
 class Handler(BaseHTTPRequestHandler):
