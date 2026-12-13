@@ -439,30 +439,68 @@ func (a *API) lxLinkFor(ctx context.Context, in lxResolveInput) (lxLink, error) 
 			errs = append(errs, err.Error())
 		}
 	}
-	for i, entry := range list {
-		// 每个脚本一份自己的时间预算。整条链共用调用方给的那一个 deadline 时，
-		// 只要有一个脚本卡在连不通的域名上（实测 yinyue.haitangw.net 直接把 20s 吃光），
-		// 后面十几个脚本连一次 invoke 都发不出去，全都报 context deadline exceeded——
-		// 用户看到的是「lx 全挂」，实际上是我们的预算分配把它们饿死了。
-		// 这里按「剩余时间 ÷ 剩余脚本数」切片，并给慢脚本一个底线，保证人人有机会被试。
-		share := lxShareFor(ctx, len(list)-i)
-		if share <= 0 {
-			note(fmt.Errorf("取链预算用完了，剩下 %d 个脚本没试到", len(list)-i))
+	// 串行试 15 个脚本时，任何一个卡在连不通的域名上都会把整条链的预算吃光
+	// （实测 yinyue.haitangw.net 一挂，后面十几个脚本全报 context deadline exceeded，
+	// 用户看到的就是「lx 全挂」）。这里改成「按优先级分波、波内并发、波内任一成功即返回」：
+	// 首选那几个一起试，谁先换到能播的直链就用谁；整波都失败才轮到下一波。
+	// 顺序语义仍然保留——只有同一波里的脚本才算「并列」，跨波依然是上面的优先。
+	for start := 0; start < len(list); start += lxWaveSize {
+		if rem, ok := lxRemaining(ctx); ok && rem < 500*time.Millisecond {
+			note(fmt.Errorf("取链预算用完了，剩下 %d 个脚本没试到", len(list)-start))
 			break
 		}
-		ectx, ecancel := context.WithTimeout(ctx, share)
-		link, err := a.lxTryScript(ectx, entry, src, in)
-		ecancel()
-		switch {
-		case err == nil:
-			a.lx.store.RecordResult(entry.ID, src, true)
-			return link, nil
-		case errors.Is(err, errLxTimeout), errors.Is(err, errLxNoBudget):
-			// 我们自己没给够时间，不是脚本的错：只写进错误串，不记战绩。
-			// 否则一次慢网络就能把好脚本的成功率打到 0，按成功率排序时永远排在最后。
-			note(err)
-		default:
-			a.lx.store.RecordResult(entry.ID, src, false)
+		end := start + lxWaveSize
+		if end > len(list) {
+			end = len(list)
+		}
+		batch := list[start:end]
+		type lxRes struct {
+			idx   int
+			entry lxScriptEntry
+			link  lxLink
+			err   error
+		}
+		ch := make(chan lxRes, len(batch))
+		wctx, wcancel := context.WithCancel(ctx)
+		for i, entry := range batch {
+			go func(idx int, e lxScriptEntry) {
+				actx, acancel := context.WithTimeout(wctx, lxAttemptTimeout)
+				defer acancel()
+				link, err := a.lxTryScript(actx, e, src, in)
+				ch <- lxRes{idx: idx, entry: e, link: link, err: err}
+			}(i, entry)
+		}
+		res := make([]lxRes, 0, len(batch))
+		for range batch {
+			res = append(res, <-ch)
+		}
+		wcancel()
+		// 波内按原顺序挑赢家：并发不代表低优先级能抢在首选前面。
+		win := -1
+		for i := range res {
+			if res[i].err == nil && (win < 0 || res[i].idx < res[win].idx) {
+				win = i
+			}
+		}
+		if win >= 0 {
+			for i := range res {
+				if res[i].err == nil && i != win {
+					// 同波里也成功但没被采用的，同样算这个脚本「能给链」，记成功。
+					a.lx.store.RecordResult(res[i].entry.ID, src, true)
+				}
+			}
+			a.lx.store.RecordResult(res[win].entry.ID, src, true)
+			return res[win].link, nil
+		}
+		for i := range res {
+			err := res[i].err
+			if errors.Is(err, errLxTimeout) || errors.Is(err, errLxNoBudget) {
+				// 我们自己没给够时间，不是脚本的错：只写进错误串，不记战绩。
+				// 否则一次慢网络就能把好脚本的成功率打到 0，按成功率排序时永远排在最后。
+				note(err)
+				continue
+			}
+			a.lx.store.RecordResult(res[i].entry.ID, src, false)
 			note(err)
 		}
 	}
@@ -479,33 +517,20 @@ var (
 	errLxNoBudget = errors.New("取链预算用完")
 )
 
-// lxShareFor 给第 left 个待试脚本分配时间：剩余预算 ÷ 剩余脚本数，
-// 上下限 [1.2s, 8s]。没有 deadline 时用 8s。
-func lxShareFor(ctx context.Context, left int) time.Duration {
-	const lo, hi = 1200 * time.Millisecond, 8 * time.Second
-	if left < 1 {
-		left = 1
-	}
+// lxWaveSize / lxAttemptTimeout：每波同时试几个脚本、单个脚本最多给多久。
+// 15 个脚本按 3 个一波、单脚本 10s，最坏 5 波；实际绝大多数波第 1~2 秒就有结果。
+const (
+	lxWaveSize       = 3
+	lxAttemptTimeout = 10 * time.Second
+)
+
+// lxRemaining 返回整条链还剩多少预算（调用方没给 deadline 时 ok=false）。
+func lxRemaining(ctx context.Context) (time.Duration, bool) {
 	dl, ok := ctx.Deadline()
 	if !ok {
-		return hi
+		return 0, false
 	}
-	rem := time.Until(dl)
-	if rem <= 300*time.Millisecond {
-		return 0
-	}
-	share := rem / time.Duration(left)
-	if share > hi {
-		return hi
-	}
-	if share < lo {
-		// 底线不能超过剩余预算，否则只是把超时提前撞墙。
-		if rem < lo {
-			return rem
-		}
-		return lo
-	}
-	return share
+	return time.Until(dl), true
 }
 
 // lxTryScript 试一个脚本：invoke → 取 URL → 可播性（可达 + 不是试听片段）
