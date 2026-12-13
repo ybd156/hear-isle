@@ -612,7 +612,7 @@ var (
 // 15 个脚本按 6 个一波、单脚本 8s：最坏两波就把 20s 预算用满，
 // 而不是像以前 3 个一波那样到第三波就没预算、剩下一半脚本只报「超时」。
 const (
-	lxWaveSize       = 6
+	lxWaveSize       = 8
 	lxAttemptTimeout = 8 * time.Second
 	lxCheapScripts   = 4
 )
