@@ -4543,9 +4543,14 @@ func (a *API) resolveMeta(ctx context.Context, it metaItem) metaResult {
 	if a.lx != nil {
 		if src := lxSourceKey(it.Source); src != "" {
 			if _, _, on := a.lx.enabledFor(src); on {
-				item, err := a.lxResolveItem(ctx, lxResolveInput{
+				// 列表补「大小/音质」是后台批量活：给它单独的短预算。
+				// 用播放那条 20s 的预算时，一首拿不到直链的歌会把整批（40 行 / 18s）拖死，
+				// 结果整屏「音质 / 大小」都停在 "-"；6s 到点就走下面的 Go 源与跨源兜底。
+				lxCtx, lxCancel := context.WithTimeout(ctx, 6*time.Second)
+				item, err := a.lxResolveItem(lxCtx, lxResolveInput{
 					Source: it.Source, ID: it.ID, Name: it.Name, Singer: it.Singer,
 				})
+				lxCancel()
 				if err == nil {
 					a.fillLinkMeta(ctx, item)
 					res.LX = true
