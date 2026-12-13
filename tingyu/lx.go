@@ -477,14 +477,14 @@ func (a *API) lxLinkFor(ctx context.Context, in lxResolveInput) (lxLink, error) 
 		// 脚本能"换到地址"不代表地址能播：中转域名被墙、防盗链、上游 5xx 都会让
 		// 直链变成死链。可达性检查必须放在这个循环里逐个脚本做，否则第一个脚本
 		// 返回一条死链就整体回落到 Go 源，后面明明可用的脚本根本没机会被试。
-		if err := a.lxLinkReachable(ctx, link); err != nil {
+		if err := a.lxLinkPlayable(ctx, link, in.Interval); err != nil {
 			// 常见的「脚本没坏、它指的中转域名死了」：社区脚本普遍写死
 			// yinyue.haitangw.net 这类免费中转，域名一挂整条脚本就全废，用户看到的是
 			// 「自定义源不能用」。同一家族常有仍活着的镜像（同为 /music/<src>.php），
 			// 这里做一次可验证的改写：改写后仍要过同一个可达性门禁，探不通就用原错误。
 			mirror := lxMirrorURL(link)
 			if mirror != "" {
-				if err2 := a.lxLinkReachable(ctx, mirror); err2 == nil {
+				if err2 := a.lxLinkPlayable(ctx, mirror, in.Interval); err2 == nil {
 					logf("[lx] %s 的直链域名已失效，自动改写为镜像：%s", entry.Name, mirror)
 					a.lx.store.RecordResult(entry.ID, src, true)
 					return lxLink{URL: mirror, Quality: quality, Script: entry}, nil
@@ -1587,6 +1587,71 @@ func (a *API) lxLinkReachable(ctx context.Context, link string) error {
 		return nil
 	}
 	return fmt.Errorf("直链返回 HTTP %d", resp.StatusCode)
+}
+
+// lxLinkPlayable 在「能连上」之上再判一次「是不是整首」。
+//
+// 中转镜像对会员曲会给 200 + 低码率片段（实测 481115 字节 / 231 秒 ≈ 16kbps，
+// 也就是 30 秒试听拼出来的整段静音），这种地址能播、也能被当成「成功」记进战绩，
+// 结果就是用户点了播放只听到一小段，而按成功率排序时它反而排到最前面。
+// duration 来自播放请求（歌曲时长，秒）；拿不到长度时不做判断，避免误杀。
+func (a *API) lxLinkPlayable(ctx context.Context, link string, duration int) error {
+	if err := a.lxLinkReachable(ctx, link); err != nil {
+		return err
+	}
+	if duration <= 0 {
+		return nil
+	}
+	if kbps := lxLinkBitrateKbps(ctx, link, duration); kbps > 0 && kbps < lxPreviewBitrateFloor {
+		return fmt.Errorf("直链只有 %.0fkbps，多半是试听片段（整首 %d 秒）", kbps, duration)
+	}
+	return nil
+}
+
+// lxPreviewBitrateFloor 是「试听片段」与「正常音乐」之间最保守的分界（kbps）。
+// 主流源最低也给 128k，64k 不会误杀；而中转镜像的 16k 片段一定低于它。
+const lxPreviewBitrateFloor = 64.0
+
+// lxLinkBitrateKbps 用一次 1 字节的 Range 探测拿总长度，按 duration 折算码率。
+// 拿不到长度（没有 Content-Range/Content-Length）就返回 0，表示「判断不了」。
+func lxLinkBitrateKbps(ctx context.Context, link string, duration int) float64 {
+	if duration <= 0 {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
+	if err != nil {
+		return 0
+	}
+	req.Header.Set("Range", "bytes=0-0")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+	total := lxContentTotal(resp)
+	if total <= 0 {
+		return 0
+	}
+	return float64(total) * 8 / float64(duration) / 1000
+}
+
+// lxContentTotal 取资源总字节数：优先 Content-Range 的 total，其次 Content-Length。
+func lxContentTotal(resp *http.Response) int64 {
+	if cr := resp.Header.Get("Content-Range"); cr != "" {
+		if i := strings.LastIndex(cr, "/"); i >= 0 {
+			if n, err := strconv.ParseInt(strings.TrimSpace(cr[i+1:]), 10, 64); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	if n, err := strconv.ParseInt(strings.TrimSpace(resp.Header.Get("Content-Length")), 10, 64); err == nil && n > 0 {
+		return n
+	}
+	return 0
 }
 
 func fetchLXScriptBody(ctx context.Context, raw string) (string, error) {
