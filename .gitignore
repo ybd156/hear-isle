@@ -59,3 +59,19 @@ desktop.ini
 
 # 交叉编译产物（构建机生成，别进库）
 tingyu-linux-amd64
+
+# ---- Rust 构建产物 ----
+rust/target/
+rust/**/target/
+**/target-infra/
+
+# ---- 一次性探查产物（结论已提取进 docs/，原始产物不留库）----
+.apk-inspect/
+_ui_check/
+.agents/
+_t.log
+online/musicdl_outputs/
+
+# ---- Rust 工具链缓存（若有人把 CARGO_HOME 指进工作区）----
+.rustup/
+.cargo/
