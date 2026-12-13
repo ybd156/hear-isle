@@ -1,13 +1,16 @@
 # syntax=docker/dockerfile:1
 # 运行时镜像：直接装载交叉编译好的静态二进制（服务器内存小，不在 VPS 上跑 Go 编译）。
 # 这是仓库里唯一的容器构建入口；原 tingyu/Dockerfile 的源码多阶段构建已合并到这里。
-FROM alpine:3.20
+#
+# 基镜像用 node:24-alpine 而不是 alpine+nodejs：Alpine 仓库里的 node 还停在 20，
+# 而洛雪自定义源宿主只有在 Node 23+ 才有正式名字的 --permission（20/22 只有
+# --experimental-permission，语义也更弱）。升到 24 后宿主能拿到进程级沙箱。
+FROM node:24-alpine
 
 # ffmpeg 不再随镜像分发：它是 GPL 二进制，由用户在「设置 → 可选组件」里按需装到 /data/tools。
 # 不装也能听 flac/mp3，只是 APE/WMA/DSF 这类要转码的格式放不了。
-# nodejs：洛雪自定义源宿主 lxhost/host.mjs 的运行时；缺了它自定义源接口回 503
-RUN apk add --no-cache ca-certificates tzdata nodejs wget \
- && adduser -D -u 10001 -h /app app
+RUN apk add --no-cache ca-certificates tzdata wget \
+  && adduser -D -u 10001 -h /app app
 
 COPY tingyu-linux-amd64 /usr/local/bin/tingyu
 RUN chmod +x /usr/local/bin/tingyu
