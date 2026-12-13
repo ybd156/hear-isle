@@ -240,7 +240,8 @@ pub async fn history(
     let ctx = auth(&st, &headers, &method, &q)?;
     let limit = crate::util::q_int_opt(&q, "limit").unwrap_or(50).clamp(1, 200);
     let items = st.coll.history(&ctx.user, limit as usize);
-    Ok(ok(json!({"total": items.len(), "items": items})))
+    // Go 的 handleHistory 只给 {items}；多出的 total 会让按字段对齐的客户端判断不一致。
+    Ok(ok(json!({"items": items})))
 }
 
 pub async fn add_history(
@@ -564,7 +565,27 @@ pub async fn list_downloads(
     auth(&st, &headers, &method, &q)?;
     let (limit, offset) = crate::util::page_params(&q, 200);
     let page = st.downloads.list(limit, offset);
-    Ok(ok(page))
+    let c = st.downloads.stats();
+    // Go 的 total 是「本页条数」而不是全库记录数，全库数在 counts.records。
+    // counts 供下载页顶部那排数字用，tasks 是进程内任务表：Rust 侧
+    // core::online::downloads::Queue 还没挂进 AppState，所以 pending/running
+    // 恒为 0、tasks 空数组——结构对齐即可，前端拿到 0 不会崩。
+    let records = c.get("total").copied().unwrap_or(0);
+    let done = c.get("ok").copied().unwrap_or(0);
+    let failed = c.get("failed").copied().unwrap_or(0);
+    Ok(ok(json!({
+        "total": page.items.len(),
+        "items": page.items,
+        "counts": {
+            "pending": 0,
+            "running": 0,
+            "done": done,
+            "failed": failed,
+            "records": records,
+            "tasks": records,
+        },
+        "tasks": [],
+    })))
 }
 
 pub async fn clear_downloads(

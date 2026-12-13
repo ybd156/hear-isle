@@ -37,7 +37,11 @@ pub async fn stats(
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     auth(&st, &headers, &method, &q)?;
-    Ok(ok(st.ops.stats()))
+    // Go 的 db.Stats() 把 LastScan 一并塞进响应（前端首页直接读 scan.running 判扫描态），
+    // 这里保持同构，不是冗余字段。
+    let mut s = st.ops.stats();
+    s["scan"] = serde_json::to_value(st.ops.scan_state()).unwrap_or(serde_json::Value::Null);
+    Ok(ok(s))
 }
 
 pub async fn albums(
@@ -302,12 +306,23 @@ pub async fn folders(
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     auth(&st, &headers, &method, &q)?;
-    let root = crate::util::q_trim(&q, "root").to_string();
+    let root_raw = crate::util::q_trim(&q, "root").to_string();
     let path = crate::util::q_trim(&q, "path").to_string();
-    let sub = if root.is_empty() {
-        path.clone()
-    } else if path.is_empty() {
+    // Go 的 handleFolders：不传 root 时回落到第一个曲库根，空库直接列空；
+    // 只有「显式传了 root 且越界」才 403。原来的实现拿拼好的 sub 去校验，
+    // 空库（没有 root）下必然 403，与 Go 不一致。
+    let root = if root_raw.is_empty() {
+        st.db.roots().into_iter().next().unwrap_or_default()
+    } else {
+        if !st.ops.within_roots(&root_raw) {
+            return Err(ApiError::forbidden("目录不在曲库范围内"));
+        }
+        root_raw
+    };
+    let sub = if path.is_empty() {
         root.clone()
+    } else if root.is_empty() {
+        path
     } else {
         crate::util::join_under(&root, &path)
             .to_string_lossy()
@@ -315,9 +330,6 @@ pub async fn folders(
     };
     if crate::util::normalize_sub(&sub).is_none() {
         return Err(ApiError::bad_request("路径非法"));
-    }
-    if !st.ops.within_roots(&sub) {
-        return Err(ApiError::forbidden("目录不在曲库范围内"));
     }
     Ok(ok(st.lib.folder_view(&root, &sub)))
 }
@@ -431,8 +443,28 @@ pub async fn get_settings(
     method: Method,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
-    Ok(ok(st.settings()))
+    let ctx = auth(&st, &headers, &method, &q)?;
+    // Go 的 handleSettings 返回的是「运行时面板」而不是裸配置：前端 auth.js:54
+    // 直接读 s.weakPassword 决定是否显示改密横幅，views-online.js:355 读 s.settings
+    // 里的在线源字段。只回 db.settings() 前端会静默拿不到这些值。
+    let stats = st.ops.stats();
+    Ok(ok(json!({
+        "version": crate::config::VERSION,
+        "user": ctx.user,
+        "roots": st.ops.roots(),
+        "settings": st.settings(),
+        "weakPassword": st.weak_admin_password(),
+        "dataDir": st.cfg.data_dir.to_string_lossy(),
+        "ffmpeg": st.play.ffmpeg_path(),
+        "transcode": st.play.ffmpeg_available(),
+        "online": st.online.status(),
+        "stats": {
+            "tracks": stats["tracks"].clone(),
+            "albums": stats["albums"].clone(),
+            "artists": stats["artists"].clone(),
+            "hidden": stats["hidden"].clone(),
+        },
+    })))
 }
 
 pub async fn put_settings(

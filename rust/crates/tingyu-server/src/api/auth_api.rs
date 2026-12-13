@@ -267,7 +267,8 @@ pub async fn list_users(
             })
         })
         .collect();
-    Ok(ok(json!({"total": items.len(), "items": items})))
+    // Go 的 handleUsersList 用 {count, items}，前端 paintUsers() 直接读 count。
+    Ok(ok(json!({"count": items.len(), "items": items})))
 }
 
 pub async fn create_user(

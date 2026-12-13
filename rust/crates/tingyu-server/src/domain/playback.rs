@@ -104,6 +104,11 @@ impl Playback {
         &self.lib
     }
 
+    /// ffmpeg 可执行路径（Go 的 /api/settings 直接把它吐给前端做状态展示）。
+    pub fn ffmpeg_path(&self) -> &str {
+        &self.cfg.ffmpeg
+    }
+
     pub fn ffmpeg_available(&self) -> bool {
         !self.cfg.ffmpeg.trim().is_empty() && Path::new(&self.cfg.ffmpeg).exists()
     }

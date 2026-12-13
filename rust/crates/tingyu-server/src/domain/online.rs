@@ -83,8 +83,15 @@ impl Online {
     }
 
     pub fn status(&self) -> Value {
+        // Go 的 handleSettings 里 online 段是 {configured, healthy, musicdl?, error?}：
+        // 它是「外部 musicdl 服务」的健康探针。Rust 把源内嵌进了进程，所以
+        // configured 看后端是否接线、healthy 直接跟随 configured（没有可探的远端）。
+        // 额外保留 backend/sourceTimeout/sourceLimit 供设置页显示，前端不读也不影响。
+        let configured = self.backend.name() != "unconfigured";
         json!({
-            "enabled": self.backend.name() != "unconfigured",
+            "configured": configured,
+            "healthy": configured,
+            "musicdl": Value::Null,
             "backend": self.backend.name(),
             "sourceTimeout": self.source_timeout.as_secs(),
             "sourceLimit": self.source_limit,
