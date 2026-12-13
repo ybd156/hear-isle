@@ -421,14 +421,59 @@ type lxLink struct {
 	Script  lxScriptEntry
 }
 
+// lxFlightCall 是一次正在进行的取链。同一首歌的并发请求共享它。
+type lxFlightCall struct {
+	done chan struct{}
+	link lxLink
+	err  error
+}
+
+var lxFlight sync.Map // "src\x00id" -> *lxFlightCall
+
 // lxLinkFor 用启用的自定义源脚本换直链。未启用/宿主不可用都返回明确 error。
+//
+// 播放器、列表补全、下载三处会同时要同一首歌的直链：不合并就是同一首曲子
+// 十几条 /invoke 并发打上游（日志里就是这样，也最容易触发对方限流）。
 func (a *API) lxLinkFor(ctx context.Context, in lxResolveInput) (lxLink, error) {
 	src := lxSourceKey(in.Source)
-	if src == "" {
-		return lxLink{}, fmt.Errorf("源 %q 不支持自定义源", in.Source)
+	if src == "" || in.ID == "" {
+		return a.lxLinkForSlow(ctx, in)
 	}
 	if l, ok := lxMemoGet(src, in.ID); ok {
 		return l, nil
+	}
+	key := src + "\x00" + in.ID
+	if v, ok := lxFlight.Load(key); ok {
+		f, _ := v.(*lxFlightCall)
+		select {
+		case <-f.done:
+			return f.link, f.err
+		case <-ctx.Done():
+			return lxLink{}, fmt.Errorf("%w：等同一首歌的取链结果超时", errLxTimeout)
+		}
+	}
+	call := &lxFlightCall{done: make(chan struct{})}
+	if v, loaded := lxFlight.LoadOrStore(key, call); loaded {
+		f, _ := v.(*lxFlightCall)
+		select {
+		case <-f.done:
+			return f.link, f.err
+		case <-ctx.Done():
+			return lxLink{}, fmt.Errorf("%w：等同一首歌的取链结果超时", errLxTimeout)
+		}
+	}
+	link, err := a.lxLinkForSlow(ctx, in)
+	lxFlight.Delete(key)
+	call.link, call.err = link, err
+	close(call.done)
+	return link, err
+}
+
+// lxLinkForSlow 是真正的取链实现（分波并发、战绩记账）。
+func (a *API) lxLinkForSlow(ctx context.Context, in lxResolveInput) (lxLink, error) {
+	src := lxSourceKey(in.Source)
+	if src == "" {
+		return lxLink{}, fmt.Errorf("源 %q 不支持自定义源", in.Source)
 	}
 	list := a.lx.enabledList(src)
 	if len(list) == 0 {

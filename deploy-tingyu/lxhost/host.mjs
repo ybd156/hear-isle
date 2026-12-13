@@ -411,7 +411,30 @@ function makeScriptConsole(tag) {
       })
       .join(' ');
   const mk = (level) => (...args) => log(`[${tag}][${level}] ${fmt(args)}`);
-  return { log: mk('log'), info: mk('info'), warn: mk('warn'), error: mk('error'), debug: mk('debug'), trace: mk('trace') };
+  // group/table/count/time 这些不产生有效信息，但少了它们脚本会直接抛 TypeError：
+  // 实测「全豆要」源就因为缺 console.group 整份脚本加载失败。
+  const noop = () => {};
+  return {
+    log: mk('log'),
+    info: mk('info'),
+    warn: mk('warn'),
+    error: mk('error'),
+    debug: mk('debug'),
+    trace: mk('trace'),
+    group: mk('group'),
+    groupCollapsed: mk('group'),
+    groupEnd: noop,
+    table: (...args) => log(`[${tag}][table] ${fmt(args)}`),
+    dir: (...args) => log(`[${tag}][dir] ${fmt(args)}`),
+    count: noop,
+    countReset: noop,
+    time: noop,
+    timeEnd: noop,
+    timeLog: noop,
+    assert: (cond, ...args) => {
+      if (!cond) log(`[${tag}][assert] ${fmt(args)}`);
+    },
+  };
 }
 
 async function loadInstance({
