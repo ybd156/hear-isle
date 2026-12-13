@@ -98,6 +98,9 @@ PER_SOURCE_THREADS = _env_int("PER_SOURCE_THREADS", 2, 1)
 SEARCH_WORKERS = _env_int("SEARCH_WORKERS", 8, 1)
 # 搜索结果缓存（供 /download 复用已解析的直链），单位秒。
 SEARCH_CACHE_TTL = _env_float("SEARCH_CACHE_TTL", 1800.0, 0.0)
+# 网易云「深度取链」的等待上限：匿名访问拿不到官方直链时要走 musicdl 的多中转站
+# 链路，单曲 20~40s（十几个中转站逐个试）。超过这个时间就当这次走不通。
+DEEP_RESOLVE_TIMEOUT = _env_float("DEEP_RESOLVE_TIMEOUT", 90.0, 5.0)
 # /search 下发的一次性 token 有效期（秒），token -> SongInfo。
 TOKEN_TTL = _env_float("TOKEN_TTL", 600.0, 1.0)
 
@@ -1135,13 +1138,73 @@ def do_search(keyword: str, class_names: list[str], limit: int) -> dict:
     return {"items": items, "errors": errors}
 
 
+def _netease_deep_song(sid: str, name: str = "", singer: str = "", album: str = "", cover: str = ""):
+    """按 id 走 musicdl 的多中转站深度取链。
+
+    网易云匿名访问现在拿不到 player/url（官方接口对未登录请求直接 404），
+    直连搜索只能给出「有歌没直链」。musicdl 的 thirdparty 链路（海棠/长庆等
+    十几个中转站 + 官方 eapi）仍能换到 ≥320kbps 的真文件，代价是单曲 20~40 秒。
+    这里只在「直连和缓存都没直链」时才走，换来的是下载能成，而不是 502。
+    """
+    if not MUSICDL_OK or not sid:
+        return None
+    try:
+        from musicdl.modules.sources.netease import NeteaseMusicClient  # noqa: F401
+    except Exception:  # noqa: BLE001 - 没装/换版本都只是「深度取链不可用」
+        return None
+
+    client = get_client("NeteaseMusicClient", 1)
+    row = {"id": str(sid)}
+    if name:
+        row["name"] = name
+    if singer:
+        row["ar"] = [{"name": singer}]
+    if album or cover:
+        row["al"] = {"name": album or "", "picUrl": cover or ""}
+    overrides = _request_overrides()
+
+    def _run():
+        flac = client._parsewiththirdpartapis(search_result=row, request_overrides=overrides)
+        return client._parsewithofficialapiv1(
+            search_result=row,
+            song_info_flac=flac,
+            lossless_quality_is_sufficient=True,
+            request_overrides=overrides,
+        )
+
+    # 单曲 20~40s，卡在 90s：超过就判定这条路这次走不通，交给调用方按原语义报错。
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        song = pool.submit(_run).result(timeout=DEEP_RESOLVE_TIMEOUT)
+    except Exception as err:  # noqa: BLE001 - 中转站全挂/超时都只是没拿到
+        LOG.warning("netease 深度取链失败 %s: %s: %s", sid, type(err).__name__, err)
+        return None
+    finally:
+        pool.shutdown(wait=False)
+
+    if not getattr(song, "with_valid_download_url", False):
+        LOG.info("netease 深度取链没拿到直链 %s", sid)
+        return None
+    if not str(getattr(song, "identifier", "") or ""):
+        with suppress(Exception):
+            song.identifier = str(sid)
+    cache_put("NeteaseMusicClient", [song])
+    LOG.info("netease 深度取链成功 %s quality=%s", sid, ((getattr(song, "raw_data", None) or {}).get("quality")))
+    return song
+
+
 def resolve_song(class_name: str, sid: str, name: str, singer: str) -> object:
-    """拿到可用于下载的 SongInfo：先查缓存，再按 id 回源搜索。"""
+    """拿到可用于下载的 SongInfo：先查缓存，再按 id 回源搜索，最后深度取链。"""
     sid = str(sid or "").strip()
+    # 缓存里那条可能是在「当时换不到直链」时存下的：不能直接拿去下载，
+    # 否则同一首歌在 TTL 内会稳定 502（用户看到的就是「明明别处能下」）。
+    stale = None
     if sid:
         cached = cache_get(class_name, sid)
         if cached is not None:
-            return cached
+            if getattr(cached, "with_valid_download_url", False):
+                return cached
+            stale = cached
 
     keyword_candidates = []
     for candidate in (name, f"{name} {singer}".strip(), singer):
@@ -1149,6 +1212,10 @@ def resolve_song(class_name: str, sid: str, name: str, singer: str) -> object:
         if candidate and candidate not in keyword_candidates:
             keyword_candidates.append(candidate)
     if not keyword_candidates:
+        if sid and class_name == "NeteaseMusicClient":
+            deep = _netease_deep_song(sid, name, singer)
+            if deep is not None:
+                return deep
         raise ApiError(400, "id/name 至少需要一个")
 
     for keyword in keyword_candidates:
@@ -1160,11 +1227,22 @@ def resolve_song(class_name: str, sid: str, name: str, singer: str) -> object:
         if sid:
             for song in songs:
                 if str(getattr(song, "identifier", "") or "") == sid:
-                    return song
+                    if getattr(song, "with_valid_download_url", False):
+                        return song
+                    stale = song
+                    break
         else:
             for song in songs:
                 if getattr(song, "with_valid_download_url", False):
                     return song
+    # 直连与缓存都没直链：网易云走一次深度取链（单曲 20~40s，比 502 强）。
+    if sid and class_name == "NeteaseMusicClient":
+        deep = _netease_deep_song(sid, name, singer)
+        if deep is not None:
+            return deep
+    if stale is not None:
+        # 交给 /download 的 with_valid_download_url 判据报 502，保持原有错误语义
+        return stale
     if sid:
         raise ApiError(404, f"song {sid} not found on {alias_of(class_name)}")
     raise ApiError(404, f"no downloadable song found on {alias_of(class_name)}")
@@ -1202,6 +1280,18 @@ def do_download(payload: dict) -> dict:
         if class_name not in _REGISTERED:
             raise ApiError(400, f"source not available: {alias_of(class_name)}")
         LOG.info("download by token %s... -> %s/%s", token[:8], alias_of(class_name), sid or "?")
+        # token 里那条是 /search 时存下的：网易云常常「有歌没直链」。
+        # 别直接判 502，先按 id 走一次深度取链（多中转站），能拿到就继续下。
+        if not getattr(song, "with_valid_download_url", False) and class_name == "NeteaseMusicClient":
+            deep = _netease_deep_song(
+                sid or str(getattr(song, "identifier", "") or ""),
+                name or str(getattr(song, "song_name", "") or ""),
+                singer or str(getattr(song, "singers", "") or ""),
+                album or str(getattr(song, "album", "") or ""),
+                str(getattr(song, "cover_url", "") or ""),
+            )
+            if deep is not None:
+                song = deep
     else:
         class_name = normalize_source(payload.get("source", ""))
         if class_name is None:
