@@ -274,17 +274,6 @@ pub async fn track(
     Ok(ok(json!({"track": t, "lyric": lyric})))
 }
 
-pub async fn genres(
-    State(st): State<St>,
-    headers: HeaderMap,
-    method: Method,
-    Query(q): Query<HashMap<String, String>>,
-) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
-    let items = st.lib.genres();
-    Ok(ok(json!({"total": items.len(), "items": items})))
-}
-
 pub async fn search(
     State(st): State<St>,
     headers: HeaderMap,

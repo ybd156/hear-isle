@@ -64,7 +64,8 @@ pub fn router() -> Router<St> {
         .route("/api/search", get(library_api::search))
         .route("/api/folders", get(library_api::folders))
         .route("/api/fs/dirs", get(library_api::fs_dirs))
-        .route("/api/genres", get(library_api::genres))
+    // 注：Go 版没有 /api/genres（风格列表走 /api/library/facets 里的 genres 字段），
+    // 这里不再单独暴露，避免与「对外 API 冻结」的约束漂移。
         .route(
             "/api/library/roots",
             get(library_api::roots)
