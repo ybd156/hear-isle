@@ -1443,18 +1443,23 @@ func (a *API) handleOnlinePreview(w http.ResponseWriter, r *http.Request) {
 		if _, _, on := a.lx.enabledFor(src); !on {
 			return nil, fmt.Errorf("源 %s 未启用自定义源脚本", src)
 		}
-		// 播放请求等不了脚本慢慢磨：自定义源脚本里最慢的一步是中转镜像探活，
-		// 三个脚本各给 20 秒，App 那边首字节还没出来就已经超时放弃了
-		// （日志里 track/stream -> 206 14177ms 就是这么来的）。播放只给 6 秒，
-		// 超过就交给后面的兜底，宁可换源也不要让播放器干等。
-		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+		// 播放预算：脚本按波并发（一次 3 个），6 秒连第一波都跑不完——实测第一波里
+		// 一个脚本探中转镜像就吃掉 6 秒，后面 12 个脚本连 invoke 都发不出去，
+		// 用户看到的是「lx 全挂」。给到 12 秒，够跑 2~3 波；真要更慢就交给后面的兜底。
+		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+		// 时长用来判「这条直链是不是 30 秒试听片段」（拿不到就不判）。
+		interval := 0
+		if t := a.db.Track(onlineTrackID(q.Get("source"), q.Get("id"))); t != nil {
+			interval = t.Duration
+		}
 		item, lerr := a.lxResolveItem(ctx, lxResolveInput{
-			Source:  q.Get("source"),
-			ID:      q.Get("id"),
-			Name:    q.Get("name"),
-			Singer:  q.Get("singer"),
-			Album:   q.Get("album"),
-			Quality: q.Get("quality"),
+			Source:   q.Get("source"),
+			ID:       q.Get("id"),
+			Name:     q.Get("name"),
+			Singer:   q.Get("singer"),
+			Album:    q.Get("album"),
+			Quality:  q.Get("quality"),
+			Interval: interval,
 		})
 		cancel()
 		if lerr != nil {

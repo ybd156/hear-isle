@@ -464,7 +464,16 @@ func (a *API) lxLinkFor(ctx context.Context, in lxResolveInput) (lxLink, error) 
 		wctx, wcancel := context.WithCancel(ctx)
 		for i, entry := range batch {
 			go func(idx int, e lxScriptEntry) {
-				actx, acancel := context.WithTimeout(wctx, lxAttemptTimeout)
+				// 单个脚本的时间不能超过整条链剩余预算的一半，否则「6 秒的播放预算」
+				// 会被第一个脚本独吞，后面的脚本又变成没被试过就超时。
+				per := lxAttemptTimeout
+				if rem, ok := lxRemaining(ctx); ok && rem/2 < per {
+					per = rem / 2
+				}
+				if per < 1500*time.Millisecond {
+					per = 1500 * time.Millisecond
+				}
+				actx, acancel := context.WithTimeout(wctx, per)
 				defer acancel()
 				link, err := a.lxTryScript(actx, e, src, in)
 				ch <- lxRes{idx: idx, entry: e, link: link, err: err}
