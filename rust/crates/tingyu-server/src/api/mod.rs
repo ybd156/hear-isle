@@ -8,6 +8,7 @@ pub mod collections_api;
 pub mod library_api;
 pub mod media_api;
 pub mod online_api;
+pub mod system_api;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use axum::body::Bytes;
 use axum::extract::Query;
 use axum::http::{HeaderMap, Method};
 use axum::response::Response;
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::Router;
 
 use crate::auth::Ctx;
@@ -48,7 +49,10 @@ pub fn router() -> Router<St> {
             "/api/artist/:id",
             get(library_api::artist).delete(library_api::delete_artist),
         )
-        .route("/api/artists/rules", get(library_api::artist_rules))
+        .route(
+            "/api/artists/rules",
+            get(library_api::artist_rules).post(library_api::artist_rules_save),
+        )
         .route("/api/artists/renormalize", post(library_api::artist_renormalize))
         .route("/api/tracks", get(library_api::tracks))
         .route(
@@ -73,10 +77,16 @@ pub fn router() -> Router<St> {
         .route("/api/logs", get(library_api::logs))
         .route("/api/system/info", get(library_api::system_info))
         .route("/api/restart", post(library_api::restart))
+        // 兼容风格别名（第三方客户端按这些路径写的，与上面同名 handler 同义）
+        .route("/api/track/list", get(library_api::tracks))
+        .route("/api/album/list", get(library_api::albums))
+        .route("/api/artist/list", get(library_api::artists))
         // ── 媒体 ───────────────────────────────────────────────────────────
         .route("/api/stream/:id", get(media_api::stream))
         .route("/api/cover/:key", get(media_api::cover))
+        .route("/api/cover/get", get(media_api::cover_get))
         .route("/api/lyric/:id", get(media_api::lyric))
+        .route("/api/lyric/get", get(media_api::lyric_get))
         .route("/api/proxy/image", get(media_api::proxy_image))
         .route("/api/covers/upload", post(media_api::upload_cover))
         .route("/api/transcode/sessions", post(media_api::transcode_create))
@@ -114,19 +124,64 @@ pub fn router() -> Router<St> {
             get(collections_api::list_shares).post(collections_api::create_share),
         )
         .route("/api/share/:token", get(collections_api::get_share).delete(collections_api::delete_share))
+        .route(
+            "/api/share/:token/stream/:trackId",
+            get(media_api::share_stream),
+        )
         .route("/s/:token", get(collections_api::share_page))
         .route("/api/trash", get(collections_api::trash_list))
         .route("/api/trash/restore", post(collections_api::trash_restore))
         .route("/api/trash/empty", post(collections_api::trash_empty))
+        .route("/api/trash/purge", post(collections_api::trash_purge))
         .route(
             "/api/backups",
             get(collections_api::list_backups).post(collections_api::create_backup),
         )
         .route("/api/backups/:name", delete(collections_api::delete_backup))
-        .route("/api/downloads", get(collections_api::list_downloads).delete(collections_api::clear_downloads))
-        .route("/api/online/downloads", get(collections_api::list_downloads))
+        .route(
+            "/api/backup",
+            get(collections_api::backup_list_admin).post(collections_api::backup_run),
+        )
+        .route("/api/backup/restore", post(collections_api::backup_restore))
+        .route(
+            "/api/downloads",
+            get(collections_api::list_downloads).delete(collections_api::purge_downloads),
+        )
+        .route("/api/downloads/batch-delete", post(collections_api::batch_delete_downloads))
+        .route("/api/downloads/task/:id", delete(collections_api::cancel_download_task))
+        .route("/api/downloads/:id", delete(collections_api::delete_download))
+        .route(
+            "/api/online/downloads",
+            get(collections_api::list_downloads).delete(collections_api::purge_downloads),
+        )
         .route("/api/events", post(collections_api::report_events))
         // ── 在线源 / 刮削（业务归 t3，这里只做参数与转发） ────────────────
+        // 后端相关的操作统一走 `Online::call(op, req)`：路由必须先注册，
+        // 否则客户端会把 404 当成「服务端版本过低」；后端没装时回 503。
+        .route("/api/online/health", get(online_api::online_health))
+        .route("/api/online/setup", get(online_api::online_setup))
+        .route("/api/online/setup/install", post(online_api::online_setup_install))
+        .route("/api/online/artists", get(online_api::online_artists))
+        .route("/api/online/search/stream", get(online_api::online_search_stream))
+        .route("/api/online/alternatives", get(online_api::online_alternatives))
+        .route("/api/online/probe", post(online_api::online_probe))
+        .route("/api/online/meta", post(online_api::online_meta))
+        .route("/api/online/preview", get(online_api::online_preview))
+        .route("/api/online/playlist", get(online_api::online_playlist))
+        .route("/api/online/playlist/search", get(online_api::online_playlist_search))
+        .route("/api/online/playlist/import", post(online_api::online_playlist_import))
+        .route(
+            "/api/online/playlist/import/:id",
+            get(online_api::online_playlist_import_get),
+        )
+        .route(
+            "/api/online/playlist/favorite",
+            post(online_api::online_playlist_favorite),
+        )
+        .route("/api/online/enrich", get(online_api::online_enrich))
+        .route("/api/online/resolve", get(online_api::online_resolve))
+        .route("/api/online/chart", get(online_api::online_chart))
+        .route("/api/online/download/batch", post(online_api::online_download_batch))
         .route("/api/online/status", get(online_api::status))
         .route("/api/online/search", get(online_api::search))
         .route("/api/online/url", get(online_api::url))
@@ -134,18 +189,54 @@ pub fn router() -> Router<St> {
         .route("/api/online/lyric", get(online_api::lyric))
         .route("/api/online/charts", get(online_api::charts))
         .route("/api/online/download", post(online_api::download))
-        .route("/api/online/cover-backfill", post(online_api::cover_backfill))
+        .route(
+            "/api/online/cover-backfill",
+            get(online_api::cover_backfill).post(online_api::cover_backfill),
+        )
         .route("/api/scrape", post(online_api::scrape))
+        // ── 洛雪自定义源脚本 ────────────────────────────────────────────────
+        .route(
+            "/api/lx/scripts",
+            get(online_api::lx_scripts).post(online_api::lx_scripts_save),
+        )
+        .route("/api/lx/scripts/:id", delete(online_api::lx_scripts_delete))
+        .route("/api/lx/scripts/:id/enable", post(online_api::lx_scripts_enable))
+        .route("/api/lx/scripts/:id/test", post(online_api::lx_scripts_test))
+        .route("/api/lx/order", post(online_api::lx_order))
+        .route("/api/lx/host/start", post(online_api::lx_host_start))
         .route("/api/lx/status", get(online_api::lx_status))
         .route("/api/lx/search", post(online_api::lx_search))
         .route("/api/lx/play", post(online_api::lx_play))
-        .route("/api/covers/enrich", post(online_api::covers_enrich));
+        .route(
+            "/api/covers/enrich",
+            get(online_api::covers_enrich).post(online_api::covers_enrich),
+        );
+
+    // ── 系统 / 维护（本进程自己管，不进 domain） ───────────────────────────
+    let sys = Router::new()
+        .route("/healthz", get(system_api::healthz))
+        .route("/api/net", get(system_api::net))
+        .route(
+            "/api/net/listen",
+            get(system_api::net_listen_get).post(system_api::net_listen_set),
+        )
+        .route("/api/system/restart", post(system_api::system_restart))
+        .route("/api/tools", get(system_api::tools))
+        .route("/api/tools/install", post(system_api::tools_install))
+        .route(
+            "/api/autostart",
+            get(system_api::autostart_get).post(system_api::autostart_set_handler),
+        )
+        .route("/api/cache/stats", get(system_api::cache_stats))
+        .route("/api/cache/prune", post(system_api::cache_prune))
+        .route("/api/cache/tee/clean", post(system_api::cache_clean_tee))
+        .route("/api/users/:name/admin", post(system_api::set_user_admin));
 
     // 上传走单独的子路由，放开体积限制（默认 2MB 太小）。
     let upload = Router::new()
         .route("/api/upload", post(media_api::upload))
         .layer(axum::extract::DefaultBodyLimit::max(512 * 1024 * 1024));
-    r.merge(upload)
+    r.merge(upload).merge(sys)
 }
 
 // ── handler 共用的小工具 ──────────────────────────────────────────────────

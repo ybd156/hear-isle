@@ -5,9 +5,9 @@
 
 ## 0. 条目数
 
-- mux.HandleFunc 注册：122 条（本文档逐条列出）
+- mux.HandleFunc 注册：**123** 条（本文档 §4 逐条列出，行数已核对）
 - `mux.Handle` 兜底：4 条（`/healthz`、`/music/`、`/api/`、`/`），语义见 §3
-- 合计 126 条对外入口。
+- 合计 127 条对外入口（含兜底）；其中 `/api/*` 为 126 条口径（123 + `/api/` 兜底 + `/api/cover/{key}` 与 `/api/lyric/{id}` 的兼容别名已在表内）。
 
 ## 1. 响应信封（全局不可变）
 
@@ -188,5 +188,4 @@
 - 随机/派生物：`token`、`id`（分享/下载任务/转码会话）、`coverKey`（内容寻址实现可变，格式见 media 文档）、`path`/`root`/`relPath` 绝对路径前缀
 - 运行时统计：`uptime`、`goroutines`、`memAlloc`、`cpu`、`diskFree`、`scanState.progress`、下载进度百分比
 - 依赖外部服务的字段：`/api/online/*` 的 `latency`、`url`（临时签名链）、`/api/tools` 的版本号
-
 

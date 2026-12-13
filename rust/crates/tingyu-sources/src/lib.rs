@@ -22,6 +22,7 @@ pub mod cache;
 pub mod download;
 pub mod enrich;
 pub mod error;
+pub mod http;
 pub mod kugou;
 pub mod kuwo;
 pub mod metrics;
@@ -131,6 +132,12 @@ pub struct Config {
     pub download_timeout: f64,
     pub netease_cookie: String,
     pub enable_kugou: bool,
+    /// 出站代理策略：`off` / `env` / `custom`，见 [`http::ProxyMode`]。
+    pub proxy_mode: String,
+    /// `custom` 模式下的代理地址（`http://`、`https://`、`socks5://`、`socks5h://`）。
+    pub proxy_url: String,
+    /// 只让这些源走代理；空表 = 全部允许。写 `netease`/`wy`/类名都能命中。
+    pub proxy_sources: Vec<String>,
 }
 
 impl Default for Config {
@@ -173,6 +180,10 @@ impl Default for Config {
             download_timeout: 300.0,
             netease_cookie: String::new(),
             enable_kugou: true,
+            // 默认与 Go 原版 `http.ProxyFromEnvironment` 一致：设了环境变量就全走代理。
+            proxy_mode: String::from("env"),
+            proxy_url: String::new(),
+            proxy_sources: Vec::new(),
         }
     }
 }
@@ -240,11 +251,27 @@ impl Config {
             download_timeout: env_float("DOWNLOAD_TIMEOUT", d.download_timeout, 5.0),
             netease_cookie: env_raw("NETEASE_COOKIE"),
             enable_kugou: env_flag("ENABLE_KUGOU"),
+            proxy_mode: {
+                // 未设置时保留默认 `env`，让配置回显能看出「跟随环境变量」而不是空串。
+                let raw = env_raw("PROXY_MODE");
+                if raw.is_empty() {
+                    d.proxy_mode.clone()
+                } else {
+                    raw
+                }
+            },
+            proxy_url: env_raw("PROXY_URL"),
+            proxy_sources: env_list("PROXY_SOURCES"),
         }
     }
 
     pub fn http_timeout_duration(&self) -> Duration {
         Duration::from_secs_f64(self.http_timeout.max(1.0))
+    }
+
+    /// 解析后的代理策略。`proxy_mode` 留空或拼错都回落 `Env`（与原版行为一致）。
+    pub fn proxy(&self) -> http::ProxyMode {
+        http::ProxyMode::parse(&self.proxy_mode)
     }
 
     /// 统一的网络重试策略（只对可重试错误生效）。
@@ -276,6 +303,16 @@ pub fn env_float(name: &str, default: f64, minimum: f64) -> f64 {
 
 pub fn env_raw(name: &str) -> String {
     std::env::var(name).unwrap_or_default().trim().to_string()
+}
+
+/// 逗号或分号分隔的列表。去空白、丢空项；未设置时是空表。
+pub fn env_list(name: &str) -> Vec<String> {
+    std::env::var(name)
+        .unwrap_or_default()
+        .split([',', ';'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 /// `0/false/no/off` 视为假；**未设置时为真**（与 Python `ENABLE_KUGOU` 语义一致）。
@@ -841,13 +878,20 @@ pub struct Registry {
 impl Registry {
     /// 生产用：四家直连 + 其余 key 的占位实现。
     pub fn new(ctx: &Ctx) -> Result<Self> {
+        let mode = ctx.cfg.proxy();
+        let url = ctx.cfg.proxy_url.as_str();
+        let allow = |key: &str| http::source_allowed(&ctx.cfg.proxy_sources, key);
         let mut sources: Vec<Arc<dyn Source>> = vec![
-            Arc::new(netease::Netease::new()),
-            Arc::new(kuwo::Kuwo::new()),
-            Arc::new(migu::Migu::new()),
+            Arc::new(netease::Netease::with_policy(mode, url, allow(KEY_WY))),
+            Arc::new(kuwo::Kuwo::with_policy(mode, url, allow(KEY_KW))),
+            Arc::new(migu::Migu::with_policy(mode, url, allow(KEY_MG))),
         ];
         if ctx.cfg.enable_kugou {
-            sources.push(Arc::new(kugou::Kugou::new()));
+            sources.push(Arc::new(kugou::Kugou::with_policy(
+                mode,
+                url,
+                allow(KEY_KG),
+            )));
         }
         Ok(Registry::with_sources(sources))
     }

@@ -222,3 +222,85 @@ pub async fn lx_play(
     };
     st.online.lx_play(&req).map(ok).map_err(map_err)
 }
+
+// ── 其余 online / lx 操作：统一走 `Online::call(op, req)` ────────────────
+//
+// 这些接口的语义随后端而异（内置源 / sidecar / 洛雪脚本各有一套），HTTP 层
+// 只负责把 query + body 合成一个请求对象交下去，后端按 `op` 分派。后端没装
+// 时统一 503「在线音源未配置」——路由本身必须先存在，否则客户端会把它当成
+// 「服务端版本过低」。
+
+fn merge_req(q: &HashMap<String, String>, body: &Bytes) -> Value {
+    let mut req: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(body).unwrap_or_else(|_| json!({}))
+    };
+    if let Some(obj) = req.as_object_mut() {
+        for (k, v) in q.iter() {
+            obj.entry(k.clone()).or_insert_with(|| json!(v));
+        }
+    }
+    req
+}
+
+macro_rules! online_op {
+    ($name:ident, $op:literal, $guard:ident) => {
+        pub async fn $name(
+            State(st): State<St>,
+            headers: HeaderMap,
+            method: Method,
+            Query(q): Query<HashMap<String, String>>,
+            body: Bytes,
+        ) -> Result<Response, ApiError> {
+            $guard(&st, &headers, &method, &q)?;
+            let req = merge_req(&q, &body);
+            st.online.call($op, &req).map(ok).map_err(map_err)
+        }
+    };
+    ($name:ident, $op:literal, $guard:ident, id) => {
+        pub async fn $name(
+            State(st): State<St>,
+            headers: HeaderMap,
+            method: Method,
+            Query(q): Query<HashMap<String, String>>,
+            axum::extract::Path(id): axum::extract::Path<String>,
+            body: Bytes,
+        ) -> Result<Response, ApiError> {
+            $guard(&st, &headers, &method, &q)?;
+            let mut req = merge_req(&q, &body);
+            if let Some(obj) = req.as_object_mut() {
+                obj.insert("id".to_string(), json!(id));
+            }
+            st.online.call($op, &req).map(ok).map_err(map_err)
+        }
+    };
+}
+
+use super::admin;
+
+online_op!(online_health, "health", auth);
+online_op!(online_setup, "setup", auth);
+online_op!(online_setup_install, "setup.install", admin);
+online_op!(online_artists, "artists", auth);
+online_op!(online_search_stream, "search.stream", auth);
+online_op!(online_alternatives, "alternatives", auth);
+online_op!(online_probe, "probe", admin);
+online_op!(online_meta, "meta", auth);
+online_op!(online_preview, "preview", auth);
+online_op!(online_playlist, "playlist", auth);
+online_op!(online_playlist_search, "playlist.search", auth);
+online_op!(online_playlist_import, "playlist.import", auth);
+online_op!(online_playlist_import_get, "playlist.import.get", auth, id);
+online_op!(online_playlist_favorite, "playlist.favorite", auth);
+online_op!(online_enrich, "enrich", auth);
+online_op!(online_resolve, "resolve", auth);
+online_op!(online_chart, "chart", auth);
+online_op!(online_download_batch, "download.batch", auth);
+online_op!(lx_scripts, "lx.scripts", auth);
+online_op!(lx_scripts_save, "lx.scripts.save", admin);
+online_op!(lx_scripts_delete, "lx.scripts.delete", admin, id);
+online_op!(lx_scripts_enable, "lx.scripts.enable", admin, id);
+online_op!(lx_scripts_test, "lx.scripts.test", admin, id);
+online_op!(lx_order, "lx.order", admin);
+online_op!(lx_host_start, "lx.host.start", admin);

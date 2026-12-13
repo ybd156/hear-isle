@@ -113,7 +113,7 @@ pub async fn lyric(
         return Err(ApiError::not_found("曲目不存在"));
     };
     let doc = st.play.lyric(&track).await;
-    Ok(ok(doc))
+    Ok(ok(json!({ "lyric": doc.lyric })))
 }
 
 pub async fn proxy_image(
@@ -498,5 +498,77 @@ pub async fn roam_next(
     match st.play.roam_next(&dev, &rel_key) {
         Some(t) => Ok(ok(json!({"track": t, "relativeRoamId": rel + 1}))),
         None => Ok(ok(json!({"track": null, "relativeRoamId": rel}))),
+    }
+}
+
+// ── 兼容风格别名：`/api/cover/get`、`/api/lyric/get` ──────────────────────
+//
+// 第三方客户端按查询参数写的这两条，行为与路径参数版一致；唯一差别是
+// 曲目查不到时 lyric/get 回空歌词而不是 404（Go 版就是这么分的）。
+
+pub async fn cover_get(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    let key = crate::util::q_trim(&q, "key");
+    cover(State(st), headers, method, Query(q), Path(key)).await
+}
+
+pub async fn lyric_get(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let id = crate::util::q_trim(&q, "trackId");
+    let Some(track) = st.lib.track(&id) else {
+        return Ok(ok(json!({"lyric": ""})));
+    };
+    let doc = st.play.lyric(&track).await;
+    Ok(ok(json!({ "lyric": doc.lyric })))
+}
+
+/// 公开分享流的单曲播放：不需要登录，但曲目必须在分享范围内。
+pub async fn share_stream(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    Path((token, track_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let now = crate::util::now_unix();
+    let Some(share) = st.shares.get(token.trim()) else {
+        return Err(ApiError::not_found("分享链接不存在或已过期"));
+    };
+    if st.shares.expired(&share, now) {
+        return Err(ApiError::not_found("分享链接不存在或已过期"));
+    }
+    let mut ids: Vec<String> = share.track_ids.clone();
+    if !share.playlist_id.trim().is_empty() {
+        if let Some(detail) = st
+            .coll
+            .detail(&share.playlist_id, "", true)
+            .ok()
+        {
+            for t in detail.tracks.iter() {
+                ids.push(t.id.clone());
+            }
+        }
+    }
+    let wanted = track_id.trim();
+    if !ids.iter().any(|i| i == wanted) {
+        return Err(ApiError::forbidden("该曲目不在分享范围内"));
+    }
+    let Some(track) = st.lib.track(wanted) else {
+        return Err(ApiError::forbidden("该曲目不在分享范围内"));
+    };
+    let mut opts = stream_opts(&q, &headers);
+    opts.head_only = method == Method::HEAD;
+    match st.play.stream(&track, &opts).await {
+        Ok(resp) => Ok(resp),
+        Err(e) => Ok(crate::domain::playback::stream_error_response(e)),
     }
 }

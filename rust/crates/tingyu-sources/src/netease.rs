@@ -308,11 +308,13 @@ impl Default for Netease {
 
 impl Netease {
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .user_agent(PREVIEW_UA)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-        ;
+        Self::with_policy(crate::http::ProxyMode::Env, "", true)
+    }
+
+    /// 按代理策略构造。`url` 仅 `Custom` 模式使用；`allow=false` 时强制直连。
+    pub fn with_policy(mode: crate::http::ProxyMode, url: &str, allow: bool) -> Self {
+        let client = crate::http::build(mode, url, PREVIEW_UA, allow)
+            .unwrap_or_else(|_| reqwest::Client::new());
         Netease { client }
     }
 

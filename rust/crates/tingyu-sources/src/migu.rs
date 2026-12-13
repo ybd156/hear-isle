@@ -208,19 +208,15 @@ impl Default for Migu {
 
 impl Migu {
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .user_agent(PREVIEW_UA)
-            .no_proxy()
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-        ;
-        let no_redirect = reqwest::Client::builder()
-            .user_agent(PREVIEW_UA)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-        ;
+        Self::with_policy(crate::http::ProxyMode::Env, "", true)
+    }
+
+    /// 按代理策略构造。两个 client（普通 / 不跟随重定向）共用同一策略。
+    pub fn with_policy(mode: crate::http::ProxyMode, url: &str, allow: bool) -> Self {
+        let client = crate::http::build(mode, url, PREVIEW_UA, allow)
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let no_redirect = crate::http::build_with(mode, url, PREVIEW_UA, allow, true)
+            .unwrap_or_else(|_| reqwest::Client::new());
         Migu {
             client,
             no_redirect,

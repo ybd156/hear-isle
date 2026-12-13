@@ -606,3 +606,282 @@ pub async fn report_events(
 pub fn page_of(q: &HashMap<String, String>, default: usize) -> (usize, usize) {
     crate::util::page_params(q, default)
 }
+
+// ── 下载记录删除 / 回收站清理 / 备份（Go 的规范路径） ─────────────────────
+
+/// 删一批下载落盘的文件，返回（成功, 失败）。
+///
+/// 只删「曲库目录里的普通文件」：记录里的 path 来自历史数据与远端元数据，
+/// 不设边界的话一次误操作就能删到曲库外的文件。目录、符号链接一律跳过。
+fn remove_download_files(st: &crate::state::AppState, paths: &[String]) -> (usize, usize) {
+    let mut removed = 0usize;
+    let mut failed = 0usize;
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for raw in paths {
+        let p = raw.trim().to_string();
+        if p.is_empty() || !seen.insert(p.clone()) {
+            continue;
+        }
+        if !st.ops.within_roots(&p) {
+            failed += 1;
+            continue;
+        }
+        let Ok(md) = std::fs::symlink_metadata(&p) else {
+            // 文件本来就不在了：不算失败（记录已删，用户目的达成）。
+            continue;
+        };
+        if md.is_dir() || md.file_type().is_symlink() {
+            failed += 1;
+            continue;
+        }
+        if std::fs::remove_file(&p).is_err() {
+            failed += 1;
+            continue;
+        }
+        removed += 1;
+    }
+    if removed > 0 {
+        // 删了文件要让曲库跟上，否则界面上还留着一首点不动的曲目。
+        st.ops.start_scan(false);
+    }
+    (removed, failed)
+}
+
+pub async fn purge_downloads(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    admin(&st, &headers, &method, &q)?;
+    let remove_files = crate::util::q_get(&q, "file") == "1";
+    let mut paths: Vec<String> = Vec::new();
+    if remove_files {
+        for d in st.downloads.raw() {
+            if !d.path.trim().is_empty() {
+                paths.push(d.path);
+            }
+        }
+    }
+    let removed = st.downloads.clear();
+    let (files_removed, files_failed) = remove_download_files(&st, &paths);
+    Ok(ok(json!({
+        "ok": true,
+        "removed": removed,
+        "filesRemoved": files_removed,
+        "filesFailed": files_failed,
+    })))
+}
+
+pub async fn delete_download(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let Some(rec) = st.downloads.delete(id.trim()) else {
+        return Err(ApiError::not_found("下载记录不存在"));
+    };
+    let (removed, failed) =
+        if crate::util::q_get(&q, "file") == "1" && !rec.path.trim().is_empty() {
+            remove_download_files(&st, &[rec.path])
+        } else {
+            (0, 0)
+        };
+    Ok(ok(json!({
+        "ok": true,
+        "filesRemoved": removed,
+        "filesFailed": failed,
+    })))
+}
+
+/// 取消排队中/下载中的任务。下载队列由 sidecar 托管，进程内没有可取消的
+/// 任务表，因此这里走 Go 版「任务不存在或已结束」的分支。
+pub async fn cancel_download_task(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    Path(_id): Path<String>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    Err(ApiError::not_found("任务不存在或已结束"))
+}
+
+pub async fn batch_delete_downloads(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    #[derive(Deserialize)]
+    struct B {
+        #[serde(default)]
+        ids: Vec<String>,
+    }
+    let b: B = json_body(&body, 4 << 20, "请求体不是合法 JSON")?;
+    if b.ids.is_empty() {
+        return Err(ApiError::bad_request("没有选中记录"));
+    }
+    let with_file = crate::util::q_get(&q, "file") == "1";
+    let mut paths: Vec<String> = Vec::new();
+    let mut deleted = 0usize;
+    for id in b.ids.iter() {
+        let Some(rec) = st.downloads.delete(id.trim()) else {
+            continue;
+        };
+        deleted += 1;
+        if with_file && !rec.path.trim().is_empty() {
+            paths.push(rec.path);
+        }
+    }
+    if deleted == 0 {
+        return Err(ApiError::not_found("选中的记录都不存在了"));
+    }
+    let (removed, failed) = remove_download_files(&st, &paths);
+    Ok(ok(json!({
+        "ok": true,
+        "removed": deleted,
+        "filesRemoved": removed,
+        "filesFailed": failed,
+    })))
+}
+
+pub async fn trash_purge(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    admin(&st, &headers, &method, &q)?;
+    #[derive(Deserialize, Default)]
+    struct B {
+        #[serde(default)]
+        days: i64,
+    }
+    let mut b: B = if body.is_empty() {
+        B::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    if b.days <= 0 {
+        b.days = 30;
+    }
+    let before: i64 = st.trash.list().iter().map(|i| i.size).sum();
+    let removed = st.trash.purge_expired(b.days);
+    let after: i64 = st.trash.list().iter().map(|i| i.size).sum();
+    let freed = (before - after).max(0);
+    Ok(ok(json!({
+        "removed": removed,
+        "freed": freed,
+        "freedTxt": crate::util::human_bytes(freed),
+    })))
+}
+
+pub async fn backup_list_admin(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    admin(&st, &headers, &method, &q)?;
+    let items: Vec<serde_json::Value> = st
+        .backup
+        .list()
+        .into_iter()
+        .map(|(name, size, mtime)| {
+            json!({
+                "name": name,
+                "size": size,
+                "sizeTxt": crate::util::human_bytes(size),
+                "modTime": crate::util::rfc3339(mtime),
+            })
+        })
+        .collect();
+    Ok(ok(json!({
+        "dir": st.data_dir().join("backups").to_string_lossy(),
+        "items": items,
+    })))
+}
+
+pub async fn backup_run(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    admin(&st, &headers, &method, &q)?;
+    let path = st.backup.create(st.data_dir()).map_err(ApiError::internal)?;
+    let size = std::fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(0);
+    let name = crate::util::file_name_of(&path.to_string_lossy());
+    Ok(ok(json!({
+        "name": name,
+        "size": size,
+        "sizeTxt": crate::util::human_bytes(size),
+    })))
+}
+
+pub async fn backup_restore(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    admin(&st, &headers, &method, &q)?;
+    #[derive(Deserialize, Default)]
+    struct B {
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        path: String,
+    }
+    let b: B = json_body(&body, 1 << 20, "请求体不是合法 JSON")?;
+    let base = st.data_dir().join("backups");
+    let target_name = if !b.path.trim().is_empty() {
+        // 只允许恢复备份目录内的文件：path 原本可以指向磁盘上任意 zip，
+        // 恢复后 library.json 的内容与曲库路径全由攻击者决定，等于任意文件写。
+        let p = std::path::PathBuf::from(b.path.trim());
+        let abs = if p.is_absolute() { p } else { base.join(p) };
+        let abs = abs
+            .canonicalize()
+            .map_err(|_| ApiError::bad_request("备份路径无效"))?;
+        let base_abs = base.canonicalize().unwrap_or_else(|_| base.clone());
+        if !abs.starts_with(&base_abs) {
+            return Err(ApiError::bad_request("只能恢复备份目录内的文件"));
+        }
+        crate::util::file_name_of(&abs.to_string_lossy())
+    } else if !b.name.trim().is_empty() {
+        crate::util::file_name_of(b.name.trim())
+    } else {
+        return Err(ApiError::bad_request("需要 name 或 path"));
+    };
+    let restored = st
+        .backup
+        .restore(&target_name, st.data_dir())
+        .map_err(ApiError::bad_request)?;
+    // 恢复的是磁盘状态，内存里的库必须重读，否则会拿旧索引继续服务。
+    match reload_library(&st) {
+        Ok(()) => Ok(ok(json!({"restored": restored, "reloaded": true}))),
+        Err(e) => Ok(ok(json!({"restored": restored, "reloadError": e}))),
+    }
+}
+
+/// 把 `library.json` 重新读进内存索引（备份恢复后用）。
+fn reload_library(st: &crate::state::AppState) -> Result<(), String> {
+    let path = st.data_dir().join("library.json");
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let data: tingyu_core::store::Persisted =
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    {
+        let mut g = st.db.write();
+        g.data = data;
+    }
+    st.db.reindex();
+    Ok(())
+}

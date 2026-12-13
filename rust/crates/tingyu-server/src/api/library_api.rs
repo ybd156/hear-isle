@@ -143,27 +143,93 @@ pub async fn artist_rules(
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     auth(&st, &headers, &method, &q)?;
-    // 分隔符优先取设置里的 artistSeparators，没有就用内置那套。
-    let s = serde_json::to_value(st.settings()).unwrap_or(Value::Null);
-    let seps: Vec<String> = s
-        .get("artistSeparators")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_else(|| {
-            ["/", "、", "&", ",", ";", " feat. "]
-                .iter()
-                .map(|s| s.to_string())
-                .collect()
-        });
-    let items: Vec<Value> = seps
-        .iter()
-        .map(|sep| json!({"separator": sep, "keep": true}))
-        .collect();
-    Ok(ok(json!({"items": items})))
+    Ok(ok(artist_rules_body(&st)))
+}
+
+/// 用户可编辑的艺术家规则文件（`<data>/artist-alias.json`）。
+const ARTIST_ALIAS_FILE: &str = "artist-alias.json";
+
+/// 规则文件不存在时给前端看的示例（与旧版 `artistAliasExample` 一致）。
+const ARTIST_ALIAS_EXAMPLE: &str = r#"{
+  "aliases": {
+    "周杰伦": ["周杰倫", "Jay Chou"],
+    "蒋雪儿": ["蒋雪儿Snow.J", "Snow.J"]
+  },
+  "drop": ["群星", "Various Artists", "佚名"],
+  "strip": ["官方", "退网", "翻唱"]
+}"#;
+
+/// 规则文件内容 + 编译后的三张表，一次性下发给前端。
+///
+/// 原始文本一并返回：前端保存时要在原文上只改三个字段，整份重建会把手写的
+/// 其它键悄悄吃掉（保存接口只收整份 JSON 文本）。
+fn artist_rules_body(st: &St) -> Value {
+    use tingyu_core::media::norm::{self, ArtistRules};
+
+    let path = st.data_dir().join(ARTIST_ALIAS_FILE);
+    let content = std::fs::read_to_string(&path).unwrap_or_default();
+    let builtin = ArtistRules::builtin();
+    let rules = if content.trim().is_empty() {
+        builtin.clone()
+    } else {
+        // 文件写坏了不能让面板打不开：退回内置规则，content 原样带出去让人修。
+        builtin.with_user_json(&content).unwrap_or_else(|_| builtin.clone())
+    };
+    let user: Value = serde_json::from_str(&content).unwrap_or(Value::Null);
+    let list_of = |key: &str, fallback: &[&str]| -> Vec<Value> {
+        match user.get(key).and_then(|v| v.as_array()) {
+            Some(a) => a.clone(),
+            None => fallback.iter().map(|s| json!(s)).collect(),
+        }
+    };
+    json!({
+        "path": path.to_string_lossy(),
+        "content": content,
+        "aliases": rules.aliases(),
+        "drop": list_of("drop", norm::DROP_NAMES),
+        "strip": list_of("strip", norm::STRIP_WORDS),
+        "unknown": norm::ARTIST_UNKNOWN,
+        "example": ARTIST_ALIAS_EXAMPLE,
+    })
+}
+
+/// 保存规则文件并立即生效（不必重启）。
+///
+/// `changed` 在旧版是 `RenormalizeArtists()` 的返回值；Rust 侧没有那个入口，
+/// 用「重扫后艺术家数量是否变化」作为近似，前端只拿它做提示文案。
+pub async fn artist_rules_save(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    admin(&st, &headers, &method, &q)?;
+    #[derive(Deserialize)]
+    struct In {
+        content: String,
+    }
+    let inp: In = json_body(&body, 1 << 20, "参数错误")?;
+    if let Err(e) = tingyu_core::media::norm::ArtistRules::builtin().with_user_json(&inp.content) {
+        return Err(ApiError::bad_request(format!("规则不是合法 JSON：{e}")));
+    }
+    let dir = st.data_dir().to_path_buf();
+    let path = dir.join(ARTIST_ALIAS_FILE);
+    let tmp = dir.join(format!("{ARTIST_ALIAS_FILE}.tmp"));
+    std::fs::write(&tmp, inp.content.as_bytes())
+        .and_then(|_| std::fs::rename(&tmp, &path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            ApiError::internal(format!("写规则文件失败：{e}"))
+        })?;
+    let before = st.lib.artists("name", 1, 0).total;
+    st.db.reindex();
+    let artists = st.lib.artists("name", 1, 0).total;
+    Ok(ok(json!({
+        "changed": if artists == before { 0 } else { artists },
+        "artists": artists,
+        "path": path.to_string_lossy(),
+    })))
 }
 
 pub async fn artist_renormalize(

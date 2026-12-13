@@ -47,6 +47,13 @@ pub trait OnlineBackend: Send + Sync {
     fn covers_enrich(&self, _limit: usize) -> Result<Value, String> {
         Err(NOT_CONFIGURED.to_string())
     }
+
+    /// 通用入口：`/api/online/*` 与 `/api/lx/*` 里那些只在特定后端才有意义的
+    /// 操作（health/setup/playlist/scripts/…）都从这里进，后端按 `op` 分派。
+    /// 默认返回「未配置」，所以路由可以先全部注册、后端后补实现。
+    fn call(&self, _op: &str, _req: &Value) -> Result<Value, String> {
+        Err(NOT_CONFIGURED.to_string())
+    }
 }
 
 pub const NOT_CONFIGURED: &str = "在线音源未配置";
@@ -116,6 +123,9 @@ impl Online {
     }
     pub fn covers_enrich(&self, limit: usize) -> Result<Value, String> {
         self.backend.covers_enrich(limit)
+    }
+    pub fn call(&self, op: &str, req: &Value) -> Result<Value, String> {
+        self.backend.call(op, req)
     }
 }
 

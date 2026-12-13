@@ -610,10 +610,13 @@ impl Default for Kuwo {
 
 impl Kuwo {
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .user_agent(PREVIEW_UA)
-            .build()
+        Self::with_policy(crate::http::ProxyMode::Env, "", true)
+    }
+
+    /// 按代理策略构造。酷我是国内站，默认走 `Env`（与 Go 原版一致）；
+    /// 若要它跳过代理，配 `PROXY_SOURCES=netease,kg,mg` 把 `kw` 排除在外。
+    pub fn with_policy(mode: crate::http::ProxyMode, url: &str, allow: bool) -> Self {
+        let client = crate::http::build(mode, url, PREVIEW_UA, allow)
             .unwrap_or_else(|_| reqwest::Client::new());
         Kuwo { client }
     }

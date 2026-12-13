@@ -319,12 +319,13 @@ impl Default for Kugou {
 
 impl Kugou {
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .user_agent(KUGOU_UA)
-            .no_proxy()
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-        ;
+        Self::with_policy(crate::http::ProxyMode::Env, "", true)
+    }
+
+    /// 按代理策略构造。
+    pub fn with_policy(mode: crate::http::ProxyMode, url: &str, allow: bool) -> Self {
+        let client = crate::http::build(mode, url, KUGOU_UA, allow)
+            .unwrap_or_else(|_| reqwest::Client::new());
         Kugou { client }
     }
 
