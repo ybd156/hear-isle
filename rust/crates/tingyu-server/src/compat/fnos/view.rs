@@ -1,0 +1,239 @@
+//! 领域模型 → 飞牛 JSON。
+//!
+//! 字段名就是契约（`docs/fnos-api-spec.md` §3）。这里只做「形状转换」，不查库、
+//! 不算业务：需要的冗余值（`isFavorite`、`accessStatus`、`trackCount`）要么由
+//! domain 层已经算好，要么在这里做一次 O(1) 读取。
+
+use serde_json::{json, Value};
+use tingyu_core::{Album, Artist, Playlist, Track};
+
+use crate::domain::Genre;
+use crate::state::AppState;
+
+/// 音频失效（客户端按灰条显示）。0 = 正常，3 = 文件失效/已删除。
+pub const ACCESS_OK: i64 = 0;
+pub const ACCESS_MISSING: i64 = 3;
+
+/// 曲目文件是否还在。在线虚拟曲目没有本地文件，但不算失效。
+pub fn access_status(t: &Track) -> i64 {
+    if !t.online_id.trim().is_empty() {
+        return ACCESS_OK;
+    }
+    let p = t.path.trim();
+    if p.is_empty() || !std::path::Path::new(p).is_file() {
+        return ACCESS_MISSING;
+    }
+    ACCESS_OK
+}
+
+/// 带类型前缀的 coverId：`track_<guid>` / `album_<guid>` / …
+pub fn cover_id(kind: &str, guid: &str, has: bool) -> Value {
+    if has && !guid.trim().is_empty() {
+        json!(format!("{kind}_{guid}"))
+    } else {
+        Value::Null
+    }
+}
+
+/// 剥掉 `track_` / `playlist_` 等前缀，拿回裸 guid。
+pub fn strip_cover_prefix(raw: &str) -> &str {
+    let s = raw.trim();
+    for p in ["track_", "album_", "artist_", "playlist_", "genre_", "cover_"] {
+        if let Some(rest) = s.strip_prefix(p) {
+            return rest;
+        }
+    }
+    s
+}
+
+/// 带用户上下文的视图转换器：`isFavorite` 跟着当前用户走。
+pub struct View<'a> {
+    pub st: &'a AppState,
+    pub user: &'a str,
+}
+
+impl<'a> View<'a> {
+    pub fn new(st: &'a AppState, user: &'a str) -> Self {
+        Self { st, user }
+    }
+
+    fn favorite(&self, track_id: &str) -> bool {
+        self.st.db.favorites(self.user).contains_key(track_id)
+    }
+
+    /// Track（含 `audioSpec`、`album`、`artists`、`genres`）。
+    pub fn track(&self, t: &Track) -> Value {
+        let album_cover = if t.album_id.is_empty() {
+            Value::Null
+        } else {
+            self.album_cover_value(&t.album_id, &t.cover_key)
+        };
+        let artists: Vec<Value> = if t.artist.trim().is_empty() {
+            Vec::new()
+        } else {
+            // 歌手/专辑的计数在派生索引里可能是 0，客户端会直接展示，现算一次。
+            let (track_count, album_count) = if t.artist_id.trim().is_empty() {
+                (0i32, 0i32)
+            } else {
+                let tracks = self.st.lib.artist_tracks(&t.artist_id);
+                let mut ids: Vec<&str> = tracks.iter().map(|x| x.album_id.as_str()).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                (tracks.len() as i32, ids.len() as i32)
+            };
+            vec![json!({
+                "guid": t.artist_id,
+                "name": t.artist,
+                "coverId": cover_id("artist", &t.artist_id, false),
+                "trackCount": track_count,
+                "albumCount": album_count,
+            })]
+        };
+        let genres: Vec<Value> = if t.genre.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![json!({
+                "guid": t.genre,
+                "name": t.genre,
+                "coverId": Value::Null,
+                "trackCount": 0,
+                "createdAt": 0,
+                "updatedAt": 0,
+            })]
+        };
+        json!({
+            "guid": t.id,
+            "title": t.title,
+            "coverId": cover_id("track", &t.id, t.has_cover && !t.cover_key.is_empty()),
+            "year": t.year,
+            "discNo": t.disc_no,
+            "trackNo": t.track_no,
+            "duration": t.duration,
+            "isCue": false,
+            "createdAt": t.added_at.saturating_mul(1000),
+            "updatedAt": t.mtime.saturating_mul(1000),
+            "album": {
+                "guid": t.album_id,
+                "name": if t.album.trim().is_empty() { "未知专辑" } else { t.album.trim() },
+                "coverId": album_cover,
+                "releaseDate": t.year,
+                "trackCount": if t.album_id.trim().is_empty() { 0 } else { self.st.lib.album_tracks(&t.album_id).len() },
+                "createdAt": t.added_at.saturating_mul(1000),
+            },
+            "artists": artists,
+            "isFavorite": self.favorite(&t.id),
+            "hasLyric": !t.lyric_path.trim().is_empty(),
+            "audioSpec": self.audio_spec(t),
+            "isrc": Value::Null,
+            "genres": genres,
+            "accessStatus": access_status(t),
+        })
+    }
+
+    /// 搜索结果里的曲目：Track + `score`。
+    pub fn scored_track(&self, t: &Track, score: f64) -> Value {
+        let mut v = self.track(t);
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("score".to_string(), json!(score));
+        }
+        v
+    }
+
+    /// AudioSpec（bps / 字节 / 秒）。
+    pub fn audio_spec(&self, t: &Track) -> Value {
+        json!({
+            "bitDepth": t.bits_per_sample,
+            "sampleRate": t.sample_rate,
+            "channel": t.channels,
+            "bitrate": t.bitrate,
+            "codec": t.format.to_ascii_lowercase(),
+            "format": t.format.to_ascii_lowercase(),
+            "duration": t.duration,
+            "size": t.size,
+            "path": if t.path.trim().is_empty() { Value::Null } else { json!(t.path) },
+        })
+    }
+
+    fn album_cover_value(&self, album_id: &str, track_cover: &str) -> Value {
+        if !track_cover.is_empty() {
+            return json!(format!("album_{album_id}"));
+        }
+        match self.st.lib.album(album_id) {
+            Some(a) if !a.cover_key.is_empty() => json!(format!("album_{album_id}")),
+            _ => Value::Null,
+        }
+    }
+
+    pub fn album(&self, a: &Album) -> Value {
+        // 派生索引里的计数可能是 0（重建索引时只做分组），取不到就现算。
+        let track_count = if a.track_count > 0 {
+            a.track_count
+        } else {
+            self.st.lib.album_tracks(&a.id).len() as i32
+        };
+        json!({
+            "guid": a.id,
+            "name": a.name,
+            "coverId": cover_id("album", &a.id, !a.cover_key.is_empty() || !a.cover.is_empty()),
+            "releaseDate": a.year,
+            "trackCount": track_count,
+            "createdAt": a.added_at.saturating_mul(1000),
+        })
+    }
+
+    pub fn artist(&self, a: &Artist) -> Value {
+        let tracks = self.st.lib.artist_tracks(&a.id);
+        let track_count = if a.track_count > 0 {
+            a.track_count
+        } else {
+            tracks.len() as i32
+        };
+        let album_count = if a.album_count > 0 {
+            a.album_count
+        } else {
+            let mut ids: Vec<&str> = tracks.iter().map(|t| t.album_id.as_str()).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids.len() as i32
+        };
+        json!({
+            "guid": a.id,
+            "name": a.name,
+            "coverId": cover_id("artist", &a.id, !a.cover_key.is_empty()),
+            "trackCount": track_count,
+            "albumCount": album_count,
+        })
+    }
+
+    pub fn playlist(&self, p: &Playlist) -> Value {
+        json!({
+            "guid": p.id,
+            "name": p.name,
+            "coverId": cover_id("playlist", &p.id, !p.cover.trim().is_empty()),
+            "trackCount": p.track_ids.len(),
+            "createdAt": p.created_at.saturating_mul(1000),
+            "updatedAt": p.updated_at.saturating_mul(1000),
+        })
+    }
+
+    pub fn genre(&self, g: &Genre) -> Value {
+        json!({
+            "guid": g.id,
+            "name": g.name,
+            "coverId": Value::Null,
+            "trackCount": g.track_count,
+            "createdAt": 0,
+            "updatedAt": 0,
+        })
+    }
+
+    /// Lyric：`{guid,content,isLRC,offset}`。
+    pub fn lyric(&self, guid: &str, content: &str) -> Value {
+        json!({
+            "guid": guid,
+            "content": content,
+            "isLRC": content.contains('[') && content.contains(']'),
+            "offset": 0,
+        })
+    }
+}

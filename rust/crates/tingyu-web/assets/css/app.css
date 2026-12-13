@@ -1037,3 +1037,38 @@
         transition: none;
     }
 }
+
+/* ---------- 来源标注（本地库 / 网易云 / 酷狗 / 咪咕 / LX 自定义源） ---------- */
+
+.tag.src {
+    background: var(--accent-soft);
+    color: var(--content-secondary);
+    border: 1px solid var(--line);
+    white-space: nowrap;
+}
+
+.q-src {
+    flex: none;
+    align-self: center;
+    padding: 1px var(--sp-2);
+    border: 1px solid var(--line);
+    border-radius: var(--r-pill);
+    font-size: 11px;
+    line-height: 1.6;
+    color: var(--content-secondary);
+    background: var(--veil-raised);
+    white-space: nowrap;
+    max-width: 12ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.q-src.local {
+    color: var(--muted);
+    background: transparent;
+    border-color: transparent;
+}
+
+.q-item.on .q-src {
+    border-color: var(--accent-ring, var(--line-strong));
+}

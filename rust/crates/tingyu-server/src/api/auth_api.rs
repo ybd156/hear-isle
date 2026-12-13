@@ -100,6 +100,8 @@ pub async fn login(
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         return Err(ApiError::unauthorized("用户名或密码错误"));
     }
+    // 明文在手：登记飞牛兼容层登录要比对的 sha256 摘要（只存摘要，不存明文）。
+    crate::compat::fnos::remember_credential(st.data_dir(), &name, &pw);
     let mut user = user.unwrap_or_else(|| User {
         name: name.clone(),
         salt: String::new(),
@@ -116,9 +118,10 @@ pub async fn login(
 
     // 旧 sha1 摘要透明升级到 PBKDF2，用户无感。
     if password::needs_upgrade(&user.hash) {
-        let (salt, hash, weak) = password::set_password_fields(&pw);
-        user.salt = salt;
+        let (hash, enc, weak) = password::set_password_fields(&pw);
+        user.salt.clear();
         user.hash = hash;
+        user.enc = enc;
         user.weak_password = weak;
         st.db.put_user(user.clone());
         st.db.save();
@@ -193,9 +196,10 @@ pub async fn change_password(
     if !password::verify(&u.salt, &u.hash, &b.old) {
         return Err(ApiError::bad_request("原密码不正确"));
     }
-    let (salt, hash, weak) = password::set_password_fields(new);
-    u.salt = salt;
+    let (hash, enc, weak) = password::set_password_fields(new);
+    u.salt.clear();
     u.hash = hash;
+    u.enc = enc;
     u.weak_password = weak;
     st.db.put_user(u.clone());
     st.db.save();
@@ -285,12 +289,12 @@ pub async fn create_user(
     if st.db.user(&name).is_some() {
         return Err(ApiError::bad_request("同名用户已存在"));
     }
-    let (salt, hash, weak) = password::set_password_fields(b.pw.trim());
+    let (hash, enc, weak) = password::set_password_fields(b.pw.trim());
     st.db.put_user(User {
         name: name.clone(),
-        salt,
+        salt: String::new(),
         hash,
-        enc: String::new(),
+        enc,
         weak_password: weak,
         admin: b.admin,
         created_at: crate::util::now_unix(),
@@ -344,9 +348,10 @@ pub async fn reset_user_password(
     let Some(mut u) = st.db.user(&name) else {
         return Err(ApiError::not_found("用户不存在"));
     };
-    let (salt, hash, weak) = password::set_password_fields(pw.trim());
-    u.salt = salt;
+    let (hash, enc, weak) = password::set_password_fields(pw.trim());
+    u.salt.clear();
     u.hash = hash;
+    u.enc = enc;
     u.weak_password = weak;
     st.db.put_user(u);
     st.clear_tokens_for(&name);

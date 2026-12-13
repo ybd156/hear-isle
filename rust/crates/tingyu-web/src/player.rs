@@ -48,6 +48,11 @@ fn on(a: &HtmlAudioElement, ev: &str, f: impl FnMut() + 'static) {
     cb.forget();
 }
 
+thread_local! {
+    /// 连续加载失败计数：整条队列都播不了时停下来解释，而不是无限静默跳歌。
+    static FAILS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn init(s: Store) {
     let Some(a) = audio() else { return };
     a.set_volume(s.volume.get_untracked());
@@ -70,12 +75,34 @@ pub fn init(s: Store) {
     }
     on(&a, "play", move || s.playing.set(true));
     on(&a, "pause", move || s.playing.set(false));
+    on(&a, "playing", move || FAILS.with(|c| c.set(0)));
     on(&a, "ended", move || advance(s, true));
     {
         let me = s;
+        let a2 = a.clone();
         on(&a, "error", move || {
-            me.toast("音频加载失败，跳到下一首");
-            advance(me, true);
+            // 不静默跳歌：说清是哪个源的直链坏了；连续全坏就停下并解释。
+            let n = FAILS.with(|c| {
+                let n = c.get() + 1;
+                c.set(n);
+                n
+            });
+            let len = me.queue.get_untracked().len();
+            let src = me
+                .current()
+                .map(|t| crate::source::label(&t.online_source))
+                .unwrap_or_else(|| "本地库".to_string());
+            if len <= 1 || n >= len {
+                FAILS.with(|c| c.set(0));
+                me.toast(format!(
+                    "该曲目在当前网络环境下不可用（{src} 直链不可播），曲目已保留在队列中"
+                ));
+                let _ = a2.pause();
+                me.playing.set(false);
+            } else {
+                me.toast(format!("{src} 直链不可用，已跳到下一首（曲目保留在队列中）"));
+                advance(me, true);
+            }
         });
     }
     // 空间有限：Media Session 动作绑定

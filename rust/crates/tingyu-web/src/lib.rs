@@ -11,6 +11,7 @@ pub mod perf;
 pub mod player;
 pub mod prefs;
 pub mod router;
+pub mod source;
 pub mod state;
 pub mod theme;
 pub mod util;

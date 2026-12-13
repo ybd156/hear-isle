@@ -18,11 +18,13 @@ pub fn PlayerBar() -> impl IntoView {
     let sub = move || {
         cur()
             .map(|t| {
-                if t.artist.is_empty() {
+                let base = if t.artist.is_empty() {
                     t.album
                 } else {
                     format!("{} · {}", t.artist, t.album)
-                }
+                };
+                // 来源永远可见：本地库 / 网易云 / 酷狗 / 咪咕 / LX 自定义源 …
+                format!("{} · {}", base, crate::source::label(&t.online_source))
             })
             .unwrap_or_default()
     };

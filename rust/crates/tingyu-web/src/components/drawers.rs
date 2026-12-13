@@ -71,6 +71,14 @@ pub fn QueueDrawer() -> impl IntoView {
                     t.artist.clone()
                 };
                 let dur = fmt_dur(t.duration as f64);
+                let src_key = t.online_source.clone();
+                let src = crate::source::label(&src_key);
+                let src_local = crate::source::is_local(&src_key);
+                let src_title = if src_local {
+                    "本地曲库".to_string()
+                } else {
+                    format!("来源：{src}")
+                };
                 view! {
                     <li class="q-item" class:on=move || s.qindex.get() == i as i32>
                         <button class="q-play" on:click=move |_| player::play_at(s, i)>
@@ -80,6 +88,13 @@ pub fn QueueDrawer() -> impl IntoView {
                                 <span class="q-sub">{sub}</span>
                             </span>
                         </button>
+                        <span
+                            class="q-src"
+                            class:local=src_local
+                            title=src_title
+                        >
+                            {src}
+                        </span>
                         <span class="q-dur num">{dur}</span>
                         <button
                             class="icon-btn"

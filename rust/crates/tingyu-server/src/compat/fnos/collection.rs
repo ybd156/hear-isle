@@ -1,0 +1,414 @@
+//! 歌单 / 收藏 / 播放历史。
+//!
+//! 歌单的归属、可见性、去重全在 `domain::collections` 里；这里只把飞牛的「一个
+//! 个 guid」翻译成 domain 的批量接口。
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::{Query, State};
+use axum::http::HeaderMap;
+use axum::response::Response;
+use serde_json::{json, Value};
+use tingyu_core::Playlist;
+
+use super::view::{cover_id, View};
+use super::{envelope, require};
+use crate::domain::collections::VirtualTrack;
+use crate::state::AppState;
+
+const DEF_SIZE: usize = 50;
+
+fn body_json(body: &Bytes) -> Option<Value> {
+    serde_json::from_slice(body).ok()
+}
+
+fn playlist_json(p: &Playlist) -> Value {
+    json!({
+        "guid": p.id,
+        "name": p.name,
+        "coverId": cover_id("playlist", &p.id, !p.cover.trim().is_empty()),
+        "trackCount": p.track_ids.len(),
+        "createdAt": p.created_at.saturating_mul(1000),
+        "updatedAt": p.updated_at.saturating_mul(1000),
+    })
+}
+
+fn guids_of(v: &Value, key: &str) -> Vec<String> {
+    v.get(key)
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+// ── 歌单 ──────────────────────────────────────────────────────────────────
+
+/// `GET /playlist/list?page&size`（`size=-1` 全量）。
+pub async fn playlist_list(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Ok(who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let (limit, offset) = crate::util::page_params_1based(&q, DEF_SIZE);
+    let items = st.coll.playlists_for(&who.user, who.admin);
+    let total = items.len();
+    let slice = crate::domain::paginate(&items, limit, offset);
+    let list: Vec<Value> = slice
+        .iter()
+        .map(|s| {
+            json!({
+                "guid": s.id,
+                "name": s.name,
+                "coverId": cover_id("playlist", &s.id, !s.cover.trim().is_empty()),
+                "trackCount": s.track_count,
+                "createdAt": s.updated_at.saturating_mul(1000),
+                "updatedAt": s.updated_at.saturating_mul(1000),
+            })
+        })
+        .collect();
+    envelope::ok(json!({"list": list, "total": total}))
+}
+
+/// `POST /playlist/create`：`{name, coverId?}`。
+pub async fn playlist_create(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Ok(who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let Some(v) = body_json(&body) else {
+        return envelope::bad_param("invalid json body");
+    };
+    let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").trim();
+    let p = match st.coll.create(name, &who.user, &[]) {
+        Ok(p) => p,
+        Err(e) => return envelope::bad_param(e),
+    };
+    if let Some(cid) = v.get("coverId").and_then(|x| x.as_str()) {
+        let key = super::view::strip_cover_prefix(cid);
+        if !key.is_empty() {
+            st.coll.set_cover(&p.id, key);
+        }
+    }
+    let p = st.db.playlist(&p.id).unwrap_or(p);
+    envelope::ok(playlist_json(&p))
+}
+
+/// `POST /playlist/delete`：`{guid}`。
+pub async fn playlist_delete(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Ok(who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let Some(v) = body_json(&body) else {
+        return envelope::bad_param("invalid json body");
+    };
+    let guid = v.get("guid").and_then(|x| x.as_str()).unwrap_or("").trim();
+    let Some(p) = st.db.playlist(guid) else {
+        return envelope::fail(envelope::CODE_NOT_FOUND, "playlist not found");
+    };
+    if !st.coll.can_edit(&p, &who.user, who.admin) {
+        return envelope::fail(envelope::CODE_FORBIDDEN, "playlist not yours");
+    }
+    st.coll.delete(guid);
+    envelope::ok_empty()
+}
+
+/// `POST /playlist/edit`：`{guid, name?, coverId?}`。
+pub async fn playlist_edit(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Ok(who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let Some(v) = body_json(&body) else {
+        return envelope::bad_param("invalid json body");
+    };
+    let guid = v.get("guid").and_then(|x| x.as_str()).unwrap_or("").trim();
+    let Some(p) = st.db.playlist(guid) else {
+        return envelope::fail(envelope::CODE_NOT_FOUND, "playlist not found");
+    };
+    if !st.coll.can_edit(&p, &who.user, who.admin) {
+        return envelope::fail(envelope::CODE_FORBIDDEN, "playlist not yours");
+    }
+    let name = v.get("name").and_then(|x| x.as_str());
+    st.coll.update(guid, name, None);
+    if let Some(cid) = v.get("coverId").and_then(|x| x.as_str()) {
+        let key = super::view::strip_cover_prefix(cid);
+        if !key.is_empty() {
+            st.coll.set_cover(guid, key);
+        }
+    }
+    match st.db.playlist(guid) {
+        Some(p) => envelope::ok(playlist_json(&p)),
+        None => envelope::ok_empty(),
+    }
+}
+
+/// `POST /playlist/add-track`：`{guid, trackGUIDs}`，也接受在线曲目 `tracks:[{…}]`。
+pub async fn playlist_add_track(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Ok(who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let Some(v) = body_json(&body) else {
+        return envelope::bad_param("invalid json body");
+    };
+    let guid = v.get("guid").and_then(|x| x.as_str()).unwrap_or("").trim();
+    let Some(p) = st.db.playlist(guid) else {
+        return envelope::fail(envelope::CODE_NOT_FOUND, "playlist not found");
+    };
+    if !st.coll.can_edit(&p, &who.user, who.admin) {
+        return envelope::fail(envelope::CODE_FORBIDDEN, "playlist not yours");
+    }
+    let mut ids = guids_of(&v, "trackGUIDs");
+    // 在线源直塞：先登记虚拟曲目，再按生成的 id 入库。
+    if let Some(arr) = v.get("tracks").and_then(|x| x.as_array()) {
+        for item in arr {
+            let Ok(vt) = serde_json::from_value::<VirtualTrack>(item.clone()) else {
+                continue;
+            };
+            if let Some(id) = st.coll.register_virtual_track(&vt) {
+                ids.push(id);
+            }
+        }
+    }
+    if ids.is_empty() {
+        return envelope::bad_param("trackGUIDs required");
+    }
+    match st.coll.add_tracks(guid, &ids) {
+        Some(added) => envelope::ok(json!({"added": added})),
+        None => envelope::fail(envelope::CODE_NOT_FOUND, "playlist not found"),
+    }
+}
+
+/// `POST /playlist/remove-track`：`{guid, trackGUIDs}`（批量）。
+pub async fn playlist_remove_track(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Ok(who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let Some(v) = body_json(&body) else {
+        return envelope::bad_param("invalid json body");
+    };
+    let guid = v.get("guid").and_then(|x| x.as_str()).unwrap_or("").trim();
+    let Some(p) = st.db.playlist(guid) else {
+        return envelope::fail(envelope::CODE_NOT_FOUND, "playlist not found");
+    };
+    if !st.coll.can_edit(&p, &who.user, who.admin) {
+        return envelope::fail(envelope::CODE_FORBIDDEN, "playlist not yours");
+    }
+    let ids = guids_of(&v, "trackGUIDs");
+    if ids.is_empty() {
+        return envelope::bad_param("trackGUIDs required");
+    }
+    let mut removed = 0usize;
+    for id in &ids {
+        if let Some(true) = st.coll.remove_track(guid, id) {
+            removed += 1;
+        }
+    }
+    envelope::ok(json!({"removed": removed}))
+}
+
+/// 歌单里「失效」的曲目 id：库里没有，或文件已经没了。
+fn invalid_ids(st: &AppState, playlist_id: &str) -> Vec<String> {
+    let Some(p) = st.db.playlist(playlist_id) else {
+        return Vec::new();
+    };
+    p.track_ids
+        .iter()
+        .filter(|id| match st.db.track(id) {
+            None => true,
+            Some(t) => {
+                !t.online_id.trim().is_empty()
+                    || t.path.trim().is_empty()
+                    || !std::path::Path::new(t.path.trim()).is_file()
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+/// `GET /playlist/purge-track-count?guid=` —— **只查数**，不动数据。
+pub async fn playlist_purge_count(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Ok(_who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let guid = crate::util::q_first(&q, &["guid", "playlistGUID", "playlistGuid", "id"]);
+    if st.db.playlist(guid.trim()).is_none() {
+        return envelope::fail(envelope::CODE_NOT_FOUND, "playlist not found");
+    }
+    let ids = invalid_ids(&st, guid.trim());
+    envelope::ok(json!({"total": ids.len()}))
+}
+
+/// `POST /playlist/purge-track`：`{guid}` —— 真删。
+pub async fn playlist_purge(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Ok(who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let Some(v) = body_json(&body) else {
+        return envelope::bad_param("invalid json body");
+    };
+    let guid = v.get("guid").and_then(|x| x.as_str()).unwrap_or("").trim();
+    let Some(p) = st.db.playlist(guid) else {
+        return envelope::fail(envelope::CODE_NOT_FOUND, "playlist not found");
+    };
+    if !st.coll.can_edit(&p, &who.user, who.admin) {
+        return envelope::fail(envelope::CODE_FORBIDDEN, "playlist not yours");
+    }
+    let ids = invalid_ids(&st, guid);
+    let mut removed = 0usize;
+    for id in &ids {
+        if let Some(true) = st.coll.remove_track(guid, id) {
+            removed += 1;
+        }
+    }
+    envelope::ok(json!({"removed": removed}))
+}
+
+// ── 收藏 ──────────────────────────────────────────────────────────────────
+
+fn favorite_set(state: &Arc<AppState>, who: &super::auth::Who, v: &Value, on: bool) -> Response {
+    let id = v
+        .get("trackGUID")
+        .and_then(|x| x.as_str())
+        .or_else(|| v.get("guid").and_then(|x| x.as_str()))
+        .unwrap_or("")
+        .trim();
+    if id.is_empty() {
+        return envelope::bad_param("trackGUID required");
+    }
+    if state.db.track(id).is_none() {
+        return envelope::fail(envelope::CODE_NOT_FOUND, "track not found");
+    }
+    state.coll.set_favorite(&who.user, id, on);
+    envelope::ok_empty()
+}
+
+/// `POST /favorite-track/create`：`{trackGUID}`。
+pub async fn favorite_create(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Ok(who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let Some(v) = body_json(&body) else {
+        return envelope::bad_param("invalid json body");
+    };
+    favorite_set(&st, &who, &v, true)
+}
+
+/// `POST /favorite-track/delete`：`{trackGUID}`。
+pub async fn favorite_delete(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Ok(who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let Some(v) = body_json(&body) else {
+        return envelope::bad_param("invalid json body");
+    };
+    favorite_set(&st, &who, &v, false)
+}
+
+/// `GET /favorite-track/list?page&size`（`size=-1` 全量）。
+pub async fn favorite_list(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Ok(who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let (limit, offset) = crate::util::page_params_1based(&q, DEF_SIZE);
+    let page = st.coll.favorites(&who.user);
+    let total = page.total;
+    let slice = crate::domain::paginate(&page.items, limit, offset);
+    let v = View::new(&st, &who.user);
+    let list: Vec<Value> = slice.iter().map(|t| v.track(t)).collect();
+    envelope::ok(json!({"list": list, "total": total}))
+}
+
+// ── 播放历史 ──────────────────────────────────────────────────────────────
+
+/// `GET /play-history/list?page&size` —— 按曲目去重（同一首只留最近一次）。
+pub async fn history_list(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Ok(who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let (limit, offset) = crate::util::page_params_1based(&q, DEF_SIZE);
+    let entries = st.coll.history(&who.user, usize::MAX);
+    let mut seen: Vec<String> = Vec::new();
+    for e in entries {
+        if !seen.iter().any(|x| x == &e.track_id) {
+            seen.push(e.track_id);
+        }
+    }
+    let tracks = st.lib.visible_tracks_by_ids(&seen);
+    let total = tracks.len();
+    let slice = crate::domain::paginate(&tracks, limit, offset);
+    let v = View::new(&st, &who.user);
+    let list: Vec<Value> = slice.iter().map(|t| v.track(t)).collect();
+    envelope::ok(json!({"list": list, "total": total}))
+}
+
+/// `POST /play-history/delete`：`{trackGUIDs}`（批量）。
+pub async fn history_delete(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Ok(who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let Some(v) = body_json(&body) else {
+        return envelope::bad_param("invalid json body");
+    };
+    let ids = guids_of(&v, "trackGUIDs");
+    if ids.is_empty() {
+        return envelope::bad_param("trackGUIDs required");
+    }
+    let removed = st.coll.delete_history(&who.user, &ids);
+    envelope::ok(json!({"removed": removed}))
+}

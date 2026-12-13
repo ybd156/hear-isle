@@ -46,7 +46,9 @@ fn OnlineRow(
                         <span class="dot">"·"</span>
                         <span>{dur.clone()}</span>
                     </Show>
-                    <span class="tag">{item.source.clone()}</span>
+                    <span class="tag src" title=item.source.clone()>
+                        {crate::source::label(&item.source)}
+                    </span>
                 </div>
             </div>
             <div class="q-acts">
@@ -57,8 +59,14 @@ fn OnlineRow(
                         let it = it.get_value();
                         let q = q.clone();
                         spawn_local(async move {
-                            match online::resolve(&it, &q).await {
-                                Ok(url) => preview(&url),
+                            match online::resolve_full(&it, &q).await {
+                                Ok(r) => {
+                                    // 回退要说出来：走了哪个源、为什么换源
+                                    if let Some(msg) = r.notice() {
+                                        crate::state::toast(&msg);
+                                    }
+                                    preview(&r.url);
+                                }
                                 Err(e) => crate::state::toast_err(&e),
                             }
                         });
@@ -124,7 +132,12 @@ pub fn Online() -> impl IntoView {
         spawn_local(async move {
             match online::search(&term, &src, 30).await {
                 Ok(v) => {
-                    errors.set(v.errors.iter().map(|e| format!("{}: {}", e.source, e.error)).collect());
+            errors.set(
+                v.errors
+                    .iter()
+                    .map(|e| format!("{}：{}", crate::source::label(&e.source), e.error))
+                    .collect(),
+            );
                     items.set(v.items);
                 }
                 Err(e) => err.set(e),
@@ -180,7 +193,9 @@ pub fn Online() -> impl IntoView {
                         <img src=img_src(&c.cover) alt="" loading="lazy" />
                         <div class="meta">
                             <span class="name">{c.name}</span>
-                            <span class="dim">{format!("{} 首 · {}", c.count, c.source)}</span>
+                    <span class="dim">
+                        {format!("{} 首 · {}", c.count, crate::source::label(&c.source))}
+                    </span>
                         </div>
                     </a>
                 }

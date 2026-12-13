@@ -45,91 +45,103 @@ pub fn parse_multipart(content_type: &str, body: &[u8]) -> Vec<FormPart> {
         return Vec::new();
     };
     let delim = format!("--{boundary}").into_bytes();
-    let mut parts = Vec::new();
-    let mut idx = 0usize;
-    // 找第一个分隔行
-    while idx + delim.len() <= body.len() {
-        if &body[idx..idx + delim.len()] == delim.as_slice() {
+    let needle = format!("\r\n--{boundary}").into_bytes();
+    let mut parts: Vec<FormPart> = Vec::new();
+    // 第一个分隔符（可能在 `\r\n` 之后，也可能在 0 偏移）
+    let mut cur = usize::MAX;
+    let mut i = 0usize;
+    while i + delim.len() <= body.len() {
+        if &body[i..i + delim.len()] == delim.as_slice() {
+            cur = i;
             break;
         }
-        idx += 1;
+        i += 1;
+    }
+    if cur == usize::MAX {
+        return parts;
     }
     loop {
-        if idx + delim.len() > body.len() {
+        let mut p = cur + delim.len();
+        // 终止分隔符 `--boundary--`
+        if p + 2 <= body.len() && &body[p..p + 2] == b"--" {
             break;
         }
-        idx += delim.len();
-        // 结束标记 `--`
-        if body.len() >= idx + 2 && &body[idx..idx + 2] == b"--" {
+        while p < body.len() && body[p] != b'\n' {
+            p += 1;
+        }
+        if p >= body.len() {
             break;
         }
-        // 跳过分隔行尾
-        while idx < body.len() && body[idx] != b'\n' {
-            idx += 1;
-        }
-        if idx < body.len() {
-            idx += 1;
-        }
-        // 头部
-        let head_start = idx;
-        let mut head_end = idx;
-        while head_end + 1 < body.len() && !(body[head_end] == b'\r' && body[head_end + 1] == b'\n')
-        {
-            if body[head_end] == b'\n' && head_end + 1 < body.len() && body[head_end + 1] == b'\n' {
+        p += 1;
+        // 头块结束于空行：`\r\n\r\n` 或 `\n\n`
+        let mut sep: Option<(usize, usize)> = None;
+        let mut q = p;
+        while q + 1 < body.len() {
+            if q + 3 < body.len() && &body[q..q + 4] == b"\r\n\r\n" {
+                sep = Some((q, q + 4));
                 break;
             }
-            head_end += 1;
+            if &body[q..q + 2] == b"\n\n" {
+                sep = Some((q, q + 2));
+                break;
+            }
+            q += 1;
         }
-        let head = String::from_utf8_lossy(&body[head_start..head_end]).to_string();
-        idx = head_end;
-        while idx < body.len() && body[idx] != b'\n' {
-            idx += 1;
-        }
-        if idx < body.len() {
-            idx += 1;
-        }
-        // 内容：直到下一个分隔行
-        let data_start = idx;
+        let Some((head_end, data_start)) = sep else {
+            break;
+        };
+        let head = String::from_utf8_lossy(&body[p..head_end]).to_string();
+        // 数据结束于下一个 `\r\n--boundary`
         let mut end = body.len();
-        let needle = format!("\r\n--{boundary}").into_bytes();
-        let mut i = data_start;
-        while i + needle.len() <= body.len() {
-            if &body[i..i + needle.len()] == needle.as_slice() {
-                end = i;
+        let mut j = data_start;
+        while j + needle.len() <= body.len() {
+            if &body[j..j + needle.len()] == needle.as_slice() {
+                end = j;
                 break;
             }
-            i += 1;
+            j += 1;
         }
         let mut part = FormPart {
             data: body[data_start..end].to_vec(),
             ..Default::default()
         };
-        for line in head.split("\r\n") {
-            let line = line.trim();
+        for raw in head.split('\n') {
+            let line = raw.trim_end_matches('\r').trim();
             if line.is_empty() {
                 continue;
             }
             let lower = line.to_ascii_lowercase();
-            if let Some(rest) = lower.strip_prefix("content-disposition:") {
+            if lower.starts_with("content-disposition:") {
+                let rest = &line["content-disposition:".len()..];
                 for kv in rest.split(';') {
                     let kv = kv.trim();
-                    if let Some(v) = kv.strip_prefix("name=") {
-                        part.name = v.trim().trim_matches('"').to_string();
-                    } else if let Some(v) = kv.strip_prefix("filename=") {
-                        part.filename = v.trim().trim_matches('"').to_string();
+                    let kl = kv.to_ascii_lowercase();
+                    for key in ["name=", "filename="] {
+                        if let Some(prefix) = kl.strip_prefix(key) {
+                            let val = &kv[kv.len() - prefix.len()..];
+                            let val = val.trim().trim_matches('"').to_string();
+                            if key == "name=" {
+                                part.name = val;
+                            } else {
+                                part.filename = val;
+                            }
+                            break;
+                        }
                     }
                 }
             } else if let Some(v) = lower.strip_prefix("content-type:") {
-                part.content_type = v.trim().to_string();
+                let val = &line[line.len() - v.len()..];
+                part.content_type = val.trim().to_string();
             }
         }
         if !part.name.is_empty() || !part.filename.is_empty() {
             parts.push(part);
         }
-        if end == body.len() {
+        if end >= body.len() {
             break;
         }
-        idx = end + needle.len() - 1;
+        // 跳过 `\r\n`，落到下一个 `--boundary` 的开头
+        cur = end + 2;
     }
     parts
 }

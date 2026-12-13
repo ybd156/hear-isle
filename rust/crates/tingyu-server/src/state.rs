@@ -92,6 +92,29 @@ impl AppState {
             db,
             cfg,
         };
+        // `-music` / `SY_MUSIC_DIR` 给的目录，启动时补进曲库根（与 Go 版一致：
+        // 套件安装脚本就是靠这个参数把 NAS 音乐目录挂进来的）。
+        let mut seeded = false;
+        for dir in st.cfg.music_dirs.clone() {
+            if !dir.is_dir() {
+                continue;
+            }
+            let p = dir
+                .to_string_lossy()
+                .trim_end_matches(['/', '\\'])
+                .to_string();
+            if p.is_empty() {
+                continue;
+            }
+            if !st.db.roots().iter().any(|r| crate::util::within(&p, r)) {
+                st.db.add_root(&p);
+                seeded = true;
+            }
+        }
+        if seeded {
+            st.db.save();
+            st.ops.start_scan(false);
+        }
         st.ensure_admin()?;
         Ok(st)
     }
@@ -112,12 +135,12 @@ impl AppState {
         } else {
             self.cfg.admin_pass.clone()
         };
-        let (salt, hash, weak) = password::set_password_fields(&pass);
+        let (hash, enc, weak) = password::set_password_fields(&pass);
         let u = User {
             name: name.to_string(),
-            salt,
+            salt: String::new(),
             hash,
-            enc: String::new(),
+            enc,
             weak_password: weak,
             admin: true,
             created_at: existing.map(|e| e.created_at).unwrap_or(crate::util::now_unix()),
@@ -129,6 +152,9 @@ impl AppState {
             g.data.tokens.clear();
         }
         self.db.save();
+
+        // 明文在手：顺手登记飞牛兼容层要的 sha256 摘要（否则 App 首次登录没法校验）。
+        crate::compat::fnos::remember_credential(self.data_dir(), name, &pass);
         tracing::info!(admin = name, "管理员账号已就绪");
         Ok(())
     }
@@ -305,4 +331,46 @@ fn detect_ffmpeg() -> String {
         }
     }
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_cfg(tag: &str) -> Config {
+        let dir = std::env::temp_dir().join(format!("tingyu-state-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时数据目录");
+        let mut cfg = Config::default();
+        cfg.data_dir = dir;
+        cfg.admin_name = "admin".to_string();
+        cfg.admin_pass = "admin12345".to_string();
+        cfg
+    }
+
+    /// 回归：`ensure_admin` 曾把 `set_password_fields` 的 `(hash, enc, weak)`
+    /// 当 `(salt, hash, weak)` 解构，结果是 `salt` 塞了整条 pbkdf2 串、
+    /// `hash` 塞了可逆副本、`enc` 留空 —— 所有登录路径都会失败，而当时的
+    /// 测试只检查「用户存在」所以测不出来。这里锁死三个槽位的形状。
+    #[test]
+    fn ensure_admin_writes_password_fields_into_right_slots() {
+        let cfg = tmp_cfg("cred");
+        let dir = cfg.data_dir.clone();
+        let st = AppState::boot(cfg).expect("boot 应成功");
+        let u = st.db.user("admin").expect("admin 账号应已创建");
+
+        assert!(
+            u.salt.is_empty(),
+            "salt 必须为空（新格式不再列存 salt），实际: {:?}",
+            u.salt
+        );
+        assert!(
+            u.hash.starts_with("pbkdf2$"),
+            "hash 必须是 pbkdf2 摘要，实际: {:?}",
+            u.hash
+        );
+        assert!(!u.enc.is_empty(), "enc 必须保存可逆副本，实际为空");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
