@@ -123,6 +123,22 @@ class NeteaseDirectTest(unittest.TestCase):
                 bad.append(line)
         self.assertEqual(bad, [], f"这些行的歌曲对象缺 with_valid_download_url：{bad}")
 
+    def test_netease_cookie_parsing(self):
+        """NETEASE_COOKIE 既可以是整串 `MUSIC_U=x; os=pc`，也可以只给值。"""
+        old = service.NETEASE_COOKIE
+        try:
+            service.NETEASE_COOKIE = ""
+            self.assertEqual(service._netease_cookies(), {})
+            service.NETEASE_COOKIE = "MUSIC_U=abc"
+            self.assertEqual(service._netease_cookies(), {"MUSIC_U": "abc"})
+            service.NETEASE_COOKIE = " MUSIC_U=abc ; os=pc ; NMTID=1 "
+            self.assertEqual(
+                service._netease_cookies(),
+                {"MUSIC_U": "abc", "os": "pc", "NMTID": "1"},
+            )
+        finally:
+            service.NETEASE_COOKIE = old
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

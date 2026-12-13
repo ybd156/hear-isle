@@ -266,6 +266,28 @@ MUSICDL_VERSION = "unknown"
 MUSICDL_OK = False
 MUSICDL_PIN = os.environ.get("MUSICDL_PIN", "2.14.2").strip() or "2.14.2"
 DEPS_DIR = os.path.abspath(os.environ.get("PIP_TARGET", "/deps").strip() or "/deps")
+# 网易云 VIP cookie（MUSIC_U=...）。不配也能用，只是 VIP/版权曲目拿不到整首：
+# 匿名请求 player/url 对这类曲目直接回空，第三方中转也只给 34kbps 试听片段。
+# 配上本人账号的 cookie 后，官方接口会给出可直接播放的整首地址。
+NETEASE_COOKIE = os.environ.get("NETEASE_COOKIE", "").strip()
+
+
+def _netease_cookies() -> dict:
+    """把 NETEASE_COOKIE 拆成 cookie 字典：既接受 `MUSIC_U=xxx; os=pc` 整串，
+    也接受只给 MUSIC_U 的值。空串返回空字典（requests 会当成无 cookie）。"""
+    raw = NETEASE_COOKIE
+    if not raw:
+        return {}
+    if "=" not in raw:
+        return {"MUSIC_U": raw}
+    jar = {}
+    for part in raw.split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if k:
+                jar[k] = v
+    return jar
 _INSTALL_LOCK = threading.Lock()
 _INSTALL: dict = {"running": False, "log": "", "error": "", "startedAt": 0.0, "finishedAt": 0.0}
 _REGISTERED: dict = {}
@@ -320,6 +342,7 @@ def setup_status() -> dict:
         "version": MUSICDL_VERSION if MUSICDL_OK else "",
         "required": MUSICDL_PIN,
         "depsDir": DEPS_DIR,
+        "neteaseCookie": bool(NETEASE_COOKIE),
         "sources": len(_REGISTERED) if MUSICDL_OK else 0,
         "installing": bool(state["running"]),
         "log": str(state["log"])[-4000:],
@@ -2649,7 +2672,10 @@ def _netease_direct(sid: str, name: str = "", singer: str = "", album: str = "",
 
     api = f"https://music.163.com/api/song/enhance/player/url?id={sid}&ids=[{sid}]&br={int(br)}"
     try:
-        resp = _rq.get(api, headers={"User-Agent": _PREVIEW_UA, "Referer": "https://music.163.com/"},
+        resp = _rq.get(api, headers={"User-Agent": _PREVIEW_UA, "Referer": "https://music.163.com/",
+                                     "Cookie": NETEASE_COOKIE} if NETEASE_COOKIE else
+                       {"User-Agent": _PREVIEW_UA, "Referer": "https://music.163.com/"},
+                       cookies=_netease_cookies() or None,
                        timeout=(10, max(20, int(HTTP_TIMEOUT))))
         data = resp.json()
     except Exception:  # noqa: BLE001
@@ -2657,6 +2683,10 @@ def _netease_direct(sid: str, name: str = "", singer: str = "", album: str = "",
     row = (data.get("data") or [{}])[0] if isinstance(data.get("data"), list) else {}
     url = row.get("url") or ""
     if not url:
+        # 配了 cookie 还拿不到，多半是 cookie 过期：写一行日志，别让用户以为代码没生效。
+        if NETEASE_COOKIE:
+            LOG.warning("netease player/url 无直链 %s（cookie 已配置，可能已过期）code=%s",
+                        sid, row.get("code"))
         return None
     ext = str(row.get("type") or "mp3").lstrip(".")
     size = row.get("size")

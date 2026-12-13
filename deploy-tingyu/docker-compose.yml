@@ -35,6 +35,8 @@ services:
       SY_ONLINE_TOKEN: "${ONLINE_API_TOKEN:?请先在 deploy-tingyu/.env 里设置 ONLINE_API_TOKEN}"
       # 部署在 nginx / 1Panel 反向代理后面时打开：否则 X-Forwarded-Proto 不被采信，
       # 页面里的播放地址会退化成 http。
+      # 网易云 VIP cookie（可选）：填了才走有账号的 player/url，VIP 曲目才给整首
+      NETEASE_COOKIE: "${NETEASE_COOKIE:-}"
       SY_TRUST_PROXY: "1"
       # 反代不在私有网段时才需要显式列出来，例如 "172.18.0.0/16,10.0.0.5"
       # SY_TRUSTED_CIDRS: ""
