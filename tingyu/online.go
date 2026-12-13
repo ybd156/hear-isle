@@ -4567,6 +4567,7 @@ func (a *API) resolveMeta(ctx context.Context, it metaItem) metaResult {
 				lxCtx, lxCancel := context.WithTimeout(ctx, 10*time.Second)
 				item, err := a.lxResolveItem(lxCtx, lxResolveInput{
 					Source: it.Source, ID: it.ID, Name: it.Name, Singer: it.Singer,
+					Cheap: true,
 				})
 				lxCancel()
 				if err == nil {
