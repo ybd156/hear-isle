@@ -4243,6 +4243,14 @@ func (a *API) fillLinkMeta(ctx context.Context, item map[string]any) {
 			item["quality"] = br
 		}
 	}
+	// 还是空着但格式已经是无损：直接标「无损」——比留一个空格子诚实
+	// （flac 的体积÷时长有时算不出档位，例如 24bit 高码率的曲子）。
+	if strings.TrimSpace(asStr(item["quality"])) == "" {
+		switch strings.ToLower(strings.TrimSpace(asStr(item["ext"]))) {
+		case "flac", "wav", "ape", "alac", "dsf", "dff":
+			item["quality"] = "无损"
+		}
+	}
 }
 
 // extFromCtype 把常见音频 Content-Type 映射成后缀。
