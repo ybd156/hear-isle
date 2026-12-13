@@ -1645,7 +1645,7 @@ const lxBind = () => {
     });
     syncRadioTabindex(items, b => b.dataset[attr] === val);
   };
-  // 字号三档与另外四组同构（role="radio" + aria-checked + roving tabindex，TYPO-SPEC §1.2），
+  // 字号三档与另外四组同构（role="radio" + aria-checked + roving tabindex，见 DESIGN.md §3），
   // 直接复用 paintSeg，不再单独维护一套。
   // 声明在 paintUiState 之前：paintUiState 会调它，顺序反过来会踩 const 的 TDZ。
   const paintFontSizeSeg = () => paintSeg('#setFontSizeSeg [data-fontsize-seg]', 'fontsizeSeg', fontSize());

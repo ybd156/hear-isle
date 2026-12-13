@@ -1,7 +1,7 @@
 # Design System: 听屿 · 私人曲库（Tingyu）
 
-> **同步时间**：2026-12-11 16:25（qa，t5 验收同步）。本文件的漂移项已按落地实现更新。
-> **唯一变量表**：`tingyu/web/css/tokens.css`（364 行 / 13,763 B）。全站只有这一个文件允许出现 `--x:` 赋值（`UI-REFACTOR-SPEC.md` §3.1）。
+> **同步时间**：2026-12-11 16:25，2026-12-13 随仓库整理复核。本文件的漂移项已按落地实现更新。
+> **唯一变量表**：`tingyu/web/css/tokens.css`（364 行 / 13,763 B）。全站只有这一个文件允许出现 `--x:` 赋值。
 > **样式入口**：`tingyu/web/style.css`（10 行 / 488 B，**只含 7 条 `@import`**，无任何规则）→ `css/{tokens,base,layout,components,views,responsive,themes}.css`。
 > **变量规模**：`check_assets` 实测 **1,553 处 `var(--x)` 引用 / 93 个变量名 / 93 个定义**（不是旧文档写的「204 个变量」）。
 > **本文档定位**：「设计意图 → 代码值」的单一对照表。**取值以 `tokens.css` 为准**，本文档若与之冲突，以 `tokens.css` 为准。
@@ -112,7 +112,7 @@
 | hcLight | 8.49 | 7.35 | 8.51 | 7.29 | 7.29 | **2.65**（t40 后） |
 | hcDark | 13.03 | 13.68 | 9.72 | 5.04 | 5.04 | **2.74**（t40 后） |
 
-- **`--line` 全档 < 3:1 是设计意图**：`UI-REFACTOR-SPEC.md:136` 定义 `--line` = 「纯装饰分隔线（不要求 3:1）」、`:137` `--line-strong` = 「可交互边界（≥3:1）」。全仓 74 处 `var(--line)` 引用（views 53 / components 13 / layout 4 / responsive 4），**交互控件边界一律用 `--line-strong`**。
+- **`--line` 全档 < 3:1 是设计意图**：`--line` = 纯装饰分隔线（不要求 3:1），`--line-strong` = 可交互边界（≥3:1），见 §2.1。**交互控件边界一律用 `--line-strong`**。
 - **品牌标记**：brand-ink / brand-a **9.96**、brand-ink / brand-b **5.67** ✅（四档相同）。brand-a / brand-b 对 surface：深色 9.96 / 5.67 ✅、深色 HC 10.58 / 6.03 ✅、**浅色 1.56 / 2.75**、**浅色 HC 1.86 / 3.26** —— 属 logotype 豁免范围（WCAG 1.4.3 / 1.4.11 对 logo 无对比度要求）。
 
 ## 3. Typography Rules
