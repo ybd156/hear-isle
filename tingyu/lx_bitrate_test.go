@@ -86,6 +86,27 @@ func TestLXContentTotal(t *testing.T) {
 	}
 }
 
+func TestLXScriptDeadRecent(t *testing.T) {
+	now := time.Now().Unix()
+	cases := []struct {
+		name string
+		st   lxStat
+		want bool
+	}{
+		{"没战绩", lxStat{}, false},
+		{"成功过", lxStat{OK: 1, Fail: 99, At: now}, false},
+		{"刚挂满一轮", lxStat{Fail: lxDeadStreak, At: now}, true},
+		{"挂得还不够", lxStat{Fail: lxDeadStreak - 1, At: now}, false},
+		{"冷却已过", lxStat{Fail: lxDeadStreak, At: now - int64(lxDeadCooldown/time.Second) - 60}, false},
+	}
+	for _, c := range cases {
+		got := lxScriptDeadRecent(lxScriptEntry{Stats: map[string]lxStat{"wy": c.st}}, "wy")
+		if got != c.want {
+			t.Fatalf("%s：期望 %v，实际 %v", c.name, c.want, got)
+		}
+	}
+}
+
 // 「15 个脚本全报 context deadline exceeded」的根因是整条链共用一个 deadline，
 // 一个卡死的中转域名就能把后面全部饿死。改成按波并发后，判据变成「剩余预算」。
 func TestLXRemaining(t *testing.T) {

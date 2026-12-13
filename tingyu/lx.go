@@ -431,6 +431,17 @@ func (a *API) lxLinkFor(ctx context.Context, in lxResolveInput) (lxLink, error) 
 	if len(list) == 0 {
 		return lxLink{}, fmt.Errorf("源 %s 未启用自定义源脚本", src)
 	}
+	// 把「冷却期内的死脚本」从波里剔掉：它们只会占用预算与耗时。
+	// 全被剔掉（例如一整批都是废域名）时退回原列表——不能因为没人可用就什么都不试。
+	alive := make([]lxScriptEntry, 0, len(list))
+	for _, e := range list {
+		if !lxScriptDeadRecent(e, src) {
+			alive = append(alive, e)
+		}
+	}
+	if len(alive) > 0 {
+		list = alive
+	}
 	// 同一个源可以启用多个脚本：按用户排好的优先级依次试，第一个成功的就用它。
 	// 每次失败都记下来（不是只留第一条）：只报首个脚本的错，会让人以为后面的脚本没被试过。
 	var errs []string
@@ -1844,8 +1855,26 @@ type lxScriptEntry struct {
 
 // lxStat 是一条脚本在某个源上的取链战绩：OK 成功、Fail 失败。
 type lxStat struct {
-	OK   int `json:"ok"`
-	Fail int `json:"fail"`
+	OK   int   `json:"ok"`
+	Fail int   `json:"fail"`
+	At   int64 `json:"at,omitempty"` // 最后一次出结果的时刻（秒），用来给「连挂」脚本设冷却
+}
+
+// 一个脚本在该源上「一次都没成功、且已经挂了这么多次」就当成死的：
+// 波里带上它只是白吃预算（实测 15 个脚本里有 6 个域名已废弃/接口已下线）。
+// 冷却期过后再试一次，上游修好了能自己回来；用户手动拖动排序会清空战绩，也就立刻恢复。
+const (
+	lxDeadStreak   = 20
+	lxDeadCooldown = 6 * time.Hour
+)
+
+// lxScriptDeadRecent 判断脚本在该源上是否处于「连挂冷却期」。
+func lxScriptDeadRecent(e lxScriptEntry, src string) bool {
+	st := e.Stats[src]
+	if st.OK > 0 || st.Fail < lxDeadStreak || st.At == 0 {
+		return false
+	}
+	return time.Since(time.Unix(st.At, 0)) < lxDeadCooldown
 }
 
 // lxRate 返回平滑后的成功率（拉普拉斯平滑）。
@@ -2206,6 +2235,7 @@ func (s *LXStore) RecordResult(id, source string, ok bool) {
 	} else {
 		st.Fail++
 	}
+	st.At = time.Now().Unix()
 	e.Stats[source] = st
 	if err := s.saveLocked(); err != nil {
 		logf("[lx] 保存取链战绩失败：%v", err)
