@@ -4226,7 +4226,9 @@ func (a *API) fillLinkMeta(ctx context.Context, item map[string]any) {
 		item["size"] = total
 	}
 	ctype := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
-	if ext := extFromCtype(ctype); ext != "" && strings.TrimSpace(asStr(item["ext"])) == "" {
+	// 以真正发过来的 Content-Type 为准：搜索接口标的 ext 只是「声明」，
+	// 实际换到 flac 直链时它仍是 mp3，列表就会出现「格式 MP3 / 音质 无损」这种自相矛盾。
+	if ext := extFromCtype(ctype); ext != "" {
 		item["ext"] = ext
 	}
 	if q := strings.TrimSpace(asStr(item["quality"])); q == "" {
