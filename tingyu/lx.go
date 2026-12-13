@@ -439,68 +439,134 @@ func (a *API) lxLinkFor(ctx context.Context, in lxResolveInput) (lxLink, error) 
 			errs = append(errs, err.Error())
 		}
 	}
-	for _, entry := range list {
-		decl := entry.Sources[src]
-		if len(decl.Actions) > 0 && !lxHasString(decl.Actions, "musicUrl") {
-			note(fmt.Errorf("脚本 %s 没有声明 %s 的 musicUrl", entry.Name, src))
-			continue
+	for i, entry := range list {
+		// 每个脚本一份自己的时间预算。整条链共用调用方给的那一个 deadline 时，
+		// 只要有一个脚本卡在连不通的域名上（实测 yinyue.haitangw.net 直接把 20s 吃光），
+		// 后面十几个脚本连一次 invoke 都发不出去，全都报 context deadline exceeded——
+		// 用户看到的是「lx 全挂」，实际上是我们的预算分配把它们饿死了。
+		// 这里按「剩余时间 ÷ 剩余脚本数」切片，并给慢脚本一个底线，保证人人有机会被试。
+		share := lxShareFor(ctx, len(list)-i)
+		if share <= 0 {
+			note(fmt.Errorf("取链预算用完了，剩下 %d 个脚本没试到", len(list)-i))
+			break
 		}
-		quality := lxPickQuality(decl.Qualitys, in.Quality)
-		info := lxMusicInfo(src, in.ID, in.Name, in.Singer, in.Album, in.Interval)
-		resp, err := a.lx.host.Invoke(ctx, lxInvokeRequest{
-			Script:  a.lx.store.ScriptPath(entry.ID),
-			Source:  src,
-			Action:  "musicUrl",
-			Quality: quality,
-			Info:    info,
-		})
-		if err != nil {
+		ectx, ecancel := context.WithTimeout(ctx, share)
+		link, err := a.lxTryScript(ectx, entry, src, in)
+		ecancel()
+		switch {
+		case err == nil:
+			a.lx.store.RecordResult(entry.ID, src, true)
+			return link, nil
+		case errors.Is(err, errLxTimeout), errors.Is(err, errLxNoBudget):
+			// 我们自己没给够时间，不是脚本的错：只写进错误串，不记战绩。
+			// 否则一次慢网络就能把好脚本的成功率打到 0，按成功率排序时永远排在最后。
+			note(err)
+		default:
 			a.lx.store.RecordResult(entry.ID, src, false)
-			note(fmt.Errorf("脚本 %s 调用失败：%w", entry.Name, err))
-			continue
+			note(err)
 		}
-		if !resp.Ok {
-			a.lx.store.RecordResult(entry.ID, src, false)
-			stage := resp.Stage
-			if stage == "" {
-				stage = "request"
-			}
-			note(fmt.Errorf("脚本 %s 取链失败（%s）：%s", entry.Name, stage, lxFallback(resp.Error, "未知错误")))
-			continue
-		}
-		link, err := lxResultURL(resp.Result)
-		if err != nil {
-			a.lx.store.RecordResult(entry.ID, src, false)
-			note(fmt.Errorf("脚本 %s：%w", entry.Name, err))
-			continue
-		}
-		// 脚本能"换到地址"不代表地址能播：中转域名被墙、防盗链、上游 5xx 都会让
-		// 直链变成死链。可达性检查必须放在这个循环里逐个脚本做，否则第一个脚本
-		// 返回一条死链就整体回落到 Go 源，后面明明可用的脚本根本没机会被试。
-		if err := a.lxLinkPlayable(ctx, link, in.Interval); err != nil {
-			// 常见的「脚本没坏、它指的中转域名死了」：社区脚本普遍写死
-			// yinyue.haitangw.net 这类免费中转，域名一挂整条脚本就全废，用户看到的是
-			// 「自定义源不能用」。同一家族常有仍活着的镜像（同为 /music/<src>.php），
-			// 这里做一次可验证的改写：改写后仍要过同一个可达性门禁，探不通就用原错误。
-			mirror := lxMirrorURL(link)
-			if mirror != "" {
-				if err2 := a.lxLinkPlayable(ctx, mirror, in.Interval); err2 == nil {
-					logf("[lx] %s 的直链域名已失效，自动改写为镜像：%s", entry.Name, mirror)
-					a.lx.store.RecordResult(entry.ID, src, true)
-					return lxLink{URL: mirror, Quality: quality, Script: entry}, nil
-				}
-			}
-			a.lx.store.RecordResult(entry.ID, src, false)
-			note(fmt.Errorf("脚本 %s 给的直链不可用：%w", entry.Name, err))
-			continue
-		}
-		a.lx.store.RecordResult(entry.ID, src, true)
-		return lxLink{URL: link, Quality: quality, Script: entry}, nil
 	}
 	if len(errs) == 0 {
 		return lxLink{}, fmt.Errorf("源 %s 没有可用的自定义源脚本", src)
 	}
 	return lxLink{}, fmt.Errorf("%s", strings.Join(errs, "；"))
+}
+
+// errLxTimeout / errLxNoBudget 区分「我们没给够时间」与「脚本真的失败」：
+// 前者不该写进成功率战绩，否则慢网络会把好脚本永久压到队尾。
+var (
+	errLxTimeout  = errors.New("自定义源超时")
+	errLxNoBudget = errors.New("取链预算用完")
+)
+
+// lxShareFor 给第 left 个待试脚本分配时间：剩余预算 ÷ 剩余脚本数，
+// 上下限 [1.2s, 8s]。没有 deadline 时用 8s。
+func lxShareFor(ctx context.Context, left int) time.Duration {
+	const lo, hi = 1200 * time.Millisecond, 8 * time.Second
+	if left < 1 {
+		left = 1
+	}
+	dl, ok := ctx.Deadline()
+	if !ok {
+		return hi
+	}
+	rem := time.Until(dl)
+	if rem <= 300*time.Millisecond {
+		return 0
+	}
+	share := rem / time.Duration(left)
+	if share > hi {
+		return hi
+	}
+	if share < lo {
+		// 底线不能超过剩余预算，否则只是把超时提前撞墙。
+		if rem < lo {
+			return rem
+		}
+		return lo
+	}
+	return share
+}
+
+// lxTryScript 试一个脚本：invoke → 取 URL → 可播性（可达 + 不是试听片段）
+// → 中转域名死了就试同族镜像。返回 errLxTimeout 表示时间是我们掐的。
+func (a *API) lxTryScript(ctx context.Context, entry lxScriptEntry, src string, in lxResolveInput) (lxLink, error) {
+	decl := entry.Sources[src]
+	if len(decl.Actions) > 0 && !lxHasString(decl.Actions, "musicUrl") {
+		return lxLink{}, fmt.Errorf("脚本 %s 没有声明 %s 的 musicUrl", entry.Name, src)
+	}
+	quality := lxPickQuality(decl.Qualitys, in.Quality)
+	info := lxMusicInfo(src, in.ID, in.Name, in.Singer, in.Album, in.Interval)
+	resp, err := a.lx.host.Invoke(ctx, lxInvokeRequest{
+		Script:  a.lx.store.ScriptPath(entry.ID),
+		Source:  src,
+		Action:  "musicUrl",
+		Quality: quality,
+		Info:    info,
+	})
+	if err != nil {
+		if lxIsDeadline(err) {
+			return lxLink{}, fmt.Errorf("脚本 %s %w（%v）", entry.Name, errLxTimeout, err)
+		}
+		return lxLink{}, fmt.Errorf("脚本 %s 调用失败：%w", entry.Name, err)
+	}
+	if !resp.Ok {
+		stage := resp.Stage
+		if stage == "" {
+			stage = "request"
+		}
+		return lxLink{}, fmt.Errorf("脚本 %s 取链失败（%s）：%s", entry.Name, stage, lxFallback(resp.Error, "未知错误"))
+	}
+	link, err := lxResultURL(resp.Result)
+	if err != nil {
+		return lxLink{}, fmt.Errorf("脚本 %s：%w", entry.Name, err)
+	}
+	// 脚本能"换到地址"不代表地址能播：中转域名被墙、防盗链、上游 5xx 都会让
+	// 直链变成死链。可达性检查必须放在这个循环里逐个脚本做，否则第一个脚本
+	// 返回一条死链就整体回落到 Go 源，后面明明可用的脚本根本没机会被试。
+	if err := a.lxLinkPlayable(ctx, link, in.Interval); err != nil {
+		if lxIsDeadline(err) {
+			return lxLink{}, fmt.Errorf("脚本 %s %w（探直链：%v）", entry.Name, errLxTimeout, err)
+		}
+		// 常见的「脚本没坏、它指的中转域名死了」：社区脚本普遍写死
+		// yinyue.haitangw.net 这类免费中转，域名一挂整条脚本就全废，用户看到的是
+		// 「自定义源不能用」。同一家族常有仍活着的镜像（同为 /music/<src>.php），
+		// 这里做一次可验证的改写：改写后仍要过同一个门禁，探不通就用原错误。
+		if mirror := lxMirrorURL(link); mirror != "" {
+			if err2 := a.lxLinkPlayable(ctx, mirror, in.Interval); err2 == nil {
+				logf("[lx] %s 的直链域名已失效，自动改写为镜像：%s", entry.Name, mirror)
+				return lxLink{URL: mirror, Quality: quality, Script: entry}, nil
+			}
+		}
+		return lxLink{}, fmt.Errorf("脚本 %s 给的直链不可用：%w", entry.Name, err)
+	}
+	return lxLink{URL: link, Quality: quality, Script: entry}, nil
+}
+
+// lxIsDeadline 判断错误是不是「时间到」类（我方预算耗尽），而不是脚本/源站的真失败。
+func lxIsDeadline(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		strings.Contains(err.Error(), "context deadline exceeded")
 }
 
 // lxResolveItem 把 LX 直链包成和 goResolveItem 同形状的条目。
