@@ -145,8 +145,10 @@ func TestLXRemaining(t *testing.T) {
 
 // 波大小与单脚本预算是调优过的常量，别被随手改小（改小了就退回「全部超时」）。
 func TestLXWaveConstants(t *testing.T) {
-	if lxWaveSize < 2 || lxWaveSize > 6 {
-		t.Fatalf("波大小 %d 不合理：太小退化成串行，太大则低优先级脚本抢跑", lxWaveSize)
+	// 上限放到 10：社区脚本动辄十几二十个，波太小（6 个）时第三波往往就撞上
+	// 「预算用完」，日志里表现为「N 个脚本没轮到」——不是那些脚本不行，是我们没试。
+	if lxWaveSize < 2 || lxWaveSize > 10 {
+		t.Fatalf("波大小 %d 不合理：太小退化成串行，太大则一条链把宿主所有脚本实例占满", lxWaveSize)
 	}
 	if lxAttemptTimeout < 5*time.Second {
 		t.Fatalf("单脚本预算 %v 太短：非常刀这类脚本要 3.5s", lxAttemptTimeout)
