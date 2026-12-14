@@ -15,9 +15,10 @@
 //!
 //! # 后端选择
 //!
-//! `--lx-backend=embedded|node|auto`（默认 `auto`）。`auto` 先试进程内嵌，
-//! 初始化失败或脚本用了内嵌引擎不支持的特性 → 记一次降级，之后都走 node。
-//! 降级只记一次（[`LxEngine::backend_note`]），不会每次都刷日志。
+//! `--lx-backend=embedded|node|auto`（默认 `auto`）。`auto` 在**装配期**
+//! 挑一个后端（编了 `lx-rquickjs` 就用进程内引擎，否则 node），之后整条链路
+//! 只用它：**运行期不换后端**。换后端要改显式配置并重启 —— 静默降级会把
+//! 「引擎跑不了」伪装成「node 成功」，后端语义全变，排障成本极高。
 
 pub mod embedded;
 #[cfg(feature = "lx-rquickjs")]
@@ -186,8 +187,6 @@ pub struct LxEngine {
     memo: Mutex<LinkMemo>,
     /// 同源同曲的并发取链只打一次外部接口。
     flights: Flight<Link>,
-    /// 降级记录：只写一次，读的时候给前端看。
-    degrade: Mutex<Option<String>>,
 }
 
 impl LxEngine {
@@ -242,7 +241,7 @@ impl LxEngine {
             ),
         };
         // 进程内后端：特性编进来、且配置要它（embedded/auto）时才装。
-        // `auto` 的语义是「先试内嵌，装载失败或能力不够再降级到 node」（见 host.rs）。
+        // `auto` 的语义是**装配期**选它；运行期不再改（t70 删掉了自动降级）。
         // 这里只装不跑：工作线程在第一次 load 时才起，`new()` 保持零副作用。
         #[cfg(feature = "lx-rquickjs")]
         let embedded: Option<Arc<dyn embedded::JsRuntime>> = match cfg.backend {
@@ -261,7 +260,6 @@ impl LxEngine {
             embedded,
             memo: Mutex::new(LinkMemo::default_sized()),
             flights: Flight::new(),
-            degrade: Mutex::new(None),
         })
     }
 
@@ -290,11 +288,6 @@ impl LxEngine {
         &self.host_script
     }
 
-    /// 是否发生过降级，原因是什么。
-    pub fn backend_note(&self) -> Option<String> {
-        self.degrade.lock().ok().and_then(|d| d.clone())
-    }
-
     /// 宿主状态，给 `/api/lx/scripts` 的 `host` 段。
     ///
     /// 宿主是懒启动的：`running=false` 只意味着「还没取过链」，不是坏了。
@@ -303,16 +296,6 @@ impl LxEngine {
         match self.node.as_ref() {
             Some(n) => (n.is_running(), n.base_url(), true),
             None => (true, None, false),
-        }
-    }
-
-    fn note_degrade(&self, reason: impl Into<String>) {
-        let reason = reason.into();
-        if let Ok(mut slot) = self.degrade.lock() {
-            if slot.is_none() {
-                tracing::warn!(reason = %reason, "LX 内嵌后端降级到 node");
-                *slot = Some(reason);
-            }
         }
     }
 
