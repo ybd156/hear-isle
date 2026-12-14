@@ -1,5 +1,7 @@
 # 听屿原生 API 精简决策
 
+> 历史档案：本文的 Go 行号引用指向已移除的 Go 实现，原文见 3bfb1a0（归档复算命令见 docs/README.md）。
+
 > 依据：`api-routes.csv`（从 `tingyu/api.go` 机械提取，122 条）+ 前端 `tingyu/web/js/*.js` 全部 174 处调用点比对 + 全仓库引用检索。
 > 结论：**122 → 117 条**。Rust 版只实现这 117 条。
 

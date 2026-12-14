@@ -1,5 +1,7 @@
 # Go ↔ Rust 鉴权语义逐条对齐（t62）
 
+> 历史档案：本文的 Go 行号引用指向已移除的 Go 实现，原文见 3bfb1a0（归档复算命令见 docs/README.md）。
+
 > 范围：`tingyu/compat.go`（FNOS 兼容层 74 条路由）+ `tingyu/api.go`（本体 `/api/*`）+ `tingyu/subsonic.go`（Subsonic）。
 > 对照对象：`rust/crates/tingyu-server/src/compat/fnos/*`、`api/mod.rs`、`compat/subsonic/auth.rs`。
 > 只读调查，未改任何 `.rs`；需要改代码的条目见 §7「差异清单」，已按严重度排好，交由 captain 派单。

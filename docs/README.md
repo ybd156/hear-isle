@@ -44,6 +44,9 @@ git archive --format=zip -o archive/go-tree-2026-12-14.zip 3bfb1a0 tingyu deploy
   / SHA256 `F54056C49D6846A2788C657C06D73B62F7C9DCBCD501B88908B89202C1AF5C31`（t85 实测：从 `3bfb1a0` 复算结果逐字节相同）
 - 校验：`(Get-FileHash archive/go-tree-2026-12-14.zip -Algorithm SHA256).Hash` 必须等于上面的值
 - 只看单个文件不必解压：`git show 3bfb1a0:tingyu/compat.go`；列清单：`git ls-tree 3bfb1a0 --name-only tingyu`
+- 为什么锚在 `3bfb1a0`：它是导出快照时的 HEAD；此后提交没碰过 Go 树——实测 `git diff --name-only 3bfb1a0 HEAD -- tingyu deploy-tingyu`
+  为 0 条，`git ls-tree 3bfb1a0 -- tingyu` 与 HEAD 同为 188 条目。所以从 `3bfb1a0` 复算与从当前 HEAD 复算**逐字节相同**；
+  等真删了 `tingyu/`，`3bfb1a0` 就是最后一个还能直接复算的锚点。
 - **不额外打 ref 标记**：那需要仓库所有者同意；`3bfb1a0` 这个 commit sha 本身就是长期可引用的锚点。
 
 `git archive` 不含被 `.gitignore` 的 `tingyu/data-real/`（183 MB 运行时数据，从未入库）——它**不删**，

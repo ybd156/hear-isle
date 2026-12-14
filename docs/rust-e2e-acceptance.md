@@ -1,5 +1,7 @@
 # 听屿 Rust 版端到端验收报告（原生 API / Subsonic / FNOS / 在线链路）
 
+> 历史档案：本文的 Go 行号引用指向已移除的 Go 实现，原文见 3bfb1a0（归档复算命令见 docs/README.md）。
+
 > **最新（t66 半开连接真断言落地，`tingyu.exe` 111,393,792 B / mtime 2026-12-14 23:18:06，`BUILD_TARGET_DIR=D:\AItool\rust\target`、服务端带 `SY_ONLINE_DIRECT_HOSTS=httpbin.org,127.0.0.1`）**：
 > `TOTAL=121 PASS=116 FAIL=0 SKIP=5 RETRIED=2 FLAKY_FAIL=0`（105.0s）→ **`RESULT: PASS`**。§3.8 新增的三条本机慢源断言全部 PASS：半开连接（`/silent` 连上不回头）**30.0s 回 504**、慢流对照（`/drip` 1KB/2s）8s 收到 5120 B **未被误杀**、快源对照（`/fast`）`200 + 4096 B`。`RETRIED=2` 全部来自外网断言（httpbin 抖动），本地三条零重试。
 >

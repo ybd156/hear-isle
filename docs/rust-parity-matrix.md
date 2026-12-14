@@ -298,7 +298,7 @@
 | 2 | **写标签能力**（`postprocess.go:72 writeTags`、`:144 writeLyricFile`、`:181 embedCover`） | Rust 只有 `plan`/`tag_args`/`cover_args`（`postprocess.rs:197/246/270`），**没有执行器**——`grep -rn 'tag_args(\|cover_args(' rust/crates` 的调用点全在 `#[cfg(test)]` 内 | 下载后的「写标签 / 内嵌歌词 / 内嵌封面」功能缺失；播放、扫描、在线链路、FNOS 全不受影响 | server；要保留能力需补 `ffmpeg -i … -metadata …` 执行器 + 1 条真机单测 |
 | 3 | **元数据边角格式**（`meta.go:178/453/573/702/781`） | 统一用 `lofty`（`tingyu-core` 依赖，`meta.rs:81 detect_format`）；ape/wma/dsf 的时长、码率未与 Go 逐值对照 | 冷门容器元数据可能有差异；索引照常建 | server；拿到样本后补 3 条断言 |
 
-**删树顺序**：① 建 tag 与快照（§16.1）；② 迁出资产 `tingyu/lxhost/host.mjs`、`tingyu/web/`（§12 说明它们本来就是资产）；③ 把 `deploy-tingyu/` 切到 Rust 二进制 + 内嵌 dist；④ 删 `tingyu/`、`deploy-tingyu/`。
+**删树顺序**：① 确认 commit 锚点与快照（§16.1）；② 迁出资产 `tingyu/lxhost/host.mjs`、`tingyu/web/`（§12 说明它们本来就是资产）；③ 把 `deploy-tingyu/` 切到 Rust 二进制 + 内嵌 dist；④ 删 `tingyu/`、`deploy-tingyu/`。
 
 
 ## 14. 统计（t74 终稿）
@@ -461,9 +461,10 @@ e2e 断言建议（供 `tools/verify/e2e_acceptance.py` 采用）：选材只挑
 
 ## 16. 归档引用（删树后仍可追溯，L1–L3）
 
-> **前提**：`go-tree-final` tag **尚未建立**（`git tag -l 'go-tree*'` 为空；当前 HEAD `3bfb1a0-dirty`）。
-> 下面三条命令在 tag 建立后可直接执行；tag 建立前请用 `archive/go-tree-2026-12-14.zip` 解压后的 `tingyu/` 代替
-> （把 `git show 3bfb1a0:tingyu/x.go` 换成 `Get-Content <解压目录>/tingyu/x.go`）。
+> **前提**：锚点就是 commit `3bfb1a0`——不需要任何 ref 标记，下面三条命令可直接执行
+> （`3bfb1a0` 之后没有提交触碰过 Go 树：`git diff --name-only 3bfb1a0 HEAD -- tingyu deploy-tingyu` 实测 0 条）。
+> 若某个 clone 里没有这个 commit（浅克隆或仓库被裁剪），先按 `docs/README.md`「历史档案在哪」复算出
+> `archive/go-tree-2026-12-14.zip` 再解压，把 `git show 3bfb1a0:tingyu/x.go` 换成 `Get-Content <解压目录>/tingyu/x.go`。
 > 本节只给「去哪找」，**不抄 Go 代码**（避免第二份实现漂移）。
 
 ### 16.1 L1 · `maybeAutoSavePreview` 的原始触发条件（`online.go:900-960`）
