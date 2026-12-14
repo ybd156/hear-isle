@@ -16,13 +16,36 @@ use tingyu_core::infra::password;
 use tingyu_core::User;
 
 use super::{admin, auth, json_body, St};
-use crate::auth::{client_ip, is_local_ip, origin_ok};
+use crate::auth::{is_local_ip, origin_ok};
 use crate::envelope::{ok, ApiError};
 use crate::guard::DEFAULT_PW_HINT;
 use crate::state::AppState;
 
 const TOKEN_TTL: i64 = 30 * 86_400;
 const MAX_LOGIN_BODY: usize = 1 << 20;
+
+/// TCP 对端 IP。取自 axum 的 `ConnectInfo` 扩展；缺失时是 `None`
+/// （单测直接调 router 没有真实连接），此时「不采信任何转发头」。
+pub struct PeerIp(pub Option<std::net::IpAddr>);
+
+#[axum::async_trait]
+impl<S> axum::extract::FromRequestParts<S> for PeerIp
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let ip = parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|c| c.0.ip());
+        Ok(PeerIp(ip))
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct LoginBody {
@@ -67,6 +90,10 @@ fn clear_cookie() -> String {
 pub async fn login(
     State(st): State<St>,
     headers: HeaderMap,
+    // 对端地址：只有拿到它，才能判断「这个 X-Forwarded-For 该不该信」。
+    // 没有 connect info（单测直调 router）时按「不知道对端」处理，即不采信转发头。
+    peer: PeerIp,
+    // 请求体必须是最后一个提取器（axum 要求 body 提取器收尾）。
     body: Bytes,
 ) -> Result<Response, ApiError> {
     if !origin_ok(&headers, &Method::POST) {
@@ -75,7 +102,7 @@ pub async fn login(
     let b: LoginBody = json_body(&body, MAX_LOGIN_BODY, "请求体不是合法 JSON")?;
     let name = b.username.trim().to_string();
     let pw = b.pw;
-    let ip = client_ip(&headers, None);
+    let ip = st.proxy.client_ip(&headers, peer.0);
     let now = crate::util::now_unix();
 
     if let Some(blocked) = st.logins.check(&ip, &name, now) {

@@ -17,12 +17,11 @@
 # build: 注释块打开——两种 target 都列在注释里（runtime 需要 deploy/tingyu-linux-amd64，
 # from-source 不需要本机 Rust 工具链但要求 rust/crates/tingyu-web/dist 已生成）。
 #
-# 与 Go 版的环境变量差异（照抄旧 .env 会静默失效，逐条对过 config.rs）：
-#   - 曲库目录：Go `SY_LIBRARY` → Rust **`SY_MUSIC_DIR`**（config.rs:162；两者都设也无害）
-#   - 日志文件：Go `SY_LOG_FILE` → Rust **`SY_LOG`**（config.rs:157）
-#   - 扫描间隔：Go `SY_SCAN_INTERVAL` → Rust 无对应环境变量，改在「设置」里配（落库）
-#   - 反代信任：Go `SY_TRUST_PROXY` / `SY_TRUSTED_CIDRS` → Rust 暂未读取（不受影响的是
-#     反向代理本身；受影响的只是页面里播放地址的 http/https 推断）
+# 与 Go 版的环境变量差异（Go 名字现在都还有兜底，只是会打 WARN，详见 README「从 Go 版升级」）：
+#   - 曲库目录：Go `SY_LIBRARY` → Rust **`SY_MUSIC_DIR`**（旧名继续生效）
+#   - 日志文件：Go `SY_LOG_FILE` → Rust **`SY_LOG`**（旧名继续生效）
+#   - 扫描间隔：Go `SY_SCAN_INTERVAL` → Rust **`SY_SCAN_INTERVAL`**（只播种首次设置，之后以设置页为准）
+#   - 反代信任：Go `SY_TRUST_PROXY` / `SY_TRUSTED_CIDRS` → Rust 同语义（更严：只信可信网段的 XFF）
 #   - 在线源：Rust 已把 musicdl/洛雪源内嵌进进程，Go 时代的 Python sidecar（online/）
 #     对 Rust 不是必需件，故默认不启动（见文件末尾注释块）。
 services:
@@ -42,8 +41,7 @@ services:
       # 默认只绑本机回环：反代和 tingyu 在同一台机器上时，52100 不该对公网开放。
       - "${TINGYU_BIND:-127.0.0.1}:52100:52100"
     environment:
-      SY_LIBRARY: /music        # 兼容旧脚本；Rust 真正读的是下一行
-      SY_MUSIC_DIR: /music      # 启动时补进曲库根（state.rs:168）
+      SY_MUSIC_DIR: /music      # 启动时补进曲库根（旧名 SY_LIBRARY 也认，会打 WARN）
       SY_DATA: /data
       # 日志固定写到 /data/logs：与旧版直跑时的路径一致，历史日志不丢
       SY_LOG: /data/logs/tingyu.log

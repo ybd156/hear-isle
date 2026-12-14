@@ -31,6 +31,9 @@ use std::collections::HashMap;
 
 pub struct AppState {
     pub cfg: Config,
+    /// 反代信任策略（`SY_TRUST_PROXY` / `SY_TRUSTED_CIDRS`）。
+    /// 默认「不信任何转发头」；只有显式开启且对端在可信网段时才采信 `X-Forwarded-For`。
+    pub proxy: crate::auth::ProxyTrust,
     pub db: Arc<Db>,
     pub scanner: Arc<Scanner>,
     pub lib: Library,
@@ -143,7 +146,25 @@ impl AppState {
                 crate::domain::core_backend::CoreBackend::new(core).with_deps(deps),
             ));
         }
+        // 反代信任：Go 的做法是「配置无效就退化成不采信」（`main.go:279-287`），
+        // 这里同样——绝不在解析失败时半信半疑地放行一部分网段。
+        let proxy = match crate::auth::ProxyTrust::from_config(cfg.trust_proxy, &cfg.trusted_cidrs) {
+            Ok(p) => {
+                if p.enabled() {
+                    tracing::info!(
+                        "[boot] 采信反代转发头（SY_TRUST_PROXY=1），可信网段：{}",
+                        p.cidrs().join(", ")
+                    );
+                }
+                p
+            }
+            Err(e) => {
+                tracing::warn!("[boot] 反代信任配置无效：{e}（忽略 X-Forwarded-* 头）");
+                crate::auth::ProxyTrust::disabled()
+            }
+        };
         let st = Self {
+            proxy,
             lib: Library::new(db.clone()),
             coll: Collections::new(db.clone()),
             play: Playback::new(db.clone(), playback_cfg),
@@ -189,6 +210,19 @@ impl AppState {
             st.ops.start_scan(false);
         }
         st.ensure_admin()?;
+        // `SY_SCAN_INTERVAL` / `-scan-interval`：Go 用它播种设置里的 scanInterval
+        // （`main.go:307-310`），之后以库里为准、设置页可改。这里同样只生效一次。
+        if let Some(seed) = st.cfg.scan_interval_seed.clone() {
+            let mut body = serde_json::Map::new();
+            body.insert("scanInterval".to_string(), serde_json::Value::String(seed.clone()));
+            match st.ops.update_settings(&body) {
+                Ok(s) if s.scan_interval == seed => {
+                    tracing::info!("[boot] 扫描间隔按环境变量置为 {seed}（之后以设置页为准）")
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("[boot] 写入扫描间隔 {seed} 失败：{e}（沿用原设置）"),
+            }
+        }
         // 老数据里「下载过但没记 source/id」的曲目：补建 在线→本地 映射，
         // 否则每次播放都要先取链（2~3 秒）才回落到本地文件（Go `main.go:237`）。
         // 大库这一步是 O(曲目数)，不能压在 boot 里阻塞首屏 —— 丢给阻塞线程池。

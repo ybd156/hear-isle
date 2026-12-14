@@ -559,4 +559,156 @@ mod tests {
         assert!(p.check("http://192.168.1.10/a.mp3").is_err());
         assert!(p.describe().contains("192.168.1.9"));
     }
+
+    // ── Go → Rust 环境变量改名：旧 .env 必须还能用 ─────────────────────────
+
+    /// 这些变量是进程级的，测试之间会互相踩；统一串行化。
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static L: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        L.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 清掉所有会影响 `load()` 的变量，再按需设置。
+    fn load_with(pairs: &[(&str, &str)], clears: &[&str]) -> Config {
+        for name in clears {
+            std::env::remove_var(name);
+        }
+        for (k, v) in pairs {
+            std::env::set_var(k, v);
+        }
+        // `SY_DATA` 指到临时目录，别去读仓库里的 data/config.json。
+        std::env::set_var(
+            "SY_DATA",
+            std::env::temp_dir().join(format!("tingyu-cfg-{}", std::process::id())),
+        );
+        let cfg = load();
+        for (k, _) in pairs {
+            std::env::remove_var(k);
+        }
+        std::env::remove_var("SY_DATA");
+        cfg
+    }
+
+    /// 只设旧名 `SY_LIBRARY`：曲库目录必须照旧生效（2024 年的老 `.env` 升级不丢库）。
+    #[test]
+    fn legacy_sy_library_still_feeds_music_dirs() {
+        let _g = env_lock();
+        let cfg = load_with(
+            &[("SY_LIBRARY", "/legacy/music;/legacy/music2")],
+            &["SY_MUSIC_DIR", "SY_LOG", "SY_LOG_FILE"],
+        );
+        assert_eq!(
+            cfg.music_dirs,
+            vec![
+                PathBuf::from("/legacy/music"),
+                PathBuf::from("/legacy/music2")
+            ],
+            "旧名 SY_LIBRARY 必须仍然生效"
+        );
+        assert!(
+            cfg.boot_warnings
+                .iter()
+                .any(|w| w.contains("SY_LIBRARY") && w.contains("SY_MUSIC_DIR")),
+            "旧名生效时必须有一条改名告警：{:?}",
+            cfg.boot_warnings
+        );
+    }
+
+    /// 新旧都设：新名赢，且告警里说清楚「以新名为准」。
+    #[test]
+    fn new_music_dir_wins_over_legacy_library() {
+        let _g = env_lock();
+        let cfg = load_with(
+            &[("SY_LIBRARY", "/legacy/music"), ("SY_MUSIC_DIR", "/new/music")],
+            &["SY_LOG", "SY_LOG_FILE"],
+        );
+        assert_eq!(cfg.music_dirs, vec![PathBuf::from("/new/music")]);
+        assert!(
+            cfg.boot_warnings
+                .iter()
+                .any(|w| w.contains("以 SY_MUSIC_DIR 为准")),
+            "两个都设时必须说明以新名为准：{:?}",
+            cfg.boot_warnings
+        );
+    }
+
+    /// 旧名 `SY_LOG_FILE` 也要能指定日志文件。
+    #[test]
+    fn legacy_sy_log_file_still_sets_log_file() {
+        let _g = env_lock();
+        let cfg = load_with(
+            &[("SY_LOG_FILE", "/var/log/tingyu.log")],
+            &["SY_LOG", "SY_MUSIC_DIR", "SY_LIBRARY"],
+        );
+        assert_eq!(cfg.log_file, Some(PathBuf::from("/var/log/tingyu.log")));
+        assert!(
+            cfg.boot_warnings
+                .iter()
+                .any(|w| w.contains("SY_LOG_FILE") && w.contains("SY_LOG")),
+            "旧名生效时必须有一条改名告警：{:?}",
+            cfg.boot_warnings
+        );
+    }
+
+    /// 反代信任默认关；开了才解析网段。
+    #[test]
+    fn trust_proxy_is_off_by_default_and_parses_cidrs_when_on() {
+        let _g = env_lock();
+        let cfg = load_with(
+            &[],
+            &["SY_TRUST_PROXY", "SY_TRUSTED_CIDRS", "SY_MUSIC_DIR", "SY_LIBRARY"],
+        );
+        assert!(!cfg.trust_proxy, "默认不采信转发头");
+        let p = crate::auth::ProxyTrust::from_config(false, "").expect("关闭时总能构造");
+        assert!(!p.enabled());
+
+        std::env::set_var("SY_TRUST_PROXY", "1");
+        std::env::set_var("SY_TRUSTED_CIDRS", "10.0.0.0/8, 192.168.1.5");
+        let cfg = load();
+        std::env::remove_var("SY_TRUST_PROXY");
+        std::env::remove_var("SY_TRUSTED_CIDRS");
+        assert!(cfg.trust_proxy);
+        assert_eq!(cfg.trusted_cidrs.trim(), "10.0.0.0/8, 192.168.1.5");
+        let p = crate::auth::ProxyTrust::from_config(cfg.trust_proxy, &cfg.trusted_cidrs)
+            .expect("合法网段");
+        assert_eq!(p.cidrs(), vec!["10.0.0.0/8", "192.168.1.5/32"]);
+    }
+
+    /// 不再生效的变量必须留下告警（静默忽略是最坏的选择）。
+    #[test]
+    fn retired_variables_are_reported_not_swallowed() {
+        let _g = env_lock();
+        let cfg = load_with(
+            &[("SY_ONLINE_TOKEN", "secret"), ("SY_LX_PORT", "53000")],
+            &["SY_MUSIC_DIR", "SY_LIBRARY", "SY_LOG", "SY_LOG_FILE", "SY_ONLINE_URL"],
+        );
+        for name in ["SY_ONLINE_TOKEN", "SY_LX_PORT"] {
+            assert!(
+                cfg.boot_warnings
+                    .iter()
+                    .any(|w| w.contains(name) && w.contains("不再生效")),
+                "{name} 必须有「不再生效」告警：{:?}",
+                cfg.boot_warnings
+            );
+        }
+    }
+
+    /// `SY_ONLINE_URL` 语义变了：设置了就必须在启动日志里说明清楚。
+    #[test]
+    fn online_url_semantic_change_is_announced() {
+        let _g = env_lock();
+        let cfg = load_with(
+            &[("SY_ONLINE_URL", "http://127.0.0.1:53000")],
+            &["SY_MUSIC_DIR", "SY_LIBRARY", "SY_LOG", "SY_LOG_FILE"],
+        );
+        assert!(
+            cfg.boot_warnings
+                .iter()
+                .any(|w| w.contains("SY_ONLINE_URL") && w.contains("语义与 Go 版不同")),
+            "必须告警语义变化：{:?}",
+            cfg.boot_warnings
+        );
+    }
 }

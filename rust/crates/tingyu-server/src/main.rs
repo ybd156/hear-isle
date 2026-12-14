@@ -10,6 +10,7 @@ mod config;
 mod domain;
 mod envelope;
 mod guard;
+mod logfile;
 mod state;
 mod util;
 mod web;
@@ -24,29 +25,19 @@ use tower_http::trace::TraceLayer;
 use crate::config::Config;
 use crate::state::AppState;
 
-fn init_tracing(log_file: Option<&std::path::Path>) {
+fn init_tracing(log_file: Option<&std::path::Path>, rotate_mb: u64, keep: usize) {
     use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
     let writer: BoxMakeWriter = match log_file {
-        Some(p) => {
-            if let Some(dir) = p.parent() {
-                let _ = std::fs::create_dir_all(dir);
+        // 双写：文件（带轮转）+ stderr。以前这里把文件 handle 直接丢掉、只返回
+        // stderr，等于「配了日志文件但一个字都没写进去」——日志页 tail 永远是空。
+        Some(p) => match crate::logfile::LogFile::open(p, rotate_mb, keep) {
+            Ok(lf) => BoxMakeWriter::new(crate::logfile::SharedLog::new(lf)),
+            Err(e) => {
+                eprintln!("日志文件 {} 不可用：{e}（继续只写 stderr）", p.display());
+                BoxMakeWriter::new(std::io::stderr)
             }
-            match std::fs::OpenOptions::new().create(true).append(true).open(p) {
-                Ok(f) => {
-                    let f2 = f.try_clone().ok();
-                    match f2 {
-                        Some(clone) => BoxMakeWriter::new(move || {
-                            // 双写：控制台 + 文件，运维和前台都能看到。
-                            let _ = clone;
-                            std::io::stderr()
-                        }),
-                        None => BoxMakeWriter::new(std::io::stderr),
-                    }
-                }
-                Err(_) => BoxMakeWriter::new(std::io::stderr),
-            }
-        }
+        },
         None => BoxMakeWriter::new(std::io::stderr),
     };
 
@@ -63,7 +54,20 @@ fn init_tracing(log_file: Option<&std::path::Path>) {
 #[tokio::main]
 async fn main() {
     let cfg = crate::config::load();
-    init_tracing(cfg.log_file.as_deref());
+    init_tracing(cfg.log_file.as_deref(), cfg.log_rotate_mb, cfg.log_keep);
+    // 配置阶段（tracing 还没初始化）攒下的告警在这里补打：旧 `.env` 里改了名
+    // 或已不再生效的变量，必须让运维在启动日志里看得见，不能静默忽略。
+    for w in &cfg.boot_warnings {
+        tracing::warn!("[config] {w}");
+    }
+    if let Some(p) = cfg.log_file.as_deref() {
+        tracing::info!(
+            "[boot] 日志写入 {}（轮转 {} MiB × {} 份）",
+            p.display(),
+            cfg.log_rotate_mb,
+            cfg.log_keep
+        );
+    }
 
         let state = match AppState::boot(cfg.clone()).await {
         Ok(s) => Arc::new(s),

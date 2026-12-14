@@ -18,12 +18,12 @@ services:
       # 反代在别的机器上时，在 .env 里设 TINGYU_BIND=0.0.0.0。
       - "${TINGYU_BIND:-127.0.0.1}:52100:52100"
     environment:
-      SY_LIBRARY: /music
+      SY_MUSIC_DIR: /music
       SY_DATA: /data
       SY_ADDR: ":52100"
       # 日志固定写到 /data/logs 下：与旧版（systemd 直跑）的路径一致，
       # 升级上来的实例历史日志还连得上，设置页「日志」也只看这一个文件。
-      SY_LOG_FILE: /data/logs/tingyu.log
+      SY_LOG: /data/logs/tingyu.log
       SY_ADMIN_USER: "${SY_ADMIN_USER:-admin}"
       # 必填：变量没设时 compose 直接报错退出，而不是悄悄用默认口令起服务。
       SY_ADMIN_PASS: "${SY_ADMIN_PASS:?请先在 .env 里设置 SY_ADMIN_PASS（至少 8 位）}"
@@ -31,7 +31,8 @@ services:
       # sidecar 是独立容器，用服务名寻址；主程序因此不会重复拉起它。
       SY_ONLINE_URL: http://online:53000
       SY_ONLINE_AUTOSTART: "0"
-      SY_ONLINE_TOKEN: "${ONLINE_API_TOKEN:?请先在 .env 里设置 ONLINE_API_TOKEN}"
+      # 内嵌源不需要共享 token；Go 版那个 API_TOKEN 现在不再被主程序读取。
+      # SY_ONLINE_TOKEN 留着只会多一条 WARN，所以这里不再传。
       # 部署在反代后面时打开，否则播放地址会退化成 http。
       SY_TRUST_PROXY: "1"
       # 反代不在私有网段时才需要显式列出，例如 "172.18.0.0/16,10.0.0.5"
