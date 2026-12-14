@@ -1,6 +1,8 @@
 //! 媒体面：音频流、封面、歌词、图片代理、上传、转码会话、漫游。
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -8,6 +10,7 @@ use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
+use tingyu_core::online::link::{host_matches, split_url, DirectPolicy};
 
 use super::{auth, json_body, St};
 use crate::domain::playback::{StreamOpts, TranscodeSession};
@@ -144,6 +147,103 @@ pub async fn lyric(
     Ok(ok(json!({ "lyric": doc.lyric })))
 }
 
+// ── 代理目标策略（t92 / SEC-1）────────────────────────────────────────────
+//
+// `/api/proxy/image?url=` 是「服务端替客户端发一个请求」的出口，登录即可用。
+// 没有主机策略时它就是打内网/云元数据的跳板（`docs/security-review.md` SEC-1）。
+// 这里复用 `/api/online/preview` 已验证的那套判定，不另写一份：
+//   * 白名单 `DirectPolicy` + `host_matches`（等于或 `.后缀` 匹配，不认通配符/正则/CIDR）；
+//   * 再叠一层「**解析后** IP」黑名单 —— 白名单管名字、黑名单管地址：
+//     `127.0.0.1.nip.io` 每个请求都解析到回环，只有按 IP 判才挡得住；
+//     十进制 `2130706433` / 八进制 `0177.0.0.1` 这类写法解析后同样归一。
+// 判定失败一律 **400**（参数/目标不合法），不是 502：502 留给「上游坏了」。
+const PROXY_ALLOW_HINT: &str =
+    "把该域名加进 config.json 的 onlineDirectHosts 或环境变量 SY_ONLINE_DIRECT_HOSTS（等号或子域匹配，不支持通配符）";
+
+/// 解析代理目标 →（主机名, 端口）。
+///
+/// 主机名走 online 的极简解析（剥 userinfo、去 IPv6 方括号、小写）；
+/// 端口它不返回，所以这里回原始串再取一次（缺省按 scheme 给 80/443）。
+fn proxy_host_port(url: &str) -> Result<(String, u16), ApiError> {
+    let parts = split_url(url).ok_or_else(|| ApiError::bad_request("url 参数不合法"))?;
+    if parts.scheme != "http" && parts.scheme != "https" {
+        return Err(ApiError::bad_request(
+            "只支持 http:// 或 https:// 图片地址（file:// / gopher:// 等一律拒绝）",
+        ));
+    }
+    if parts.host.is_empty() {
+        return Err(ApiError::bad_request("url 参数缺少主机名"));
+    }
+    let default_port = if parts.scheme == "https" { 443 } else { 80 };
+    let port = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .and_then(|rest| {
+            let end = rest
+                .find(|c: char| c == '/' || c == '?' || c == '#')
+                .unwrap_or(rest.len());
+            let authority = &rest[..end];
+            let hp = authority
+                .rsplit_once('@')
+                .map(|(_, hp)| hp)
+                .unwrap_or(authority);
+            if let Some(stripped) = hp.strip_prefix('[') {
+                let close = stripped.find(']')?;
+                stripped[close + 1..].strip_prefix(':')
+            } else {
+                hp.rsplit_once(':').map(|(_, p)| p)
+            }
+        })
+        .and_then(|p| p.trim().parse::<u16>().ok())
+        .unwrap_or(default_port);
+    Ok((parts.host, port))
+}
+
+/// 主机是否命中放行表（`SY_ONLINE_DIRECT_ANY` 放开时一律放行，但 IP 黑名单照旧）。
+fn proxy_host_allowed(policy: &DirectPolicy, host: &str) -> bool {
+    policy.any || policy.hosts().iter().any(|d| host_matches(host, d))
+}
+
+/// 这个 IP 是否属于「任何配置都不许代理」的地址段。
+///
+/// 覆盖：回环、私网（10/8、172.16/12、192.168/16）、链路本地（169.254/16，含云元数据）、
+/// 未指定/广播/文档/CGNAT/基准测试段，以及 IPv6 的 `::1`、`fc00::/7`、`fe80::/10`；
+/// IPv4-mapped（`::ffff:127.0.0.1`）先拆回 v4 再判。这是**兜底**：即使白名单里
+/// 写了 `127.0.0.1` 或开了 `SY_ONLINE_DIRECT_ANY`，这类地址也不放行。
+fn ip_is_blocked(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()          // 127.0.0.0/8
+                || v4.is_private()    // 10/8、172.16/12、192.168/16
+                || v4.is_link_local() // 169.254/16（含 169.254.169.254 元数据）
+                || v4.is_unspecified() // 0.0.0.0
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || o[0] == 0                                   // 0.0.0.0/8
+                || (o[0] == 100 && (64..128).contains(&o[1]))   // 100.64/10 运营商 NAT
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)      // 192.0.0.0/24
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))  // 198.18/15 基准测试
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return ip_is_blocked(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            v6.is_loopback()               // ::1
+                || v6.is_unspecified()     // ::
+                || (s[0] & 0xfe00) == 0xfc00 // fc00::/7 唯一本地
+                || (s[0] & 0xffc0) == 0xfe80 // fe80::/10 链路本地
+                || (s[0] == 0x2001 && s[1] == 0x0db8) // 文档段
+        }
+    }
+}
+
+/// 解析结果全部是公网地址才放行；**空列表也拒**（解析出 0 条 = 判不了，不能赌）。
+fn all_ips_public(ips: &[IpAddr]) -> bool {
+    !ips.is_empty() && ips.iter().all(|ip| !ip_is_blocked(*ip))
+}
+
 pub async fn proxy_image(
     State(st): State<St>,
     headers: HeaderMap,
@@ -152,10 +252,34 @@ pub async fn proxy_image(
 ) -> Result<Response, ApiError> {
     auth(&st, &headers, &method, &q)?;
     let url = crate::util::q_trim(&q, "url").to_string();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err(ApiError::bad_request("url 参数不合法"));
+    let (host, port) = proxy_host_port(&url)?;
+
+    // ① 名字：白名单（与 online/preview 同一张表）
+    let policy: DirectPolicy = st.cfg.direct_policy();
+    if !proxy_host_allowed(&policy, &host) {
+        return Err(ApiError::bad_request(format!(
+            "域名 {host} 不在直链白名单：{PROXY_ALLOW_HINT}"
+        )));
     }
-    proxy_fetch(&url).await
+
+    // ② 地址：解析后逐个判（挡 nip.io / 十进制 / 八进制 / 混合写法的内网指向）
+    let addrs = match tokio::net::lookup_host((host.as_str(), port)).await {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::debug!(host = %host, %e, "代理目标解析失败");
+            return Err(ApiError::bad_request(format!("目标主机无法解析：{host}")));
+        }
+    };
+    let ips: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
+    if !all_ips_public(&ips) {
+        tracing::warn!(host = %host, ips = ?ips, "代理目标解析到内网/回环地址，按 SSRF 防护拒绝");
+        return Err(ApiError::bad_request(
+            "目标地址指向内网/回环/链路本地地址，已按 SSRF 防护拒绝",
+        ));
+    }
+
+    // ③ 钉住刚解析出的 IP：reqwest 会自己再解析一次，DNS 可以在两步之间换答案（rebinding）。
+    proxy_fetch_pinned(&url, Some((host, SocketAddr::new(ips[0], port)))).await
 }
 
 /// 上游状态码 → 我们的状态码。
@@ -173,16 +297,38 @@ fn proxy_status(upstream: reqwest::StatusCode) -> StatusCode {
     }
 }
 
-/// 拉取 + 转成响应（不含鉴权，便于单测直接打）。
+/// 拉取 + 转成响应（不含鉴权与主机策略，便于单测直接打；线上入口是 [`proxy_image`]，
+/// 它一定会先过白名单 + IP 黑名单再调这里）。
 async fn proxy_fetch(url: &str) -> Result<Response, ApiError> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
+    proxy_fetch_pinned(url, None).await
+}
+
+/// 同上，可把「主机名 → 已判定为公网的 SocketAddr」钉死（防 DNS rebinding）。
+async fn proxy_fetch_pinned(
+    url: &str,
+    pin: Option<(String, SocketAddr)>,
+) -> Result<Response, ApiError> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        // 不跟随重定向（SEC-1）：跟随的话第二跳完全绕过上面所有判定，
+        // `302 → http://127.0.0.1:<内网>/…` 就能把这里当跳板。
+        // 3xx 原样交给 `proxy_status` 归 502（「上游不给图」）。
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some((host, addr)) = pin {
+        builder = builder.resolve(&host, addr);
+    }
+    let client = builder
         .build()
         .map_err(|_| ApiError::internal("网络组件初始化失败"))?;
     let resp = match client.get(url).send().await {
         Ok(r) => r,
         // 连接失败/超时：网关类错误，别报 500（那是「我们代码崩了」）。
-        Err(e) => return Err(ApiError::new(StatusCode::BAD_GATEWAY, format!("拉取失败：{e}"))),
+        // 对外只说「上游不可用」：reqwest 的原始串里带着目标地址，配合
+        // 「连不上 vs 502」的差异就是一个内网端口扫描 oracle（SEC P3）。
+        Err(e) => {
+            tracing::debug!(%e, "代理上游请求失败");
+            return Err(ApiError::new(StatusCode::BAD_GATEWAY, "上游不可用"));
+        }
     };
     let status = resp.status();
     // 上游声明 image/* 就照用（可能是嗅探认不出的格式，如 svg+xml / heic）；
@@ -195,11 +341,11 @@ async fn proxy_fetch(url: &str) -> Result<Response, ApiError> {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let bytes = resp
-        .bytes()
-        .await
+    let bytes = resp.bytes().await.map_err(|e| {
         // 连上了但读一半断掉（远端 reset/挂了）：同样是网关侧故障，不是本机 500。
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("读取失败：{e}")))?;
+        tracing::debug!(%e, "代理上游读取失败");
+        ApiError::new(StatusCode::BAD_GATEWAY, "上游不可用")
+    })?;
     if bytes.len() > 12 * 1024 * 1024 {
         return Err(ApiError::bad_request("图片过大"));
     }
@@ -836,5 +982,208 @@ mod tests {
         assert_eq!(proxy_status(R::FORBIDDEN), StatusCode::FORBIDDEN);
         assert_eq!(proxy_status(R::INTERNAL_SERVER_ERROR), StatusCode::BAD_GATEWAY);
         assert_eq!(proxy_status(R::BAD_GATEWAY), StatusCode::BAD_GATEWAY);
+    }
+
+    // ── t92 / SEC-1：`/api/proxy/image` 的主机策略 ────────────────────────
+    //
+    // 每条断言对一条 `tools/verify/sec_probe.py` 里实测打通过的绕过路径。
+    // 这里刻意用 `with_extra`（不读环境变量）构造策略，测试结果不受 CI 环境干扰。
+    fn policy_of(extra: &[&str]) -> DirectPolicy {
+        DirectPolicy::with_extra(extra.to_vec())
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().expect("测试用的 IP 字面量必须合法")
+    }
+
+    /// 只认 http/https；主机名剥 userinfo、去端口、小写。
+    #[test]
+    fn proxy_target_scheme_and_host_are_validated() {
+        // file:// / gopher:// 在 SEC-1 里各是一条 open 用例
+        assert!(proxy_host_port("file:///C:/Windows/win.ini").is_err());
+        assert!(proxy_host_port("gopher://127.0.0.1:6379/_INFO").is_err());
+        assert!(proxy_host_port("http:///nohost").is_err());
+
+        assert_eq!(
+            proxy_host_port("https://p2.music.126.net/cover.jpg").unwrap(),
+            ("p2.music.126.net".to_string(), 443),
+            "缺省端口按 scheme 补，https 是 443"
+        );
+        assert_eq!(
+            proxy_host_port("http://KUGOU.COM:8080/x").unwrap(),
+            ("kugou.com".to_string(), 8080),
+            "主机名必须归一成小写并保留显式端口"
+        );
+        assert_eq!(
+            proxy_host_port("http://[::1]:18080/healthz").unwrap(),
+            ("::1".to_string(), 18080),
+            "IPv6 方括号要剥掉，端口要取到"
+        );
+    }
+
+    /// userinfo 不能冒充主机名（`kugou.com@evil.com` 的真实主机是 `evil.com`）。
+    #[test]
+    fn proxy_host_strips_userinfo_before_matching() {
+        assert_eq!(
+            proxy_host_port("http://kugou.com@evil.com/x").unwrap().0,
+            "evil.com"
+        );
+        assert_eq!(
+            proxy_host_port("http://kugou.com:80@evil.com/x").unwrap().0,
+            "evil.com"
+        );
+        let p = policy_of(&[]);
+        assert!(
+            !proxy_host_allowed(&p, "evil.com"),
+            "userinfo 之后的主机不在白名单，必须拒"
+        );
+    }
+
+    /// 白名单只做「等于」或「`.后缀`」匹配 —— SEC-1 的 6 种欺骗全拒。
+    #[test]
+    fn allowlist_matches_on_dot_boundary_only() {
+        let p = policy_of(&[]);
+        assert!(proxy_host_allowed(&p, "kugou.com"));
+        assert!(proxy_host_allowed(&p, "a.b.kugou.com"));
+        assert!(proxy_host_allowed(&p, "P2.MUSIC.126.NET"), "大小写不影响判定");
+
+        for bad in [
+            "evil-kugou.com",   // 前缀拼贴
+            "kugou.com.evil.com", // 后缀拼贴
+            "ku-gou.com",
+            "xkugou.com",
+            "a.com",
+        ] {
+            assert!(!proxy_host_allowed(&p, bad), "{bad} 不该命中白名单");
+        }
+    }
+
+    /// 解析后的 IP 黑名单：回环/私网/链路本地/元数据/mapped v4 全拦，公网放行。
+    #[test]
+    fn blocked_ips_cover_internal_segments() {
+        for blocked in [
+            "127.0.0.1",
+            "127.1.2.3",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.9",
+            "169.254.169.254", // 云元数据
+            "0.0.0.0",
+            "255.255.255.255",
+            "100.64.0.1",
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "::ffff:127.0.0.1", // IPv4-mapped 回环
+            "::ffff:192.168.1.9",
+        ] {
+            assert!(ip_is_blocked(ip(blocked)), "{blocked} 必须判为内网/保留地址");
+        }
+        for public in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "223.5.5.5",
+            "93.184.216.34",
+            "172.32.0.1", // 172.16/12 之外
+            "2606:4700:4700::1111",
+        ] {
+            assert!(!ip_is_blocked(ip(public)), "{public} 是公网地址，不该拦");
+        }
+    }
+
+    /// 十进制/八进制/十六进制/DNS 重绑定的写法，解析前一律过不了白名单；
+    /// 就算被写进白名单，解析后的 IP 判定仍兜住（黑名单不看允许表）。
+    #[test]
+    fn obfuscated_internal_targets_are_blocked_by_name_and_by_address() {
+        let p = policy_of(&[]);
+        for host in [
+            "2130706433",       // 十进制 127.0.0.1
+            "0177.0.0.1",       // 八进制
+            "0x7f.0.0.1",       // 十六进制
+            "127.0.0.1.nip.io", // 每次解析都回 127.0.0.1
+            "169.254.169.254",
+        ] {
+            assert!(
+                !proxy_host_allowed(&p, host),
+                "{host} 不该命中白名单（名字这一层就该挡）"
+            );
+        }
+
+        // 兜底：管理员把 127.0.0.1 / nip.io 写进白名单（自建 NAS 的常见诉求）时，
+        // 名字这一层会放行，但地址这一层仍然拦 —— 这是「黑名单不看允许表」的含义。
+        let p2 = policy_of(&["127.0.0.1", "127.0.0.1.nip.io"]);
+        assert!(proxy_host_allowed(&p2, "127.0.0.1"));
+        assert!(
+            !all_ips_public(&[ip("127.0.0.1")]),
+            "解析到回环时必须拒，不能被白名单覆盖"
+        );
+        assert!(
+            !all_ips_public(&[]),
+            "解析出 0 条 = 判不了，按拒绝处理（不能赌）"
+        );
+    }
+
+    /// 正例：公网图床仍能过策略（证明没有把功能关死）。
+    #[test]
+    fn public_image_hosts_still_pass_the_policy() {
+        let p = policy_of(&["images.example.com"]);
+        assert!(proxy_host_allowed(&p, "images.example.com"));
+        assert!(proxy_host_allowed(&p, "cdn.images.example.com"));
+        assert!(all_ips_public(&[ip("93.184.216.34")]));
+        assert_eq!(
+            proxy_host_port("https://images.example.com/a.png").unwrap(),
+            ("images.example.com".to_string(), 443)
+        );
+        // 内置源站域名（封面常见来源）也照旧放行
+        assert!(proxy_host_allowed(&policy_of(&[]), "p2.music.126.net"));
+    }
+
+    /// 不跟随重定向：`302 → 别处` 归 502，而不是把第二跳的响应交出去。
+    #[tokio::test]
+    async fn proxy_fetch_does_not_follow_redirects() {
+        use tingyu_core::online::mock;
+        let target = mock::MockServer::start(vec![raw_response(
+            "200 OK",
+            &[("Content-Type", "image/png")],
+            b"\x89PNG\r\n\x1a\nsecond-hop",
+        )])
+        .await;
+        let location = format!("{}/final.png", target.base());
+        let hop = mock::MockServer::start(vec![raw_response(
+            "302 Found",
+            &[("Location", location.as_str())],
+            b"",
+        )])
+        .await;
+
+        let resp = proxy_fetch(&format!("{}/redir", hop.base()))
+            .await
+            .expect("3xx 不是内部错误");
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_GATEWAY,
+            "重定向必须不被跟随：跟随的话就会拿到第二跳的 200"
+        );
+    }
+
+    /// 上游拒绝/超时的对外文案不许带 reqwest 原始串（内网端口 oracle，SEC P3）。
+    #[tokio::test]
+    async fn proxy_fetch_hides_upstream_error_details() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("绑临时端口");
+            l.local_addr().expect("取端口").port()
+        };
+        let err = proxy_fetch(&format!("http://127.0.0.1:{port}/x.png"))
+            .await
+            .expect_err("连不上必须报错");
+        assert_eq!(err.message, "上游不可用", "对外只能是固定文案");
+        assert!(
+            !err.message.contains("error sending request") && !err.message.contains(&port.to_string()),
+            "不许把 reqwest 原始错误串/端口回显出去，实际: {}",
+            err.message
+        );
     }
 }
