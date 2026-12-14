@@ -90,6 +90,36 @@ pub fn Downloads() -> impl IntoView {
                     .unwrap_or("")
                     .to_string();
                 let id_sv = StoredValue::new(id.clone());
+                // t110：t6 在任务行上加了 percent（0..1）；老服务端没有这个键 → None，退回 sizeText。
+                let pct = t.get("percent").and_then(|v| v.as_f64());
+                let guid = t
+                    .get("guid")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let src = t
+                    .get("source")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let save = t
+                    .get("savePath")
+                    .or_else(|| t.get("path"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let can_retry = state == "failed" || state == "cancelled";
+                // 服务端没有 retry 端点：重试用「同一 source+guid 再排一次队」（POST /api/online/download），
+                // 队列里会生成新任务行，旧行由「删除记录」清掉。
+                let retry_sv = StoredValue::new(Some((
+                    src,
+                    guid,
+                    name.clone(),
+                    artist.clone(),
+                    album.clone(),
+                    0i64,
+                )));
+                let save_sv = StoredValue::new(save);
                 let can_cancel = state == "running" || state == "queued" || state == "pending";
                 let state_label = match state.as_str() {
                     "queued" | "pending" => "排队中",
@@ -108,6 +138,13 @@ pub fn Downloads() -> impl IntoView {
                                 <span class="tag">{state_label}</span>
                                 <span>{sub}</span>
                                 <span class="dim">{size_text}</span>
+                                {pct.map(|p| {
+                                    view! {
+                                        <span class="num">
+                                            {format!("{:.0}%", (p * 100.0).clamp(0.0, 100.0))}
+                                        </span>
+                                    }
+                                })}
                             </div>
                         </div>
                         <div class="q-acts">
@@ -126,6 +163,53 @@ pub fn Downloads() -> impl IntoView {
                                     <Icon name="i-close" />
                                 </button>
                             </Show>
+                            <Show when=move || can_retry fallback=|| ()>
+                                <button
+                                    class="icon-btn"
+                                    title="重试"
+                                    aria-label="重试"
+                                    on:click=move |_| {
+                                        let Some((src, guid, name, singer, album, dur)) =
+                                            retry_sv.get_value()
+                                        else {
+                                            return;
+                                        };
+                                        if src.is_empty() || guid.is_empty() {
+                                            s.toast("这一行没有在线源信息，无法重试");
+                                            return;
+                                        }
+                                        spawn_local(async move {
+                                            match crate::api::download_retry(
+                                                &src, &guid, &name, &singer, &album, dur,
+                                            )
+                                            .await
+                                            {
+                                                Ok(_) => s.toast("已重新加入下载队列"),
+                                                Err(e) => s.toast(e),
+                                            }
+                                        });
+                                        reload();
+                                    }
+                                >
+                                    <Icon name="i-swap" />
+                                </button>
+                            </Show>
+                            <button
+                                class="icon-btn"
+                                title="复制保存路径"
+                                aria-label="复制保存路径"
+                                on:click=move |_| {
+                                    let p = save_sv.get_value();
+                                    if p.is_empty() {
+                                        s.toast("这一行还没有保存路径");
+                                    } else {
+                                        // util::copy_text 已经负责 toast「已复制」
+                                        crate::util::copy_text(&p);
+                                    }
+                                }
+                            >
+                                <Icon name="i-folder" />
+                            </button>
                         </div>
                     </div>
                 }
@@ -180,6 +264,19 @@ pub fn Downloads() -> impl IntoView {
     view! {
         <div class="ty-page">
             <PageHead title="下载" sub="在线曲目下载队列与历史" />
+            <Show
+                when=move || {
+                    let c = counts.get();
+                    c.running + c.pending + c.done + c.failed == 0 && tasks.get().is_empty()
+                        && items.get().is_empty()
+                }
+                fallback=|| ()
+            >
+                <p class="hint">
+                    "还没有下载任务。到 " <a class="link" href="#/online">"在线搜索"</a>
+                    " 里点下载，或在曲目行点下载图标。"
+                </p>
+            </Show>
             <div class="ty-stat-row">
                 <div class="ty-stat">
                     <span class="num">{move || counts.get().running}</span>

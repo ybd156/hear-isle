@@ -1912,6 +1912,31 @@ pub async fn online_download_batch(
     .await
 }
 
+/// 重试一条失败/已取消的下载任务。
+///
+/// 服务端没有 `/api/downloads/:id/retry`（下载路由只有 GET / DELETE：取消、删记录），
+/// 所以这里**复用** `POST /api/online/download`：任务行自带 `source`（音源）与
+/// `guid`（在线音源 id），正是该端点要的身份。不要为此新造接口。
+pub async fn download_retry(
+    source: &str,
+    id: &str,
+    name: &str,
+    singer: &str,
+    album: &str,
+    duration: i64,
+) -> Result<Value, String> {
+    post(
+        "/api/online/download",
+        &json!({
+            "source": source, "id": id, "name": name, "singer": singer,
+            "album": album, "duration": duration,
+            // 服务端 `In` 只读 quality；`prefer_*` 与 online_download 双写保持一致。
+            "quality": "", "prefer_source": "", "prefer_format": "",
+        }),
+    )
+    .await
+}
+
 pub async fn downloads(limit: i64) -> Result<DownloadsResp, String> {
     get(&format!("/api/downloads?limit={limit}")).await
 }

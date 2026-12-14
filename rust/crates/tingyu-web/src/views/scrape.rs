@@ -157,7 +157,20 @@ fn row_note(it: &ScrapeItem) -> RowNote {
 #[component]
 pub fn Scrape() -> impl IntoView {
     let s = store();
-    let ids = RwSignal::new(String::new());
+    // t110：曲库多选后跳过来是 `#/scrape?ids=a,b,c`。预填走 hash query（只读一次初值），
+    // 之后文本框仍可自由编辑；没有预填时保持原来的手动粘贴路径。
+    let prefill = crate::util::current_hash()
+        .split_once("?ids=")
+        .map(|(_, v)| v.replace(',', " "))
+        .map(|v| {
+            v.split_whitespace()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    let prefilled_n = prefill.split_whitespace().count();
+    let ids = RwSignal::new(prefill);
     let picked = RwSignal::new(
         FIELDS
             .iter()
@@ -352,6 +365,11 @@ pub fn Scrape() -> impl IntoView {
                 <div class="ty-sec-head">
                     <h2>"范围"</h2>
                 </div>
+                <Show when=move || prefilled_n != 0 fallback=|| ()>
+                    <p class="hint dim">
+                        {format!("已从曲库带入 {prefilled_n} 首（可继续编辑）")}
+                    </p>
+                </Show>
                 <textarea
                     class="ty-textarea"
                     rows="4"

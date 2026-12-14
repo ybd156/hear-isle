@@ -274,6 +274,13 @@ pub fn Tracks() -> impl IntoView {
     let retry = Callback::new(move |_| s.reload.update(|n| *n += 1));
     let vs = state_view::derive_state(loading, err, total, "没有曲目", retry);
 
+    // t110：多选 → 刮削。选中结果通过 hash query（`#/scrape?ids=a,b,c`）交给刮削页，
+    // 沿用那边自己的 POST /api/scrape；这里不另造请求，也不引全局共享状态。
+    let sel_on = RwSignal::new(false);
+    let sel = RwSignal::new(std::collections::HashSet::<String>::new());
+    let sel_n = Signal::derive(move || sel.get().len());
+    let pick_ctl = crate::components::tracklist::PickCtl { on: sel_on, picked: sel };
+
     view! {
         <div class="ty-page">
             <PageHead title="曲目" />
@@ -294,10 +301,53 @@ pub fn Tracks() -> impl IntoView {
                     <Icon name="i-sparkle" />
                     "重新扫描"
                 </button>
+                <button
+                    class="ty-btn ghost"
+                    aria-pressed=move || if sel_on.get() { "true" } else { "false" }
+                    on:click=move |_| {
+                        let next = !sel_on.get_untracked();
+                        sel_on.set(next);
+                        if !next {
+                            sel.set(Default::default());
+                        }
+                    }
+                >
+                    <Icon name="i-check" />
+                    {move || if sel_on.get() { "退出多选" } else { "多选" }}
+                </button>
+                <Show when=move || sel_on.get() fallback=|| ()>
+                    <button
+                        class="ty-btn ghost"
+                        on:click=move |_| {
+                            let ids: std::collections::HashSet<String> =
+                                shown.get_untracked().into_iter().map(|t| t.id).collect();
+                            sel.set(ids);
+                        }
+                    >
+                        "全选本页"
+                    </button>
+                </Show>
+                <Show when=move || sel_on.get() && (sel_n.get() > 0) fallback=|| ()>
+                    <button
+                        class="ty-btn"
+                        on:click=move |_| {
+                            let mut ids: Vec<String> = sel.get_untracked().into_iter().collect();
+                            ids.sort();
+                            if ids.is_empty() {
+                                return;
+                            }
+                            sel_on.set(false);
+                            sel.set(Default::default());
+                            navigate(&format!("#/scrape?ids={}", ids.join(",")));
+                        }
+                    >
+                        {move || format!("刮削 {} 首", sel_n.get())}
+                    </button>
+                </Show>
             </div>
             <StateView state=vs rows=8 />
             <Show when=move || vs.get().is_ready() fallback=|| ()>
-                <TrackTable tracks=shown removable=true remove_label="删除" />
+                <TrackTable tracks=shown removable=true remove_label="删除" pick=Some(pick_ctl) />
                 <Pager page=page total=total per=100 />
             </Show>
         </div>
