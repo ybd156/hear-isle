@@ -1,0 +1,22 @@
+# `docker build -f deploy/Dockerfile .`（from-source）与
+# `docker build -f deploy/sidecar ...` 的上下文裁剪。
+# 只留 Rust 源码 + 前端 dist；Go 树、git 历史、构建缓存、运行时数据都不进上下文。
+.git
+.github
+.agent-teams
+.idea
+.vscode
+docs
+tingyu
+deploy-tingyu
+online
+target
+rust/target
+**/node_modules
+**/dist/*.map
+**/*.tar.gz
+**/*.sha256
+data
+data-real
+.tmp-*
+_t.log

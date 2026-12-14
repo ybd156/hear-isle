@@ -1,0 +1,489 @@
+/* ============================================================================
+   responsive.css —— 全部宽度断点（§9.2）
+   1180 / 1100 / 1000 / 820 / 720 / 640 / 480 / 821 / 1281 / 1600 / 2200 全部保留，
+   新增 480 档三条（P2-3）。
+   断点 token 覆盖写在单行块里：声明不落在行首，同时满足
+   §3.1 `grep -nE '^\s*--[a-z0-9-]+\s*:'`（只允许 tokens.css）与
+   §9.2（宽度断点只允许本文件）两条机械核对。
+   ========================================================================== */
+/* 触屏没有 hover：常显，否则用户看不出这里能整张播放；34px 只压住右下角，不挡封面主体 */
+@media (hover: none) {
+  .play-fab { opacity: 1; transform: none; pointer-events: auto; }
+  /* 触屏没有 hover 反馈，控件高度直接给到 44 */
+  .online-bar select { min-height: 44px; }
+}
+
+@media (max-width: 640px) {
+  .warnbar { flex-wrap: wrap; }
+}
+
+
+/* --------------------------------------------------------- 16. 响应式 */
+/* 中等宽度：让出播放条第三列 */
+@media (max-width: 1180px) {
+  .player {
+    grid-template-columns: minmax(0, 1fr) minmax(260px, 340px) minmax(0, 1fr);
+    grid-template-areas: "left center right";
+  }
+}
+
+@media (max-width: 1000px) {
+  /* 断点 token 覆盖（单行块，见文件头说明） */
+  :root, html[data-theme="light"], html.dark, html[data-theme="dark"] { --sidebar-w: 210px; }
+  .view { padding: var(--sp-5) var(--sp-5) calc(var(--player-h) + var(--player-inset) + var(--sp-7)); }
+  .topbar { padding: 0 var(--sp-5); }
+  .album-head { grid-template-columns: 140px minmax(0, 1fr); gap: var(--sp-4); }
+}
+
+
+/* 窄屏：侧栏变抽屉，触达区 44（播放条两行已收窄到 ≤640，见下方独立块） */
+@media (max-width: 820px) {  /* 断点 token 覆盖（单行块，见文件头说明） */
+  :root, html[data-theme="light"], html.dark, html[data-theme="dark"] { --hit: 44px; --row-h: 56px; }
+  body { font-size: var(--fs-body); }
+
+  .app { grid-template-columns: minmax(0, 1fr); }
+
+  .sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 272px;
+    transform: translateX(-100%);
+    /* 关闭态必须移出焦点顺序与无障碍树（P0-4）：只靠 translateX 仍可被 Tab 聚焦、
+       仍会被读屏读到。visibility 延迟到滑出动画结束再切，避免抽屉「消失」而不是滑走。 */
+    visibility: hidden;
+    transition: transform var(--dur-2) var(--ease), visibility 0s linear var(--dur-2);
+    box-shadow: none;
+  }
+  .sidebar.open {
+    transform: translateX(0);
+    visibility: visible;
+    transition: transform var(--dur-2) var(--ease), visibility 0s linear 0s;
+    box-shadow: var(--shadow-3);
+  }
+  .nav-item { min-height: var(--hit); font-size: var(--fs-label); }
+
+  .only-mobile { display: inline-grid !important; }
+
+  .topbar {
+    flex-wrap: wrap;
+    height: auto;
+    padding: var(--sp-2) var(--sp-3);
+    gap: var(--sp-2);
+  }
+  .search { flex: 1 1 100%; order: 2; min-height: var(--hit); }
+  .top-actions {
+    order: 3;
+    width: 100%;
+    margin-left: 0;
+    overflow-x: auto;
+    padding-bottom: 2px;
+  }
+  .top-actions .btn { flex: none; }
+
+  .view { padding: var(--sp-4) var(--sp-3) calc(var(--player-h) + var(--player-inset) + var(--sp-6)); }
+  .page-head { margin-bottom: var(--sp-4); }
+
+  .hero { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .hero .stat { padding: 10px var(--sp-3); }
+  .hero .stat:nth-child(3) { border-left: 0; }
+  .hero .stat:nth-child(n + 3) { border-top: 1px solid var(--line); }
+
+  .grid { grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: var(--sp-4) var(--sp-3); }
+  .play-fab { opacity: 1; transform: none; pointer-events: auto; }
+
+  .album-head { grid-template-columns: 96px minmax(0, 1fr); gap: var(--sp-3); align-items: center; }
+  .album-head h1 { font-size: var(--fs-title); }
+  .album-actions { margin-top: var(--sp-3); }
+
+  .tracks thead { display: none; }
+  .tracks tbody td { padding: 0 6px; }
+  .tracks .idx { width: 30px; padding-left: var(--sp-2); }
+  .tracks td.act { width: 76px; }
+  .tracks tbody tr.playing td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
+  .hide-m { display: none !important; }
+
+  .dirlist { grid-template-columns: minmax(0, 1fr); }
+  .field { grid-template-columns: minmax(0, 1fr); gap: 4px; align-items: stretch; }
+  .url-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .u-label { grid-column: 1 / -1; }
+  .block { padding: var(--sp-3) var(--sp-4); }
+  .sec-nav { overflow-x: auto; flex-wrap: nowrap; }
+  .sec-nav a { flex: none; }
+
+  .play-btn { width: var(--hit); }
+  .icon-btn { width: var(--hit); }
+
+  /* 单行 84px 档的纵向预算：触达 44 的按钮 44 + 间距 2 + 进度条 44 = 90，比浮条高 6px。
+     641–820 走单行，把进度条触摸高度收到 32（水平拖拽区仍是整行宽）→ 中心列 78 ≤ 84；
+     gap 不去覆盖（app.css 后加载会赢，差这 2px 不影响预算）；
+     160px 的堆叠档在 ≤640 里把 range 抬回 44（那里纵向有空间）。 */
+  .player .pl-seek .range { min-height: 32px; }
+
+  .drawer { width: 100vw; border-left: 0; }
+  .modal-card { width: 100%; max-height: 86vh; }
+  .toast { bottom: calc(var(--player-h) + var(--player-inset) + var(--sp-3)); }
+
+  /* 播放页单列：封面在上、歌词在下，控制贴着歌词底（手机没有右侧空间） */
+  .ly-topbar { padding: var(--sp-2) var(--sp-4); }
+  .ly-stage {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    gap: var(--sp-3);
+    align-items: start;
+    padding: 0 var(--sp-4) calc(var(--sp-3) + env(safe-area-inset-bottom));
+  }
+  .ly-left { align-items: center; text-align: center; gap: 10px; }
+  .ly-art { width: min(48vw, 190px); border-radius: var(--r-md); }
+  .ly-meta { width: 100%; }
+  .ly-title { font-size: var(--fs-title); }
+  .ly-artist { font-size: var(--fs-label); }
+  .ly-bar { width: 100%; grid-template-columns: minmax(48px, max-content) minmax(0, 1fr) minmax(48px, max-content) auto; gap: 8px; }
+  .ly-ctrl { gap: 26px; }
+  .ly-play { width: 56px; height: 56px; }
+  .ly-skip { width: 44px; height: 44px; }
+  .ly-body { padding: 10px 0 4px; }
+  .ly-lines { text-align: center; gap: 10px; }
+  .ly-lines > * { font-size: var(--ly-font, 16px); }
+}
+
+
+/* 手机 / 窄竖屏（含 640×360 横屏手机）：播放条改两行 —— 上行曲目 + 收藏，
+   下行控制 + 进度，高度 --player-h 从 84 抬到 160。
+   641–820 之间保持单行 84px：768 窄平板不该被 160px 浮条吃掉四分之一屏高
+   （t30 报告的遗留项，t32 裁定「768 走单行」）。 */
+@media (max-width: 640px) {  /* 断点 token 覆盖（单行块，见文件头说明） */
+  :root, html[data-theme="light"], html.dark, html[data-theme="dark"] { --player-h: 160px; --player-inset: calc(var(--sp-2) + env(safe-area-inset-bottom)); }
+
+  .player {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "left right" "center center";
+    gap: 2px var(--sp-2);
+    padding: 6px var(--sp-3) calc(6px + env(safe-area-inset-bottom));
+    align-content: center;
+  }
+  /* 窄屏播放条（旧播放条类名的四条死规则已在 t30 删除，这里是对应的活名版本）：
+     只留下真正生效的那条 —— 音量滑块整条隐藏，否则 360 宽下会把 .pl-right 撑成两行、
+     把左侧曲目名挤到只剩一个字。
+     封面 48 / 中心列 gap 2 不再覆盖：app.css 最后加载，`.player .pl-*` 同权重规则会赢，
+     写在这里是死规则；实测 48px 封面 + 2px gap 下 360 仍是 meta 108px、内容高 140≤160。 */
+  .player .pl-right .vol { display: none; }
+  /* 堆叠档（160px）纵向够，进度条触摸高度抬回 44 */
+  .player .pl-seek .range { min-height: 44px; }
+}
+
+
+/* 更窄的屏：专辑头改成单列（封面 120px 在上、标题/元信息/按钮在下）。
+   ≤820 那一档给的是 96px 并排，放到 720 以下中文标题会被挤成两三行，不如竖排。 */
+@media (max-width: 720px) {
+  .album-head {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--sp-3);
+    align-items: start;
+  }
+  .album-head .art {
+    width: 120px;
+    max-width: 120px;
+    justify-self: start;
+    border-radius: var(--r-md);
+  }
+  .album-head .art:empty::before { font-size: 28px; }
+  .album-head h1 { font-size: var(--fs-title); }
+
+  /* 搜索工具行：搜索框独占一行，三个下拉平分，按钮整行，互不挤压 */
+  .online-bar { flex-wrap: wrap; row-gap: var(--sp-2); }
+  .online-bar input { order: 0; flex: 1 1 100%; }
+  .online-bar .lbl { order: 1; flex: 1 1 0; min-width: 96px; gap: 0; font-size: 0; }
+  .online-bar .lbl select { width: 100%; min-width: 0; }
+  /* 高度不在这里定：桌面走基础 32px，触屏由 @media (hover: none) 抬到 44px；
+     这里再写一个 40px 会把手机上的 44px 又压回去。 */
+  .online-bar #onlineLimit { order: 2; flex: 0 0 auto; }
+  .online-bar #onlineSearch { order: 3; flex: 1 1 auto; }
+
+  /* 在线歌单头：封面靠上，文字与按钮在下方 */
+  .pl-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--sp-3);
+    padding: var(--sp-3);
+  }
+  .pl-cover { width: 120px; height: 120px; align-self: flex-start; }
+  .pl-head .grow { display: none; }
+  .pl-head .btn { width: 100%; }
+}
+
+
+@media (max-width: 480px) {
+  .brand em { display: none; }
+  .page-head h1 { font-size: var(--fs-display); }
+
+  /* P2-3 新增两条：顶栏动作区换行（不再无提示横向滚动）、内容区左右留白最小 */
+  .top-actions { flex-wrap: wrap; overflow-x: visible; }
+  .view { padding-left: var(--sp-2); padding-right: var(--sp-2); }
+}
+
+
+/* 窄屏：分组导航收成顶部横向 chip，列表行控件全宽，不出现横向滚动 */
+@media (max-width: 720px) {
+  .set-shell {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--sp-3);
+  }
+  .set-nav {
+    position: static;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: var(--sp-1);
+    margin: 0 0 var(--sp-2);
+    padding: 0 0 var(--sp-2);
+    border-bottom: 1px solid var(--line);
+    overflow: visible;
+  }
+  .set-nav-item {
+    min-height: var(--hit);
+    padding: 0 var(--sp-3);
+    background: var(--surface-sunken);
+  }
+  .set-nav-item.on { background: var(--accent-wash-strong); }
+
+  .settings { max-width: none; gap: var(--sp-5); }
+  .set-card { padding: var(--sp-2) var(--sp-4); }
+  .set-group-title { font-size: var(--fs-body); font-weight: 600; }
+
+  .settings .field {
+    grid-template-columns: minmax(0, 1fr);
+    align-items: stretch;
+    gap: 6px;
+    min-height: 0;
+    padding: var(--sp-3) 0;
+  }
+  .settings .field > span { font-size: var(--fs-label); color: var(--content-secondary); }
+  .settings .field select,
+  .settings .field input { min-height: var(--hit); }
+  .settings .field select { max-width: none; margin-left: 0; }
+  .settings .field input[type="range"] { min-height: var(--hit); }
+
+  .settings .row { flex-wrap: wrap; row-gap: 2px; }
+  .settings .row .v { flex-basis: 0; }
+
+  .settings .url-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 2px;
+  }
+  .settings .url-row .u-label { grid-column: 1 / -1; }
+
+  .settings .chips .chip { min-height: var(--hit); }
+  .settings .btn.small { min-height: var(--hit); }
+  .set-add { flex-wrap: wrap; }
+  .set-add input { flex-basis: 100%; min-height: var(--hit); }
+  .set-add .btn { flex: 1 1 auto; }
+}
+
+@media (min-width: 821px) {
+  .app.side-collapsed { grid-template-columns: 0 minmax(0, 1fr); }
+  .app.side-collapsed .player { left: var(--sp-3); }
+  .app.side-collapsed .sidebar {
+    padding-left: 0;
+    padding-right: 0;
+    border-right: 0;
+    overflow: hidden;
+  }
+  .app.side-collapsed .side-expand {
+    position: fixed;
+    left: var(--sp-3);
+    bottom: calc(var(--player-h) + var(--player-inset) + var(--sp-6));
+    z-index: var(--z-sticky);
+    display: grid;
+    place-items: center;
+    width: var(--hit);
+    min-height: var(--hit);
+    border: 1px solid var(--line);
+    border-radius: 50%;
+    background: var(--surface-raised);
+    color: var(--content);
+    box-shadow: var(--shadow-2);
+  }
+}
+
+
+/* ---- 18.8 顶栏右侧胶囊（仅桌面；窄屏仍走既有的横向滚动行） ------------- */
+@media (min-width: 821px) {
+  .top-actions {
+    gap: 2px;
+    padding: 3px;
+    border-radius: var(--r-pill);
+    background: var(--surface-sunken);
+  }
+  .top-actions .btn { border-radius: var(--r-pill); border-color: transparent; background: transparent; }
+  .top-actions .btn:hover { background: var(--row-active); }
+}
+
+
+/* ---- 18.9 触屏 / 窄屏 --------------------------------------------------- */
+@media (hover: none) {
+  .hs-play { opacity: 1; pointer-events: auto; }
+}
+
+
+@media (max-width: 820px) {
+  .hero-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-2); }
+  .hero-card { min-height: 116px; padding: var(--sp-3); }
+  .side-collapse { display: none; }   /* 抽屉式侧栏用顶部 ☰ 开合 */
+
+  /* 播放条上浮 8px + 安全区：内容区底部同步补上 safe-area，末行不被压住 */
+  .player {
+    left: var(--sp-2);
+    right: var(--sp-2);
+    bottom: var(--player-inset);
+    border-radius: var(--r-lg);
+    padding-bottom: 6px;
+  }
+  .view { padding-bottom: calc(var(--player-h) + var(--player-inset) + var(--sp-6)); }
+}
+
+
+@media (max-width: 720px) {
+  .rail-navs { display: none; }       /* 触屏直接横向滑动，方向按钮换成手势 */
+  .rail { scroll-snap-type: x mandatory; }
+  .rail-card { flex-basis: 132px; }
+  .home-song { grid-template-columns: 18px minmax(0, 1.4fr) minmax(0, 1fr) 44px var(--hit); gap: var(--sp-2); }
+  .hero-s { display: none; }          /* 两列时只留标题，避免两行文字把卡撑高 */
+}
+
+
+@media (max-width: 720px) {
+  /* 移动端：名 + 开关一行，操作按钮另起一行，textarea 全宽 */
+  .lx-row {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "main" "ops" "test" "out";
+  }
+  .lx-main { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .lx-ops { justify-content: flex-start; }
+  .lx-ops .btn { min-height: var(--hit); }
+  .lx-test label { flex: 1 1 140px; }
+  .lx-test input, .lx-test select { width: 100%; }
+  .lx-ta { min-height: 160px; }
+}
+
+@media (max-width: 720px) {
+  .field-row { grid-template-columns: 1fr; gap: 0; }
+  .field-row .field { gap: 0; padding: var(--sp-2) 0; border-bottom: 1px solid var(--line); }
+  .field-row .field > span { font-size: var(--fs-body); color: var(--content); }
+}
+
+
+/* 窄屏：列表行与内联表单降成两行，操作按钮换行到下一格 */
+@media (max-width: 720px) {
+  .um-row,
+  .sh-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-auto-rows: auto;
+    row-gap: 4px;
+    padding: 6px 8px;
+  }
+  .um-ops,
+  .sh-ops {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+  }
+  .um-add {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .um-add .btn { grid-column: 1 / -1; }
+  .um-chk { grid-column: 1 / -1; }
+}
+
+
+/* ============================================================================
+   19. 宽屏铺满 + 候选歌曲行（新 UI）
+   ----------------------------------------------------------------------------
+   19.1 宽屏：内容容器原本被 --content-max:1080px 限死，1920/2560 下右侧空出
+   一大块。这里从 1281 起解除上限（1080 只在 ≤1280 才有意义），让 .view 的
+   每个直系块、网格、曲目表吃满可用宽度；≥2200 才收回宽松上限（2400px），
+   避免超宽屏一行跑太远。侧栏宽度、1280/1024/720/390 四档规则一律不动。
+   19.2 .alt-*：候选歌曲行 / 圆形播放键 / 右侧挑选按钮；.hide-num 为新增的
+   「音质」列，阈值比 .hide-m（820）更宽，1100 以下才收起。
+   ========================================================================== */
+
+/* ---- 19.1 宽屏：内容随视口自适应 -----------------------------------------
+   1080 上限只在 ≤1280 有意义（那时内容本身还不到 1080），1281 以上直接解除，
+   避免 1440 这一档就出现右侧一刀切的空带；≥2200 再收回 2400 的宽松上限。 */
+@media (min-width: 1281px) {
+  :root, html[data-theme="light"], html.dark, html[data-theme="dark"] { --content-max: none; }
+}
+
+
+@media (min-width: 1600px) {
+  /* 卡片网格：容器越宽列越多，封面跟着变大，右侧不再留空 */
+  .grid { grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); }
+
+  /* 曲目表：table-layout:auto + width:100% 已就位，富余宽度按内容比例分给各列，
+     歌曲列自然拿走最大一份；不额外给第二列 width:100%，那会把专辑/格式列压到
+     min-content 造成文字截断。这里只保证表头在最宽档不被压缩。 */
+  .tracks { table-layout: auto; }
+
+  /* 横向轨道：卡片在空位里长大（不缩，满行时照旧横向滚动） */
+  .rail-card { flex: 1 0 156px; max-width: 260px; }
+
+  /* 设置页原先钉在 760px，宽屏下右侧同样空一大块：宽屏跟内容区一起放开 */
+  .settings { max-width: none; }
+}
+
+
+/* 极宽屏：保留一个宽松上限，网格再放大一档 */
+@media (min-width: 2200px) {
+  :root, html[data-theme="light"], html.dark, html[data-theme="dark"] { --content-max: 2400px; }
+  .grid { grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); }
+}
+
+
+/* 新表格列「音质」：宽屏显示，1100 以下收起 */
+@media (max-width: 1100px) {
+  .hide-num { display: none !important; }
+}
+
+
+/* 390 级窄屏：候选行允许换行，歌名独占剩余宽度 */
+@media (max-width: 480px) {
+  .alt-row { flex-wrap: wrap; }
+}
+
+@media (max-width: 480px) {
+  .lx-order-name { max-width: 9em; }
+  /* 窄屏优先保证脚本名和箭头够宽，成功率让位（排序结果本身已经体现了它） */
+  .lx-order-rate { display: none; }
+}
+
+
+/* 在线结果表新增「歌手」列后变宽：中窄屏让 .tracks-wrap 横向滚动，
+   否则 overflow:clip 会把右侧的试听/换源/下载按钮裁掉 */
+@media (max-width: 1100px) {
+  .tracks-wrap {
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+}
+
+
+/* 触屏命中区：桌面 26px 的 tab/chip、36px 的登录控件在手指下太窄
+   （WCAG 2.5.5 建议 44px）。只在 pointer:coarse 的真触屏上放大，
+   鼠标设备保持原来的密度，不影响桌面排版。 */
+@media (pointer: coarse) {
+  .tab,
+  .chip {
+    height: auto;
+    min-height: 44px;
+    padding-top: 6px;
+    padding-bottom: 6px;
+  }
+  .login-card input,
+  .login-card .btn {
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 720px) {
+  .scr-row { grid-template-columns: 24px minmax(0, 1fr) minmax(72px, max-content); }
+  .scr-row .scr-ar, .scr-row .scr-al { display: none; }
+}

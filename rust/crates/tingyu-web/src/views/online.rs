@@ -1,0 +1,661 @@
+//! 在线视图：聚合搜索 / 榜单 / 歌单导入 / 试听 / 下载。
+
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+
+use crate::api::{self, OnlineChartEntry, OnlineItem, OnlinePlaylist};
+use crate::components::icons::Icon;
+use crate::logic::online;
+use crate::state::store;
+use crate::util::{enc, fmt_dur, img_src};
+use crate::views::{Empty, ErrLine, PageHead, Spinner};
+
+fn preview(url: &str) {
+    if let Some(a) = crate::player::audio() {
+        a.set_src(url);
+        let _ = a.play();
+    }
+}
+
+/// 一行在线曲目
+#[component]
+fn OnlineRow(
+    item: OnlineItem,
+    #[prop(default = "mp3".to_string())] format: String,
+    #[prop(default = "320k".to_string())] quality: String,
+) -> impl IntoView {
+    let s = store();
+    let it = StoredValue::new(item.clone());
+    let it_dl = item.clone();
+    let fmt = format.clone();
+    let q = quality.clone();
+    let cover = img_src(&item.cover);
+    let dur = fmt_dur(item.duration_s);
+    let dur_flag = dur.clone();
+
+    view! {
+        <div class="q-item">
+            <img class="q-cover" src=cover alt="" loading="lazy" />
+            <div class="q-main">
+                <div class="q-title">{item.name.clone()}</div>
+                <div class="q-sub">
+                    <span>{item.singer.clone()}</span>
+                    <span class="dot">"·"</span>
+                    <span>{item.album.clone()}</span>
+                    <Show when=move || !dur_flag.is_empty() fallback=|| ()>
+                        <span class="dot">"·"</span>
+                        <span>{dur.clone()}</span>
+                    </Show>
+                    <span class="tag src" title=item.source.clone()>
+                        {crate::source::label(&item.source)}
+                    </span>
+                </div>
+            </div>
+            <div class="q-acts">
+                <button
+                    class="icon-btn"
+                    title="试听"
+                    on:click=move |_| {
+                        let it = it.get_value();
+                        let q = q.clone();
+                        spawn_local(async move {
+                            match online::resolve_full(&it, &q).await {
+                                Ok(r) => {
+                                    // 回退要说出来：走了哪个源、为什么换源
+                                    if let Some(msg) = r.notice() {
+                                        crate::state::toast(&msg);
+                                    }
+                                    preview(&r.url);
+                                }
+                                Err(e) => crate::state::toast_err(&e),
+                            }
+                        });
+                    }
+                >
+                    <Icon name="i-play" />
+                </button>
+                <button
+                    class="icon-btn"
+                    title="下载"
+                    on:click=move |_| {
+                        let f = fmt.clone();
+                        online::download(s, &it_dl, &f);
+                    }
+                >
+                    <Icon name="i-download" />
+                </button>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+pub fn Online() -> impl IntoView {
+    let s = store();
+    let kw = RwSignal::new(String::new());
+    let sources = RwSignal::new(Vec::<String>::new());
+    let picked = RwSignal::new(std::collections::HashSet::<String>::new());
+    let items = RwSignal::new(Vec::<OnlineItem>::new());
+    let errors = RwSignal::new(Vec::<String>::new());
+    let charts = RwSignal::new(Vec::<OnlineChartEntry>::new());
+    let pl_url = RwSignal::new(String::new());
+    let pl = RwSignal::new(Option::<OnlinePlaylist>::None);
+    let err = RwSignal::new(String::new());
+    let loading = RwSignal::new(false);
+    let tab = RwSignal::new("search");
+    let format = RwSignal::new("mp3".to_string());
+    let quality = RwSignal::new("320k".to_string());
+    // 流式搜索：逐源结果块 / 单源报错 / 收尾信息 / 还没回来的源数
+    let blocks = RwSignal::new(Vec::<api::SourceBlock>::new());
+    let stream_errs = RwSignal::new(Vec::<(String, String, String)>::new());
+    let done = RwSignal::new(Option::<(usize, i64, bool)>::None);
+    let pending = RwSignal::new(0usize);
+    let live = RwSignal::new(false);
+    let generation = RwSignal::new(0u32);
+    let stream = std::rc::Rc::new(std::cell::RefCell::new(None::<api::SearchStream>));
+
+    Effect::new(move |_| {
+        let _ = s.reload.get();
+        spawn_local(async move {
+            match api::lx_scripts().await {
+                Ok(v) => sources.set(v.sources),
+                Err(_) => sources.set(Vec::new()),
+            }
+            match online::charts().await {
+                Ok(v) => charts.set(v),
+                Err(e) => err.set(e),
+            }
+        });
+    });
+
+    // 搜索改走 NDJSON 流：哪个源先回就先渲染哪个源，首行到达即撤骨架屏。
+    // 换关键词/再次回车会 abort 掉上一条流；流式不可用时回退到非流式接口。
+    let do_search = {
+        let stream = stream.clone();
+        std::rc::Rc::new(move || {
+            let term = kw.get_untracked().trim().to_string();
+            if term.is_empty() {
+                return;
+            }
+            // 旧流先掐掉：迟到的行不能覆盖新搜索的结果
+            if let Some(h) = stream.borrow_mut().take() {
+                h.abort();
+            }
+            let my = generation.get_untracked().wrapping_add(1);
+            generation.set(my);
+            let picked_now: Vec<String> = picked.get_untracked().into_iter().collect();
+            let expect_n = picked_now.len();
+            let src = picked_now.join(",");
+            loading.set(true);
+            live.set(false);
+            err.set(String::new());
+            errors.set(Vec::new());
+            stream_errs.set(Vec::new());
+            blocks.set(Vec::new());
+            done.set(None);
+            pending.set(expect_n);
+            items.set(Vec::new());
+
+            let slot = stream.clone();
+            // 回调是 Fn，闭包内只能借用：先把要用的字符串另存一份
+            let term_ev = term.clone();
+            let src_ev = src.clone();
+            let on_event = move |ev: api::SearchEvent| {
+                // 只认当前这一代：旧流的迟到事件直接丢弃
+                if generation.get_untracked() != my {
+                    return;
+                }
+                match ev {
+                    api::SearchEvent::Source(b) => {
+                        pending.update(|n| *n = n.saturating_sub(1));
+                        // 首批结果落地 —— 这正是流式的意义：立刻撤骨架屏
+                        loading.set(false);
+                        live.set(true);
+                        let name = b.source.clone();
+                        blocks.update(|bs| match bs.iter_mut().find(|x| x.source == name) {
+                            Some(old) => *old = b,
+                            None => bs.push(b),
+                        });
+                        items.set(
+                            blocks
+                                .get_untracked()
+                                .iter()
+                                .flat_map(|x| x.items.clone())
+                                .collect(),
+                        );
+                    }
+                    api::SearchEvent::Error {
+                        source,
+                        error,
+                        kind,
+                    } => {
+                        pending.update(|n| *n = n.saturating_sub(1));
+                        loading.set(false);
+                        stream_errs.update(|v| v.push((source, error, kind)));
+                    }
+                    api::SearchEvent::Done { ms, cancelled, .. } => {
+                        done.set(Some((items.get_untracked().len(), ms, cancelled)));
+                        loading.set(false);
+                        live.set(false);
+                        pending.set(0);
+                    }
+                    api::SearchEvent::Fallback => {
+                        // 流式不可用：回退到非流式接口，行为与改造前一致
+                        live.set(false);
+                        let t = term_ev.clone();
+                        let s = src_ev.clone();
+                        spawn_local(async move {
+                            match api::online_search(&t, &s, 30).await {
+                                Ok(v) => {
+                                    if generation.get_untracked() != my {
+                                        return;
+                                    }
+                                    errors.set(
+                                        v.errors
+                                            .iter()
+                                            .map(|e| {
+                                                format!(
+                                                    "{}：{}",
+                                                    crate::source::label(&e.source),
+                                                    e.error
+                                                )
+                                            })
+                                            .collect(),
+                                    );
+                                    items.set(v.items);
+                                }
+                                Err(e) => {
+                                    if generation.get_untracked() == my {
+                                        err.set(e);
+                                    }
+                                }
+                            }
+                            if generation.get_untracked() == my {
+                                loading.set(false);
+                            }
+                        });
+                    }
+                }
+            };
+            let handle = api::search_stream(&term, &src, 30, on_event);
+            *slot.borrow_mut() = Some(handle);
+        })
+    };
+    // 离开页面无需手动清理：视图卸载 → 事件处理闭包（持有 Rc）释放 →
+    // `SearchStream` 的 Drop 自动 abort，仍在读的流会立刻断掉。
+
+    let source_chips = move || {
+        sources
+            .get()
+            .into_iter()
+            .map(|name| {
+                let n = name.clone();
+                let active = picked.get().contains(&name);
+                view! {
+                    <button
+                        class="ty-chip"
+                        class:active=active
+                        on:click=move |_| {
+                            let mut set = picked.get();
+                            if !set.remove(&n) {
+                                set.insert(n.clone());
+                            }
+                            picked.set(set);
+                        }
+                    >
+                        {name}
+                    </button>
+                }
+            })
+            .collect_view()
+    };
+
+    // `do_search` 现在带 Rc（取消句柄），不是 Copy：每个用点各留一份
+    let ds_enter = do_search.clone();
+    let ds_btn = do_search.clone();
+
+    // 非流式路径（回退时）用平铺列表
+    let flat_rows = move || {
+        let f = format.get();
+        let q = quality.get();
+        items
+            .get()
+            .into_iter()
+            .map(|it| view! { <OnlineRow item=it format=f.clone() quality=q.clone() /> })
+            .collect_view()
+    };
+
+    // 流式路径：按源分组，看得出是哪个源、多少条、用时多久
+    let grouped_rows = move || {
+        let f = format.get();
+        let q = quality.get();
+        blocks
+            .get()
+            .into_iter()
+            .map(|b| {
+                let meta = format!("{} 条 · {}ms", b.count, b.ms);
+                view! {
+                    <div class="src-block">
+                        <div class="src-head">
+                            <span class="tag src" title=b.source.clone()>
+                                {crate::source::label(&b.source)}
+                            </span>
+                            <span class="dim">{meta}</span>
+                        </div>
+                        <div class="q-list">
+                            {b
+                                .items
+                                .into_iter()
+                                .map(|it| {
+                                    view! { <OnlineRow item=it format=f.clone() quality=q.clone() /> }
+                                })
+                                .collect_view()}
+                        </div>
+                    </div>
+                }
+            })
+            .collect_view()
+    };
+
+    // 单源失败只占一行小字，不打断整条流
+    let stream_err_rows = move || {
+        stream_errs
+            .get()
+            .into_iter()
+            .map(|(src, msg, kind)| {
+                let label = crate::source::label(&src);
+                let tail = if kind.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{kind}）")
+                };
+                view! { <p class="src-err">{format!("{label}：{msg}{tail}")}</p> }
+            })
+            .collect_view()
+    };
+
+    // done 之前的轻提示：「仍在搜索 n 个源…」
+    let still = move || -> String {
+        if done.get().is_some() || !live.get() {
+            return String::new();
+        }
+        let n = pending.get();
+        if n > 0 {
+            format!("仍在搜索 {n} 个源…")
+        } else {
+            "仍在搜索…".to_string()
+        }
+    };
+
+    let chart_cards = move || {
+        charts
+            .get()
+            .into_iter()
+            .map(|c| {
+                let href = format!("#/online/playlist?source={}&id={}", enc(&c.source), enc(&c.id));
+                view! {
+                    <a class="ty-chart-card" href=href>
+                        <img src=img_src(&c.cover) alt="" loading="lazy" />
+                        <div class="meta">
+                            <span class="name">{c.name}</span>
+                    <span class="dim">
+                        {format!("{} 首 · {}", c.count, crate::source::label(&c.source))}
+                    </span>
+                        </div>
+                    </a>
+                }
+            })
+            .collect_view()
+    };
+
+    let pl_items = move || {
+        let f = format.get();
+        let q = quality.get();
+        pl.get()
+            .map(|p| {
+                p.items
+                    .into_iter()
+                    .map(|it| view! { <OnlineRow item=it format=f.clone() quality=q.clone() /> })
+                    .collect_view()
+            })
+            .unwrap_or_default()
+    };
+
+    view! {
+        <div class="ty-page">
+            <PageHead title="在线" sub="多源聚合搜索与下载" />
+
+            <div class="ty-toolbar">
+                <div class="ty-search inline grow">
+                    <Icon name="i-search" />
+                    <input
+                        type="search"
+                        placeholder="歌曲 / 歌手 / 专辑…"
+                        prop:value=move || kw.get()
+                        on:input=move |ev| kw.set(event_target_value(&ev))
+                        on:keydown=move |ev| {
+                            if ev.key() == "Enter" {
+                                ds_enter();
+                            }
+                        }
+                    />
+                </div>
+                <select
+                    class="ty-select"
+                    prop:value=move || format.get()
+                    on:change=move |ev| format.set(event_target_value(&ev))
+                >
+                    <option value="mp3">"MP3"</option>
+                    <option value="flac">"FLAC"</option>
+                    <option value="m4a">"M4A"</option>
+                    <option value="opus">"Opus"</option>
+                </select>
+                <select
+                    class="ty-select"
+                    prop:value=move || quality.get()
+                    on:change=move |ev| quality.set(event_target_value(&ev))
+                >
+                    <option value="128k">"128k"</option>
+                    <option value="320k">"320k"</option>
+                    <option value="flac">"无损"</option>
+                </select>
+                <button class="ty-btn" on:click=move |_| ds_btn()>
+                    <Icon name="i-search" />
+                    "搜索"
+                </button>
+            </div>
+
+            <div class="ty-chips">{source_chips}</div>
+
+            <div class="ty-tabs">
+                <button class="ty-tab" class:active=move || tab.get() == "search" on:click=move |_| tab.set("search")>
+                    "搜索"
+                </button>
+                <button class="ty-tab" class:active=move || tab.get() == "charts" on:click=move |_| tab.set("charts")>
+                    "榜单"
+                </button>
+                <button class="ty-tab" class:active=move || tab.get() == "link" on:click=move |_| tab.set("link")>
+                    "歌单链接"
+                </button>
+            </div>
+
+            <ErrLine err=err />
+
+            <Show when=move || !errors.get().is_empty() fallback=|| ()>
+                <p class="ty-warn">{move || errors.get().join("；")}</p>
+            </Show>
+
+            <Show when=move || tab.get() == "search" fallback=|| ()>
+                <Show when=move || loading.get() fallback=|| ()>
+                    <Spinner text="搜索中…" />
+                </Show>
+                <Show when=move || !still().is_empty() fallback=|| ()>
+                    <p class="ty-dim-sm">{still}</p>
+                </Show>
+                <Show when=move || !stream_errs.get().is_empty() fallback=|| ()>
+                    <div class="src-errs">{stream_err_rows}</div>
+                </Show>
+                <Show
+                    when=move || !items.get().is_empty()
+                    fallback=|| view! { <Empty text="输入关键词后回车搜索" /> }
+                >
+                    <div class="ty-actions">
+                        <button
+                            class="ty-btn ghost"
+                            on:click=move |_| {
+                                let f = format.get();
+                                online::download_batch(s, items.get(), &f);
+                            }
+                        >
+                            <Icon name="i-download" />
+                            "全部下载"
+                        </button>
+                        <span class="dim">{move || format!("{} 条结果", items.get().len())}</span>
+                        <Show when=move || done.get().is_some() fallback=|| ()>
+                            <span class="dim">
+                                {move || {
+                                    done
+                                        .get()
+                                        .map(|(_, ms, cancelled)| {
+                                            if cancelled {
+                                                format!("提前结束 · {ms}ms")
+                                            } else {
+                                                format!("全部源完成 · {ms}ms")
+                                            }
+                                        })
+                                        .unwrap_or_default()
+                                }}
+                            </span>
+                        </Show>
+                    </div>
+                    // 流式：按源分块；回退（非流式）时退回平铺列表
+                    <Show
+                        when=move || !blocks.get().is_empty()
+                        fallback=move || view! { <div class="q-list">{flat_rows}</div> }
+                    >
+                        <div class="q-groups">{grouped_rows}</div>
+                    </Show>
+                </Show>
+            </Show>
+
+            <Show when=move || tab.get() == "charts" fallback=|| ()>
+                <Show
+                    when=move || !charts.get().is_empty()
+                    fallback=|| view! { <Empty text="暂无榜单（先配置音源脚本）" /> }
+                >
+                    <div class="ty-chart-grid">{chart_cards}</div>
+                </Show>
+            </Show>
+
+            <Show when=move || tab.get() == "link" fallback=|| ()>
+                <div class="ty-toolbar">
+                    <div class="ty-search inline grow">
+                        <Icon name="i-share" />
+                        <input
+                            type="text"
+                            placeholder="粘贴歌单链接或 ID…"
+                            prop:value=move || pl_url.get()
+                            on:input=move |ev| pl_url.set(event_target_value(&ev))
+                        />
+                    </div>
+                    <button
+                        class="ty-btn"
+                        on:click=move |_| {
+                            let v = pl_url.get().trim().to_string();
+                            if v.is_empty() {
+                                return;
+                            }
+                            loading.set(true);
+                            // 只选了一个源时，裸 ID 就用它兜底；粘贴链接则按站点自动认源。
+                            let pick: Vec<String> = picked.get().into_iter().collect();
+                            let fallback = if pick.len() == 1 {
+                                pick[0].clone()
+                            } else {
+                                String::new()
+                            };
+                            spawn_local(async move {
+                                match online::playlist_link(&v, &fallback).await {
+                                    Ok(p) => pl.set(Some(p)),
+                                    Err(e) => err.set(e),
+                                }
+                                loading.set(false);
+                            });
+                        }
+                    >
+                        <Icon name="i-search" />
+                        "解析"
+                    </button>
+                </div>
+                <Show when=move || pl.get().is_some() fallback=|| ()>
+                    <div class="ty-sec-head">
+                        <h2>{move || pl.get().map(|p| p.name).unwrap_or_default()}</h2>
+                        <button
+                            class="ty-btn ghost"
+                            on:click=move |_| {
+                                let f = format.get();
+                                if let Some(p) = pl.get() {
+                                    online::download_batch(s, p.items, &f);
+                                }
+                            }
+                        >
+                            <Icon name="i-download" />
+                            "下载全部"
+                        </button>
+                    </div>
+                    <div class="q-list">{pl_items}</div>
+                </Show>
+            </Show>
+        </div>
+    }
+}
+
+/// 在线歌单/榜单详情页（`#/online/playlist?source=&id=`）
+#[component]
+pub fn OnlinePlaylistPage(
+    #[prop(into, default = String::new())] source: String,
+    #[prop(into, default = String::new())] id: String,
+) -> impl IntoView {
+    let s = store();
+    let items = RwSignal::new(Vec::<OnlineItem>::new());
+    let name = RwSignal::new(String::new());
+    let cover = RwSignal::new(String::new());
+    let err = RwSignal::new(String::new());
+    let loading = RwSignal::new(true);
+    let format = RwSignal::new("mp3".to_string());
+    let quality = RwSignal::new("320k".to_string());
+    let src_sv = StoredValue::new(source.clone());
+    let id_sv = StoredValue::new(id.clone());
+
+    Effect::new(move |_| {
+        let _ = s.reload.get();
+        let source = src_sv.get_value();
+        let id = id_sv.get_value();
+        loading.set(true);
+        spawn_local(async move {
+            match online::chart(&source, &id).await {
+                Ok(c) => {
+                    name.set(c.name);
+                    cover.set(c.cover);
+                    items.set(c.items);
+                }
+                Err(e) => err.set(e),
+            }
+            loading.set(false);
+        });
+    });
+
+    let rows = move || {
+        let f = format.get();
+        let q = quality.get();
+        items
+            .get()
+            .into_iter()
+            .map(|it| view! { <OnlineRow item=it format=f.clone() quality=q.clone() /> })
+            .collect_view()
+    };
+
+    view! {
+        <div class="ty-page">
+            <div class="ty-hero">
+                <div class="ty-hero-cover">
+                    <img src=move || img_src(&cover.get()) alt="" />
+                </div>
+                <div class="ty-hero-body">
+                    <p class="eyebrow">{move || source.clone()}</p>
+                    <h1>{move || name.get()}</h1>
+                    <p class="dim">{move || format!("{} 首", items.get().len())}</p>
+                    <div class="ty-actions">
+                        <select
+                            class="ty-select"
+                            prop:value=move || format.get()
+                            on:change=move |ev| format.set(event_target_value(&ev))
+                        >
+                            <option value="mp3">"MP3"</option>
+                            <option value="flac">"FLAC"</option>
+                        </select>
+                        <button
+                            class="ty-btn"
+                            on:click=move |_| {
+                                let f = format.get();
+                                online::download_batch(s, items.get(), &f);
+                            }
+                        >
+                            <Icon name="i-download" />
+                            "下载全部"
+                        </button>
+                    </div>
+                </div>
+            </div>
+            <ErrLine err=err />
+            <Show when=move || loading.get() fallback=|| ()>
+                <Spinner />
+            </Show>
+            <Show
+                when=move || !items.get().is_empty()
+                fallback=|| view! { <Empty text="这个歌单没有曲目" /> }
+            >
+                <div class="q-list">{rows}</div>
+            </Show>
+        </div>
+    }
+}

@@ -1,0 +1,495 @@
+//! 设置 · 音源：跨源策略 + LX 脚本管理。
+
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+
+use crate::api::{self, LxScripts};
+use crate::components::icons::Icon;
+use crate::logic::settings as settings_logic;
+use crate::state::store;
+use crate::views::settings::patch;
+use crate::views::{Empty, ErrLine, Spinner};
+
+#[component]
+pub fn Sources() -> impl IntoView {
+    let s = store();
+    let resp = RwSignal::new(Option::<api::SettingsResp>::None);
+    let lx = RwSignal::new(Option::<LxScripts>::None);
+    let err = RwSignal::new(String::new());
+    let loading = RwSignal::new(true);
+    let new_name = RwSignal::new(String::new());
+    let new_code = RwSignal::new(String::new());
+    // 宿主真值来自 `/api/online/setup` 的 host 段；`/api/lx/status` 负责计数。
+    let setup = RwSignal::new(Option::<api::OnlineSetup>::None);
+    let status = RwSignal::new(Option::<api::LxStatus>::None);
+    let host_err = RwSignal::new(String::new());
+
+    Effect::new(move |_| {
+        let _ = s.reload.get();
+        loading.set(true);
+        host_err.set(String::new());
+        spawn_local(async move {
+            match settings_logic::load().await {
+                Ok(v) => resp.set(Some(v)),
+                Err(e) => err.set(e),
+            }
+            match api::lx_scripts().await {
+                Ok(v) => lx.set(Some(v)),
+                Err(e) => err.set(e),
+            }
+            match api::online_setup().await {
+                Ok(v) => setup.set(Some(v)),
+                Err(e) => err.set(e),
+            }
+            // 状态接口是可选增强：服务端还没实现时保持默认值，不打扰主面板。
+            if let Ok(v) = api::lx_status().await {
+                status.set(Some(v));
+            }
+            loading.set(false);
+        });
+    });
+
+    let set = move |key: &'static str, val: serde_json::Value| patch(s, key, val);
+
+    let script_rows = move || {
+        lx.get()
+            .map(|v| {
+                v.scripts
+                    .into_iter()
+                    .map(|sc| {
+                        let id_sv = StoredValue::new(sc.id.clone());
+                        let id_del = sc.id.clone();
+                        let sources: Vec<String> = sc.sources.keys().cloned().collect();
+                        let mut flags: Vec<(String, bool)> = Vec::new();
+                        for src in &sources {
+                            flags.push((src.clone(), *sc.enabled.get(src).unwrap_or(&false)));
+                        }
+                        let name = sc.name.clone();
+                        let version = sc.version.clone();
+                        let author = sc.author.clone();
+                        let ver = version.clone();
+                        view! {
+                            <div class="lx-line">
+                                <div class="lx-main">
+                                    <div class="lx-name">
+                                        <span>{name.clone()}</span>
+                                        <Show when=move || !ver.is_empty() fallback=|| ()>
+                                            <em class="tag">{version.clone()}</em>
+                                        </Show>
+                                    </div>
+                                    <div class="lx-srcs">
+                                        {flags
+                                            .into_iter()
+                                            .map(|(src, on)| {
+                                                let src2 = src.clone();
+                                                let id = id_sv.get_value();
+                                                view! {
+                                                    <button
+                                                        class="ty-chip"
+                                                        class:active=on
+                                                        on:click=move |_| {
+                                                            let src = src2.clone();
+                                                            let id = id.clone();
+                                                            spawn_local(async move {
+                                                                let _ = api::lx_enable(&id, &src, !on).await;
+                                                            });
+                                                            s.reload.update(|n| *n += 1);
+                                                        }
+                                                    >
+                                                        {src}
+                                                    </button>
+                                                }
+                                            })
+                                            .collect_view()}
+                                    </div>
+                                    <div class="dim small">
+                                        {if author.is_empty() { String::new() } else { format!("by {author}") }}
+                                    </div>
+                                </div>
+                                <button
+                                    class="icon-btn"
+                                    title="删除脚本"
+                                    on:click=move |_| {
+                                        let id = id_del.clone();
+                                        s.confirm(
+                                            "删除脚本",
+                                            "删除后该脚本提供的音源将不可用。",
+                                            "删除",
+                                            true,
+                                            move || {
+                                                let id = id.clone();
+                                                spawn_local(async move {
+                                                    let _ = api::lx_delete(&id).await;
+                                                });
+                                                s.reload.update(|n| *n += 1);
+                                            },
+                                        );
+                                    }
+                                >
+                                    <Icon name="i-trash" />
+                                </button>
+                            </div>
+                        }
+                    })
+                    .collect_view()
+            })
+            .unwrap_or_default()
+    };
+
+    // 宿主真值以 setup.host 为准（路径/来源/node/是否在跑都在这里）。
+    let host_info = move || setup.get().map(|v| v.host).unwrap_or_default();
+
+    let host_state = move || {
+        if setup.get().is_none() {
+            return view! { <span class="dim">"读取中…"</span> }.into_any();
+        }
+        let h = host_info();
+        if h.running {
+            view! {
+                <span class="tag ok">"运行中"</span>
+                <span class="dim small">{h.base.clone()}</span>
+            }
+            .into_any()
+        } else if h.can_start {
+            view! { <span class="tag">"未启动"</span> }.into_any()
+        } else {
+            view! { <span class="tag">"不适用"</span> }.into_any()
+        }
+    };
+
+    let host_actions = move || {
+        let h = host_info();
+        if !(h.can_start && h.installed && !h.running) {
+            return view! { <span></span> }.into_any();
+        }
+        view! {
+            <button
+                class="ty-btn ghost"
+                on:click=move |_| {
+                    host_err.set(String::new());
+                    spawn_local(async move {
+                        match api::lx_host_start().await {
+                            Ok(v) => {
+                                let base = v
+                                    .get("base")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                if base.is_empty() {
+                                    crate::state::toast("宿主已启动");
+                                } else {
+                                    crate::state::toast(&format!("宿主已启动：{base}"));
+                                }
+                                // 成功后整页重读，setup 与 status 一起刷新。
+                                s.reload.update(|n| *n += 1);
+                            }
+                            Err(e) => {
+                                host_err.set(e.clone());
+                                crate::state::toast_err(&e);
+                            }
+                        }
+                    });
+                }
+            >
+                <Icon name="i-play" />
+                "启动宿主"
+            </button>
+        }
+        .into_any()
+    };
+
+    let host_meta = move || {
+        let h = host_info();
+        let src = match h.source.as_str() {
+            "embedded" => "内嵌（随程序）".to_string(),
+            "data" => "数据目录".to_string(),
+            "exe" => "程序目录".to_string(),
+            "env" => "环境变量".to_string(),
+            "" => "未知".to_string(),
+            other => other.to_string(),
+        };
+        let node = h.node.clone().unwrap_or_else(|| "未检测到".to_string());
+        // 空值不再显示「—」占位：整行不渲染，避免一排「—」占据版面。
+        let backend = h.backend.clone();
+        let path = h.path.clone();
+        let has_backend = !backend.is_empty();
+        let has_path = !path.is_empty();
+        let note = h.note.clone().unwrap_or_default();
+        let has_note = !note.is_empty();
+        view! {
+            <div class="ty-field">
+                <label>"脚本来源"</label>
+                <span>{src}</span>
+            </div>
+            <div class="ty-field">
+                <label>"Node"</label>
+                <span>{node}</span>
+            </div>
+            <Show when=move || has_backend fallback=|| ()>
+                <div class="ty-field">
+                    <label>"宿主后端"</label>
+                    <span>{backend.clone()}</span>
+                </div>
+            </Show>
+            <Show when=move || has_path fallback=|| ()>
+                <div class="ty-field">
+                    <label>"宿主脚本"</label>
+                    <span class="dim small">{path.clone()}</span>
+                </div>
+            </Show>
+            <Show when=move || has_note fallback=|| ()>
+                <p class="dim small">{note.clone()}</p>
+            </Show>
+        }
+    };
+
+    // missing 分级：宿主脚本/Node 这类可自动解决的项不再是红色错误。
+    let check_rows = move || {
+        let (miss, hints) = match setup.get() {
+            Some(v) => (v.missing, v.hints),
+            None => (Vec::new(), Vec::new()),
+        };
+        let rows = miss
+            .into_iter()
+            .map(|m| {
+                let soft = m.contains("宿主脚本") || m.starts_with("Node");
+                let (tag, cls) = if soft {
+                    ("可自动", "tag")
+                } else {
+                    ("待处理", "tag bad")
+                };
+                let text_cls = if soft { "dim small" } else { "small" };
+                view! {
+                    <div class="ty-row">
+                        <span class=cls>{tag}</span>
+                        <span class=text_cls>{m}</span>
+                    </div>
+                }
+            })
+            .collect_view();
+        let hints_view = if hints.is_empty() {
+            ().into_any()
+        } else {
+            let hint_items = hints
+                .into_iter()
+                .take(4)
+                .map(|h| view! { <li>{h}</li> })
+                .collect_view();
+            view! { <ul class="ty-hints dim small">{hint_items}</ul> }.into_any()
+        };
+        view! {
+            <div class="ty-list">{rows}</div>
+            {hints_view}
+        }
+        .into_any()
+    };
+
+    let ready_tag = move || {
+        let ready = setup.get().map(|v| v.ready).unwrap_or(false);
+        if ready {
+            view! { <span class="tag ok">"就绪"</span> }.into_any()
+        } else {
+            let n = setup.get().map(|v| v.missing.len()).unwrap_or(0);
+            view! { <span class="tag">{format!("{n} 项待处理")}</span> }.into_any()
+        }
+    };
+
+    // 脚本库计数来自 `/api/lx/status`；服务端未跟上时退回本地脚本列表。
+    let lib_counts = move || {
+        let st = status.get().unwrap_or_default();
+        let total = if st.scripts > 0 {
+            st.scripts
+        } else {
+            lx.get().map(|v| v.scripts.len() as i64).unwrap_or(0)
+        };
+        let mut text = format!(
+            "{total} 个脚本 · 已启用 {} · 可用源 {}",
+            st.enabled_scripts,
+            st.sources.len()
+        );
+        let note = st.note.clone();
+        let show_note = !note.is_empty()
+            && (st.enabled || st.scripts > 0 || !st.sources.is_empty());
+        if show_note {
+            text.push_str(&format!(" · {note}"));
+        }
+        text
+    };
+
+    view! {
+        <div class="ty-settings">
+            <ErrLine err=err />
+            <Show when=move || loading.get() fallback=|| ()>
+                <Spinner />
+            </Show>
+
+            <section class="ty-card">
+                <h2>"跨源策略"</h2>
+                <div class="ty-field">
+                    <label>"启用跨源回退"</label>
+                    <input
+                        type="checkbox"
+                        prop:checked=move || !resp.get().map(|r| r.settings.cross_off).unwrap_or(true)
+                        on:change=move |ev| set("crossOff", serde_json::json!(!event_target_checked(&ev)))
+                    />
+                </div>
+                <div class="ty-field">
+                    <label>"单源超时（秒）"</label>
+                    <input
+                        type="number"
+                        min="1"
+                        prop:value=move || resp.get().map(|r| r.settings.source_timeout.to_string()).unwrap_or_default()
+                        on:change=move |ev| {
+                            let n: i64 = event_target_value(&ev).parse().unwrap_or(8);
+                            set("sourceTimeout", serde_json::json!(n));
+                        }
+                    />
+                </div>
+                <div class="ty-field">
+                    <label>"单源结果上限"</label>
+                    <input
+                        type="number"
+                        min="1"
+                        prop:value=move || resp.get().map(|r| r.settings.source_limit.to_string()).unwrap_or_default()
+                        on:change=move |ev| {
+                            let n: i64 = event_target_value(&ev).parse().unwrap_or(20);
+                            set("sourceLimit", serde_json::json!(n));
+                        }
+                    />
+                </div>
+                <div class="ty-field">
+                    <label>"优先音源"</label>
+                    <input
+                        type="text"
+                        placeholder="例如 netease,qq"
+                        prop:value=move || resp.get().map(|r| r.settings.prefer_source).unwrap_or_default()
+                        on:change=move |ev| set("preferSource", serde_json::json!(event_target_value(&ev)))
+                    />
+                </div>
+                <div class="ty-field">
+                    <label>"优先格式"</label>
+                    <input
+                        type="text"
+                        placeholder="例如 flac,mp3"
+                        prop:value=move || resp.get().map(|r| r.settings.prefer_format).unwrap_or_default()
+                        on:change=move |ev| set("preferFormat", serde_json::json!(event_target_value(&ev)))
+                    />
+                </div>
+                <div class="ty-field">
+                    <label>"试听音质"</label>
+                    <select
+                        class="ty-select"
+                        prop:value=move || resp.get().map(|r| r.settings.preview_quality).unwrap_or_default()
+                        on:change=move |ev| set("previewQuality", serde_json::json!(event_target_value(&ev)))
+                    >
+                        <option value="128k">"128k"</option>
+                        <option value="320k">"320k"</option>
+                        <option value="flac">"无损"</option>
+                    </select>
+                </div>
+                <div class="ty-field">
+                    <label>"歌词优先级"</label>
+                    <select
+                        class="ty-select"
+                        prop:value=move || resp.get().map(|r| r.settings.lyric_prefer).unwrap_or_default()
+                        on:change=move |ev| set("lyricPrefer", serde_json::json!(event_target_value(&ev)))
+                    >
+                        <option value="local">"本地优先"</option>
+                        <option value="online">"在线优先"</option>
+                        <option value="auto">"自动"</option>
+                    </select>
+                </div>
+                <div class="ty-field">
+                    <label>"只用 LX 脚本音源"</label>
+                    <input
+                        type="checkbox"
+                        prop:checked=move || resp.get().map(|r| r.settings.lx_only).unwrap_or(false)
+                        on:change=move |ev| set("lxOnly", serde_json::json!(event_target_checked(&ev)))
+                    />
+                </div>
+            </section>
+
+            <section class="ty-card">
+                <div class="ty-sec-head">
+                    <h2>"脚本宿主"</h2>
+                    <div class="ty-actions">
+                        {host_state}
+                        {host_actions}
+                    </div>
+                </div>
+                <Show when=move || !host_err.get().is_empty() fallback=|| ()>
+                    <p class="tag bad small">{move || host_err.get()}</p>
+                </Show>
+                {host_meta}
+            </section>
+
+            <section class="ty-card">
+                <div class="ty-sec-head">
+                    <h2>"自检"</h2>
+                    <div class="ty-actions">{ready_tag}</div>
+                </div>
+                {check_rows}
+            </section>
+
+            <section class="ty-card">
+                <div class="ty-sec-head">
+                    <h2>"已安装脚本"</h2>
+                    <span class="dim small">{lib_counts}</span>
+                </div>
+                <Show
+                    when=move || lx.get().map(|v| !v.scripts.is_empty()).unwrap_or(false)
+                    fallback=|| view! { <Empty text="还没有安装音源脚本" /> }
+                >
+                    <div class="lx-list">{script_rows}</div>
+                </Show>
+            </section>
+
+            <section class="ty-card">
+                <h2>"添加脚本"</h2>
+                <div class="ty-field">
+                    <label>"名称"</label>
+                    <input
+                        type="text"
+                        placeholder="脚本名称"
+                        prop:value=move || new_name.get()
+                        on:input=move |ev| new_name.set(event_target_value(&ev))
+                    />
+                </div>
+                <textarea
+                    class="ty-textarea"
+                    rows="8"
+                    placeholder="粘贴 LX 脚本源码…"
+                    prop:value=move || new_code.get()
+                    on:input=move |ev| new_code.set(event_target_value(&ev))
+                ></textarea>
+                <div class="ty-actions">
+                    <button
+                        class="ty-btn"
+                        on:click=move |_| {
+                            let name = new_name.get();
+                            let code = new_code.get();
+                            if code.trim().is_empty() {
+                                crate::state::toast_err("脚本内容为空");
+                                return;
+                            }
+                            spawn_local(async move {
+                                match api::lx_add(&name, &code).await {
+                                    Ok(_) => {
+                                        crate::state::toast("已添加脚本");
+                                        new_name.set(String::new());
+                                        new_code.set(String::new());
+                                    }
+                                    Err(e) => crate::state::toast_err(&e),
+                                }
+                            });
+                            s.reload.update(|n| *n += 1);
+                        }
+                    >
+                        <Icon name="i-plus" />
+                        "添加"
+                    </button>
+                </div>
+            </section>
+        </div>
+    }
+}

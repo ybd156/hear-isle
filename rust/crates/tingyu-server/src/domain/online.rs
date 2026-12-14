@@ -1,0 +1,159 @@
+//! 在线音源的接入缝（integration seam）。
+//!
+//! 在线搜索/下载/刮削的业务实现在 t3（在线源与刮削）。HTTP 层不关心它怎么实现，
+//! 只要求这里暴露稳定签名；t3 的实到位后替换 `Online::backend` 即可，路由与
+//! 响应信封都不用动。当前实现是"未配置"，对外表现为 503 + 明确文案。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+/// 后端分派返回的 future 别名。`/api/online/*` 与 `/api/lx/*` 里的操作要打
+/// 真实网络、要等脚本宿主，所以这条路必须是异步的；`&str`/`&Value` 用同一个
+/// 生命周期，避免给每个实现都写一遍 `Pin<Box<...>>`。
+pub type BoxFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// 兼容别名：`call` 与既有的 `core_backend` 实现都按这个名字取类型。
+pub type BackendFuture<'a> = BoxFuture<'a, Result<Value, String>>;
+
+/// 在线源后端接口。t3 实现它，HTTP 层只调这些方法。
+pub trait OnlineBackend: Send + Sync {
+    fn name(&self) -> &'static str {
+        "unconfigured"
+    }
+    fn search<'a>(
+        &'a self,
+        _q: &'a str,
+        _kind: &'a str,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
+    }
+    fn url<'a>(&'a self, _id: &'a str, _quality: &'a str) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
+    }
+    fn cover<'a>(&'a self, _id: &'a str, _size: i64) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
+    }
+    fn lyric<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
+    }
+    fn charts<'a>(&'a self, _kind: &'a str, _limit: usize) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
+    }
+    fn download<'a>(&'a self, _req: &'a Value) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
+    }
+    fn scrape<'a>(&'a self, _req: &'a Value) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
+    }
+    fn lx_search<'a>(&'a self, _req: &'a Value) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
+    }
+    fn lx_play<'a>(&'a self, _req: &'a Value) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
+    }
+    fn cover_backfill<'a>(&'a self, _limit: usize) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
+    }
+    fn covers_enrich<'a>(&'a self, _limit: usize) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
+    }
+
+    /// 通用入口：`/api/online/*` 与 `/api/lx/*` 里那些只在特定后端才有意义的
+    /// 操作（health/setup/playlist/scripts/…）都从这里进，后端按 `op` 分派。
+    /// 默认返回「未配置」，所以路由可以先全部注册、后端后补实现。
+    fn call<'a>(&'a self, _op: &'a str, _req: &'a Value) -> BackendFuture<'a> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
+    }
+}
+
+pub const NOT_CONFIGURED: &str = "在线音源未配置";
+
+struct Unconfigured;
+
+impl OnlineBackend for Unconfigured {}
+
+pub struct Online {
+    backend: Arc<dyn OnlineBackend>,
+    pub source_timeout: Duration,
+    pub source_limit: usize,
+}
+
+impl Online {
+    pub fn new(source_timeout: Duration, source_limit: usize) -> Self {
+        Self {
+            backend: Arc::new(Unconfigured),
+            source_timeout,
+            source_limit: source_limit.max(1),
+        }
+    }
+
+    /// 换后端（t3 接入点）。
+    pub fn install(&mut self, backend: Arc<dyn OnlineBackend>) {
+        self.backend = backend;
+    }
+
+    pub fn status(&self) -> Value {
+        // Go 的 handleSettings 里 online 段是 {configured, healthy, musicdl?, error?}：
+        // 它是「外部 musicdl 服务」的健康探针。Rust 把源内嵌进了进程，所以
+        // configured 看后端是否接线、healthy 直接跟随 configured（没有可探的远端）。
+        // 额外保留 backend/sourceTimeout/sourceLimit 供设置页显示，前端不读也不影响。
+        let configured = self.backend.name() != "unconfigured";
+        json!({
+            "configured": configured,
+            "healthy": configured,
+            "musicdl": Value::Null,
+            "backend": self.backend.name(),
+            "sourceTimeout": self.source_timeout.as_secs(),
+            "sourceLimit": self.source_limit,
+        })
+    }
+
+    pub async fn search(&self, q: &str, kind: &str, limit: usize) -> Result<Value, String> {
+        self.backend
+            .search(q, kind, limit.min(self.source_limit.max(limit)))
+            .await
+    }
+    pub async fn url(&self, id: &str, quality: &str) -> Result<Value, String> {
+        self.backend.url(id, quality).await
+    }
+    pub async fn cover(&self, id: &str, size: i64) -> Result<Vec<u8>, String> {
+        self.backend.cover(id, size).await
+    }
+    pub async fn lyric(&self, id: &str) -> Result<Value, String> {
+        self.backend.lyric(id).await
+    }
+    pub async fn charts(&self, kind: &str, limit: usize) -> Result<Value, String> {
+        self.backend.charts(kind, limit).await
+    }
+    pub async fn download(&self, req: &Value) -> Result<Value, String> {
+        self.backend.download(req).await
+    }
+    pub async fn scrape(&self, req: &Value) -> Result<Value, String> {
+        self.backend.scrape(req).await
+    }
+    pub async fn lx_search(&self, req: &Value) -> Result<Value, String> {
+        self.backend.lx_search(req).await
+    }
+    pub async fn lx_play(&self, req: &Value) -> Result<Value, String> {
+        self.backend.lx_play(req).await
+    }
+    pub async fn cover_backfill(&self, limit: usize) -> Result<Value, String> {
+        self.backend.cover_backfill(limit).await
+    }
+    pub async fn covers_enrich(&self, limit: usize) -> Result<Value, String> {
+        self.backend.covers_enrich(limit).await
+    }
+    pub async fn call(&self, op: &str, req: &Value) -> Result<Value, String> {
+        self.backend.call(op, req).await
+    }
+}
+
+impl Default for Online {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(8), 20)
+    }
+}

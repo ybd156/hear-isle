@@ -1,0 +1,1253 @@
+/* ==========================================================================
+   听屿 · Rust/Leptos 外壳样式
+   只描述新壳（ty-* 命名空间）；播放器、抽屉、曲目表等沿用旧 CSS 的类名。
+   所有颜色/间距/圆角一律走 tokens.css 的变量，禁止硬编码。
+   ========================================================================== */
+
+/* ---------- 主框架 ---------- */
+
+.ty-shell {
+    display: grid;
+    /* 第二列用 minmax(0, 1fr)：1fr 的最小值是 auto（=内容 min-content），
+       窄屏时顶栏那条 nowrap 的 flex 会把列撑宽（420 视口实测撑到 469），
+       于是 .ty-main 比视口还宽、多出一条横向滚动。归零后列可收缩到容器宽度。 */
+    grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+    grid-template-rows: var(--topbar-h) 1fr;
+    grid-template-areas:
+        "rail top"
+        "rail main";
+    /* 固定一屏高：滚动只发生在 .ty-main 内部。
+       原来写 min-height，grid 的 1fr 行会被内容顶高，.ty-main 的 overflow-y:auto
+       永远不生效（scrollHeight == clientHeight），实际靠 html 滚动 —— 于是内容与
+       固定定位的播放条共用同一层视口，滚到底也未必让得开；还多出一层隐式滚动容器。 */
+    height: 100dvh;
+    background: var(--surface);
+    color: var(--content);
+    font-family: var(--font-ui);
+}
+
+.ty-rail {
+    grid-area: rail;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-4);
+    padding: var(--sp-4) var(--sp-3);
+    background: var(--surface-sunken);
+    border-right: 1px solid var(--line);
+    position: sticky;
+    top: 0;
+    height: 100dvh;
+    overflow-y: auto;
+    z-index: var(--z-sticky);
+}
+
+.ty-brand {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: 0 var(--sp-2) var(--sp-2);
+    font-family: var(--font-display);
+    font-size: 1.125rem;
+    letter-spacing: var(--ls-display);
+}
+
+.ty-nav {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.ty-nav-item {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    height: var(--hit);
+    padding: 0 var(--sp-2);
+    border-radius: var(--r-sm);
+    color: var(--content-secondary);
+    text-decoration: none;
+    font-size: 0.875rem;
+    transition: background var(--mo-state, 120ms) var(--mo-ease, ease-out),
+        color var(--mo-state, 120ms) var(--mo-ease, ease-out);
+}
+
+.ty-nav-item:hover {
+    background: var(--row-hover);
+    color: var(--content);
+}
+
+.ty-nav-item.active {
+    background: var(--accent-wash-strong);
+    color: var(--accent);
+    font-weight: 600;
+}
+
+.ty-nav-item .ico {
+    display: inline-flex;
+    width: var(--ico-md);
+    height: var(--ico-md);
+    flex: 0 0 auto;
+}
+
+.ty-rail-foot {
+    margin-top: auto;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding-top: var(--sp-3);
+    border-top: 1px solid var(--line);
+}
+
+.ty-top {
+    grid-area: top;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    padding: 0 var(--sp-4);
+    background: var(--veil-raised);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--line);
+    position: sticky;
+    top: 0;
+    z-index: var(--z-sticky);
+}
+
+.ty-burger {
+    display: none;
+}
+
+.ty-search {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    height: 36px;
+    padding: 0 var(--sp-3);
+    background: var(--surface-raised);
+    border: 1px solid var(--line);
+    border-radius: var(--r-pill);
+    color: var(--content-secondary);
+    transition: border-color var(--mo-state, 120ms) var(--mo-ease, ease-out),
+        box-shadow var(--mo-state, 120ms) var(--mo-ease, ease-out);
+}
+
+.ty-search:focus-within {
+    border-color: var(--accent-ring);
+    box-shadow: 0 0 0 3px var(--accent-wash);
+}
+
+.ty-search input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    background: transparent;
+    color: var(--content);
+    font: inherit;
+    outline: none;
+}
+
+.ty-search.inline {
+    max-width: 320px;
+}
+
+.ty-search.grow {
+    flex: 1;
+    max-width: none;
+}
+
+.ty-user {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+}
+
+.ty-avatar {
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border-radius: var(--r-pill);
+    background: linear-gradient(135deg, var(--brand-a), var(--brand-b));
+    color: var(--brand-ink);
+    font-size: 0.75rem;
+    font-weight: 700;
+    text-transform: uppercase;
+}
+
+.ty-main {
+    grid-area: main;
+    /* 1fr 行的 min-height 默认是 auto（=内容高），必须显式归零才能让本行收缩，
+       否则 overflow-y:auto 仍不产生滚动条。 */
+    min-height: 0;
+    overflow-y: auto;
+    /* 底部避让播放条：高度/间隙都在 tokens.css 里算好（--player-clearance），
+       含 --player-inset，浮条抬高（安全区）时避让量同步变大。 */
+    padding: var(--sp-6) var(--sp-6) var(--player-clearance);
+    overscroll-behavior: contain;
+}
+
+/* ---------- 页面骨架 ---------- */
+
+.ty-page {
+    max-width: var(--content-max);
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-6);
+}
+
+.ty-page-head h1 {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: clamp(1.5rem, 1.2rem + 1vw, 2rem);
+    letter-spacing: var(--ls-display);
+    line-height: 1.2;
+}
+
+.ty-page-head p {
+    margin: var(--sp-1) 0 0;
+    font-size: 0.8125rem;
+}
+
+.ty-sec {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+}
+
+.ty-sec-head {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: var(--hit);
+}
+
+.ty-sec-head h2 {
+    margin: 0;
+    font-size: 0.9375rem;
+    font-weight: 650;
+    letter-spacing: var(--ls-label);
+}
+
+.ty-sec-head .link {
+    margin-left: auto;
+}
+
+.ty-toolbar {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    flex-wrap: wrap;
+}
+
+.ty-actions {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    margin-left: auto;
+    flex-wrap: wrap;
+}
+
+/* ---------- 按钮 / 控件 ---------- */
+
+.ty-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--sp-2);
+    height: var(--hit);
+    padding: 0 var(--sp-4);
+    border: 1px solid transparent;
+    border-radius: var(--r-pill);
+    background: var(--accent);
+    color: var(--accent-ink);
+    font: inherit;
+    font-size: 0.8125rem;
+    font-weight: 600;
+    cursor: pointer;
+    text-decoration: none;
+    white-space: nowrap;
+    transition: filter var(--mo-micro, 80ms) var(--mo-ease-micro, ease-out),
+        background var(--mo-state, 120ms) var(--mo-ease, ease-out);
+}
+
+.ty-btn:hover {
+    filter: brightness(1.06);
+}
+
+.ty-btn:active {
+    filter: brightness(0.96);
+}
+
+.ty-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+
+.ty-btn.ghost {
+    background: transparent;
+    border-color: var(--line);
+    color: var(--content);
+}
+
+.ty-btn.ghost:hover {
+    background: var(--row-hover);
+}
+
+.ty-btn.block {
+    width: 100%;
+}
+
+.ty-select,
+.ty-field input[type="text"],
+.ty-field input[type="number"],
+.ty-field input[type="password"],
+.ty-textarea {
+    height: var(--hit);
+    padding: 0 var(--sp-3);
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm);
+    background: var(--surface-raised);
+    color: var(--content);
+    font: inherit;
+    font-size: 0.8125rem;
+    outline: none;
+}
+
+.ty-select:focus,
+.ty-field input:focus,
+.ty-textarea:focus {
+    border-color: var(--accent-ring);
+    box-shadow: 0 0 0 3px var(--accent-wash);
+}
+
+.ty-textarea {
+    height: auto;
+    padding: var(--sp-3);
+    resize: vertical;
+    font-family: var(--font-num);
+    line-height: 1.5;
+    width: 100%;
+}
+
+.ty-check {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
+    font-size: 0.8125rem;
+    color: var(--content-secondary);
+    cursor: pointer;
+}
+
+/* ---------- 标签 / 选项卡 ---------- */
+
+.ty-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+}
+
+.ty-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
+    height: 30px;
+    padding: 0 var(--sp-3);
+    border: 1px solid var(--line);
+    border-radius: var(--r-pill);
+    background: var(--surface-raised);
+    color: var(--content-secondary);
+    font-size: 0.75rem;
+    text-decoration: none;
+    cursor: pointer;
+}
+
+.ty-chip em {
+    font-style: normal;
+    font-family: var(--font-num);
+    color: var(--muted);
+}
+
+.ty-chip:hover {
+    border-color: var(--line-strong);
+    color: var(--content);
+}
+
+.ty-chip.active {
+    background: var(--accent-wash-strong);
+    border-color: var(--accent-ring);
+    color: var(--accent);
+}
+
+.ty-tabs {
+    display: flex;
+    gap: var(--sp-1);
+    border-bottom: 1px solid var(--line);
+    overflow-x: auto;
+}
+
+.ty-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
+    height: 38px;
+    padding: 0 var(--sp-3);
+    border: 0;
+    border-bottom: 2px solid transparent;
+    background: transparent;
+    color: var(--content-secondary);
+    font: inherit;
+    font-size: 0.8125rem;
+    text-decoration: none;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.ty-tab:hover {
+    color: var(--content);
+}
+
+.ty-tab.active {
+    color: var(--accent);
+    border-bottom-color: var(--accent);
+    font-weight: 600;
+}
+
+.tag {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 var(--sp-2);
+    border-radius: var(--r-xs);
+    background: var(--accent-wash);
+    color: var(--content-secondary);
+    font-size: 0.6875rem;
+    letter-spacing: var(--ls-caption);
+}
+
+.tag.ok {
+    background: var(--accent-wash-strong);
+    color: var(--accent);
+}
+
+.tag.bad {
+    background: var(--signal-wash);
+    color: var(--signal);
+}
+
+/* ---------- 卡片网格 ---------- */
+
+.grid-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(152px, 1fr));
+    gap: var(--sp-4);
+}
+
+.rail {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(140px, 168px);
+    gap: var(--sp-4);
+    overflow-x: auto;
+    padding-bottom: var(--sp-2);
+    scroll-snap-type: x proximity;
+}
+
+.rail > * {
+    scroll-snap-align: start;
+}
+
+/* ---------- 统计 / 进度 ---------- */
+
+.ty-stat-row {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-6);
+    flex-wrap: wrap;
+    padding: var(--sp-4);
+    border: 1px solid var(--line);
+    border-radius: var(--r-lg);
+    background: var(--surface-raised);
+    box-shadow: var(--shadow-1);
+}
+
+.ty-stat {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 64px;
+}
+
+.ty-stat .num {
+    font-family: var(--font-num);
+    font-size: 1.375rem;
+    font-weight: 650;
+    line-height: 1.1;
+}
+
+.ty-stat .lbl {
+    font-size: 0.6875rem;
+    color: var(--muted);
+    letter-spacing: var(--ls-caption);
+}
+
+.ty-progress {
+    height: 4px;
+    border-radius: var(--r-pill);
+    background: var(--surface-sunken);
+    overflow: hidden;
+}
+
+.ty-progress > span {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    transition: width var(--mo-state, 120ms) var(--mo-ease, ease-out);
+}
+
+/* ---------- 详情页头 ---------- */
+
+.ty-hero {
+    display: flex;
+    gap: var(--sp-5);
+    align-items: flex-end;
+}
+
+.ty-hero-cover {
+    width: 168px;
+    height: 168px;
+    flex: 0 0 auto;
+    border-radius: var(--r-lg);
+    overflow: hidden;
+    background: var(--surface-sunken);
+    box-shadow: var(--shadow-2);
+}
+
+.ty-hero-cover.round {
+    border-radius: var(--r-pill);
+}
+
+.ty-hero-cover img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+.ty-hero-body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+    min-width: 0;
+}
+
+.ty-hero-body h1 {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: clamp(1.5rem, 1.1rem + 1.6vw, 2.25rem);
+    line-height: 1.15;
+    letter-spacing: var(--ls-display);
+    overflow-wrap: anywhere;
+}
+
+.eyebrow {
+    margin: 0;
+    font-size: 0.6875rem;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+}
+
+/* ---------- 行 / 列表 ---------- */
+
+.ty-list {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--surface-raised);
+    overflow: hidden;
+}
+
+.ty-row {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: var(--row-h);
+    padding: var(--sp-2) var(--sp-3);
+    border-bottom: 1px solid var(--line);
+    color: var(--content);
+    text-decoration: none;
+    font-size: 0.8125rem;
+}
+
+.ty-row:last-child {
+    border-bottom: 0;
+}
+
+.ty-row:hover {
+    background: var(--row-hover);
+}
+
+.ty-row .name {
+    font-weight: 550;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+}
+
+.ty-row .ty-actions {
+    margin-left: auto;
+}
+
+.ty-row.bad {
+    background: var(--signal-wash);
+}
+
+.ty-crumbs {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    font-size: 0.8125rem;
+}
+
+.ty-dirlist {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    overflow: hidden;
+    background: var(--surface-raised);
+}
+
+/* ---------- 在线 ---------- */
+
+.q-list {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    overflow: hidden;
+    background: var(--line);
+}
+
+.q-item {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    padding: var(--sp-2) var(--sp-3);
+    background: var(--surface-raised);
+}
+
+.q-item:hover {
+    background: var(--row-hover);
+}
+
+.q-cover {
+    width: 40px;
+    height: 40px;
+    flex: 0 0 auto;
+    border-radius: var(--r-xs);
+    object-fit: cover;
+    background: var(--surface-sunken);
+}
+
+.q-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.q-title {
+    font-size: 0.875rem;
+    font-weight: 550;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.q-sub {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    font-size: 0.75rem;
+    color: var(--muted);
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+.q-sub .dot {
+    opacity: 0.5;
+}
+
+.q-acts {
+    display: flex;
+    gap: var(--sp-1);
+    margin-left: auto;
+}
+
+.ty-chart-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+    gap: var(--sp-4);
+}
+
+.ty-chart-card {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    padding: var(--sp-2);
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--surface-raised);
+    color: inherit;
+    text-decoration: none;
+}
+
+.ty-chart-card:hover {
+    border-color: var(--line-strong);
+}
+
+.ty-chart-card img {
+    width: 56px;
+    height: 56px;
+    border-radius: var(--r-xs);
+    object-fit: cover;
+    background: var(--surface-sunken);
+}
+
+.ty-chart-card .meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+
+.ty-chart-card .name {
+    font-size: 0.8125rem;
+    font-weight: 550;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* ---------- 设置 ---------- */
+
+.ty-settings {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-4);
+    max-width: 760px;
+}
+
+.ty-card {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+    padding: var(--sp-4);
+    border: 1px solid var(--line);
+    border-radius: var(--r-lg);
+    background: var(--surface-raised);
+    box-shadow: var(--shadow-1);
+}
+
+.ty-card h2 {
+    margin: 0;
+    font-size: 0.875rem;
+    font-weight: 650;
+    letter-spacing: var(--ls-label);
+}
+
+.ty-field {
+    display: grid;
+    grid-template-columns: 200px minmax(0, 1fr);
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: 34px;
+}
+
+.ty-field > label {
+    font-size: 0.8125rem;
+    color: var(--content-secondary);
+}
+
+.ty-field input[type="checkbox"] {
+    justify-self: start;
+    width: 18px;
+    height: 18px;
+    accent-color: var(--accent);
+}
+
+/* 自检建议：可执行提示列表（不是错误红条） */
+.ty-hints {
+    margin: var(--sp-3) 0 0;
+    padding-left: 1.1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.ty-hints li {
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+
+/* ---------- 日志 / 键位 ---------- */
+
+.ty-logbox {
+    margin: 0;
+    padding: var(--sp-3);
+    max-height: 60vh;
+    overflow: auto;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--ly-bg);
+    color: var(--ly-ink);
+    font-family: var(--font-num);
+    font-size: 0.75rem;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-all;
+}
+
+.ty-kbd-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    gap: var(--sp-2) var(--sp-4);
+    font-size: 0.8125rem;
+}
+
+.ty-kbd-list > div {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+}
+
+.ty-kbd-list kbd {
+    display: inline-grid;
+    place-items: center;
+    min-width: 24px;
+    height: 22px;
+    padding: 0 var(--sp-1);
+    border: 1px solid var(--line);
+    border-bottom-width: 2px;
+    border-radius: var(--r-xs);
+    background: var(--surface);
+    font-family: var(--font-num);
+    font-size: 0.6875rem;
+}
+
+.ty-kbd-list span {
+    color: var(--content-secondary);
+}
+
+/* ---------- 提示 / 加载 / 空态 ---------- */
+
+.ty-err {
+    margin: 0;
+    padding: var(--sp-2) var(--sp-3);
+    border-radius: var(--r-sm);
+    background: var(--signal-wash);
+    color: var(--signal);
+    font-size: 0.8125rem;
+}
+
+.ty-warn {
+    margin: 0;
+    padding: var(--sp-2) var(--sp-3);
+    border-radius: var(--r-sm);
+    background: var(--accent-wash);
+    color: var(--accent);
+    font-size: 0.8125rem;
+}
+
+.ty-loading {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: var(--sp-4) 0;
+    color: var(--muted);
+    font-size: 0.8125rem;
+}
+
+.ty-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: var(--r-pill);
+    background: var(--accent);
+    animation: ty-pulse 1.1s var(--mo-ease, ease-out) infinite;
+}
+
+@keyframes ty-pulse {
+    0%,
+    100% {
+        opacity: 0.35;
+        transform: scale(0.85);
+    }
+    50% {
+        opacity: 1;
+        transform: scale(1);
+    }
+}
+
+.hidden {
+    display: none !important;
+}
+
+.dim {
+    color: var(--muted);
+}
+
+.small {
+    font-size: 0.75rem;
+}
+
+.link {
+    color: var(--accent);
+    font-size: 0.8125rem;
+    text-decoration: none;
+    cursor: pointer;
+}
+
+.link:hover {
+    text-decoration: underline;
+}
+
+/* ---------- 登录 ---------- */
+
+.ty-login {
+    display: grid;
+    place-items: center;
+    min-height: 100dvh;
+    padding: var(--sp-6);
+    background:
+        radial-gradient(1200px 600px at 15% -10%, var(--accent-wash-strong), transparent 60%),
+        var(--surface);
+}
+
+.ty-login-card {
+    width: min(360px, 100%);
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-5);
+    padding: var(--sp-6);
+    border: 1px solid var(--line);
+    border-radius: var(--r-lg);
+    background: var(--surface-overlay);
+    box-shadow: var(--shadow-2);
+}
+
+.ty-login-brand {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+}
+
+.ty-login-brand h1 {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: 1.375rem;
+    letter-spacing: var(--ls-display);
+}
+
+.ty-login-brand p {
+    margin: 2px 0 0;
+    font-size: 0.75rem;
+}
+
+.ty-login-brand .icon-btn {
+    margin-left: auto;
+}
+
+.ty-login-form {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+}
+
+.ty-login-form label {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1);
+    font-size: 0.75rem;
+    color: var(--content-secondary);
+}
+
+.ty-login-form input {
+    height: 38px;
+    padding: 0 var(--sp-3);
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm);
+    background: var(--surface-raised);
+    color: var(--content);
+    font: inherit;
+    font-size: 0.875rem;
+    outline: none;
+}
+
+.ty-login-form input:focus {
+    border-color: var(--accent-ring);
+    box-shadow: 0 0 0 3px var(--accent-wash);
+}
+
+/* ---------- 响应式 ---------- */
+
+@media (max-width: 1080px) {
+    .ty-main {
+        padding: var(--sp-5) var(--sp-4) var(--player-clearance);
+    }
+    .ty-field {
+        grid-template-columns: 160px minmax(0, 1fr);
+    }
+}
+
+@media (max-width: 860px) {
+    .ty-shell {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-areas:
+            "top"
+            "main";
+    }
+
+    /* 顶栏是 nowrap 的 flex，搜索框默认按内容宽度占位（420 视口实测
+       44+223+146 ≈ 469），单靠列可收缩还不够，搜索框自己也要能压扁。 */
+    .ty-top {
+        min-width: 0;
+    }
+    .ty-search {
+        flex: 1 1 auto;
+        min-width: 0;
+    }
+
+    .ty-rail {
+        position: fixed;
+        inset: 0 auto 0 0;
+        width: var(--sidebar-w);
+        transform: translateX(-100%);
+        transition: transform var(--mo-overlay, 200ms) var(--mo-ease, ease-out);
+        box-shadow: var(--shadow-2);
+    }
+    .ty-shell.side-open .ty-rail {
+        transform: none;
+    }
+    .ty-burger {
+        display: inline-flex;
+    }
+    .ty-hero {
+        flex-direction: column;
+        align-items: flex-start;
+    }
+    .ty-hero-cover {
+        width: 132px;
+        height: 132px;
+    }
+    .ty-field {
+        grid-template-columns: 1fr;
+        gap: var(--sp-1);
+    }
+}
+
+@media (max-width: 520px) {
+    .ty-stat-row {
+        gap: var(--sp-4);
+        padding: var(--sp-3);
+    }
+    .ty-actions {
+        margin-left: 0;
+        width: 100%;
+    }
+    .grid-cards {
+        grid-template-columns: repeat(auto-fill, minmax(124px, 1fr));
+        gap: var(--sp-3);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .ty-dot {
+        animation: none;
+    }
+    .ty-rail {
+        transition: none;
+    }
+}
+
+/* ---------- 来源标注（本地库 / 网易云 / 酷狗 / 咪咕 / LX 自定义源） ---------- */
+
+.tag.src {
+    background: var(--accent-soft);
+    color: var(--content-secondary);
+    border: 1px solid var(--line);
+    white-space: nowrap;
+}
+
+.q-src {
+    flex: none;
+    align-self: center;
+    padding: 1px var(--sp-2);
+    border: 1px solid var(--line);
+    border-radius: var(--r-pill);
+    font-size: 11px;
+    line-height: 1.6;
+    color: var(--content-secondary);
+    background: var(--veil-raised);
+    white-space: nowrap;
+    max-width: 12ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.q-src.local {
+    color: var(--muted);
+    background: transparent;
+    border-color: transparent;
+}
+
+.q-item.on .q-src {
+    border-color: var(--accent-ring, var(--line-strong));
+}
+
+
+/* 播放条内部排版（player_bar.rs 用的是 .pl-* 类名）。
+   重写时类名从 .p-* 换成了 .pl-*，而样式表里仍只有旧名规则，这些子块一度全是
+   无排版 div：封面吃到了 views.css 里「歌单详情封面」的 168px 量级，三个子块又
+   各自按内容撑高，于是从固定高度的浮条里上下溢出、压住页面内容（420 视口实测：
+   封面顶部高出浮条上沿 62px，正好盖住「添加」按钮）。旧 .p-* 规则已在 t30 删除，
+   这里保留唯一一套排版：封面 48px、左栏 gap 10px、右栏 gap 2px；封面尺寸用
+   .player 前缀盖过 views.css 的歌单封面规则。 */
+.player .pl-left {
+    grid-area: left;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+}
+
+.player .pl-cover {
+    width: 48px;
+    height: 48px;
+    flex: none;
+    border-radius: var(--r-sm);
+    overflow: hidden;
+    background: var(--surface-sunken);
+    box-shadow: var(--shadow-1);
+}
+
+.player .pl-cover img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+.player .pl-meta {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+}
+
+.player .pl-title {
+    font-size: var(--fs-label);
+    font-weight: 600;
+    line-height: var(--lh-tight);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.player .pl-sub {
+    color: var(--content-secondary);
+    font-size: var(--fs-caption);
+    line-height: var(--lh-tight);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.player .pl-center {
+    grid-area: center;
+    justify-self: center;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+}
+
+.player .pl-btns {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+}
+
+.player .pl-seek {
+    display: grid;
+    grid-template-columns: minmax(44px, max-content) minmax(0, 1fr) minmax(44px, max-content);
+    align-items: center;
+    gap: var(--sp-2);
+    width: 100%;
+}
+
+.player .pl-right {
+    grid-area: right;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 2px;
+    min-width: 0;
+}
+
+.player .pl-right .vol {
+    width: 92px;
+    flex: none;
+}
+
+/* ---------- 在线：流式搜索结果（按源分组 + 单源报错行） ---------- */
+
+.q-groups {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-4);
+}
+
+.src-block {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+    min-width: 0;
+}
+
+.src-head {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: 0 var(--sp-1);
+    font-size: 0.8125rem;
+}
+
+.src-errs {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin: 0 0 var(--sp-2);
+}
+
+.src-err {
+    margin: 0;
+    padding: 2px var(--sp-1);
+    font-size: 0.8125rem;
+    color: var(--muted);
+}
+
+.ty-dim-sm {
+    margin: 0;
+    padding: 0 var(--sp-1);
+    font-size: 0.8125rem;
+    color: var(--muted);
+}

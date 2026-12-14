@@ -1,0 +1,423 @@
+//! 歌词与封面（含 multipart 上传、静态素材）。
+//!
+//! 封面是内容寻址存储：`cover_key(bytes)` 得到 `v3<hex>` 文件名，`coverId` 只是
+//! 在 key 外面套一层 `track_<guid>` / `playlist_<guid>` 的前缀，客户端
+//! `deriveCoverGuid()` 会自己剥掉。
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::Response;
+use serde_json::{json, Value};
+use tingyu_core::media::cover;
+
+use super::view::strip_cover_prefix;
+use super::{envelope, require};
+use crate::domain::sharing::parse_multipart;
+use crate::state::AppState;
+
+/// `GET /lyric/list?trackGUID=` —— `{list:[Lyric], preferred}`。
+pub async fn lyric_list(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Ok(who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let guid = crate::util::q_first(&q, &["trackGUID", "trackGuid", "guid", "id"]);
+    let Some(track) = st.lib.track(guid.trim()) else {
+        return envelope::fail(envelope::CODE_NOT_FOUND, "track not found");
+    };
+    let docs = st.play.lyric_list(&track).await;
+    let v = super::view::View::new(&st, &who.user);
+    let mut list: Vec<Value> = Vec::new();
+    let mut preferred = String::new();
+    for (i, d) in docs.iter().enumerate() {
+        let guid = if i == 0 {
+            track.id.clone()
+        } else {
+            format!("{}-{}", track.id, i + 1)
+        };
+        if preferred.is_empty() && d.preferred {
+            preferred = guid.clone();
+        }
+        list.push(v.lyric(&guid, &d.lyric));
+    }
+    if preferred.is_empty() && !list.is_empty() {
+        preferred = list[0]
+            .get("guid")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+    }
+    envelope::ok(json!({"list": list, "preferred": preferred}))
+}
+
+// ── 封面读取 ──────────────────────────────────────────────────────────────
+
+/// coverId → 内容寻址 key。带前缀的按实体查库，裸的当 key 直接用。
+fn resolve_key(st: &AppState, cover_id: &str) -> Option<String> {
+    let raw = cover_id.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .starts_with("track_")
+        .then(|| strip_cover_prefix(raw))
+    {
+        let t = st.db.track(rest)?;
+        return (!t.cover_key.trim().is_empty()).then(|| t.cover_key.clone());
+    }
+    if lower.starts_with("playlist_") {
+        let id = strip_cover_prefix(raw);
+        let p = st.db.playlist(id)?;
+        return (!p.cover.trim().is_empty()).then(|| p.cover.clone());
+    }
+    if lower.starts_with("album_") {
+        let id = strip_cover_prefix(raw);
+        // 专辑封面取同专辑任意带封面的曲目，再退到在线封面。
+        let a = st.lib.album(id)?;
+        if !a.cover_key.trim().is_empty() {
+            return Some(a.cover_key);
+        }
+        for t in st.lib.album_tracks(id) {
+            if !t.cover_key.trim().is_empty() {
+                return Some(t.cover_key);
+            }
+        }
+        return st.lib.album_online_cover(id);
+    }
+    // 裸 key（`v3…`）或 `cover_` 前缀。
+    let bare = strip_cover_prefix(raw);
+    cover::valid_key(bare).then(|| bare.to_string())
+}
+
+fn read_cover(st: &AppState, key: &str) -> Option<(Vec<u8>, &'static str)> {
+    // 与原生 `/api/cover` 走同一个实例、同一个解析函数：这里以前每次请求都
+    // `CoverStore::open()`（建索引 = 扫一遍封面目录），万张封面时是纯浪费。
+    let data = st.covers().read(key)?;
+    let ext = cover::sniff_ext(&data).trim_start_matches('.');
+    // `sniff_ext` 不认 svg（末尾回退 `.jpg`），磁盘上也是 `<key>.jpg` 装着
+    // SVG 文本；HTTP 类型不能跟着它走，否则客户端收到 `image/jpeg` 却打不开。
+    let mime = if looks_like_svg(&data) {
+        "image/svg+xml"
+    } else {
+        image_mime(ext)
+    };
+    Some((data, mime))
+}
+
+/// 内容像 SVG 吗？
+///
+/// 为什么不直接改 `cover::sniff_ext`：那个函数决定**磁盘扩展名**，动它会改
+/// 封面落盘命名与索引命中，直接影响 t35/t39 的封面索引断言。这里只解决
+/// 「HTTP 该回什么类型」，两者语义不同（t98 只记录，不重构）。
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(1024)];
+    let text = String::from_utf8_lossy(head);
+    let mut s = text.trim_start_matches('\u{feff}').trim_start();
+    if s.starts_with("<?xml") {
+        match s.find("?>") {
+            Some(i) => s = s[i + 2..].trim_start(),
+            None => return false,
+        }
+    }
+    s.get(..4)
+        .map(|p| p.eq_ignore_ascii_case("<svg"))
+        .unwrap_or(false)
+}
+
+/// 封面是图片，`util::mime_for_ext` 只认音频后缀，这里单独映射。
+fn image_mime(ext: &str) -> &'static str {
+    match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        // t98：`sniff_ext` 对 svg 回退 `.jpg`，以前这里跟着报 `image/jpeg`，
+        // 客户端打开却是 SVG 文本（类型与字节不符）。svg 必须自己一档。
+        "svg" => "image/svg+xml",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::header::HeaderName;
+
+    /// t98：`sniff_ext` 对 svg 回退 `.jpg`，但 HTTP 类型必须按真实字节报 svg。
+    #[test]
+    fn image_mime_maps_svg_instead_of_falling_back_to_jpeg() {
+        assert_eq!(image_mime("svg"), "image/svg+xml");
+        assert_eq!(image_mime(".SVG"), "image/svg+xml");
+        assert_eq!(image_mime("jpg"), "image/jpeg");
+        assert_eq!(image_mime("zzz"), "application/octet-stream");
+    }
+
+    /// 封面响应：位图只加 nosniff；svg 再加一道沙箱 CSP。
+    #[test]
+    fn cover_bytes_get_nosniff_and_svg_gets_sandbox_csp() {
+        let png = envelope::no_sniff(envelope::bytes_response(
+            StatusCode::OK,
+            image_mime("png"),
+            b"png".to_vec(),
+            true,
+        ));
+        assert_eq!(
+            png.headers()
+                .get(HeaderName::from_static("x-content-type-options"))
+                .map(|v| v.to_str().unwrap()),
+            Some("nosniff")
+        );
+        assert!(png
+            .headers()
+            .get(HeaderName::from_static("content-security-policy"))
+            .is_none());
+
+        let svg = envelope::svg_sandbox(envelope::no_sniff(envelope::bytes_response(
+            StatusCode::OK,
+            image_mime("svg"),
+            b"<svg/>".to_vec(),
+            true,
+        )));
+        assert_eq!(
+            svg.headers()
+                .get(HeaderName::from_static("x-content-type-options"))
+                .map(|v| v.to_str().unwrap()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            svg.headers()
+                .get(HeaderName::from_static("content-security-policy"))
+                .map(|v| v.to_str().unwrap()),
+            Some("default-src 'none'; style-src 'unsafe-inline'; sandbox")
+        );
+    }
+
+    /// svg 判定：`sniff_ext` 不认它，HTTP 类型靠这一次内容判定。
+    #[test]
+    fn looks_like_svg_handles_bom_xml_decl_and_plain_bitmaps() {
+        assert!(looks_like_svg(
+            b"<?xml version=\"1.0\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\"/>"
+        ));
+        assert!(looks_like_svg(b"  \n<SVG viewBox=\"0 0 1 1\"></SVG>"));
+        assert!(looks_like_svg("\u{feff}<svg/>".as_bytes()));
+        assert!(!looks_like_svg(b"\x89PNG\r\n\x1a\n...."));
+        assert!(!looks_like_svg(b"not an image at all"));
+    }
+}
+
+/// `GET /static/cover?coverId&size&t` —— 需要 Cookie 认证（红线 10）。
+pub async fn static_cover(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Ok(_who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let cid = crate::util::q_first(&q, &["coverId", "coverGUID", "coverGuid", "id", "key"]);
+    // size 目前不缩放（返回原图），客户端只是传惯常量 800。
+    let _size = crate::util::q_int(&q, "size", 0);
+    let Some(key) = resolve_key(&st, &cid) else {
+        return envelope::fail(envelope::CODE_NOT_FOUND, "cover not found");
+    };
+    match read_cover(&st, &key) {
+        Some((data, mime)) => {
+            let resp = envelope::no_sniff(envelope::bytes_response(
+                StatusCode::OK,
+                mime,
+                data,
+                true,
+            ));
+            if mime == "image/svg+xml" {
+                envelope::svg_sandbox(resp)
+            } else {
+                resp
+            }
+        }
+        None => envelope::fail(envelope::CODE_NOT_FOUND, "cover not found"),
+    }
+}
+
+// ── 封面上传 ──────────────────────────────────────────────────────────────
+
+/// 上传表单：文件 + 归属 guid（客户端先传文本字段再传文件，顺序不保证）。
+struct UploadForm {
+    file: Option<Vec<u8>>,
+    guid: String,
+}
+
+fn form_of(headers: &HeaderMap, body: &Bytes) -> UploadForm {
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let mut out = UploadForm {
+        file: None,
+        guid: String::new(),
+    };
+    if !ct.to_ascii_lowercase().starts_with("multipart/") {
+        return out;
+    }
+    let mut fallback: Option<Vec<u8>> = None;
+    for p in parse_multipart(ct, body) {
+        let name = p.name.trim().to_ascii_lowercase();
+        if !p.filename.is_empty() || name == "file" || name == "cover" || name == "image" {
+            if p.data.len() >= cover::MIN_COVER_BYTES && out.file.is_none() {
+                out.file = Some(p.data);
+            }
+            continue;
+        }
+        match name.as_str() {
+            "guid" | "trackguid" | "playlistguid" | "coverguid" | "id" => {
+                out.guid = String::from_utf8_lossy(&p.data).trim().to_string();
+            }
+            _ => {}
+        }
+        if fallback.is_none() && p.data.len() >= cover::MIN_COVER_BYTES {
+            fallback = Some(p.data);
+        }
+    }
+    if out.file.is_none() {
+        out.file = fallback;
+    }
+    out
+}
+
+/// 落盘并返回内容寻址 key。
+fn store_cover(st: &AppState, data: &[u8]) -> Result<String, Response> {
+    if data.len() < cover::MIN_COVER_BYTES || cover::sniff_ext(data).is_empty() {
+        return Err(envelope::bad_param("image too small or unsupported"));
+    }
+    let key = cover::cover_key(data);
+    if key.is_empty() {
+        return Err(envelope::bad_param("image too small or unsupported"));
+    }
+    // 落盘同样交给 `CoverStore::put()`：以前这里写的是**无后缀**文件名，与
+    // `put()` 的 `key + sniff_ext` 不一致，磁盘上会长出两种命名；而且不更新索引，
+    // 读侧只能靠原样读兜底。现在写侧统一、索引增量更新，读侧立刻可见。
+    match st.covers().put(data) {
+        Some(k) => Ok(k),
+        None => Err(envelope::fail(
+            envelope::CODE_INTERNAL,
+            "cover write failed",
+        )),
+    }
+}
+
+/// `POST /static/cover/track` —— multipart 字段 `file`，返回 `{coverId:"track_<guid>"}`。
+pub async fn cover_upload_track(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Ok(_who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let form = form_of(&headers, &body);
+    let Some(data) = form.file else {
+        let ct = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        return envelope::bad_param(&format!(
+            "file required (ct={ct}, bytes={}, parts={})",
+            body.len(),
+            parse_multipart(ct, &body).len()
+        ));
+    };
+    let key = match store_cover(&st, &data) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    // 表单里的 guid 取不到时，按 key 反查第一个用它的曲目。
+    let mut track_id = form.guid;
+    if track_id.is_empty() {
+        if let Some(t) = st
+            .db
+            .tracks()
+            .into_iter()
+            .find(|t| t.cover_key == key)
+        {
+            track_id = t.id;
+        }
+    }
+    if track_id.is_empty() {
+        return envelope::ok(json!({"coverId": Value::Null, "coverGUID": key}));
+    }
+    if let Some(mut t) = st.db.track(&track_id) {
+        t.cover_key = key.clone();
+        t.has_cover = true;
+        st.db.upsert_track(t);
+        st.db.reindex_and_save();
+    } else {
+        return envelope::fail(envelope::CODE_NOT_FOUND, "track not found");
+    }
+    envelope::ok(json!({
+        "coverId": format!("track_{track_id}"),
+        "coverGUID": key,
+    }))
+}
+
+/// `POST /static/cover/playlist` —— 返回 `{coverId:"playlist_<guid>"}`。
+pub async fn cover_upload_playlist(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Ok(who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let form = form_of(&headers, &body);
+    let Some(data) = form.file else {
+        return envelope::bad_param("file required");
+    };
+    let key = match store_cover(&st, &data) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let pid = form.guid;
+    if pid.is_empty() {
+        return envelope::bad_param("guid required");
+    }
+    let Some(p) = st.db.playlist(&pid) else {
+        return envelope::fail(envelope::CODE_NOT_FOUND, "歌单不存在");
+    };
+    // 这条端点是 Rust 扩展（Go 兼容层没有 playlist 封面上传），但既然它按
+    // guid 改他人歌单的封面，就必须同 owner 档：否则 bob 能覆盖 alice 的封面。
+    if !st.coll.can_view(&p, &who.user, who.admin) {
+        return envelope::fail(envelope::CODE_FORBIDDEN, "无权修改该歌单");
+    }
+    st.coll.set_cover(&pid, &key);
+    envelope::ok(json!({
+        "coverId": format!("playlist_{pid}"),
+        "coverGUID": key,
+    }))
+}
+
+// ── 内置封面素材 ──────────────────────────────────────────────────────────
+
+/// 1×1 PNG（深灰）。客户端只拿它当「随机内置封面」，会自己拉伸到 800。
+const TINY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk\
+YPj/HwADAgH/5Er1JwAAAABJRU5ErkJggg==";
+
+/// `GET /music/static/assets/img/playlist-covers/{1..4}.png`（**无 v1 前缀**）。
+pub async fn builtin_playlist_cover(Path(n): Path<String>) -> Response {
+    let idx = n.trim().trim_end_matches(".png").parse::<u32>().unwrap_or(1);
+    if !(1..=4).contains(&idx) {
+        return envelope::fail(envelope::CODE_NOT_FOUND, "asset not found");
+    }
+    use base64::Engine;
+    let Ok(data) = base64::engine::general_purpose::STANDARD.decode(TINY_PNG) else {
+        return envelope::fail(envelope::CODE_INTERNAL, "asset broken");
+    };
+    envelope::bytes_response(StatusCode::OK, "image/png", data, true)
+}

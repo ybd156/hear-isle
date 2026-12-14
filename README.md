@@ -54,6 +54,7 @@ docker compose up -d
 > 外网访问请在前面挂反向代理（1Panel / nginx / Caddy）并开 HTTPS。
 > 程序本身**只监听明文 HTTP**，不自签证书、不内置 TLS。
 > 反代不在私有网段时，把它的地址段写进 `SY_TRUSTED_CIDRS`，否则客户端 IP 会全变成反代 IP。
+> **开了 `SY_TRUST_PROXY` 就必须配 `SY_TRUSTED_CIDRS`**，否则启动时告警并**忽略**这个开关（t94）。
 
 ### 4. 安装可选组件
 
@@ -85,25 +86,43 @@ Windows 上 `build.bat` 会一次跑完：同步构建上下文 → Go 格式/�
 
 命令行参数与环境变量一一对应，环境变量优先（容器里只用环境变量）。
 
-| 参数 | 环境变量 | 默认 | 说明 |
-|---|---|---|---|
-| `-library` | `SY_LIBRARY` | `/music` | 曲库目录，多个用 `;` 分隔 |
-| `-data` | `SY_DATA` | `/data` | 索引 / 封面 / 歌词 / 组件 |
-| `-addr` | `SY_ADDR` | `:52100` | 监听地址 |
-| `-user` | `SY_ADMIN_USER` | `admin` | 管理员用户名 |
-| `-pass` | `SY_ADMIN_PASS` | `admin` | 密码（仅首次启动写入，之后以库里为准） |
-| `-scan-interval` | `SY_SCAN_INTERVAL` | `0` | 定时增量扫描，如 `30m`；`0` 关闭 |
-| `-ffmpeg` | `SY_FFMPEG` | 自动探测 | ffmpeg 路径，留空则找 PATH 与 `<data>/tools/ffmpeg` |
-| `-online-url` | `SY_ONLINE_URL` | 空 | sidecar 地址，如 `http://online:53000` |
-| `-online-token` | `SY_ONLINE_TOKEN` | 空 | sidecar 的 `API_TOKEN` |
-| `-log-file` | `SY_LOG_FILE` | 空 | 日志路径，留空写 `<data>/tingyu.log` |
-| `-log-rotate-mb` | `SY_LOG_ROTATE_MB` | `8` | 单个日志文件上限（MiB） |
-| `-log-keep` | `SY_LOG_KEEP` | `5` | 轮转保留份数（含当前） |
-| `-trust-proxy` | `SY_TRUST_PROXY` | 关 | 信任反代的 `X-Forwarded-*` |
-| `-trusted-cidrs` | `SY_TRUSTED_CIDRS` | 私有网段 | 可信反代地址段，逗号分隔 |
-| `-base-path` | `SY_BASE_PATH` | 空 | 挂在子路径下时的前缀，如 `/tingyu` |
+| 命令行 | 环境变量（现行） | 兼容旧名（Go 版） | 默认 | 说明 |
+|---|---|---|---|---|
+| `-music` / `-library` | `SY_MUSIC_DIR` | `SY_LIBRARY` | `/music` | 曲库目录，多个用 `;` 分隔 |
+| `-data` | `SY_DATA` | — | `/data` | 索引 / 封面 / 歌词 / 组件 |
+| `-addr` | `SY_ADDR` | — | `:52100` | 监听地址 |
+| `-user` | `SY_ADMIN_USER` | — | `admin` | 管理员用户名 |
+| `-pass` | `SY_ADMIN_PASS` | — | `admin` | 密码（仅首次启动写入，之后以库里为准） |
+| `-scan-interval` | `SY_SCAN_INTERVAL` | — | 空 | 定时增量扫描，如 `30m`；只作**首次**播种，之后以设置页为准 |
+| `-ffmpeg` | `SY_FFMPEG` | — | 自动探测 | ffmpeg 路径，留空则找 PATH 与 `<data>/tools/ffmpeg` |
+| `-online-url` | `SY_ONLINE_URL` | — | 空 | 外部 sidecar 地址，如 `http://online:53000`（**语义已变**，见下） |
+| — | `SY_ONLINE_AUTOSTART` | — | 开 | `0` 让主程序别自己拉起 sidecar（容器里由 compose 管） |
+| `-log` / `-log-file` | `SY_LOG` | `SY_LOG_FILE` | 空 | 日志路径，留空写 `<data>/tingyu.log` |
+| `-log-rotate-mb` | `SY_LOG_ROTATE_MB` | — | `8` | 单个日志文件上限（MiB） |
+| `-log-keep` | `SY_LOG_KEEP` | — | `5` | 轮转保留份数（含当前） |
+| `-trust-proxy` | `SY_TRUST_PROXY` | — | 关 | 采信反代的 `X-Forwarded-Proto/Host/For`。**必须同时配 `SY_TRUSTED_CIDRS`**，否则启动时告警并忽略（信任被强制关闭，`config.rs:549` `enforce_trust_policy`） |
+| `-trusted-cidrs` | `SY_TRUSTED_CIDRS` | — | `10/8,172.16/12,192.168/16,127.0.0.1/32,::1/128` | 可信反代地址段，逗号分隔。**只列真正在链路上的反代网段**：默认是整段私网，把 docker 网桥 `172.17.0.0/16` 也算进去了，端口映射下 peer 就是网桥地址——等于任何客户端都能自报 IP、限流按伪造 IP 分包（t94 / SEC-4） |
+| `-base-path` | `SY_BASE_PATH` | — | 空 | 挂在子路径下时的前缀，如 `/tingyu` |
 
-`SY_ONLINE_AUTOSTART=0` 让主程序不要自己拉起 sidecar（容器里由 compose 管）。
+**旧名仍然生效**：`SY_LIBRARY`、`SY_LOG_FILE` 照旧能读，启动时会打一条 WARN 提醒改用新名；
+两个名字都设时以现行名为准，也打 WARN。命令行同样接受 `-library` / `-log-file`。
+
+### 从 Go 版升级（`.env` 原样搬过来）
+
+2024 年那套 `SY_LIBRARY` / `SY_LOG_FILE` 的 `.env` **不用改就能跑**，只是启动日志里会各多一条
+WARN。需要动手的只有这几项：
+
+| 旧配置 | 现在会发生什么 | 建议 |
+|---|---|---|
+| `SY_LIBRARY` | 生效，打 WARN | 有机会时改成 `SY_MUSIC_DIR` |
+| `SY_LOG_FILE` | 生效，打 WARN | 改成 `SY_LOG` |
+| `SY_SCAN_INTERVAL` | 生效，但只在**空库首次启动**时播种设置；老库里的值以设置页为准 | 想改扫描间隔请用设置页 |
+| `SY_TRUST_PROXY` / `SY_TRUSTED_CIDRS` | 生效，但**语义变严**：只有 TCP 对端落在可信网段时才采信 `X-Forwarded-For`，且不再只看回环就放行；**只开 `SY_TRUST_PROXY` 不给网段 = 启动告警 + 强制关闭信任** | 反代不在私有网段时必须显式写 `SY_TRUSTED_CIDRS`；容器里反代在网桥上时写 `172.17.0.0/16`（或 compose 自定义网段） |
+| `SY_ONLINE_URL` | 生效，但**语义变了**：以前指「外部 Python sidecar」，现在指「洛雪宿主」的地址；内置源不需要它 | 纯内嵌源部署请**删掉**这一行 |
+| `SY_ONLINE_TOKEN` | **不再读**（内嵌源不需要共享 token），启动会打 WARN | 可以删掉 |
+| `SY_LX_PORT` / `SY_CFG_RAW` / `SY_CFG_OVERRIDE` | 不再读，启动会打 WARN | 可以删掉 |
+| `SY_NODE` | 仍生效：会被当成 `TINGYU_NODE` 的兜底值并打 WARN | 改成 `TINGYU_NODE` |
+| `-ffmpeg` / `-online-token` 命令行 | 不再读，启动会打 WARN | 用 `SY_FFMPEG`（`SY_ONLINE_TOKEN` 直接删） |
 
 ---
 
@@ -198,18 +217,22 @@ Subsonic 已实现 `ping`、`getArtists`、`getAlbumList2`、`search3`、`stream
 | GET | `/api/online/search/stream` | 在线流式搜索（NDJSON） |
 | POST | `/api/online/download` | 下载到曲库并触发扫描 |
 
-完整列表见 `docs/tingyu/code-map.md` 与 `tingyu/api.go` 的路由表。
+完整列表见 `rust/docs/api-contract.md`（Rust 的唯一验收基准）；Go 时代的路由表在
+`docs/tingyu/code-map.md`（历史档案，源码快照见 `docs/README.md`）。
 
 ---
 
 ## 目录结构
 
 ```
-tingyu/            主程序（Go，标准库；web/ 用 //go:embed 打进去）
-online/            在线搜歌 sidecar（Python，musicdl 接口）
-deploy-tingyu/     镜像构建上下文（Dockerfile、compose、lxhost）
-docs/tingyu/       设计规范与代码地图
-.github/workflows/ CI：交叉编译 + 构建两个镜像 + 推送 GHCR
+rust/              Rust 工作区（五个 crate：core / sources / server / cli / web）
+  crates/tingyu-web/ 前端（Leptos + trunk，产物由 build.rs 内嵌进 server）
+online/            在线搜歌 sidecar（Python，musicdl 接口；镜像用 online/Dockerfile）
+deploy/            镜像构建上下文（Dockerfile、compose、.env.example）
+docs/              契约、对照矩阵、验收与历史档案（入口见 docs/README.md）
+archive/           Go 时代源码快照（go-tree-*.zip）
+tools/verify/      验收与门禁脚本（run-e2e.ps1 是总入口）
+.github/workflows/ CI：构建镜像 + 推送 GHCR
 docker-compose.yml 终端用户部署文件
 ```
 
@@ -218,19 +241,20 @@ docker-compose.yml 终端用户部署文件
 ## 开发
 
 ```bash
-cd tingyu
-gofmt -l .          # 必须无输出
-go vet ./...
-go test ./...
-node tools/gates/run.mjs                       # 六道静态门禁
-node --test web/test/core_urls.test.mjs web/test/queue_prune.test.mjs
+cd rust
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --offline
+cargo test -p tingyu-core --offline
+cargo test -p tingyu-server --offline
+pwsh ../tools/verify/run-e2e.ps1         # 端到端验收（先 cargo build）
 ```
 
-- `tools/gates/` 是六道机械门禁（接口契约、样式资产、部署副本同步、文档计数、JS 属性转义、验收脚本自检），
-  说明见 `tools/gates/README.md`
-- `tools/acceptance/` 是 CDP 浏览器验收脚本，需要先起一个实例再跑
-- 改了 `tingyu/web/` 必须重编二进制，前端资源是 embed 的
-- 改了 `online/service.py` 要同步到 `deploy-tingyu/online/`（门禁会比对副本）
+- `tools/verify/run-e2e.ps1` 是验收总入口：自己起服务、跑原生 API / Subsonic / FNOS / 在线链路断言，
+  以 `RESULT: PASS (TOTAL=… FAIL=0 …)` 为准；断言表见 `docs/rust-e2e-acceptance.md`
+- 改了 `rust/crates/tingyu-web/` 必须 `trunk build` 再重编 `tingyu-server`（前端产物由 `build.rs` 内嵌，
+  缺 `dist/` 时只 warn 并走「503 + 提示」分支）
+- `online/service.py` 只有一份，镜像由 `online/Dockerfile` 构建（Go 时代的 `deploy-tingyu/online/` 副本已归档）
+- Go 时代的路由表/设计规范属历史档案，见 `docs/README.md` 的「历史档案」一节
 
 CI 在每次 push 到 `main` 时构建并推送两个镜像。
 

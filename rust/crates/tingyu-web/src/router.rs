@@ -1,0 +1,203 @@
+//! 哈希路由。顺序即优先级（与 `tingyu/web/js/router.js` 的 routes 表一致）。
+
+use leptos::prelude::*;
+
+use wasm_bindgen::JsCast;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    Home,
+    AlbumsRecent,
+    Albums,
+    Artists,
+    Genres,
+    Tracks,
+    Favorites,
+    History,
+    Folders { root: String, path: String },
+    Scrape,
+    Online,
+    OnlinePlaylist(String),
+    Settings(String),
+    Downloads,
+    Logs,
+    Album(String),
+    Artist(String),
+    Playlist(String),
+    Search(String),
+}
+
+impl Default for Route {
+    fn default() -> Self {
+        Route::Home
+    }
+}
+
+fn rest_after<'a>(h: &'a str, prefix: &str) -> Option<&'a str> {
+    h.strip_prefix(prefix)
+}
+
+/// `#/folders?root=x&path=y` 的 query 解析
+fn query_pairs(q: &str) -> Vec<(String, String)> {
+    q.trim_start_matches('?')
+        .split('&')
+        .filter(|s| !s.is_empty())
+        .map(|kv| {
+            let mut it = kv.splitn(2, '=');
+            let k = it.next().unwrap_or("").to_string();
+            let v = it.next().unwrap_or("");
+            (k, js_sys::decode_uri_component(v).ok().and_then(|s| s.as_string()).unwrap_or_else(|| v.to_string()))
+        })
+        .collect()
+}
+
+pub fn parse(hash: &str) -> Route {
+    let h = hash.trim_start_matches('#');
+    if h.is_empty() || h == "/" {
+        return Route::Home;
+    }
+    // 前缀匹配，长前缀优先（与 JS routes 表顺序等价）
+    if h.starts_with("/albums?sort=recent") {
+        return Route::AlbumsRecent;
+    }
+    if h.starts_with("/albums") {
+        return Route::Albums;
+    }
+    if h.starts_with("/artists") {
+        return Route::Artists;
+    }
+    if h.starts_with("/genres") {
+        return Route::Genres;
+    }
+    if h.starts_with("/tracks") {
+        return Route::Tracks;
+    }
+    if h.starts_with("/favorites") {
+        return Route::Favorites;
+    }
+    if h.starts_with("/history") {
+        return Route::History;
+    }
+    if let Some(rest) = rest_after(h, "/folders") {
+        let q = query_pairs(rest);
+        let get = |k: &str| {
+            q.iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        return Route::Folders { root: get("root"), path: get("path") };
+    }
+    if h.starts_with("/scrape") {
+        return Route::Scrape;
+    }
+    if let Some(rest) = rest_after(h, "/online/pl/") {
+        return Route::OnlinePlaylist(decode(rest));
+    }
+    if h.starts_with("/online") {
+        return Route::Online;
+    }
+    if let Some(rest) = rest_after(h, "/settings") {
+        let g = rest.trim_start_matches('/');
+        let g = g.split('?').next().unwrap_or("");
+        return Route::Settings(if g.is_empty() { "server".into() } else { g.to_string() });
+    }
+    if h.starts_with("/downloads") {
+        return Route::Downloads;
+    }
+    if h.starts_with("/logs") {
+        return Route::Logs;
+    }
+    if let Some(rest) = rest_after(h, "/album/") {
+        return Route::Album(decode(rest));
+    }
+    if let Some(rest) = rest_after(h, "/artist/") {
+        return Route::Artist(decode(rest));
+    }
+    if let Some(rest) = rest_after(h, "/playlist/") {
+        return Route::Playlist(decode(rest));
+    }
+    if let Some(rest) = rest_after(h, "/search/") {
+        return Route::Search(decode(rest));
+    }
+    Route::Home
+}
+
+fn decode(s: &str) -> String {
+    let s = s.split('?').next().unwrap_or("");
+    js_sys::decode_uri_component(s)
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_else(|| s.to_string())
+}
+
+pub fn hash_of(r: &Route) -> String {
+    match r {
+        Route::Home => "#/home".into(),
+        Route::AlbumsRecent => "#/albums?sort=recent".into(),
+        Route::Albums => "#/albums".into(),
+        Route::Artists => "#/artists".into(),
+        Route::Genres => "#/genres".into(),
+        Route::Tracks => "#/tracks".into(),
+        Route::Favorites => "#/favorites".into(),
+        Route::History => "#/history".into(),
+        Route::Folders { root, path } => {
+            if root.is_empty() && path.is_empty() {
+                "#/folders".into()
+            } else {
+                format!(
+                    "#/folders?root={}&path={}",
+                    crate::util::enc(root),
+                    crate::util::enc(path)
+                )
+            }
+        }
+        Route::Scrape => "#/scrape".into(),
+        Route::Online => "#/online".into(),
+        Route::OnlinePlaylist(id) => format!("#/online/pl/{}", crate::util::enc(id)),
+        Route::Settings(g) => format!("#/settings/{g}"),
+        Route::Downloads => "#/downloads".into(),
+        Route::Logs => "#/logs".into(),
+        Route::Album(id) => format!("#/album/{}", crate::util::enc(id)),
+        Route::Artist(id) => format!("#/artist/{}", crate::util::enc(id)),
+        Route::Playlist(id) => format!("#/playlist/{}", crate::util::enc(id)),
+        Route::Search(q) => format!("#/search/{}", crate::util::enc(q)),
+    }
+}
+
+/// 侧栏高亮的「归属路由前缀」
+pub fn nav_key(r: &Route) -> &'static str {
+    match r {
+        Route::Home => "#/home",
+        Route::Favorites => "#/favorites",
+        Route::History => "#/history",
+        Route::Albums | Route::AlbumsRecent | Route::Album(_) => "#/albums",
+        Route::Artists | Route::Artist(_) => "#/artists",
+        Route::Genres => "#/genres",
+        Route::Tracks => "#/tracks",
+        Route::Folders { .. } => "#/folders",
+        Route::Online | Route::OnlinePlaylist(_) => "#/online",
+        Route::Downloads => "#/downloads",
+        Route::Logs => "#/logs",
+        Route::Scrape => "#/scrape",
+        Route::Settings(_) => "#/settings",
+        Route::Playlist(_) => "#/playlists",
+        Route::Search(_) => "#/search",
+    }
+}
+
+/// 监听 `hashchange`，把新路由写进 store。
+pub fn install(route: RwSignal<Route>) {
+    let cb = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+        let h = crate::util::current_hash();
+        let r = parse(&h);
+        if route.get_untracked() != r {
+            route.set(r);
+        }
+    });
+    let _ = crate::util::win()
+        .add_event_listener_with_callback("hashchange", cb.as_ref().unchecked_ref());
+    // 首次同步
+    route.set(parse(&crate::util::current_hash()));
+    cb.forget();
+}

@@ -1,0 +1,979 @@
+//! 内容进出：上传、分享链接、回收站、备份、下载记录。
+//!
+//! 这四件事都碰「文件系统 + 索引」两侧，所以放在一个服务里，由它保证
+//! 「先落盘、再入库、失败回滚」的顺序。上传的 multipart 解析是手写的：
+//! 离线依赖里没有 multer，而 axum 的 multipart feature 会把它拉进来。
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use tingyu_core::{Db, Download, Track};
+
+use super::library::Library;
+
+// ── multipart ─────────────────────────────────────────────────────────────
+
+/// 一个表单分片。
+#[derive(Debug, Clone, Default)]
+pub struct FormPart {
+    pub name: String,
+    pub filename: String,
+    pub content_type: String,
+    pub data: Vec<u8>,
+}
+
+/// 从 `Content-Type` 里取 boundary。
+fn boundary_of(content_type: &str) -> Option<String> {
+    for kv in content_type.split(';') {
+        let kv = kv.trim();
+        if let Some(v) = kv.strip_prefix("boundary=") {
+            let v = v.trim().trim_matches('"');
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 解析 multipart/form-data。解析失败返回空表（调用方按「没有字段」处理）。
+pub fn parse_multipart(content_type: &str, body: &[u8]) -> Vec<FormPart> {
+    let Some(boundary) = boundary_of(content_type) else {
+        return Vec::new();
+    };
+    let delim = format!("--{boundary}").into_bytes();
+    let needle = format!("\r\n--{boundary}").into_bytes();
+    let mut parts: Vec<FormPart> = Vec::new();
+    // 第一个分隔符（可能在 `\r\n` 之后，也可能在 0 偏移）
+    let mut cur = usize::MAX;
+    let mut i = 0usize;
+    while i + delim.len() <= body.len() {
+        if &body[i..i + delim.len()] == delim.as_slice() {
+            cur = i;
+            break;
+        }
+        i += 1;
+    }
+    if cur == usize::MAX {
+        return parts;
+    }
+    loop {
+        let mut p = cur + delim.len();
+        // 终止分隔符 `--boundary--`
+        if p + 2 <= body.len() && &body[p..p + 2] == b"--" {
+            break;
+        }
+        while p < body.len() && body[p] != b'\n' {
+            p += 1;
+        }
+        if p >= body.len() {
+            break;
+        }
+        p += 1;
+        // 头块结束于空行：`\r\n\r\n` 或 `\n\n`
+        let mut sep: Option<(usize, usize)> = None;
+        let mut q = p;
+        while q + 1 < body.len() {
+            if q + 3 < body.len() && &body[q..q + 4] == b"\r\n\r\n" {
+                sep = Some((q, q + 4));
+                break;
+            }
+            if &body[q..q + 2] == b"\n\n" {
+                sep = Some((q, q + 2));
+                break;
+            }
+            q += 1;
+        }
+        let Some((head_end, data_start)) = sep else {
+            break;
+        };
+        let head = String::from_utf8_lossy(&body[p..head_end]).to_string();
+        // 数据结束于下一个 `\r\n--boundary`
+        let mut end = body.len();
+        let mut j = data_start;
+        while j + needle.len() <= body.len() {
+            if &body[j..j + needle.len()] == needle.as_slice() {
+                end = j;
+                break;
+            }
+            j += 1;
+        }
+        let mut part = FormPart {
+            data: body[data_start..end].to_vec(),
+            ..Default::default()
+        };
+        for raw in head.split('\n') {
+            let line = raw.trim_end_matches('\r').trim();
+            if line.is_empty() {
+                continue;
+            }
+            let lower = line.to_ascii_lowercase();
+            if lower.starts_with("content-disposition:") {
+                let rest = &line["content-disposition:".len()..];
+                for kv in rest.split(';') {
+                    let kv = kv.trim();
+                    let kl = kv.to_ascii_lowercase();
+                    for key in ["name=", "filename="] {
+                        if let Some(prefix) = kl.strip_prefix(key) {
+                            let val = &kv[kv.len() - prefix.len()..];
+                            let val = val.trim().trim_matches('"').to_string();
+                            if key == "name=" {
+                                part.name = val;
+                            } else {
+                                part.filename = val;
+                            }
+                            break;
+                        }
+                    }
+                }
+            } else if let Some(v) = lower.strip_prefix("content-type:") {
+                let val = &line[line.len() - v.len()..];
+                part.content_type = val.trim().to_string();
+            }
+        }
+        if !part.name.is_empty() || !part.filename.is_empty() {
+            parts.push(part);
+        }
+        if end >= body.len() {
+            break;
+        }
+        // 跳过 `\r\n`，落到下一个 `--boundary` 的开头
+        cur = end + 2;
+    }
+    parts
+}
+
+// ── 上传 ──────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadedFile {
+    pub name: String,
+    pub path: String,
+    pub size: i64,
+    pub track_id: String,
+}
+
+#[derive(Clone)]
+pub struct Uploader {
+    db: Arc<Db>,
+    lib: Library,
+    fallback_dir: PathBuf,
+}
+
+impl Uploader {
+    pub fn new(db: Arc<Db>, fallback_dir: PathBuf) -> Self {
+        Self {
+            lib: Library::new(db.clone()),
+            db,
+            fallback_dir,
+        }
+    }
+
+    /// 目标目录：优先 `<第一个曲库根>/<子目录>`，没有根时落到 data/uploads。
+    pub fn target_dir(&self, sub: &str) -> PathBuf {
+        let sub = crate::util::normalize_sub(sub).unwrap_or_default();
+        let roots = self.db.roots();
+        match roots.first() {
+            Some(root) => crate::util::join_under(root, &sub),
+            None => {
+                let mut p = self.fallback_dir.clone();
+                for seg in sub.split('/').filter(|s| !s.is_empty()) {
+                    p.push(seg);
+                }
+                p
+            }
+        }
+    }
+
+    /// 落盘 + 入库。同名文件自动加 `(1)` 后缀，绝不覆盖用户已有文件。
+    pub fn save(&self, filename: &str, data: &[u8], sub: &str) -> Result<UploadedFile, String> {
+        if data.is_empty() {
+            return Err("文件为空".to_string());
+        }
+        let name = crate::util::sanitize_filename(&crate::util::file_name_of(filename));
+        if name.trim().is_empty() {
+            return Err("文件名不能为空".to_string());
+        }
+        let dir = self.target_dir(sub);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败：{e}"))?;
+        let path = unique_path(&dir, &name);
+        let fname = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| name.clone());
+        tingyu_core::infra::atomicfile::write_file_atomic(
+            &dir.to_string_lossy(),
+            &fname,
+            data,
+            0o644,
+        )
+        .map_err(|e| format!("写入失败：{e}"))?;
+        let path_str = path.to_string_lossy().to_string();
+        let track_id = self.index_file(&path_str, data.len() as i64);
+        Ok(UploadedFile {
+            name: path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or(name),
+            path: path_str,
+            size: data.len() as i64,
+            track_id,
+        })
+    }
+
+    /// 让扫描器认得这个新文件：能解析就立刻入库，解析不了留给下次扫描。
+    fn index_file(&self, path: &str, size: i64) -> String {
+        let roots = self.db.roots();
+        let mut root = String::new();
+        let mut rel = String::new();
+        for r in roots.iter() {
+            if crate::util::within(path, r) {
+                root = r.clone();
+                let c = crate::util::clean_path(path);
+                let cr = crate::util::clean_path(r);
+                rel = c
+                    .trim_start_matches(&cr)
+                    .trim_start_matches('/')
+                    .to_string();
+                break;
+            }
+        }
+        if root.is_empty() {
+            return String::new();
+        }
+        let Some(fmt) = tingyu_core::meta::detect_format(path) else {
+            return String::new();
+        };
+        let mut meta = match tingyu_core::meta::parse_audio(Path::new(path), fmt) {
+            Ok(m) => m,
+            Err(_) => return String::new(),
+        };
+        let rule = self.db.settings().filename_rule;
+        tingyu_core::meta::fill_from_filename(
+            &mut meta,
+            &crate::util::file_name_of(path),
+            &rule,
+        );
+        let id = tingyu_core::store::track_key(&root, &rel);
+        let now = crate::util::now_unix();
+        let existing = self.db.track(&id);
+        let t = Track {
+            id: id.clone(),
+            path: path.to_string(),
+            root,
+            rel_path: rel,
+            title: meta.title,
+            artist: meta.artist,
+            album: meta.album,
+            album_artist: meta.album_artist,
+            genre: meta.genre,
+            year: meta.year,
+            track_no: meta.track_no,
+            disc_no: meta.disc_no,
+            duration: meta.duration,
+            bitrate: meta.bitrate,
+            sample_rate: meta.sample_rate,
+            channels: meta.channels,
+            bits_per_sample: meta.bits_per_sample,
+            format: fmt.to_string(),
+            size,
+            mtime: 0,
+            added_at: existing.map(|e| e.added_at).unwrap_or(now),
+            ..Default::default()
+        };
+        self.db.upsert_track(t);
+        self.db.reindex_and_save();
+        id
+    }
+}
+
+/// 同名不覆盖：`a.mp3` → `a (1).mp3`。
+fn unique_path(dir: &Path, name: &str) -> PathBuf {
+    let mut p = dir.join(name);
+    if !p.exists() {
+        return p;
+    }
+    let stem = Path::new(name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| name.to_string());
+    let ext = Path::new(name)
+        .extension()
+        .map(|s| format!(".{}", s.to_string_lossy()))
+        .unwrap_or_default();
+    for i in 1..10_000 {
+        p = dir.join(format!("{stem} ({i}){ext}"));
+        if !p.exists() {
+            return p;
+        }
+    }
+    p
+}
+
+// ── 分享 ──────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Share {
+    pub token: String,
+    #[serde(default)]
+    pub track_ids: Vec<String>,
+    #[serde(default)]
+    pub playlist_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub created_at: i64,
+    /// 0 = 永久
+    #[serde(default)]
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ShareFile {
+    #[serde(default)]
+    shares: Vec<Share>,
+}
+
+pub struct ShareStore {
+    path: PathBuf,
+    items: Mutex<Vec<Share>>,
+}
+
+impl ShareStore {
+    pub fn open(path: PathBuf) -> Self {
+        let items = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<ShareFile>(&bytes)
+                .map(|f| f.shares)
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        Self {
+            path,
+            items: Mutex::new(items),
+        }
+    }
+
+    fn persist(&self, items: &[Share]) {
+        let f = ShareFile {
+            shares: items.to_vec(),
+        };
+        if let Ok(text) = serde_json::to_vec_pretty(&f) {
+            let dir = self
+                .path
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let name = self
+                .path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let _ = tingyu_core::infra::atomicfile::write_file_atomic(&dir, &name, &text, 0o644);
+        }
+    }
+
+    pub fn list(&self) -> Vec<Share> {
+        let mut v = self
+            .items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        v.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        v
+    }
+
+    pub fn get(&self, token: &str) -> Option<Share> {
+        let v = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        v.iter().find(|s| s.token == token).cloned()
+    }
+
+    pub fn create(&self, track_ids: Vec<String>, playlist_id: String, title: String, ttl_days: i64) -> Share {
+        let now = crate::util::now_unix();
+        let s = Share {
+            token: crate::util::random_hex(12),
+            track_ids,
+            playlist_id,
+            title,
+            created_at: now,
+            expires_at: if ttl_days > 0 {
+                now + ttl_days * 86_400
+            } else {
+                0
+            },
+        };
+        let mut v = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        v.push(s.clone());
+        let snapshot = v.clone();
+        drop(v);
+        self.persist(&snapshot);
+        s
+    }
+
+    pub fn delete(&self, token: &str) -> bool {
+        let mut v = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        let before = v.len();
+        v.retain(|s| s.token != token);
+        let removed = v.len() != before;
+        let snapshot = v.clone();
+        drop(v);
+        if removed {
+            self.persist(&snapshot);
+        }
+        removed
+    }
+
+    pub fn expired(&self, s: &Share, now: i64) -> bool {
+        s.expires_at > 0 && s.expires_at <= now
+    }
+}
+
+// ── 回收站 ────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashItem {
+    pub name: String,
+    pub path: String,
+    pub size: i64,
+    pub deleted_at: i64,
+    pub batch: String,
+}
+
+#[derive(Clone)]
+pub struct Trash {
+    dir: PathBuf,
+}
+
+impl Trash {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// 把文件搬进回收站（`<trash>/<批次>/<原名>`），保留批次便于整批恢复。
+    pub fn move_in(&self, path: &Path) -> Option<PathBuf> {
+        let name = path.file_name()?.to_string_lossy().to_string();
+        let batch = crate::util::stamp_compact(crate::util::now_unix());
+        let target_dir = self.dir.join(&batch);
+        std::fs::create_dir_all(&target_dir).ok()?;
+        let mut target = target_dir.join(&name);
+        if target.exists() {
+            let stem = Path::new(&name)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| name.clone());
+            let ext = Path::new(&name)
+                .extension()
+                .map(|s| format!(".{}", s.to_string_lossy()))
+                .unwrap_or_default();
+            target = target_dir.join(format!("{stem}-{}{ext}", crate::util::random_hex(3)));
+        }
+        if std::fs::rename(path, &target).is_ok() {
+            Some(target)
+        } else {
+            // 跨盘 rename 会失败，退化成拷贝 + 删除。
+            std::fs::copy(path, &target).ok()?;
+            let _ = std::fs::remove_file(path);
+            Some(target)
+        }
+    }
+
+    pub fn list(&self) -> Vec<TrashItem> {
+        let mut out = Vec::new();
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return out;
+        };
+        for e in rd.flatten() {
+            if !e.path().is_dir() {
+                continue;
+            }
+            let batch = e.file_name().to_string_lossy().to_string();
+            let Ok(inner) = std::fs::read_dir(e.path()) else {
+                continue;
+            };
+            for f in inner.flatten() {
+                let md = f.metadata().ok();
+                out.push(TrashItem {
+                    name: f.file_name().to_string_lossy().to_string(),
+                    path: f.path().to_string_lossy().to_string(),
+                    size: md.as_ref().map(|m| m.len() as i64).unwrap_or(0),
+                    deleted_at: md
+                        .as_ref()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0),
+                    batch: batch.clone(),
+                });
+            }
+        }
+        out.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at));
+        out
+    }
+
+    /// 恢复：回到指定目录（默认第一个曲库根）。
+    pub fn restore(&self, path: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .ok_or_else(|| "文件名非法".to_string())?;
+        std::fs::create_dir_all(dest_dir).map_err(|e| format!("创建目录失败：{e}"))?;
+        let target = unique_path(dest_dir, &name);
+        std::fs::rename(path, &target)
+            .or_else(|_| {
+                std::fs::copy(path, &target).and_then(|_| std::fs::remove_file(path))
+            })
+            .map_err(|e| format!("恢复失败：{e}"))?;
+        Ok(target)
+    }
+
+    /// 清空（可只清某个批次）。
+    pub fn empty(&self, batch: &str) -> usize {
+        let mut n = 0usize;
+        let targets: Vec<PathBuf> = if batch.trim().is_empty() {
+            std::fs::read_dir(&self.dir)
+                .map(|rd| rd.flatten().map(|e| e.path()).collect())
+                .unwrap_or_default()
+        } else {
+            vec![self.dir.join(batch.trim())]
+        };
+        for p in targets {
+            if p.is_dir() {
+                if std::fs::remove_dir_all(&p).is_ok() {
+                    n += 1;
+                }
+            } else if std::fs::remove_file(&p).is_ok() {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// 按保留天数自动清理。
+    pub fn purge_expired(&self, days: i64) -> usize {
+        if days <= 0 {
+            return 0;
+        }
+        let cutoff = crate::util::now_unix() - days * 86_400;
+        let mut n = 0usize;
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        for e in rd.flatten() {
+            let md = match e.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let at = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if at < cutoff && std::fs::remove_dir_all(e.path()).is_ok() {
+                n += 1;
+            }
+        }
+        n
+    }
+}
+
+// ── 备份（自己拼 zip） ────────────────────────────────────────────────────
+
+pub struct Backup {
+    dir: PathBuf,
+}
+
+impl Backup {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    pub fn list(&self) -> Vec<(String, i64, i64)> {
+        let mut out = Vec::new();
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return out;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().map(|x| x != "zip").unwrap_or(true) {
+                continue;
+            }
+            let md = e.metadata().ok();
+            out.push((
+                e.file_name().to_string_lossy().to_string(),
+                md.as_ref().map(|m| m.len() as i64).unwrap_or(0),
+                md.and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0),
+            ));
+        }
+        out.sort_by(|a, b| b.2.cmp(&a.2));
+        out
+    }
+
+    /// 打包：曲库索引 + 封面 + 歌单/收藏/设置。返回文件路径。
+    pub fn create(&self, data_dir: &Path) -> Result<PathBuf, String> {
+        std::fs::create_dir_all(&self.dir).map_err(|e| format!("创建目录失败：{e}"))?;
+        let name = format!("backup-{}.zip", crate::util::stamp_compact(crate::util::now_unix()));
+        let out = self.dir.join(name);
+        let file = std::fs::File::create(&out).map_err(|e| format!("创建失败：{e}"))?;
+        let mut zip = ZipWriter::new(file);
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
+        let lib = data_dir.join("library.json");
+        if lib.is_file() {
+            files.push(("library.json".to_string(), lib));
+        }
+        let covers = data_dir.join("covers");
+        if let Ok(rd) = std::fs::read_dir(&covers) {
+            for e in rd.flatten() {
+                if e.path().is_file() {
+                    files.push((
+                        format!("covers/{}", e.file_name().to_string_lossy()),
+                        e.path(),
+                    ));
+                }
+            }
+        }
+        for (name, path) in files {
+            let data = std::fs::read(&path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+            zip.add_deflated(&name, &data)
+                .map_err(|e| format!("写入 zip 失败：{e}"))?;
+        }
+        zip.finish().map_err(|e| format!("收尾失败：{e}"))?;
+        Ok(out)
+    }
+
+    pub fn delete(&self, name: &str) -> bool {
+        let name = crate::util::file_name_of(name);
+        if name.is_empty() || !name.ends_with(".zip") {
+            return false;
+        }
+        std::fs::remove_file(self.dir.join(name)).is_ok()
+    }
+
+    /// 解一个备份包回数据目录，返回写出的文件数。
+    ///
+    /// 只认自己打的包（`library.json` 与 `covers/*`）：别的路径一律跳过，
+    /// 免得一个恶意 zip 把文件写到数据目录外面。
+    pub fn restore(&self, name: &str, data_dir: &Path) -> Result<usize, String> {
+        let name = crate::util::file_name_of(name);
+        if name.is_empty() || !name.ends_with(".zip") {
+            return Err("备份名不合法".to_string());
+        }
+        let raw = std::fs::read(self.dir.join(&name)).map_err(|e| format!("读取失败：{e}"))?;
+        let entries = read_zip(&raw).map_err(|e| format!("解包失败：{e}"))?;
+        if entries.is_empty() {
+            return Err("备份包里没有文件".to_string());
+        }
+        let mut written = 0usize;
+        for (path, data) in entries {
+            let clean = path.replace('\\', "/");
+            let target = if clean == "library.json" {
+                data_dir.join("library.json")
+            } else if let Some(rest) = clean.strip_prefix("covers/") {
+                if rest.is_empty() || rest.contains('/') || rest.contains("..") {
+                    continue;
+                }
+                data_dir.join("covers").join(rest)
+            } else {
+                continue;
+            };
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("建目录失败：{e}"))?;
+            }
+            std::fs::write(&target, &data).map_err(|e| format!("写入失败：{e}"))?;
+            written += 1;
+        }
+        Ok(written)
+    }
+}
+
+/// 最小 zip 读取器：只支持 stored(0) 与 deflate(8)，够读自己打的包。
+fn read_zip(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    use std::io::Read;
+
+    let u16at = |p: usize| -> Result<u16, String> {
+        data.get(p..p + 2)
+            .map(|s| u16::from_le_bytes([s[0], s[1]]))
+            .ok_or_else(|| "包被截断".to_string())
+    };
+    let u32at = |p: usize| -> Result<u32, String> {
+        data.get(p..p + 4)
+            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+            .ok_or_else(|| "包被截断".to_string())
+    };
+
+    // 从尾部往前找 EOCD（0x06054b50），最多回退 64KB。
+    let mut eocd: Option<usize> = None;
+    let start = data.len().saturating_sub(65557);
+    let mut i = data.len().saturating_sub(22);
+    loop {
+        if u32at(i).ok() == Some(0x0605_4b50) {
+            eocd = Some(i);
+            break;
+        }
+        if i == 0 || i <= start {
+            break;
+        }
+        i -= 1;
+    }
+    let eocd = eocd.ok_or_else(|| "找不到 zip 结尾记录".to_string())?;
+    let count = u16at(eocd + 10)? as usize;
+    let mut p = u32at(eocd + 16)? as usize;
+    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+    for _ in 0..count {
+        if u32at(p)? != 0x0201_4b50 {
+            break;
+        }
+        let method = u16at(p + 10)?;
+        let csize = u32at(p + 20)? as usize;
+        let name_len = u16at(p + 28)? as usize;
+        let extra_len = u16at(p + 30)? as usize;
+        let comment_len = u16at(p + 32)? as usize;
+        let local_off = u32at(p + 42)? as usize;
+        let name = String::from_utf8_lossy(
+            data.get(p + 46..p + 46 + name_len)
+                .ok_or_else(|| "包被截断".to_string())?,
+        )
+        .to_string();
+        // 本地头里的 name/extra 长度才是数据真正的起点。
+        let lname = u16at(local_off + 26)? as usize;
+        let lextra = u16at(local_off + 28)? as usize;
+        let data_start = local_off + 30 + lname + lextra;
+        let body = data
+            .get(data_start..data_start + csize)
+            .ok_or_else(|| "包被截断".to_string())?;
+        let bytes = match method {
+            0 => body.to_vec(),
+            8 => {
+                let mut d = flate2::read::DeflateDecoder::new(body);
+                let mut buf = Vec::new();
+                d.read_to_end(&mut buf)
+                    .map_err(|e| format!("解压 {name} 失败：{e}"))?;
+                buf
+            }
+            other => return Err(format!("不支持的压缩方式 {other}（{name}）")),
+        };
+        out.push((name, bytes));
+        p += 46 + name_len + extra_len + comment_len;
+    }
+    Ok(out)
+}
+
+/// 最小 zip 写入器（deflate + crc32），只够备份用。
+struct ZipWriter<W: Write> {
+    w: W,
+    entries: Vec<(String, u32, u32, u32, u32)>, // name, crc, csize, usize, offset
+    offset: u32,
+}
+
+impl<W: Write> ZipWriter<W> {
+    fn new(w: W) -> Self {
+        Self {
+            w,
+            entries: Vec::new(),
+            offset: 0,
+        }
+    }
+
+    fn add_deflated(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        use flate2::write::DeflateEncoder;
+        use flate2::Compression;
+        let crc = crc32fast::hash(data);
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data)?;
+        let compressed = enc.finish()?;
+        let offset = self.offset;
+        let mut local: Vec<u8> = Vec::new();
+        local.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        local.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        local.extend_from_slice(&0x0800u16.to_le_bytes()); // utf8 flag
+        local.extend_from_slice(&8u16.to_le_bytes()); // deflate
+        local.extend_from_slice(&0u16.to_le_bytes()); // time
+        local.extend_from_slice(&0u16.to_le_bytes()); // date
+        local.extend_from_slice(&crc.to_le_bytes());
+        local.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        local.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        local.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        local.extend_from_slice(&0u16.to_le_bytes());
+        local.extend_from_slice(name.as_bytes());
+        self.w.write_all(&local)?;
+        self.w.write_all(&compressed)?;
+        self.offset += (local.len() + compressed.len()) as u32;
+        self.entries.push((
+            name.to_string(),
+            crc,
+            compressed.len() as u32,
+            data.len() as u32,
+            offset,
+        ));
+        Ok(())
+    }
+
+    fn finish(mut self) -> std::io::Result<()> {
+        let start = self.offset;
+        let entries = std::mem::take(&mut self.entries);
+        for (name, crc, csize, usize_, offset) in entries.iter() {
+            let mut c: Vec<u8> = Vec::new();
+            c.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            c.extend_from_slice(&20u16.to_le_bytes());
+            c.extend_from_slice(&20u16.to_le_bytes());
+            c.extend_from_slice(&0x0800u16.to_le_bytes());
+            c.extend_from_slice(&8u16.to_le_bytes());
+            c.extend_from_slice(&0u16.to_le_bytes());
+            c.extend_from_slice(&0u16.to_le_bytes());
+            c.extend_from_slice(&crc.to_le_bytes());
+            c.extend_from_slice(&csize.to_le_bytes());
+            c.extend_from_slice(&usize_.to_le_bytes());
+            c.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            c.extend_from_slice(&0u16.to_le_bytes());
+            c.extend_from_slice(&0u16.to_le_bytes());
+            c.extend_from_slice(&0u16.to_le_bytes());
+            c.extend_from_slice(&0u16.to_le_bytes());
+            c.extend_from_slice(&0u32.to_le_bytes());
+            c.extend_from_slice(&offset.to_le_bytes());
+            c.extend_from_slice(name.as_bytes());
+            self.w.write_all(&c)?;
+            self.offset += c.len() as u32;
+        }
+        let count = entries.len() as u16;
+        let mut end: Vec<u8> = Vec::new();
+        end.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        end.extend_from_slice(&0u16.to_le_bytes());
+        end.extend_from_slice(&0u16.to_le_bytes());
+        end.extend_from_slice(&count.to_le_bytes());
+        end.extend_from_slice(&count.to_le_bytes());
+        end.extend_from_slice(&(self.offset - start).to_le_bytes());
+        end.extend_from_slice(&start.to_le_bytes());
+        end.extend_from_slice(&0u16.to_le_bytes());
+        self.w.write_all(&end)?;
+        self.w.flush()
+    }
+}
+
+// ── 下载记录 ──────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadItem {
+    #[serde(flatten)]
+    pub record: Download,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cover: String,
+}
+
+#[derive(Clone)]
+pub struct Downloads {
+    db: Arc<Db>,
+    lib: Library,
+}
+
+impl Downloads {
+    pub fn new(db: Arc<Db>) -> Self {
+        Self {
+            lib: Library::new(db.clone()),
+            db,
+        }
+    }
+
+    pub fn list(&self, limit: usize, offset: usize) -> super::Page<DownloadItem> {
+        let mut items: Vec<Download> = self.db.read().data.downloads.clone();
+        items.sort_by(|a, b| b.at.cmp(&a.at));
+        let total = items.len();
+        let page = super::paginate(&items, limit, offset);
+        let out = page
+            .into_iter()
+            .map(|r| {
+                let cover = r
+                    .id
+                    .trim()
+                    .is_empty()
+                    .then(String::new)
+                    .unwrap_or_else(|| {
+                        self.lib
+                            .track(&r.id)
+                            .map(|t| {
+                                if t.cover_key.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("/api/cover/{}", t.cover_key)
+                                }
+                            })
+                            .unwrap_or_default()
+                    });
+                DownloadItem { record: r, cover }
+            })
+            .collect();
+        super::Page::new(total, out)
+    }
+
+    pub fn stats(&self) -> HashMap<String, i64> {
+        let items = self.db.read().data.downloads.clone();
+        let mut map = HashMap::new();
+        map.insert("total".to_string(), items.len() as i64);
+        map.insert(
+            "ok".to_string(),
+            items.iter().filter(|d| d.ok).count() as i64,
+        );
+        map.insert(
+            "failed".to_string(),
+            items.iter().filter(|d| !d.ok).count() as i64,
+        );
+        map.insert(
+            "bytes".to_string(),
+            items.iter().map(|d| d.bytes).sum::<i64>(),
+        );
+        map
+    }
+
+    pub fn clear(&self) -> usize {
+        let mut g = self.db.write();
+        let n = g.data.downloads.len();
+        g.data.downloads.clear();
+        drop(g);
+        self.db.save();
+        n
+    }
+
+    /// 删单条记录，返回被删的那条（调用方要拿它的 path 决定要不要删文件）。
+    pub fn delete(&self, id: &str) -> Option<Download> {
+        let mut removed: Option<Download> = None;
+        {
+            let mut g = self.db.write();
+            if let Some(pos) = g.data.downloads.iter().position(|d| d.id == id) {
+                removed = Some(g.data.downloads.remove(pos));
+            }
+        }
+        if removed.is_some() {
+            self.db.save();
+        }
+        removed
+    }
+
+    /// 全部记录的原样快照（`?file=1` 清空前要先收集落盘路径）。
+    pub fn raw(&self) -> Vec<Download> {
+        self.db.read().data.downloads.clone()
+    }
+
+    /// 队列任务落库。同 id 覆盖：重试/重下不该在历史里留多条。
+    pub fn record(&self, item: Download) {
+        let mut g = self.db.write();
+        if let Some(pos) = g.data.downloads.iter().position(|d| d.id == item.id) {
+            g.data.downloads[pos] = item;
+        } else {
+            g.data.downloads.push(item);
+        }
+        drop(g);
+        self.db.save();
+    }
+}

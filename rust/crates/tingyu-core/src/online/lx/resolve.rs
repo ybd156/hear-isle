@@ -1,0 +1,657 @@
+//! 取链调度：多脚本并发、波浪推进、降级、统计。
+//!
+//! # 为什么是这个形状
+//!
+//! 一个源上可能启用十几个脚本，它们成功率差异极大，而每次取链都是外部 HTTP。
+//! 旧版是「一个脚本一个脚本串行试」，最坏情况要等十几个 8s 超时。这里改成：
+//!
+//! * **波浪**：一波并发 [`LxConfig::wave`] 个，取「序号最小且成功」的那个
+//!   （序号小 = 成功率高的），保证结果确定、又不被最慢的脚本拖住；
+//! * **预算**：总预算用完就停，绝不无限试；每个脚本的超时不超过预算剩余的一半；
+//! * **廉价模式**：只试前 [`LxConfig::cheap_top`] 个（播放器要快），
+//!   失败再让调用方决定要不要全量重试；
+//! * **降级**：内嵌引擎报「不支持的特性」时记一次降级，之后都走 node；
+//! * **统计**：成功/失败都记，脚本自己会沉浮（排序权用成功率）。
+//!
+//! 超时**不计入失败统计**：网络慢不该让脚本背锅，否则一次网络抖动就能把
+//! 好脚本压到队尾。
+
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+
+use crate::online::budget::Budget;
+use crate::online::error::{ErrKind, OnlineError, OnlineResult};
+use crate::online::memo::Link;
+use crate::online::stream::LinkMeta;
+
+use super::fetch::mirror_url;
+use super::host_api::{stage, HostRequest, HostResponse};
+use super::types::{
+    join_singer, music_aliases, music_id, pick_quality, result_url, LxAction, MusicInfo,
+    ScriptSource,
+};
+use super::{attempt_timeout, EnabledScript, LxConfig};
+
+pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// 超时错误文案（与旧版一致，前端按这个文案区分「慢」和「没有」）。
+pub const ERR_TIMEOUT: &str = "自定义源超时";
+/// 预算用完的错误文案。
+pub const ERR_NO_BUDGET: &str = "取链预算用完";
+/// 预算低于这个值就不再开新一波。
+pub const MIN_WAVE_BUDGET: Duration = Duration::from_millis(500);
+
+/// 取链所需的宿主能力。抽成 trait 是为了让调度逻辑能脱离 JS 引擎单测。
+pub trait LxHost: Send + Sync {
+    /// 某个源上启用中的脚本（已按成功率/排序权排好）。
+    fn enabled_for(&self, source: &str) -> OnlineResult<Vec<EnabledScript>>;
+
+    /// 某个脚本在某个源上的声明（取 qualitys 用）。
+    fn source_decl(&self, script_id: &str, source: &str) -> Option<ScriptSource>;
+
+    /// 调脚本。
+    fn invoke<'a>(
+        &'a self,
+        script: &'a EnabledScript,
+        req: HostRequest,
+        timeout: Duration,
+    ) -> BoxFut<'a, OnlineResult<HostResponse>>;
+
+    /// 判直链能不能整首播。
+    fn check_playable<'a>(
+        &'a self,
+        url: &'a str,
+        duration_sec: i64,
+        budget: &'a Budget,
+    ) -> BoxFut<'a, OnlineResult<LinkMeta>>;
+
+    /// 记一次成功/失败。
+    fn record(&self, script_id: &str, source: &str, ok: bool);
+}
+
+/// 一次取链请求。
+#[derive(Debug, Clone, Default)]
+pub struct LinkQuery {
+    pub source: String,
+    pub id: String,
+    pub name: String,
+    pub singer: String,
+    pub album: String,
+    /// 秒；0 表示未知（跳过码率判据）。
+    pub duration: i64,
+    /// `auto` / `flac` / `320k` / `128k`。
+    pub quality: String,
+    /// 廉价模式：只试前几个脚本。
+    pub cheap: bool,
+}
+
+impl LinkQuery {
+    pub fn new(source: &str, id: &str, name: &str, singer: &str) -> Self {
+        LinkQuery {
+            source: source.to_string(),
+            id: id.to_string(),
+            name: name.to_string(),
+            singer: singer.to_string(),
+            quality: "auto".to_string(),
+            ..Default::default()
+        }
+    }
+
+    pub fn with_duration(mut self, sec: i64) -> Self {
+        self.duration = sec;
+        self
+    }
+
+    pub fn with_quality(mut self, q: &str) -> Self {
+        self.quality = q.to_string();
+        self
+    }
+
+    pub fn cheap(mut self) -> Self {
+        self.cheap = true;
+        self
+    }
+}
+
+/// 走完整条链：没有记忆就并发试脚本。
+pub async fn link_for(
+    host: &dyn LxHost,
+    cfg: &LxConfig,
+    q: &LinkQuery,
+    budget: &Budget,
+) -> OnlineResult<Link> {
+    let scripts = host.enabled_for(&q.source)?;
+    if scripts.is_empty() {
+        return Err(OnlineError::not_found(format!(
+            "{} 上没有启用的自定义源脚本",
+            q.source
+        )));
+    }
+    let limit = if q.cheap {
+        cfg.cheap_top.min(scripts.len())
+    } else {
+        scripts.len()
+    };
+    let pool = &scripts[..limit];
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+    while idx < pool.len() {
+        if budget.expired() {
+            errors.push(ERR_NO_BUDGET.to_string());
+            break;
+        }
+        if !budget.has(MIN_WAVE_BUDGET) {
+            errors.push(ERR_NO_BUDGET.to_string());
+            break;
+        }
+        let end = (idx + cfg.wave.max(1)).min(pool.len());
+        let wave = &pool[idx..end];
+
+        // 一波内并发；用序号标注，好取「最小成功」
+        let mut futs = Vec::with_capacity(wave.len());
+        for (offset, script) in wave.iter().enumerate() {
+            let timeout = attempt_timeout(cfg, budget);
+            futs.push(async move {
+                let got = try_script(host, script, q, timeout, budget).await;
+                (offset, script, got)
+            });
+        }
+        let results = futures::future::join_all(futs).await;
+
+        let mut best: Option<(usize, Link)> = None;
+        for (offset, script, got) in results {
+            match got {
+                Ok(link) => {
+                    host.record(&script.id, &q.source, true);
+                    if best.as_ref().map(|(o, _)| offset < *o).unwrap_or(true) {
+                        best = Some((offset, link));
+                    }
+                }
+                Err((msg, count)) => {
+                    if count {
+                        host.record(&script.id, &q.source, false);
+                    }
+                    errors.push(msg);
+                }
+            }
+        }
+        if let Some((_, link)) = best {
+            return Ok(link);
+        }
+        idx = end;
+    }
+
+    if errors.is_empty() {
+        errors.push("所有自定义源脚本都没能给出直链".to_string());
+    }
+    Err(OnlineError::not_found(format!(
+        "{} 取链失败：{}",
+        q.name,
+        errors.join("；")
+    )))
+}
+
+/// 试一个脚本。`Err((原因, 是否计入失败统计))`。
+async fn try_script(
+    host: &dyn LxHost,
+    script: &EnabledScript,
+    q: &LinkQuery,
+    timeout: Duration,
+    budget: &Budget,
+) -> Result<Link, (String, bool)> {
+    let label = format!("{}（{}）", script.name, script.id);
+
+    // 声明里没写 musicUrl 的源，别浪费一次调用
+    if let Some(decl) = host.source_decl(&script.id, &q.source) {
+        if !decl.supports(LxAction::MusicUrl) {
+            return Err((format!("{label} 未声明 musicUrl"), true));
+        }
+    }
+
+    let quality = {
+        let declared = host
+            .source_decl(&script.id, &q.source)
+            .map(|d| d.qualitys)
+            .unwrap_or_default();
+        pick_quality(&declared, &q.quality)
+    };
+
+    let aliases = music_aliases(&q.source, &q.id);
+    let info = MusicInfo {
+        source: q.source.clone(),
+        name: q.name.clone(),
+        album_name: q.album.clone(),
+        interval: q.duration,
+        singer: join_singer(&[q.singer.clone()]),
+        id: music_id(&q.source, &[q.id.as_str()]),
+        // 各源脚本读的字段名不同（kg 读 hash、tx/wy/kw/mg 读 songmid），
+        // 同一个源内 id 要摆到脚本期望的名字下，见 `music_aliases` 的说明。
+        // 值只来自 search/source 层已有的 `Song.id`，这里不发新请求、不补造字段。
+        hash: aliases.hash,
+        songmid: aliases.songmid,
+        rid: aliases.rid,
+        copyright_id: aliases.copyright_id,
+        content_id: aliases.content_id,
+        album_id: aliases.album_id,
+        meta: None,
+    };
+    let req = HostRequest {
+        script: Some(script.path.clone()),
+        code: None,
+        source: q.source.clone(),
+        action: LxAction::MusicUrl.as_str().to_string(),
+        quality: quality.clone(),
+        // LX 协议里脚本的 musicUrl 处理器收到的是 `{ type, musicInfo }`，
+        // 不是裸的歌曲对象：真脚本一律写 `info.musicInfo.hash` / `info.type`
+        // （4a30、5dac 都是）。之前这里直接序列化 `MusicInfo`，脚本侧
+        // `info.musicInfo` 永远是 undefined —— 这才是「真直链取不到」的根因，
+        // 补再多的 songmid/hash 字段也到不了脚本手上。
+        info: Some(serde_json::json!({
+            "type": quality,
+            "musicInfo": serde_json::to_value(&info).unwrap_or(serde_json::Value::Null),
+        })),
+        timeout: Some(timeout.as_millis().min(u64::MAX as u128) as u64),
+        name: Some(script.name.clone()),
+    };
+
+    let resp = host.invoke(script, req, timeout).await.map_err(|e| {
+        let count = !matches!(e.kind(), ErrKind::Budget | ErrKind::Cancelled);
+        let msg = if matches!(e.kind(), ErrKind::Budget) {
+            format!("{label} {ERR_TIMEOUT}")
+        } else {
+            format!("{label} {}", e.message())
+        };
+        (msg, count)
+    })?;
+
+    if !resp.ok {
+        let stage_name = if resp.stage.is_empty() {
+            stage::REQUEST
+        } else {
+            resp.stage.as_str()
+        };
+        return Err((
+            format!("{label} [{stage_name}] {}", empty_hint(&resp.error)),
+            true,
+        ));
+    }
+
+    let url = resp
+        .result
+        .as_ref()
+        .and_then(result_url)
+        .ok_or_else(|| (format!("{label} 没有返回可用的直链"), true))?;
+
+    // 直链可用性：不行就试一次镜像
+    match host.check_playable(&url, q.duration, budget).await {
+        Ok(meta) => Ok(Link {
+            url,
+            quality,
+            script: script.name.clone(),
+            script_id: script.id.clone(),
+            size: meta.size,
+        }),
+        Err(first) => {
+            if let Some(mirrored) = mirror_url(&url) {
+                if let Ok(meta) = host.check_playable(&mirrored, q.duration, budget).await {
+                    return Ok(Link {
+                        url: mirrored,
+                        quality,
+                        script: script.name.clone(),
+                        script_id: script.id.clone(),
+                        size: meta.size,
+                    });
+                }
+            }
+            Err((format!("{label} {}", first.message()), true))
+        }
+    }
+}
+
+fn empty_hint(err: &str) -> &str {
+    if err.trim().is_empty() {
+        "脚本未给出原因"
+    } else {
+        err
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    fn script(id: &str, name: &str, path: &str) -> EnabledScript {
+        EnabledScript {
+            id: id.to_string(),
+            name: name.to_string(),
+            path: path.to_string(),
+            rank: 1,
+            rate: 0.5,
+        }
+    }
+
+    struct FakeHost {
+        scripts: Vec<EnabledScript>,
+        /// script_id → 返回值（Ok=直链，Err=(stage, error)）
+        replies: BTreeMap<String, Result<String, (String, String)>>,
+        decls: BTreeMap<String, ScriptSource>,
+        playable: BTreeMap<String, bool>,
+        records: Mutex<Vec<(String, bool)>>,
+        invokes: Mutex<Vec<String>>,
+        /// 每次 invoke 收到的 `info` 原文（验协议形状用）
+        infos: Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl FakeHost {
+        fn new(scripts: Vec<EnabledScript>) -> Self {
+            FakeHost {
+                scripts,
+                replies: BTreeMap::new(),
+                decls: BTreeMap::new(),
+                playable: BTreeMap::new(),
+                records: Mutex::new(Vec::new()),
+                invokes: Mutex::new(Vec::new()),
+                infos: Mutex::new(Vec::new()),
+            }
+        }
+        fn reply(mut self, id: &str, url: &str) -> Self {
+            self.replies.insert(id.to_string(), Ok(url.to_string()));
+            self
+        }
+        fn fail(mut self, id: &str, stage_name: &str, err: &str) -> Self {
+            self.replies.insert(
+                id.to_string(),
+                Err((stage_name.to_string(), err.to_string())),
+            );
+            self
+        }
+        fn playable(mut self, url: &str, ok: bool) -> Self {
+            self.playable.insert(url.to_string(), ok);
+            self
+        }
+        fn records(&self) -> Vec<(String, bool)> {
+            self.records.lock().map(|v| v.clone()).unwrap_or_default()
+        }
+        fn invokes(&self) -> Vec<String> {
+            self.invokes.lock().map(|v| v.clone()).unwrap_or_default()
+        }
+        fn infos(&self) -> Vec<serde_json::Value> {
+            self.infos.lock().map(|v| v.clone()).unwrap_or_default()
+        }
+    }
+
+    impl LxHost for FakeHost {
+        fn enabled_for(&self, _source: &str) -> OnlineResult<Vec<EnabledScript>> {
+            Ok(self.scripts.clone())
+        }
+        fn source_decl(&self, script_id: &str, _source: &str) -> Option<ScriptSource> {
+            self.decls.get(script_id).cloned()
+        }
+        fn invoke<'a>(
+            &'a self,
+            script: &'a EnabledScript,
+            req: HostRequest,
+            _timeout: Duration,
+        ) -> BoxFut<'a, OnlineResult<HostResponse>> {
+            Box::pin(async move {
+                if let Ok(mut v) = self.invokes.lock() {
+                    v.push(format!("{}:{}", script.id, req.quality));
+                }
+                if let Ok(mut v) = self.infos.lock() {
+                    v.push(req.info.clone().unwrap_or(serde_json::Value::Null));
+                }
+                match self.replies.get(&script.id) {
+                    Some(Ok(url)) => Ok(HostResponse::ok(
+                        stage::REQUEST,
+                        serde_json::Value::String(url.clone()),
+                    )),
+                    Some(Err((st, err))) => Ok(HostResponse::err(st, err.clone())),
+                    None => Ok(HostResponse::err(stage::REQUEST, "no reply configured")),
+                }
+            })
+        }
+        fn check_playable<'a>(
+            &'a self,
+            url: &'a str,
+            _duration: i64,
+            _budget: &'a Budget,
+        ) -> BoxFut<'a, OnlineResult<LinkMeta>> {
+            Box::pin(async move {
+                if self.playable.get(url).copied().unwrap_or(true) {
+                    Ok(LinkMeta {
+                        size: 1024,
+                        ext: "mp3".into(),
+                        ..Default::default()
+                    })
+                } else {
+                    Err(OnlineError::validation("直链只有 3kbps，多半是试听片段"))
+                }
+            })
+        }
+        fn record(&self, script_id: &str, _source: &str, ok: bool) {
+            if let Ok(mut v) = self.records.lock() {
+                v.push((script_id.to_string(), ok));
+            }
+        }
+    }
+
+    fn q() -> LinkQuery {
+        LinkQuery::new("wy", "123", "同花顺", "某某").with_duration(200)
+    }
+
+    #[tokio::test]
+    async fn first_script_wins_and_records_success() {
+        let host = FakeHost::new(vec![script("s1", "甲", "/a.js"), script("s2", "乙", "/b.js")])
+            .reply("s1", "https://a.test/1.flac")
+            .reply("s2", "https://a.test/2.flac");
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(10));
+        let link = link_for(&host, &cfg, &q(), &budget).await.unwrap();
+        assert_eq!(link.url, "https://a.test/1.flac");
+        assert_eq!(link.script, "甲");
+        // 同一波内所有脚本都跑了，成功的都要记一次（健康度统计要真实样本）
+        assert_eq!(
+            host.records(),
+            vec![("s1".to_string(), true), ("s2".to_string(), true)]
+        );
+    }
+
+    #[tokio::test]
+    async fn falls_through_to_next_script() {
+        let host = FakeHost::new(vec![script("s1", "甲", "/a.js"), script("s2", "乙", "/b.js")])
+            .fail("s1", "request", "接口 403")
+            .reply("s2", "https://a.test/2.flac");
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(10));
+        let link = link_for(&host, &cfg, &q(), &budget).await.unwrap();
+        assert_eq!(link.url, "https://a.test/2.flac");
+        let rec = host.records();
+        assert!(rec.contains(&("s1".to_string(), false)));
+        assert!(rec.contains(&("s2".to_string(), true)));
+    }
+
+    #[tokio::test]
+    async fn all_fail_reports_joined_reasons() {
+        let host = FakeHost::new(vec![script("s1", "甲", "/a.js"), script("s2", "乙", "/b.js")])
+            .fail("s1", "request", "接口 403")
+            .fail("s2", "args", "source 不支持");
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(10));
+        let err = link_for(&host, &cfg, &q(), &budget).await.unwrap_err();
+        assert_eq!(err.kind(), ErrKind::NotFound);
+        assert!(err.message().contains("接口 403"), "{err}");
+        assert!(err.message().contains("source 不支持"), "{err}");
+        assert!(err.message().contains('；'), "多条原因应该用；连接");
+    }
+
+    #[tokio::test]
+    async fn no_enabled_script_is_not_found() {
+        let host = FakeHost::new(vec![]);
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(5));
+        let err = link_for(&host, &cfg, &q(), &budget).await.unwrap_err();
+        assert_eq!(err.kind(), ErrKind::NotFound);
+        assert!(err.message().contains("没有启用的自定义源脚本"));
+    }
+
+    #[tokio::test]
+    async fn unplayable_link_rescued_by_mirror() {
+        let host = FakeHost::new(vec![script("s1", "甲", "/a.js")])
+            .reply("s1", "https://yinyue.haitangw.net/wy/x.mp3")
+            .playable("https://yinyue.haitangw.net/wy/x.mp3", false);
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(10));
+        // 只有试听片段时不该直接放弃：先换官方镜像再判一次
+        let link = link_for(&host, &cfg, &q(), &budget).await.unwrap();
+        assert!(link.url.contains("musicapi.haitangw.net"), "{}", link.url);
+        assert_eq!(host.records(), vec![("s1".to_string(), true)]);
+    }
+
+    #[tokio::test]
+    async fn mirror_that_plays_is_used() {
+        let host = FakeHost::new(vec![script("s1", "甲", "/a.js")])
+            .reply("s1", "https://yinyue.haitangw.net/wy/x.mp3")
+            .playable("https://yinyue.haitangw.net/wy/x.mp3", false)
+            .playable("https://musicapi.haitangw.net/music/wy.php?type=mp3", true);
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(10));
+        let link = link_for(&host, &cfg, &q(), &budget).await.unwrap();
+        assert!(link.url.contains("musicapi.haitangw.net"));
+    }
+
+    #[tokio::test]
+    async fn cheap_mode_only_tries_top_n() {
+        let host = FakeHost::new(vec![
+            script("s1", "甲", "/a.js"),
+            script("s2", "乙", "/b.js"),
+            script("s3", "丙", "/c.js"),
+        ])
+        .reply("s3", "https://a.test/3.flac");
+        let cfg = LxConfig {
+            cheap_top: 2,
+            ..Default::default()
+        };
+        let budget = Budget::new(Duration::from_secs(10));
+        let err = link_for(&host, &cfg, &q().cheap(), &budget).await.unwrap_err();
+        assert!(err.message().contains("取链失败"), "{err}");
+        assert!(
+            host.invokes().iter().all(|i| !i.starts_with("s3")),
+            "廉价模式不该试第三个脚本：{:?}",
+            host.invokes()
+        );
+    }
+
+    #[tokio::test]
+    async fn quality_is_picked_from_declaration() {
+        let mut host = FakeHost::new(vec![script("s1", "甲", "/a.js")])
+            .reply("s1", "https://a.test/1.flac");
+        host.decls.insert(
+            "s1".to_string(),
+            ScriptSource {
+                name: "网易".into(),
+                actions: vec!["musicUrl".into()],
+                qualitys: vec!["128k".into(), "320k".into()],
+            },
+        );
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(10));
+        let q = q().with_quality("flac");
+        link_for(&host, &cfg, &q, &budget).await.unwrap();
+        assert_eq!(host.invokes(), vec!["s1:320k"], "没 flac 就降到 320k");
+    }
+
+    #[tokio::test]
+    async fn script_without_music_url_is_skipped() {
+        let mut host = FakeHost::new(vec![script("s1", "甲", "/a.js"), script("s2", "乙", "/b.js")])
+            .reply("s2", "https://a.test/2.flac");
+        host.decls.insert(
+            "s1".to_string(),
+            ScriptSource {
+                name: "x".into(),
+                actions: vec!["lyric".into()],
+                qualitys: vec![],
+            },
+        );
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(10));
+        let link = link_for(&host, &cfg, &q(), &budget).await.unwrap();
+        assert_eq!(link.url, "https://a.test/2.flac");
+        assert!(
+            host.invokes().iter().all(|i| !i.starts_with("s1")),
+            "没声明 musicUrl 不该被调用：{:?}",
+            host.invokes()
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_budget_stops_immediately() {
+        let host = FakeHost::new(vec![script("s1", "甲", "/a.js")])
+            .reply("s1", "https://a.test/1.flac");
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_millis(1));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let err = link_for(&host, &cfg, &q(), &budget).await.unwrap_err();
+        assert!(err.message().contains(ERR_NO_BUDGET), "{err}");
+        assert!(host.invokes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_script_error_text_is_replaced() {
+        let host = FakeHost::new(vec![script("s1", "甲", "/a.js")]).fail("s1", "request", "  ");
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(10));
+        let err = link_for(&host, &cfg, &q(), &budget).await.unwrap_err();
+        assert!(err.message().contains("脚本未给出原因"), "{err}");
+    }
+
+    /// 脚本的 musicUrl 处理器收到的是 `{ type, musicInfo }` —— 真脚本一律读
+    /// `info.musicInfo.hash` / `info.type`（4a30、5dac 都是）。这条测试锁死形状：
+    /// 退回「裸 MusicInfo」时脚本侧 `info.musicInfo` 会是 undefined，直链永远取不到。
+    #[tokio::test]
+    async fn music_url_request_uses_protocol_info_shape() {
+        let host = FakeHost::new(vec![script("s1", "甲", "/a.js")]).reply("s1", "https://a.test/1.mp3");
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(10));
+
+        // kg：源内 id 是 hash，脚本读 musicInfo.hash
+        let kg = LinkQuery::new("kg", "CBFA7DDE592B23322E21E4BDAA9BE9F9", "晴天", "周杰伦");
+        link_for(&host, &cfg, &kg, &budget).await.unwrap();
+        let infos = host.infos();
+        let info = infos.last().expect("应有一次 invoke");
+        assert!(
+            info.get("type").and_then(|v| v.as_str()).is_some(),
+            "脚本读 info.type 当音质：{info}"
+        );
+        let mi = info.get("musicInfo").unwrap_or(&serde_json::Value::Null);
+        assert!(!mi.is_null(), "脚本读 info.musicInfo（不是裸对象）：{info}");
+        assert_eq!(
+            mi.get("hash").and_then(|v| v.as_str()),
+            Some("CBFA7DDE592B23322E21E4BDAA9BE9F9"),
+            "kg 的 hash 必须到位：{info}"
+        );
+        assert!(
+            mi.get("songmid").is_none(),
+            "kg 不该凭空多出 songmid：{info}"
+        );
+
+        // kw：源内 id 是 rid，脚本读 musicInfo.songmid
+        let kw = LinkQuery::new("kw", "228908", "晴天", "周杰伦");
+        link_for(&host, &cfg, &kw, &budget).await.unwrap();
+        let infos = host.infos();
+        let mi = infos
+            .last()
+            .and_then(|i| i.get("musicInfo"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        assert_eq!(
+            mi.get("songmid").and_then(|v| v.as_str()),
+            Some("228908"),
+            "kw 的 songmid 必须到位：{mi}"
+        );
+        assert_eq!(mi.get("rid").and_then(|v| v.as_str()), Some("228908"));
+    }
+}

@@ -1,0 +1,87 @@
+# 听屿（Rust 版）单机 compose。替换原 deploy-tingyu/docker-compose.yml。
+#
+# 首次部署（1Panel / 裸 docker 都一样）：
+#   1. cp deploy/.env.example deploy/.env，把 SY_ADMIN_PASS 换成自己的值（至少 8 位）。
+#      compose 里用 ${SY_ADMIN_PASS:?} ，变量没设时直接报错退出，不会悄悄用默认口令起服务。
+#   2. 准备二进制：CI 产物（ghcr.io 镜像不用管这步）或本地
+#        cargo build --release -p tingyu-server --locked
+#        cp rust/target/release/tingyu deploy/tingyu-linux-amd64
+#      不想装 Rust 也可以让 docker 自己编：把 build 下的 image 换成
+#        build: { context: .., dockerfile: deploy/Dockerfile }
+#      此时用默认 target（from-source，多阶段构建）。
+#   3. 数据目录交给容器用户（uid 10001），否则 bind mount 会让它写不了索引和日志：
+#        mkdir -p data && sudo chown -R 10001:10001 data
+#   4. docker compose up -d
+#
+# 默认走「拉现成镜像」（ghcr.io）。想在 NAS 上就地构建 Rust 镜像，把下面 service 里的
+# build: 注释块打开——两种 target 都列在注释里（runtime 需要 deploy/tingyu-linux-amd64，
+# from-source 不需要本机 Rust 工具链但要求 rust/crates/tingyu-web/dist 已生成）。
+#
+# 与 Go 版的环境变量差异（Go 名字现在都还有兜底，只是会打 WARN，详见 README「从 Go 版升级」）：
+#   - 曲库目录：Go `SY_LIBRARY` → Rust **`SY_MUSIC_DIR`**（旧名继续生效）
+#   - 日志文件：Go `SY_LOG_FILE` → Rust **`SY_LOG`**（旧名继续生效）
+#   - 扫描间隔：Go `SY_SCAN_INTERVAL` → Rust **`SY_SCAN_INTERVAL`**（只播种首次设置，之后以设置页为准）
+#   - 反代信任：Go `SY_TRUST_PROXY` / `SY_TRUSTED_CIDRS` → Rust 同语义（更严：只信可信网段的 XFF；
+#     只开 TRUST_PROXY 不配 TRUSTED_CIDRS 会告警并强制关掉）。反代在容器网桥里时，要么显式写
+#     网段（`SY_TRUSTED_CIDRS: "172.17.0.0/16"` 或 compose 自定义网段），要么别开 TRUST_PROXY。
+#   - 在线源：Rust 已把 musicdl/洛雪源内嵌进进程，Go 时代的 Python sidecar（online/）
+#     对 Rust 不是必需件，故默认不启动（见文件末尾注释块）。
+services:
+  tingyu:
+    image: "${TINGYU_IMAGE:-ghcr.io/ybd156/tingyu:latest}"
+    # ── 想就地构建时取消注释（二选一）─────────────────────────────────────────
+    # build:
+    #   context: ..
+    #   dockerfile: deploy/Dockerfile
+    #   # target: runtime      # 装载 deploy/tingyu-linux-amd64（CI 产物或 cargo build 后拷过来）
+    #   target: from-source    # 容器内 cargo build --locked；要求 rust/crates/tingyu-web/dist 已生成
+    #   args:
+    #     RUST_IMAGE: rust:1.88-bookworm
+    container_name: tingyu
+    restart: unless-stopped
+    ports:
+      # 默认只绑本机回环：反代和 tingyu 在同一台机器上时，52100 不该对公网开放。
+      - "${TINGYU_BIND:-127.0.0.1}:52100:52100"
+    environment:
+      SY_MUSIC_DIR: /music      # 启动时补进曲库根（旧名 SY_LIBRARY 也认，会打 WARN）
+      SY_DATA: /data
+      # 日志固定写到 /data/logs：与旧版直跑时的路径一致，历史日志不丢
+      SY_LOG: /data/logs/tingyu.log
+      SY_ADMIN_USER: admin
+      SY_ADMIN_PASS: "${SY_ADMIN_PASS:?请先在 deploy/.env 里设置 SY_ADMIN_PASS（至少 8 位）}"
+      SY_ADDR: ":52100"
+      # 部署在 nginx / 1Panel 反向代理后面、挂在子路径下时填前缀，如 /tingyu；根路径留空
+      # SY_BASE_PATH: ""
+      # 关掉飞牛 App 兼容层（默认开）。排查兼容层问题时才用
+      # SY_FNOS_COMPAT: "0"
+      # ffmpeg 不随镜像分发；设置页装到 /data/tools 后要指给程序（该值被直接采信）
+      # SY_FFMPEG: /data/tools/ffmpeg
+      # 部署在反向代理后面时打开。⚠ 两项必须成对：只开 TRUST_PROXY 会被忽略并告警；
+      # 反代在容器网桥里时写网桥网段（默认 bridge = 172.17.0.0/16），别写整段私网。
+      # SY_TRUST_PROXY: "1"
+      # SY_TRUSTED_CIDRS: "172.17.0.0/16"
+      TZ: Asia/Shanghai
+    volumes:
+      # 曲库只读；在线下载落在 /opt/music/在线
+      - /opt/music:/music:ro
+      - ./data:/data
+
+# ── 旧 Python sidecar（可选，Rust 不需要）────────────────────────────────────────
+# Rust 已把 musicdl / 洛雪源内嵌进进程（api.rs:485 起 musicdl 固定回 null），
+# 所以 online/ 容器只在「你还想用旧版搜索/下载链路」时才有意义。真要跑，把下面取消注释，
+# 并给 tingyu 加上 SY_ONLINE_URL 指向它（Go 版语义；Rust 里这个变量只用来决定是否
+# 自启进程内 LX 宿主，见 state.rs:259-288，**别照旧填 sidecar 地址**）。
+#
+#  online:
+#    build: ../online
+#    image: tingyu-online:local
+#    container_name: tingyu-online
+#    restart: unless-stopped
+#    environment:
+#      DOWNLOAD_DIR: /downloads
+#      PORT: "53000"
+#      PIP_TARGET: /deps
+#      API_TOKEN: "${ONLINE_API_TOKEN:?请先在 deploy/.env 里设置 ONLINE_API_TOKEN}"
+#    volumes:
+#      - /opt/music/在线:/downloads
+#      - ./deps:/deps

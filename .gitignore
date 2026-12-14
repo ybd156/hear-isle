@@ -13,6 +13,13 @@ dist/
 deploy-tingyu/tingyu-linux-amd64
 deploy-tingyu/tingyu-linux-arm64
 
+# ---- Rust 主镜像（deploy/Dockerfile）----
+# 二进制是 CI / 本机 cargo build 现场生成的（deploy/Dockerfile 的 COPY 来源），不进库
+deploy/tingyu-linux-amd64
+deploy/tingyu-linux-amd64.sha256
+# 本地部署变量，含明文口令；模板见 deploy/.env.example
+deploy/.env
+
 # ---- 运行时数据（183MB，含口令密文与密钥，绝不能进库）----
 tingyu/data-real/
 tingyu/data/
@@ -59,3 +66,29 @@ desktop.ini
 
 # 交叉编译产物（构建机生成，别进库）
 tingyu-linux-amd64
+
+# ---- Rust 构建产物 ----
+rust/target/
+rust/**/target/
+**/target-infra/
+
+# ---- 一次性探查产物（结论已提取进 docs/，原始产物不留库）----
+.apk-inspect/
+_ui_check/
+.agents/
+_t.log
+online/musicdl_outputs/
+
+# ---- Rust 工具链缓存（若有人把 CARGO_HOME 指进工作区）----
+.rustup/
+.cargo/
+
+# 运行期数据（曲库索引/下载/日志），不属于源码
+/data/
+
+
+# 已删除历史的归档快照（Go 树等），不入库
+archive/
+
+# 验收/调试临时目录（含凭据与 token，绝不入库）
+.tmp-*/

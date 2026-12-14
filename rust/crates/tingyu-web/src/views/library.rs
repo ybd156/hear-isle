@@ -1,0 +1,527 @@
+//! 库视图：专辑 / 艺术家 / 风格 / 曲目 / 收藏 / 历史 / 文件夹。
+
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+
+use crate::api::{self, Album, Artist, FolderResp, RootItem, Track};
+use crate::components::cards::{AlbumCard, ArtistCard};
+use crate::components::icons::Icon;
+use crate::components::pager::Pager;
+use crate::components::tracklist::TrackTable;
+use crate::logic::library;
+use crate::state::store;
+use crate::util::{enc, navigate};
+use crate::views::{Empty, ErrLine, PageHead, Spinner};
+
+fn load<F, T>(f: F) -> (RwSignal<Vec<T>>, RwSignal<String>, RwSignal<bool>)
+where
+    F: std::future::Future<Output = Result<Vec<T>, String>> + 'static,
+    T: Clone + Send + Sync + 'static,
+{
+    let data = RwSignal::new(Vec::<T>::new());
+    let err = RwSignal::new(String::new());
+    let loading = RwSignal::new(true);
+    spawn_local(async move {
+        match f.await {
+            Ok(v) => data.set(v),
+            Err(e) => err.set(e),
+        }
+        loading.set(false);
+    });
+    (data, err, loading)
+}
+
+// ───────────────────────── 专辑 ─────────────────────────
+
+#[component]
+pub fn Albums(#[prop(default = false)] recent: bool) -> impl IntoView {
+    let s = store();
+    let q = RwSignal::new(String::new());
+    let albums = RwSignal::new(Vec::<Album>::new());
+    let err = RwSignal::new(String::new());
+    let loading = RwSignal::new(true);
+
+    Effect::new(move |_| {
+        let _ = s.reload.get();
+        let query = q.get();
+        loading.set(true);
+        spawn_local(async move {
+            // 「最近添加」= 固定 sort=recent，再叠用户输入的其他条件（若为空则只有 sort）
+            let query = if recent {
+                let q = query.trim();
+                if q.is_empty() {
+                    "?sort=recent".to_string()
+                } else {
+                    format!("?sort=recent&{q}")
+                }
+            } else {
+                let q = query.trim();
+                if q.is_empty() {
+                    String::new()
+                } else if q.starts_with('?') {
+                    q.to_string()
+                } else {
+                    format!("?{q}")
+                }
+            };
+            match library::albums(query.trim()).await {
+                Ok(v) => albums.set(v),
+                Err(e) => err.set(e),
+            }
+            loading.set(false);
+        });
+    });
+
+    let cards = move || {
+        albums
+            .get()
+            .into_iter()
+            .map(|a| view! { <AlbumCard album=a /> })
+            .collect_view()
+    };
+
+    view! {
+        <div class="ty-page">
+            <PageHead title=if recent { "最近添加" } else { "专辑" } />
+            <div class="ty-toolbar">
+                <div class="ty-search inline">
+                    <Icon name="i-search" />
+                    <input
+                        type="search"
+                        placeholder="搜索专辑…"
+                        prop:value=move || q.get()
+                        on:input=move |ev| q.set(event_target_value(&ev))
+                    />
+                </div>
+                <span class="dim">
+                    {move || format!("共 {} 张", albums.get().len())}
+                </span>
+            </div>
+            <ErrLine err=err />
+            <Show when=move || loading.get() fallback=|| ()>
+                <Spinner />
+            </Show>
+            <Show
+                when=move || !albums.get().is_empty()
+                fallback=|| view! { <Empty text="没有找到专辑" /> }
+            >
+                <div class="grid-cards">{cards}</div>
+            </Show>
+        </div>
+    }
+}
+
+// ───────────────────────── 艺术家 ─────────────────────────
+
+#[component]
+pub fn Artists() -> impl IntoView {
+    let s = store();
+    let q = RwSignal::new(String::new());
+    let all = RwSignal::new(Vec::<Artist>::new());
+    let err = RwSignal::new(String::new());
+    let loading = RwSignal::new(true);
+
+    Effect::new(move |_| {
+        let _ = s.reload.get();
+        loading.set(true);
+        spawn_local(async move {
+            match library::artists().await {
+                Ok(v) => all.set(v),
+                Err(e) => err.set(e),
+            }
+            loading.set(false);
+        });
+    });
+
+    let cards = move || {
+        let kw = q.get().to_lowercase();
+        all.get()
+            .into_iter()
+            .filter(|a| kw.is_empty() || a.name.to_lowercase().contains(&kw))
+            .map(|a| view! { <ArtistCard artist=a /> })
+            .collect_view()
+    };
+
+    view! {
+        <div class="ty-page">
+            <PageHead title="艺术家" />
+            <div class="ty-toolbar">
+                <div class="ty-search inline">
+                    <Icon name="i-search" />
+                    <input
+                        type="search"
+                        placeholder="搜索艺术家…"
+                        prop:value=move || q.get()
+                        on:input=move |ev| q.set(event_target_value(&ev))
+                    />
+                </div>
+                <span class="dim">{move || format!("共 {} 位", all.get().len())}</span>
+            </div>
+            <ErrLine err=err />
+            <Show when=move || loading.get() fallback=|| ()>
+                <Spinner />
+            </Show>
+            <Show
+                when=move || !all.get().is_empty()
+                fallback=|| view! { <Empty text="没有找到艺术家" /> }
+            >
+                <div class="grid-cards">{cards}</div>
+            </Show>
+        </div>
+    }
+}
+
+// ───────────────────────── 风格 ─────────────────────────
+
+#[component]
+pub fn Genres() -> impl IntoView {
+    let s = store();
+    let albums = RwSignal::new(Vec::<Album>::new());
+    let err = RwSignal::new(String::new());
+    let loading = RwSignal::new(true);
+
+    Effect::new(move |_| {
+        let _ = s.reload.get();
+        loading.set(true);
+        spawn_local(async move {
+            match library::albums("").await {
+                Ok(v) => albums.set(v),
+                Err(e) => err.set(e),
+            }
+            loading.set(false);
+        });
+    });
+
+    let genres = move || {
+        let mut out: Vec<(String, usize)> = Vec::new();
+        for a in albums.get() {
+            let g = a.genre.trim().to_string();
+            if g.is_empty() {
+                continue;
+            }
+            match out.iter_mut().find(|(k, _)| *k == g) {
+                Some((_, n)) => *n += 1,
+                None => out.push((g, 1)),
+            }
+        }
+        out.sort_by(|a, b| b.1.cmp(&a.1));
+        out.into_iter()
+            .map(|(g, n)| {
+                let href = format!("#/tracks?genre={}", enc(&g));
+                view! {
+                    <a class="ty-chip" href=href>
+                        <Icon name="i-genre" />
+                        <span>{g}</span>
+                        <em>{n}</em>
+                    </a>
+                }
+            })
+            .collect_view()
+    };
+
+    view! {
+        <div class="ty-page">
+            <PageHead title="风格" sub="按专辑风格聚合" />
+            <ErrLine err=err />
+            <Show when=move || loading.get() fallback=|| ()>
+                <Spinner />
+            </Show>
+            <Show
+                when=move || !albums.get().is_empty()
+                fallback=|| view! { <Empty text="曲库还没有风格信息" /> }
+            >
+                <div class="ty-chips">{genres}</div>
+            </Show>
+        </div>
+    }
+}
+
+// ───────────────────────── 曲目 ─────────────────────────
+
+#[component]
+pub fn Tracks() -> impl IntoView {
+    let s = store();
+    let q = RwSignal::new(String::new());
+    let page = RwSignal::new(0usize);
+    let tracks = RwSignal::new(Vec::<Track>::new());
+    let err = RwSignal::new(String::new());
+    let loading = RwSignal::new(true);
+
+    Effect::new(move |_| {
+        let _ = s.reload.get();
+        let query = q.get();
+        loading.set(true);
+        spawn_local(async move {
+            match library::tracks(query.trim()).await {
+                Ok(v) => tracks.set(v),
+                Err(e) => err.set(e),
+            }
+            loading.set(false);
+        });
+    });
+
+    let shown = RwSignal::new(Vec::<Track>::new());
+    Effect::new(move |_| {
+        let all = tracks.get();
+        let per = 100usize;
+        let p = page.get();
+        let start = (p * per).min(all.len());
+        let end = (start + per).min(all.len());
+        shown.set(all[start..end].to_vec());
+    });
+
+    let total = Signal::derive(move || tracks.get().len());
+
+    view! {
+        <div class="ty-page">
+            <PageHead title="曲目" />
+            <div class="ty-toolbar">
+                <div class="ty-search inline">
+                    <Icon name="i-search" />
+                    <input
+                        type="search"
+                        placeholder="搜索曲目 / 艺术家 / 专辑…"
+                        prop:value=move || q.get()
+                        on:input=move |ev| {
+                            page.set(0);
+                            q.set(event_target_value(&ev));
+                        }
+                    />
+                </div>
+                <button class="ty-btn ghost" on:click=move |_| library::rescan(s, false)>
+                    <Icon name="i-sparkle" />
+                    "重新扫描"
+                </button>
+            </div>
+            <ErrLine err=err />
+            <Show when=move || loading.get() fallback=|| ()>
+                <Spinner />
+            </Show>
+            <Show
+                when=move || !tracks.get().is_empty()
+                fallback=|| view! { <Empty text="没有曲目" /> }
+            >
+                <TrackTable tracks=shown removable=true remove_label="删除" />
+                <Pager page=page total=total per=100 />
+            </Show>
+        </div>
+    }
+}
+
+// ───────────────────────── 收藏 ─────────────────────────
+
+#[component]
+pub fn Favorites() -> impl IntoView {
+    let s = store();
+    let tracks = RwSignal::new(Vec::<Track>::new());
+    let err = RwSignal::new(String::new());
+    let loading = RwSignal::new(true);
+
+    Effect::new(move |_| {
+        let _ = s.reload.get();
+        loading.set(true);
+        spawn_local(async move {
+            match library::favorites().await {
+                Ok(v) => tracks.set(v),
+                Err(e) => err.set(e),
+            }
+            loading.set(false);
+        });
+    });
+
+    view! {
+        <div class="ty-page">
+            <PageHead title="收藏" />
+            <ErrLine err=err />
+            <Show when=move || loading.get() fallback=|| ()>
+                <Spinner />
+            </Show>
+            <Show
+                when=move || !tracks.get().is_empty()
+                fallback=|| view! { <Empty text="还没有收藏的曲目" /> }
+            >
+                <TrackTable tracks=tracks />
+            </Show>
+        </div>
+    }
+}
+
+// ───────────────────────── 历史 ─────────────────────────
+
+#[component]
+pub fn History() -> impl IntoView {
+    let s = store();
+    let tracks = RwSignal::new(Vec::<Track>::new());
+    let err = RwSignal::new(String::new());
+    let loading = RwSignal::new(true);
+
+    Effect::new(move |_| {
+        let _ = s.reload.get();
+        loading.set(true);
+        spawn_local(async move {
+            match library::history(200).await {
+                Ok(v) => tracks.set(v),
+                Err(e) => err.set(e),
+            }
+            loading.set(false);
+        });
+    });
+
+    view! {
+        <div class="ty-page">
+            <PageHead title="最近播放" />
+            <ErrLine err=err />
+            <Show when=move || loading.get() fallback=|| ()>
+                <Spinner />
+            </Show>
+            <Show
+                when=move || !tracks.get().is_empty()
+                fallback=|| view! { <Empty text="还没有播放记录" /> }
+            >
+                <TrackTable tracks=tracks />
+            </Show>
+        </div>
+    }
+}
+
+// ───────────────────────── 文件夹 ─────────────────────────
+
+#[component]
+pub fn Folders(
+    #[prop(into, default = String::new())] root: String,
+    #[prop(into, default = String::new())] path: String,
+) -> impl IntoView {
+    let s = store();
+    let roots = RwSignal::new(Vec::<RootItem>::new());
+    let cur = RwSignal::new(Option::<FolderResp>::None);
+    let err = RwSignal::new(String::new());
+    let loading = RwSignal::new(true);
+    let root_sv = StoredValue::new(root.clone());
+    let path_sv = StoredValue::new(path.clone());
+
+    Effect::new(move |_| {
+        let _ = s.reload.get();
+        loading.set(true);
+        let root = root_sv.get_value();
+        let path = path_sv.get_value();
+        spawn_local(async move {
+            match api::roots().await {
+                Ok(v) => roots.set(v.items),
+                Err(e) => err.set(e),
+            }
+            match api::folders(&root, &path).await {
+                Ok(v) => cur.set(Some(v)),
+                Err(e) => err.set(e),
+            }
+            loading.set(false);
+        });
+    });
+
+    let root_sel = {
+        let root = root.clone();
+        let path = path.clone();
+        move || {
+            let path = path.clone();
+            roots
+                .get()
+                .into_iter()
+                .map(|r| {
+                    let active = r.path == root;
+                    let href = format!("#/folders?root={}", enc(&r.path));
+                    let p = path.clone();
+                    view! {
+                        <a class="ty-chip" class:active=active href=href title=p>
+                            <Icon name="i-folder" />
+                            <span>{r.path.clone()}</span>
+                            <em>{r.track_count}</em>
+                        </a>
+                    }
+                })
+                .collect_view()
+        }
+    };
+
+    let dirs = {
+        let root = root.clone();
+        move || {
+            let root = root.clone();
+            cur.get()
+                .map(|f| {
+                    f.dirs
+                        .into_iter()
+                        .map(|d| {
+                            let href = format!(
+                                "#/folders?root={}&path={}",
+                                enc(&root),
+                                enc(&d.path)
+                            );
+                            view! {
+                                <a class="ty-row" href=href>
+                                    <Icon name="i-folder" />
+                                    <span class="name">{d.name}</span>
+                                    <span class="dim">{format!("{} 首", d.tracks)}</span>
+                                </a>
+                            }
+                        })
+                        .collect_view()
+                })
+                .unwrap_or_default()
+        }
+    };
+
+    let tracks = RwSignal::new(Vec::<Track>::new());
+    Effect::new(move |_| {
+        let f = cur.get();
+        tracks.set(f.map(|f| f.tracks).unwrap_or_default());
+    });
+
+    let up = {
+        let root = root.clone();
+        let path = path.clone();
+        Memo::new(move |_| {
+            if path.is_empty() {
+                None
+            } else {
+                let p = path
+                    .rsplit_once('/')
+                    .map(|(a, _)| a.to_string())
+                    .unwrap_or_default();
+                Some(format!("#/folders?root={}&path={}", enc(&root), enc(&p)))
+            }
+        })
+    };
+
+    view! {
+        <div class="ty-page">
+            <PageHead title="文件夹" sub="按磁盘目录浏览" />
+            <div class="ty-chips">{root_sel}</div>
+            <ErrLine err=err />
+            <Show when=move || loading.get() fallback=|| ()>
+                <Spinner />
+            </Show>
+            <div class="ty-crumbs">
+                <Show when=move || up.get().is_some() fallback=|| ()>
+                    <a class="link" href=move || up.get().unwrap_or_default()>
+                        <Icon name="i-arrow-up" />
+                        "上一级"
+                    </a>
+                </Show>
+                <span class="dim">{move || path.clone()}</span>
+                <button
+                    class="ty-btn ghost"
+                    on:click=move |_| navigate("#/settings/storage")
+                >
+                    <Icon name="i-settings" />
+                    "管理曲库根"
+                </button>
+            </div>
+            <div class="ty-dirlist">{dirs}</div>
+            <Show
+                when=move || !tracks.get().is_empty()
+                fallback=|| view! { <Empty text="这个目录下没有曲目" /> }
+            >
+                <TrackTable tracks=tracks />
+            </Show>
+        </div>
+    }
+}

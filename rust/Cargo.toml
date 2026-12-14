@@ -1,0 +1,62 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tingyu-core",
+    "crates/tingyu-sources",
+    "crates/tingyu-server",
+    "crates/tingyu-cli",
+    "crates/tingyu-web",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+hex = "0.4"
+rand = "0.8"
+lofty = "0.18"
+walkdir = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "signal", "sync", "time", "process"] }
+tokio-util = "0.7"
+axum = "0.7"
+tower = "0.4"
+tower-http = { version = "0.5", features = ["trace"] }
+bytes = "1"
+base64 = "0.22"
+# 在线源（tingyu-sources）用：async + rustls，不引入 OpenSSL。
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "rustls-tls",
+    "stream",
+    "gzip",
+    "socks",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+# 口令摘要（PBKDF2-SHA256，210_000 轮，纯 Rust 实现）是唯一的重 CPU 热点：
+# 无优化构建下单次校验要 4s 量级（t63 实测 debug 登录中位数 4335ms），
+# 直接拖垮开发期的端到端验收；release 的 `opt-level = "z"` 也让它停在
+# 近 300ms。这里只给承载该算法的核心 crate 提优化级别，整体构建策略、
+# 体积目标和迭代轮数（与 Go 版一致的 210_000）都不动。
+[profile.dev.package.tingyu-core]
+opt-level = 2
+
+[profile.test.package.tingyu-core]
+opt-level = 2
+
+[profile.release.package.tingyu-core]
+opt-level = 3
