@@ -339,7 +339,7 @@ python tools\verify\perf_probe.py --bin D:\AItool\rust\target-perf\rq\release\ti
 python tools\verify\perf_probe.py --bin D:\AItool\rust\target-perf\release\tingyu.exe --label release `
   --only idle --idle-min 10
 
-# Go 对照（可选：需 go1.27+，解压 archive/go-tree-2026-12-14.zip 后 go build）
+# Go 对照（可选：需 go1.27+，解压 $env:TEMP/go-tree-2026-12-14.zip 后 go build）
 python tools\verify\perf_probe.py --kind go --bin "$env:TEMP\tingyu-perf\tingyu-go.exe" --label go `
   --only boot,scan,shapes,ladder --lib 5000 --qps 20,50,100,200 --load-secs 5
 

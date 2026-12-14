@@ -31,7 +31,7 @@
 Go 树源码快照**不在仓库里**（`archive/` 被 `.gitignore` 忽略），但可从 commit `3bfb1a0` 1:1 复算：
 
 ```powershell
-git archive --format=zip -o archive/go-tree-2026-12-14.zip 3bfb1a0 tingyu deploy-tingyu
+git archive --format=zip -o $env:TEMP/go-tree-2026-12-14.zip 3bfb1a0 tingyu deploy-tingyu
 ```
 
 - 产物：218 条目 / 892,476 B / SHA256 `F54056C49D6846A2788C657C06D73B62F7C9DCBCD501B88908B89202C1AF5C31`

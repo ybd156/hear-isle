@@ -19,10 +19,10 @@
 # 两种构建方式：
 #   A) 已有 linux/amd64 二进制（CI 走这条，秒级，与 Go 版命令行一致）：
 #        cargo build --release -p tingyu-server --locked
-#        cp rust/target/release/tingyu deploy/tingyu-linux-amd64
-#        docker buildx build --platform linux/amd64 --target runtime -t tingyu:local deploy
+#        cp rust/target/release/tingyu docker/tingyu-linux-amd64
+#        docker buildx build --platform linux/amd64 --target runtime -t tingyu:local docker
 #   B) 源码多阶段构建（不想在本机装 Rust；在**仓库根**执行，默认 target）：
-#        docker build -f deploy/Dockerfile -t tingyu:local .
+#        docker build -f docker/Dockerfile -t tingyu:local .
 #      （B 要求 `rust/crates/tingyu-web/dist` 已由 `trunk build --release` 生成并留在树里）
 #
 # 验证状态：本机 docker daemon 未运行（npipe 连不上），**未做镜像构建验证**；
@@ -76,7 +76,7 @@ COPY --chmod=0755 ${TINGYU_BIN} /usr/local/bin/tingyu
 USER app
 ENTRYPOINT ["/usr/local/bin/tingyu"]
 
-# ── 出口 2：源码多阶段构建的产物（`docker build -f deploy/Dockerfile .`）────────────
+# ── 出口 2：源码多阶段构建的产物（`docker build -f docker/Dockerfile .`）────────────
 FROM runtime-base AS from-source
 COPY --chmod=0755 --from=builder /src/target/release/tingyu /usr/local/bin/tingyu
 USER app

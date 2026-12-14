@@ -1,20 +1,20 @@
 # 听屿（Rust 版）单机 compose。替换原 deploy-tingyu/docker-compose.yml。
 #
 # 首次部署（1Panel / 裸 docker 都一样）：
-#   1. cp deploy/.env.example deploy/.env，把 SY_ADMIN_PASS 换成自己的值（至少 8 位）。
+#   1. cp docker/.env.example docker/.env，把 SY_ADMIN_PASS 换成自己的值（至少 8 位）。
 #      compose 里用 ${SY_ADMIN_PASS:?} ，变量没设时直接报错退出，不会悄悄用默认口令起服务。
 #   2. 准备二进制：CI 产物（ghcr.io 镜像不用管这步）或本地
 #        cargo build --release -p tingyu-server --locked
-#        cp rust/target/release/tingyu deploy/tingyu-linux-amd64
+#        cp rust/target/release/tingyu docker/tingyu-linux-amd64
 #      不想装 Rust 也可以让 docker 自己编：把 build 下的 image 换成
-#        build: { context: .., dockerfile: deploy/Dockerfile }
+#        build: { context: .., dockerfile: docker/Dockerfile }
 #      此时用默认 target（from-source，多阶段构建）。
 #   3. 数据目录交给容器用户（uid 10001），否则 bind mount 会让它写不了索引和日志：
 #        mkdir -p data && sudo chown -R 10001:10001 data
 #   4. docker compose up -d
 #
 # 默认走「拉现成镜像」（ghcr.io）。想在 NAS 上就地构建 Rust 镜像，把下面 service 里的
-# build: 注释块打开——两种 target 都列在注释里（runtime 需要 deploy/tingyu-linux-amd64，
+# build: 注释块打开——两种 target 都列在注释里（runtime 需要 docker/tingyu-linux-amd64，
 # from-source 不需要本机 Rust 工具链但要求 rust/crates/tingyu-web/dist 已生成）。
 #
 # 与 Go 版的环境变量差异（Go 名字现在都还有兜底，只是会打 WARN，详见 README「从 Go 版升级」）：
@@ -32,8 +32,8 @@ services:
     # ── 想就地构建时取消注释（二选一）─────────────────────────────────────────
     # build:
     #   context: ..
-    #   dockerfile: deploy/Dockerfile
-    #   # target: runtime      # 装载 deploy/tingyu-linux-amd64（CI 产物或 cargo build 后拷过来）
+    #   dockerfile: docker/Dockerfile
+    #   # target: runtime      # 装载 docker/tingyu-linux-amd64（CI 产物或 cargo build 后拷过来）
     #   target: from-source    # 容器内 cargo build --locked；要求 rust/crates/tingyu-web/dist 已生成
     #   args:
     #     RUST_IMAGE: rust:1.88-bookworm
@@ -48,7 +48,7 @@ services:
       # 日志固定写到 /data/logs：与旧版直跑时的路径一致，历史日志不丢
       SY_LOG: /data/logs/tingyu.log
       SY_ADMIN_USER: admin
-      SY_ADMIN_PASS: "${SY_ADMIN_PASS:?请先在 deploy/.env 里设置 SY_ADMIN_PASS（至少 8 位）}"
+      SY_ADMIN_PASS: "${SY_ADMIN_PASS:?请先在 docker/.env 里设置 SY_ADMIN_PASS（至少 8 位）}"
       SY_ADDR: ":52100"
       # 部署在 nginx / 1Panel 反向代理后面、挂在子路径下时填前缀，如 /tingyu；根路径留空
       # SY_BASE_PATH: ""

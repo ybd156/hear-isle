@@ -5,7 +5,7 @@
 #   3. docker compose up -d
 #
 # 升级镜像：docker compose pull && docker compose up -d
-# 需要自己从源码构建镜像时，用 deploy/docker-compose.yml。
+# 需要自己从源码构建镜像时，用 docker/docker-compose.yml。
 services:
   tingyu:
     image: ghcr.io/ybd156/tingyu:latest

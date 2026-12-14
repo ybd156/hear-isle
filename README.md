@@ -29,7 +29,7 @@ docker compose up -d                     # 浏览器开 http://服务器IP:52100
 > 反代不在私有网段时把它的网段写进 `SY_TRUSTED_CIDRS`；**开了 `SY_TRUST_PROXY` 就必须同时配它**，
 > 否则启动告警并强制关闭信任（默认整段私网会把 docker 网桥也算进去，见下方配置表）。
 
-需要自己构建镜像时用 `deploy/`（`Dockerfile` + `docker-compose.yml` + `.env.example`）。
+需要自己构建镜像时用 `docker/`（`Dockerfile` + `docker-compose.yml` + `.env.example`）。
 
 ---
 
@@ -72,7 +72,7 @@ cargo build --release -p tingyu-server
 | — | `TINGYU_NODE` | 自动探测 | LX 宿主用的 node 可执行文件（`SY_NODE` 作兜底并打 WARN） |
 
 旧名 `SY_LIBRARY` / `SY_LOG_FILE` 仍生效（启动各打一条 WARN）；`SY_ONLINE_TOKEN` / `SY_LX_PORT` /
-`SY_CFG_RAW` / `SY_CFG_OVERRIDE` 已不再读，启动会 WARN 提示删除。完整清单见 `deploy/.env.example`。
+`SY_CFG_RAW` / `SY_CFG_OVERRIDE` 已不再读，启动会 WARN 提示删除。完整清单见 `docker/.env.example`。
 
 ---
 
@@ -158,7 +158,7 @@ Subsonic 覆盖 `ping`/`getArtists`/`getAlbumList2`/`search3`/`stream`/`download
 rust/                Rust 工作区（core / sources / server / cli / web 五个 crate）
   crates/tingyu-web/   前端（Leptos + trunk，产物由 build.rs 内嵌进 server）
   crates/tingyu-*/     领域逻辑、各音乐源客户端、HTTP 层、CLI
-deploy/              从源码构建镜像：Dockerfile、compose、.env.example
+docker/              从源码构建镜像：Dockerfile、compose、.env.example
 docs/                契约、验收、安全、性能、兼容层文档（入口 docs/README.md）
   reference/         历史档案与外部参考（Go 时代快照、飞牛 App 源码副本）
 tools/verify/        验收与门禁脚本（run-e2e.ps1 是总入口）

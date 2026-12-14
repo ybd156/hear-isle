@@ -266,7 +266,7 @@ C6 `docs/api-surface-decisions.md`、C7 `docs/authz-parity.md`、C8 `docs/rust-e
 
 * `docs/README.md` 已重写为三段：**当前实现（活文档）** / **历史档案（Go 时代）** / **历史档案在哪**（快照路径 + SHA256 + 复算命令 + commit 锚点 `3bfb1a0`）；
   原来 4 条指向 `tingyu/` 的索引全部改成「当前看哪」。
-* 仓库根 `README.md`：`:201` 路由表指向 `rust/docs/api-contract.md`；结构块（原 `:208-211`）改为 `rust/` 五 crate + `online/` + `deploy/` + `archive/` + `tools/verify/`；
+* 仓库根 `README.md`：`:201` 路由表指向 `rust/docs/api-contract.md`；结构块（原 `:208-211`）改为 `rust/` 五 crate + `online/` + `docker/` + `archive/` + `tools/verify/`；
   「开发」段（原 `:220-233`）从 Go 命令改为 `cargo fmt/clippy/test` + `run-e2e.ps1`。
 * LX 协议从 `tingyu/lxhost/README.md` 迁到 **`docs/lxhost-protocol.md`** 并按 Rust 实现校订（两套后端差异、`--serve` 端口自协商、`code` 必须 base64），
   样例脚本放 `docs/samples/lx/`（与 Go 树内的同名文件逐字节相同）。
@@ -279,7 +279,7 @@ C6 `docs/api-surface-decisions.md`、C7 `docs/authz-parity.md`、C8 `docs/rust-e
 
 | # | 状态 | 证据 / 剩余动作 |
 |---|---|---|
-| 1 CI + Dockerfile | **已完成** | `.github/workflows/image.yml` 单 job 15 步：checkout → `dtolnay/rust-toolchain` → cargo 缓存/`cargo fetch` → `trunk build` 出 `dist/` → `cargo build --release` → 摆二进制 → `buildx` 依次构建**主镜像与 sidecar**（`build-push-action`）→ 保存/上传 artifact；Go 的 `setup-go`/`go build` 已删净。新增 `deploy/Dockerfile`（双 final stage：`runtime` 只拷二进制+web dist，`from-source` 可现场编译，供 `deploy/docker-compose.yml` 按需选）。**未在本机构建过镜像**（Docker 守护进程未运行），首次 push 后看 Actions |
+| 1 CI + Dockerfile | **已完成** | `.github/workflows/image.yml` 单 job 15 步：checkout → `dtolnay/rust-toolchain` → cargo 缓存/`cargo fetch` → `trunk build` 出 `dist/` → `cargo build --release` → 摆二进制 → `buildx` 依次构建**主镜像与 sidecar**（`build-push-action`）→ 保存/上传 artifact；Go 的 `setup-go`/`go build` 已删净。新增 `docker/Dockerfile`（双 final stage：`runtime` 只拷二进制+web dist，`from-source` 可现场编译，供 `docker/docker-compose.yml` 按需选）。**未在本机构建过镜像**（Docker 守护进程未运行），首次 push 后看 Actions |
 | 2 文档门面 | **已完成** | `docs/README.md` 三段式重写、`README.md:201/208-211/232-233` 四处改指当前实现、`rust/docs/api-contract.md:1-8` 真源改为本文档 |
 | 3 绿基线 | **已完成** | `cargo check --workspace --all-targets` 0 错；`tingyu-core` 488 passed（开 `rquickjs` 501 passed）；`tingyu-server` 205 passed；`run-e2e.ps1` `TOTAL=120 PASS=114 FAIL=0 SKIP=6 RESULT: PASS` |
 | 4 快照 + 留证 | **已完成** | 快照 `archive/go-tree-2026-12-14.zip`（892,476 B，SHA256 已记，可从 `3bfb1a0` 1:1 复算）；`archive/` 已入 `.gitignore:91`（不入库）；**不打 tag**，锚点用 commit sha `3bfb1a0`；`tingyu/data-real/` **定了：不删**，删树那天先移出仓库（步骤见 §6.1） |
