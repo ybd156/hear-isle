@@ -524,6 +524,12 @@ pub async fn restart(
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         if st2.restart_requested() {
+            // 这是**有意的**退出（前端点「重启」），但同样必须留痕：
+            // 否则运维只能看到进程消失，分不清是崩溃还是重启。
+            tracing::warn!(
+                "[exit] 按 /api/restart 请求退出（设计如此：exit(0)，由外部守护/新进程接管）pid={}",
+                std::process::id()
+            );
             std::process::exit(0);
         }
     });

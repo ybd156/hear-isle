@@ -200,6 +200,11 @@ pub async fn system_restart(
             let pid = child.id() as i64;
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(600));
+                // 与 library_api::restart 同一条规矩：有意退出也要留痕。
+                tracing::warn!(
+                    "[exit] 重启完成交接：新进程 pid={pid} 已拉起，本进程 pid={} 退出（exit(0)）",
+                    std::process::id()
+                );
                 std::process::exit(0);
             });
             Ok(ok(json!({ "restarting": true, "pid": pid })))

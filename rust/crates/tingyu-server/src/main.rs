@@ -25,41 +25,153 @@ use axum::Router;
 use crate::config::Config;
 use crate::state::AppState;
 
-fn init_tracing(log_file: Option<&std::path::Path>, rotate_mb: u64, keep: usize) {
+/// 初始化日志。
+///
+/// 返回 `(同一个 SharedLog, subscriber 是否装成功)`：
+/// - `SharedLog` 给 panic hook / 致命退出直写（panic 里**不能**再走 tracing，免得撞锁）；
+/// - `subscriber` 装成功时 `tracing::error!` 已经把话写进文件，`fatal` 就别再直写一遍
+///   （否则同一句退出原因会出现两行）。
+fn init_tracing(
+    log_file: Option<&std::path::Path>,
+    rotate_mb: u64,
+    keep: usize,
+) -> (Option<crate::logfile::SharedLog>, bool) {
     use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
-    let writer: BoxMakeWriter = match log_file {
+    let (writer, handle): (BoxMakeWriter, Option<crate::logfile::SharedLog>) = match log_file {
         // 双写：文件（带轮转）+ stderr。以前这里把文件 handle 直接丢掉、只返回
         // stderr，等于「配了日志文件但一个字都没写进去」——日志页 tail 永远是空。
         Some(p) => match crate::logfile::LogFile::open(p, rotate_mb, keep) {
-            Ok(lf) => BoxMakeWriter::new(crate::logfile::SharedLog::new(lf)),
+            Ok(lf) => {
+                let shared = crate::logfile::SharedLog::new(lf);
+                (BoxMakeWriter::new(shared.clone()), Some(shared))
+            }
             Err(e) => {
                 eprintln!("日志文件 {} 不可用：{e}（继续只写 stderr）", p.display());
-                BoxMakeWriter::new(std::io::stderr)
+                (BoxMakeWriter::new(std::io::stderr), None)
             }
         },
-        None => BoxMakeWriter::new(std::io::stderr),
+        None => (BoxMakeWriter::new(std::io::stderr), None),
     };
 
-    let _ = tracing_subscriber::fmt()
+    let installed = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info,tower_http=warn".into()),
         )
         .with_writer(writer)
         .with_target(false)
-        .try_init();
+        .try_init()
+        .is_ok();
+    (handle, installed)
+}
+
+/// 一行 panic 报告（纯函数，单测直接断言格式）。
+///
+/// 为什么要自己造：默认 hook 把「panic 消息 + 位置 + backtrace」打到 stderr，
+/// 而 GUI/服务化启动时 stderr 常常被丢弃 —— 用户侧看到的就是「进程莫名其妙没了，
+/// 日志一个字都没有」。这里把同一份信息同时写进日志文件。
+fn panic_report(msg: &str, location: &str, thread: &str, pid: u32, backtrace: &str) -> String {
+    format!(
+        "{} ERROR [panic] {msg} location={location} thread={thread} pid={pid}\n\
+         ⚠ 这是进程内的 panic；release 构建是 `panic=abort`，进程会立刻终止。\n\
+         {backtrace}\n",
+        crate::util::rfc3339(crate::util::now_unix())
+    )
+}
+
+fn payload_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "<非字符串 panic 载荷>".to_string()
+    }
+}
+
+/// 装 panic hook：写日志文件（同一份轮转）+ stderr。
+///
+/// 不调用被替换掉的默认 hook —— `panic_report` 已经包含消息/位置/线程/backtrace，
+/// 再调一次会把同样的话打两遍。
+fn install_panic_hook(log: Option<crate::logfile::SharedLog>) {
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let thread = std::thread::current()
+            .name()
+            .unwrap_or("<unnamed>")
+            .to_string();
+        let text = panic_report(
+            &payload_text(info.payload()),
+            &location,
+            &thread,
+            std::process::id(),
+            &std::backtrace::Backtrace::force_capture().to_string(),
+        );
+        if let Some(l) = log.as_ref() {
+            l.write_raw(text.as_bytes());
+        }
+        eprint!("{text}");
+    }));
+}
+
+/// 绑定失败的运维提示（纯函数，单测断言它把「可能已有实例在跑」说清楚）。
+fn bind_failure_hint(addr: &str) -> String {
+    format!(
+        "监听 {addr} 失败；若该地址已被占用，通常意味着已经有一个听屿实例在跑\
+         （本版没有单实例锁，端口是唯一的互斥手段），或 -addr/监听配置与另一个服务撞车"
+    )
+}
+
+/// 致命退出：**先留痕再退**。
+///
+/// 走 `tracing::error!` 打给 subscriber（正常的文件+stderr），再直写一次日志文件，
+/// 最后 `eprintln!` 兜底（subscriber 没初始化成功时只剩这条路）。
+fn fatal(
+    reason: &str,
+    detail: &str,
+    log: Option<&crate::logfile::SharedLog>,
+    traced: bool,
+) -> ! {
+    let line = format!(
+        "{} ERROR [exit] {reason}：{detail} pid={}\n",
+        crate::util::rfc3339(crate::util::now_unix()),
+        std::process::id()
+    );
+    if traced {
+        tracing::error!("[exit] {reason}：{detail}");
+    } else {
+        // subscriber 没装成功（日志文件打不开、或已被别人 init 过）：文件/stderr 只剩这条路。
+        if let Some(l) = log {
+            l.write_raw(line.as_bytes());
+        }
+        eprint!("{line}");
+    }
+    std::process::exit(2);
 }
 
 #[tokio::main]
 async fn main() {
     let cfg = crate::config::load();
-    init_tracing(cfg.log_file.as_deref(), cfg.log_rotate_mb, cfg.log_keep);
+    let (log, traced) = init_tracing(cfg.log_file.as_deref(), cfg.log_rotate_mb, cfg.log_keep);
+    install_panic_hook(log.clone());
     // 配置阶段（tracing 还没初始化）攒下的告警在这里补打：旧 `.env` 里改了名
     // 或已不再生效的变量，必须让运维在启动日志里看得见，不能静默忽略。
     for w in &cfg.boot_warnings {
         tracing::warn!("[config] {w}");
     }
+    // 进程身份先落地：事后对照「哪次启动、哪个 pid、什么参数」全靠这一行。
+    tracing::info!(
+        "[boot] pid={} exe={:?} cwd={:?} addr={} args={:?}",
+        std::process::id(),
+        std::env::current_exe().ok(),
+        std::env::current_dir().ok(),
+        cfg.listen_addr(),
+        std::env::args().skip(1).collect::<Vec<_>>()
+    );
     if let Some(p) = cfg.log_file.as_deref() {
         tracing::info!(
             "[boot] 日志写入 {}（轮转 {} MiB × {} 份）",
@@ -67,13 +179,14 @@ async fn main() {
             cfg.log_rotate_mb,
             cfg.log_keep
         );
+    } else {
+        tracing::info!("[boot] 未配置日志文件（SY_LOG_FILE / -log）：只有 stderr，退出原因不会留在文件里");
     }
 
-        let state = match AppState::boot(cfg.clone()).await {
+    let state = match AppState::boot(cfg.clone()).await {
         Ok(s) => Arc::new(s),
         Err(e) => {
-            eprintln!("启动失败：{e}");
-            std::process::exit(2);
+            fatal("启动失败（状态初始化）", &e.to_string(), log.as_ref(), traced);
         }
     };
 
@@ -84,8 +197,12 @@ async fn main() {
     let listener = match tokio::net::TcpListener::bind(&addr).await {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("监听 {addr} 失败：{e}");
-            std::process::exit(2);
+            fatal(
+                &bind_failure_hint(&addr),
+                &e.to_string(),
+                log.as_ref(),
+                traced,
+            );
         }
     };
     tracing::info!(
@@ -103,11 +220,18 @@ async fn main() {
 
     if let Err(e) = serve.await {
         tracing::error!("服务异常退出：{e}");
+    } else {
+        tracing::info!("[exit] 服务循环已结束（graceful shutdown）");
     }
 
     if state.restart_requested() {
         tracing::info!("收到重启请求，进程退出后由外部守护拉起");
     }
+    tracing::info!(
+        "[exit] 进程正常收尾退出 pid={} restart={}",
+        std::process::id(),
+        state.restart_requested()
+    );
     state.db.save();
 }
 
@@ -502,5 +626,120 @@ mod trace_tests {
         assert_eq!(out.matches("DEBUG").count(), 1, "4xx 必须是 DEBUG：\n{out}");
         assert_eq!(out.matches("WARN").count(), 2, "502/504 必须是 WARN：\n{out}");
         assert_eq!(out.matches("ERROR").count(), 1, "500 才是 ERROR：\n{out}");
+    }
+}
+
+/// t88：退出必须留痕。
+///
+/// 事故现象是「进程不见了、日志一个字都没有」。这里把三类留痕做成可执行护栏：
+/// 1. 每个 `process::exit(` 的前文必须已经交代了「[exit] + 原因」（源码级扫描，
+///    防止以后有人新加一条静默退出）；
+/// 2. panic hook 必须把消息/位置/线程/backtrace 写进日志文件（用真实 hook + 真 panic 验）；
+/// 3. 端口占用的提示必须点名「可能已有实例在跑」（用户侧最容易遇到的退出原因）。
+#[cfg(test)]
+mod exit_tests {
+    use super::*;
+
+    /// 静默退出的源码级扫描窗口（字节）。退出前那句 WARN/ERROR 一般就在几十字节内。
+    const LOOKBACK: usize = 800;
+
+    fn assert_exits_are_logged(name: &str, source: &str) {
+        // 本测试自己的源码里也有 "process::exit(" 字面量，扫到它之前先截断。
+        let src = match source.split("mod exit_tests").next() {
+            Some(s) => s,
+            None => source,
+        };
+        // 只认真正的调用形式 `std::process::exit(`：注释里写 `process::exit(` 不算，
+        // 否则本测试自己的文档会把扫描带偏。
+        let needle = "std::process::exit(";
+        let mut at = 0usize;
+        let mut found = 0usize;
+        while let Some(pos) = src[at..].find(needle) {
+            let abs = at + pos;
+            found += 1;
+            // 中文在源码里有，按字节切片会踩 char boundary —— 按字符取窗口。
+            let window: String = src[..abs]
+                .chars()
+                .rev()
+                .take(LOOKBACK)
+                .collect::<Vec<char>>()
+                .into_iter()
+                .rev()
+                .collect();
+            assert!(
+                window.contains("[exit]"),
+                "{name} 在偏移 {abs} 处有 process::exit 但前文没有 `[exit]` 留痕句：\n{window}"
+            );
+            at = abs + needle.len();
+        }
+        assert!(found > 0, "{name} 里应至少有一处 process::exit（扫描基准）");
+    }
+
+    /// 三个在 scope 内的退出点：main（启动/监听失败）、library_api（/api/restart）、
+    /// system_api（重启后交接退出）。见 tingyu-sources/src/bin/bench.rs 的第四处
+    /// （基准程序，非服务进程，不属于「服务静默退出」）。
+    #[test]
+    fn every_process_exit_is_preceded_by_a_log_line() {
+        assert_exits_are_logged("main.rs", include_str!("main.rs"));
+        assert_exits_are_logged("api/library_api.rs", include_str!("api/library_api.rs"));
+        assert_exits_are_logged("api/system_api.rs", include_str!("api/system_api.rs"));
+    }
+
+    #[test]
+    fn panic_report_carries_message_location_thread_and_backtrace() {
+        let text = panic_report(
+            "boom",
+            "src/main.rs:42:7",
+            "main",
+            4242,
+            "   0: backtrace_frame",
+        );
+        assert!(text.contains("[panic]"), "要有可 grep 的标记：{text}");
+        assert!(text.contains("boom"));
+        assert!(text.contains("location=src/main.rs:42:7"));
+        assert!(text.contains("thread=main"));
+        assert!(text.contains("pid=4242"));
+        assert!(text.contains("backtrace_frame"), "必须带 backtrace：{text}");
+        assert!(text.contains("panic=abort"), "要提醒 release 会直接 abort：{text}");
+    }
+
+    /// 真实 hook + 真 panic：断言它确实写进了日志文件（而不是只去 stderr）。
+    #[test]
+    fn panic_hook_writes_into_the_log_file() {
+        let dir = std::env::temp_dir().join(format!("tingyu-panic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let path = dir.join("t.log");
+        let shared = crate::logfile::SharedLog::new(
+            crate::logfile::LogFile::open(&path, 0, 3).expect("打开日志"),
+        );
+
+        let prev = std::panic::take_hook();
+        install_panic_hook(Some(shared));
+        let caught = std::panic::catch_unwind(|| panic!("t88 故意 panic：验证 hook 落盘"));
+        std::panic::set_hook(prev);
+
+        assert!(caught.is_err(), "catch_unwind 应当捕到 panic");
+        let text = std::fs::read_to_string(&path).expect("读日志");
+        assert!(text.contains("[panic]"), "hook 没写进文件：{text}");
+        assert!(text.contains("t88 故意 panic"));
+        assert!(text.contains("location="));
+        assert!(
+            text.contains("panic_hook_writes_into_the_log_file"),
+            "要能定位到是哪个测试/代码位置：{text}"
+        );
+        assert!(
+            text.contains("backtrace") || text.contains("   0: ") || text.contains("at "),
+            "必须带 backtrace：{text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_failure_hint_names_the_likely_cause() {
+        let h = bind_failure_hint("0.0.0.0:52100");
+        assert!(h.contains("0.0.0.0:52100"), "要带上具体地址：{h}");
+        assert!(h.contains("实例"), "必须点名「可能已有实例在跑」：{h}");
+        assert!(h.contains("端口"), "要说明端口是唯一互斥手段：{h}");
     }
 }

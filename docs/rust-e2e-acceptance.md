@@ -959,6 +959,8 @@ handler 当场中断——**不发请求、不改 `aria-pressed`、不写日志*
 
 **仍不能证明的事**：「exe 里嵌的就是当前这份 dist」。`-SkipBuild` 时 exe 早于 dist 只会得到一条 WARN（实测差 64.6 分钟）——真正的权威判据要等 t82 的 `GET /api/system/web-meta`（`source=dist|exe-side|explicit|embedded`），届时把第 6 条 WARN 换成端点比对。
 
+> **t91 补充（这条 WARN 现在是恒定行）**：它原本只在「exe 早于 dist」时被 append，导致 `-SkipBuild` 与非 `-SkipBuild` 的 `TOTAL` 不同（128 ↔ 129）。t91 起该行恒定输出（早于 → `WARN`、不早于 → `PASS(exe newer)`、无 `--exe` → `SKIP`），**三个方向都不参与 `RESULT` 判定**，`dist` 组恒为 6 行，`TOTAL` 不再随构建次序变化。用户可见的判读说明写在 §12 开头。
+
 ### 10.12 登录是 CPU 热点：同步 PBKDF2 会饿死 worker（t63 实测，已修）
 
 **现象**（同一台 16 核机，`POST /api/auth/login` 与 `/api/track/list` 同进程）：
@@ -1053,6 +1055,29 @@ Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" |
 ```
 
 同样的原则适用于其它会起子进程的验收（ffmpeg 转码、node LX 宿主）：**谁的子进程谁负责收**，收不掉就在 `RESULT` 里标出来，别留给下一个人。
+
+### 11.1 进程「莫名其妙没了」怎么判：先看 `[exit]` / `[panic]`，再看启动方式（t88）
+
+t79 真机验证时出现过一次「跑在 62311 的服务端自行退出、Windows 事件日志 0 条」。t88 把这件事做成可判读的：
+
+**先查日志**（`SY_LOG`/`SY_LOG_FILE` 指定的文件，或 stderr）。t88 起所有退出都留痕：
+
+| 日志行 | 含义 | 退出码 |
+|---|---|---|
+| `ERROR [exit] 监听 … 失败；若该地址已被占用，通常意味着已经有一个听屿实例在跑…` | 端口被占用（本版**没有单实例锁**，端口是唯一互斥手段） | `2` |
+| `ERROR [exit] 启动失败（状态初始化）：…` | 数据目录/配置初始化失败 | `2` |
+| `WARN [exit] 按 /api/restart 请求退出…` / `INFO [exit] 进程正常收尾退出 pid=… restart=true` | 有人点了「重启」（有意的） | `0` |
+| `WARN [exit] 重启完成交接：新进程 pid=… 已拉起来，本进程… 退出` | `/api/system/restart` 交接（有意的） | `0` |
+| `ERROR [panic] <消息> location=<文件:行:列> thread=… pid=…` + 缩进 backtrace | 进程内 panic（release 是 `panic=abort`，进程立刻终止） | 非 0 |
+| 一条都没有，且 `ExitCode` 是 `-1` / `3221225786 (0xC000013A)` | **外部带走**：父 shell/任务回收、控制台关闭、Job Object 终止 | 外部决定 |
+
+**结论与启动方式（t88 实测）**：
+
+- 20 次 `Start-Process -PassThru` 启停：20/20 就绪（510–680 ms），**0 次「未主动停止却已退出」**；我们主动 `Stop-Process -Force` 的退出码恒为 `-1`。
+- 「父 shell 结束会不会带走子进程」实测：由**短命**的 `powershell -Command Start-Process …` 拉起，父进程退出 6 秒后子进程仍存活且 `/healthz` 返回 200 → **普通父进程退出不会带走它**。真正会带走的是**控制台关闭**（`0xC000013A`）与**Job Object 回收**（CI/task runner 常把子进程放进 job，任务结束整组杀掉）。
+- 因此：**不要把它当「前台命令」跑在会退出的 shell/任务里**。验收与部署都用「脱离当前会话」的方式启动：`Start-Process`（可加 `-RedirectStandardOutput/-RedirectStandardError`）或服务管理器/容器；在 CI 里跑完就杀是可以的（那属于主动停止），但要预期退出码是 `-1`，不要当成失败。
+- 反向用法：看到退出码 `2` + 上面那条 `[exit] 监听…` 就说明**端口被另一个实例占着**，别去猜是不是崩溃。
+
 ---
 
 ## 12. 三道闸门：源码纯净度 / UI 真点击 / 包完整性（t67 建，t78·t81 定稿）
@@ -1062,6 +1087,8 @@ HTTP 断言再全，也覆盖不到三件事：**网页里的点击到底成不�
 - 纯净度：**默认跑**（`-SkipPurity` 可跳），`hits>0` → 直接进 `RESULT: FAIL`。
 - UI 真点击：**默认关**，`-UiProbe` 打开，独立结论行 `UIPROBE_RESULT`（失败也让脚本 exit 1）。
 - 包完整性：**默认跑**（e2e 的 `check_dist_gate`），硬 FAIL 进 `RESULT`，时间戳只 WARN。
+
+> **`TOTAL` 从此是恒定值（t91）**：`dist` 组的「exe vs dist 新旧」那一行原来是**条件行**（只在 exe 早于 dist 时才出现），于是同一条命令会因「谁先构建」在 `TOTAL=128 / 129` 之间跳，读者得重新判断「是掉断言还是自然少一行」。t91 把它改成**恒定输出**：exe 早于 dist → `WARN`，不早于 → `PASS(exe newer)`，没传 `--exe` → 记一行 `SKIP`；**三个方向都不影响退出码与 `DIST_RESULT`，也永远不参与 `RESULT` 判定**。现在同一份源码 + 同一组开关，`dist` 组恒为 **6 行**，`TOTAL` 与「exe/dist 新旧」无关（仍会随外网状态变 SKIP，那是 §10.11① 的另一回事）。
 
 ### 12.1 静态纯净性闸门 `tools/verify/probe_purity_check.py`
 

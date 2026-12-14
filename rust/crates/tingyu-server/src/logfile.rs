@@ -116,6 +116,17 @@ impl SharedLog {
             .map(|g| g.path().to_path_buf())
             .unwrap_or_default()
     }
+
+    /// 绕过 `tracing` 直接写一段字节。
+    ///
+    /// 专给「subscriber 可能已经不在了」的两条路径用：panic hook 与致命退出
+    /// （`main::fatal`）。它们必须落到同一个文件、共享同一份轮转计数，否则
+    /// 进程死掉时那句话会散到另一个句柄里、轮转阈值也算错。
+    pub fn write_raw(&self, buf: &[u8]) {
+        if let Ok(mut g) = self.0.lock() {
+            let _ = g.write_bytes(buf);
+        }
+    }
 }
 
 /// 每次 `make_writer` 拿到的一次性写入器。
