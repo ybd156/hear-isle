@@ -2,8 +2,8 @@
 
 > 历史档案：本文的 Go 行号引用指向已移除的 Go 实现，原文见 3bfb1a0（归档复算命令见 docs/README.md）。
 
-> **最新（t97：SSRF 9 条 + SVG/声明说谎 4 条进默认断言，`tingyu.exe` 112,105,472 B / mtime 2026-12-15 03:31:17，全量构建，`BUILD_TARGET_DIR=D:\AItool\rust\target`）**：
-> `TOTAL=142 PASS=136 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（56.8s）→ **`RESULT: PASS`**；同日 `-SkipBuild`（112,097,280 B @02:58:36）同为 `142/136/0/6`（56.6s）。
+> **最新（t97：SSRF 9 条 + SVG/声明说谎 4 条进默认断言，`tingyu.exe` 112,138,240 B / mtime 2026-12-15 03:44:56，全量构建，`BUILD_TARGET_DIR=D:\AItool\rust\target`）**：
+> `TOTAL=142 PASS=136 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（56.9s）→ **`RESULT: PASS`**；同日 `-SkipBuild`（112,105,472 B @03:31:17）同为 `142/136/0/6`（57.0s）。
 > 比 t91 的 129 多 **13 行** = §3.10 的 SSRF 9 条（全部打本机、**不走 `net_assert`**：回环直连 / 十进制 / 八进制 / 云元数据 / `file://` / `gopher://` / 白名单放行仍拒 / 本机 `302→内网` 被前置拦截 / 公网 `302` 不跟随）+ §3.11 的 SVG 与「声明说谎」4 条（上游 svg → 502 / 同源位图正例 200 `image/png`+`private` / 声明 `image/png` 而字节非位图 → 200 + 位图 CT + `nosniff` / 本地上传 svg 封面 → `image/svg+xml`+`nosniff`+CSP `sandbox`）。
 > **同一批断言在 t92 落地前的旧 exe（112,038,400 B @02:23:57）上是 7 条红**：`http://127.0.0.1:<自身端口>/healthz` **直接 200** 且回 `{"code":0,"data":{"ok":true,…}}`、元数据请求 502 且 body 带 `error sending request for url (http://169.254.169.254/…)`（P3 端口 oracle）。既证明断言会红，也说明 `-SkipBuild` 撞上陈旧二进制时 SSRF 是敞开的——判读与处置见 §10.14。
 >
@@ -435,7 +435,7 @@ Invoke-WebRequest "http://127.0.0.1:$Port/api/online/cover?id=kugou:最佳损友
 - **t97 的三次运行不是三次一致（2026-12-15 03:11–03:32）**：
 - `142/136/0/6 PASS`（`-SkipBuild`，57.0s，exe 112,105,472 @03:31:17）；**改判据前**同构建是 `142/135/0/7`（第 3 行当时记 SKIP，captain 裁定后转 PASS，TOTAL 不变）；
   - **`82/72/6/4 FAIL`（64.8s）**——`74` 条断言压根没跑到：`subsonic` 4 条与 `fnos password-login` 全是 `http=0`，说明**被测进程中途没了**；同时段另一成员正在 `cargo build`（`EXE_MTIME` 在两次运行之间从 02:58 跳到 03:18、03:31），`BUILD_TARGET_DIR` 同为 `D:\AItool\rust\target`。判读：**并发构建/占锁导致的实例消失**，不是断言回归；处理办法是等构建停下重跑（§8 的锁只防"两个脚本同时跑"，防不住别人直接用 cargo 覆盖 exe）；
-- `142/136/0/6 PASS`（全量构建复跑，见下）。
+- `142/136/0/6 PASS`（全量构建，56.9s，exe 112,138,240 @03:44:56）→ 与上一轮逐行一致，**判据改动后仍 FAIL=0**。
   → **同一构建连跑两次一致才认基线**；遇到 `TOTAL` 骤降 + 大量 `http=0`，先看 `EXE_MTIME`/`GIT_DIRTY_COUNT` 是否在动，别把它算成产品问题。
 
 ---
@@ -1160,7 +1160,8 @@ t79 真机验证时出现过一次「跑在 62311 的服务端自行退出、Win
 
 | 日志行 | 含义 | 退出码 |
 |---|---|---|
-| `ERROR [exit] 监听 … 失败；若该地址已被占用，通常意味着已经有一个听屿实例在跑…` | 端口被占用（本版**没有单实例锁**，端口是唯一互斥手段） | `2` |
+| `ERROR [exit] 数据目录已被另一个听屿实例占用：<data_dir>（pid=…，监听 …，启动于 …）` | 同一份数据目录已有实例（t95 起有 OS 级单实例锁：Windows `LockFileEx`、Unix `flock`，锁在 `<data_dir>/.lock` 的第 0 字节） | `2` |
+| `ERROR [exit] 监听 … 失败；若该地址已被占用，通常是端口被别的听屿实例占着…` | 端口被占用（不同数据目录、同端口，或与他人都不是听屿的服务撞车） | `2` |
 | `ERROR [exit] 启动失败（状态初始化）：…` | 数据目录/配置初始化失败 | `2` |
 | `WARN [exit] 按 /api/restart 请求退出…` / `INFO [exit] 进程正常收尾退出 pid=… restart=true` | 有人点了「重启」（有意的） | `0` |
 | `WARN [exit] 重启完成交接：新进程 pid=… 已拉起来，本进程… 退出` | `/api/system/restart` 交接（有意的） | `0` |
@@ -1172,7 +1173,8 @@ t79 真机验证时出现过一次「跑在 62311 的服务端自行退出、Win
 - 20 次 `Start-Process -PassThru` 启停：20/20 就绪（510–680 ms），**0 次「未主动停止却已退出」**；我们主动 `Stop-Process -Force` 的退出码恒为 `-1`。
 - 「父 shell 结束会不会带走子进程」实测：由**短命**的 `powershell -Command Start-Process …` 拉起，父进程退出 6 秒后子进程仍存活且 `/healthz` 返回 200 → **普通父进程退出不会带走它**。真正会带走的是**控制台关闭**（`0xC000013A`）与**Job Object 回收**（CI/task runner 常把子进程放进 job，任务结束整组杀掉）。
 - 因此：**不要把它当「前台命令」跑在会退出的 shell/任务里**。验收与部署都用「脱离当前会话」的方式启动：`Start-Process`（可加 `-RedirectStandardOutput/-RedirectStandardError`）或服务管理器/容器；在 CI 里跑完就杀是可以的（那属于主动停止），但要预期退出码是 `-1`，不要当成失败。
-- 反向用法：看到退出码 `2` + 上面那条 `[exit] 监听…` 就说明**端口被另一个实例占着**，别去猜是不是崩溃。
+- 反向用法：看到退出码 `2` + `[exit] 数据目录已被另一个听屿实例占用` 就是**同一份数据目录已有实例**（不是崩溃）；看到 `[exit] 监听…` 则是**端口**被占。两条都带 pid 与监听地址，按需 `Stop-Process -Id <pid>` 或换 `-addr`/`-data` 即可。
+- `.lock` 的权威是**锁本身**：锁被占时即使元数据里的 pid 已不存在也不抢（外部 Kill 打 `-1`，按 pid 判活去抢会把「两个实例都在跑」这种真事故掩盖掉）。进程被强杀时锁由内核释放，直接重启即可；**正常退出 / `/api/restart` 会删掉 `.lock`**，只有硬掉电这类才可能留下文件 —— 那时锁本身是空闲的，下次启动照拿不误（不需要人工删）。
 
 ### 11.2 feature 构建跑 e2e 崩到 `TOTAL=69`：不是 QuickJS，且现在会打退出码（t96）
 

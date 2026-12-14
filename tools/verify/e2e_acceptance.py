@@ -2709,7 +2709,21 @@ def check_svg_and_proxy_mime(ctx):
     #     （第 6 条的设计，「127.0.0.1 在白名单里也照样拒」），所以只能挑白名单内的
     #     公网 host。httpbin 的 `/response-headers` 能**只改响应头不改 body**：
     #     声明 `image/png`、body 是 60 字节 JSON → 正好是「声明会说谎」的最小样本。
-    name3 = "声明说谎(头 image/png / 字节非位图) → 502 且 CT 不是 image/*"
+    name3 = "声明说谎(头 image/png / 字节非位图) → 200 位图 CT + nosniff"
+    # captain 裁定（t97）：改成**改判据不改代码**——判据不再是「必须 502」，而是
+    # 「200 + Content-Type 落在位图白名单 + 有 nosniff」。理由：`pick_mime` 规则 1
+    # 已在信任声明**之前**按字节拦掉 svg（真正危险的那类）；规则 2 采信位图声明是
+    # 刻意的——真实 CDN 常给 `image/jpeg` 返回 webp 字节，强制「声明==嗅探」会把正常
+    # 图打成 502。残余风险是「非位图字节被标成 image/png」，配 `nosniff` 只破图、不
+    # 执行脚本（P3）。**别记 SKIP**：SKIP 会让人误以为是环境问题。
+    bitmap_ct = {
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+        "image/gif",
+        "image/bmp",
+        "image/avif",
+    }
     if not net_ok:
         rep.add(tag, name3, SKIP, 0, "外网不可达（需要 httpbin.org 在直链白名单内）")
     else:
@@ -2719,31 +2733,18 @@ def check_svg_and_proxy_mime(ctx):
             timeout=40,
         )
         b = body_of(r)
-        ct3 = ctype(r)
-        if r.status == 502 and "上游不是可用图片" in b:
-            rep.add(tag, name3, PASS, r.status, "502 + body=%s" % brief(b, 100))
-        elif r.status == 200 and ct3.startswith("image/"):
-            # 现状：白名单内的声明被直接采信（`pick_mime` 规则 2，单测
-            # `proxy_image_never_returns_svg_and_marks_bitmaps_nosniff` 也是这么写的），
-            # 所以「声明 png + 非位图字节」会被原样发出（nosniff + image/png，浏览器
-            # 只会显示破图，不会执行脚本）。**这是与 captain 判据的设计冲突**，不是
-            # 脚本 bug：判 SKIP 并留待裁定，避免把待议的设计写成绿灯或红条。
-            rep.add(
-                tag,
-                name3,
-                SKIP,
-                r.status,
-                "设计采信白名单（media_api.rs:191-193）→ 200 %s，无脚本执行风险；"
-                "待裁定是否改为按字节校验" % (ct3 or "-"),
-            )
-        else:
-            rep.add(
-                tag,
-                name3,
-                FAIL,
-                r.status,
-                "content-type=%s body=%s" % (ct3 or "-", brief(b, 120)),
-            )
+        ct3 = (ctype(r) or "").split(";")[0].strip()
+        ns3 = (r.header("x-content-type-options") or "").lower()
+        ok3 = r.status == 200 and ct3 in bitmap_ct and ns3 == "nosniff"
+        rep.add(
+            tag,
+            name3,
+            PASS if ok3 else FAIL,
+            r.status,
+            "content-type=%s nosniff=%s bytes=%d —— 字节与声明不一致时按声明服务，"
+            "靠 nosniff + 位图白名单兜底（见 §3.11）"
+            % (ct3 or "-", ns3 or "-", len(r.raw)),
+        )
 
     # ── 4) 本地 svg 封面：允许存，但必须带 sandbox CSP ──────────────────────
     name4 = "本地 svg 封面 → 200 image/svg+xml + nosniff + CSP sandbox"
