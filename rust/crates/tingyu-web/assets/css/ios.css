@@ -1,0 +1,546 @@
+/* =============================================================================
+   iOS 材料语言 + 动效层（t104）
+   -----------------------------------------------------------------------------
+   只做「材质与运动」，不改版式骨架、不改配色来源（色值全在 tokens.css）。
+   动效只用 transform / opacity / filter，禁动画 width / height / top / left。
+   常驻动画元素只有两处加 will-change：播放条、侧栏当前项指示条。
+   ============================================================================= */
+
+/* ---------------------------------------------------------------- 1. 页面切换 */
+/* .ty-page 由路由切换时整体重挂（app.rs 的 Router 用 move || 生成子树），
+   所以「节点挂载即播放一次」就等价于「路由变化播放一次」，同一路由内数据刷新
+   不会重建节点 → 不会重放。动画只跑一次（both），不依赖 JS 计时器。 */
+@keyframes page-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.ty-main > .ty-page {
+  animation: page-enter var(--dur-3) var(--ease-ios) both;
+}
+
+/* 登录卡是整页覆盖，不需要位移入场（会与遮罩叠加显得晃） */
+.ty-main > .login-wrap,
+.ty-main > .ty-login {
+  animation: page-fade var(--dur-3) var(--ease-ios) both;
+}
+
+@keyframes page-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+/* ------------------------------------------------------------ 2. 列表 stagger */
+/* 前 12 行按 index × 22ms 依次淡入上移；滚动加载的后续批次（第 13 行起）不再播放。
+   用 nth-child 的静态规则实现，不做 JS 计时器，也不给后续批次加类。 */
+@keyframes row-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.ty-page .ty-list > .ty-row:nth-child(-n+12),
+.ty-page .tracks tbody tr:nth-child(-n+12),
+.ty-page .grid > .card:nth-child(-n+12),
+.ty-page .grid-cards > .ty-chart-card:nth-child(-n+12) {
+  animation: row-enter var(--dur-2) var(--ease-ios) both;
+}
+
+.ty-page .ty-list > .ty-row:nth-child(1),
+.ty-page .tracks tbody tr:nth-child(1),
+.ty-page .grid > .card:nth-child(1),
+.ty-page .grid-cards > .ty-chart-card:nth-child(1) { animation-delay: 0ms; }
+
+.ty-page .ty-list > .ty-row:nth-child(2),
+.ty-page .tracks tbody tr:nth-child(2),
+.ty-page .grid > .card:nth-child(2),
+.ty-page .grid-cards > .ty-chart-card:nth-child(2) { animation-delay: var(--stagger-step); }
+
+.ty-page .ty-list > .ty-row:nth-child(3),
+.ty-page .tracks tbody tr:nth-child(3),
+.ty-page .grid > .card:nth-child(3),
+.ty-page .grid-cards > .ty-chart-card:nth-child(3) { animation-delay: calc(var(--stagger-step) * 2); }
+
+.ty-page .ty-list > .ty-row:nth-child(4),
+.ty-page .tracks tbody tr:nth-child(4),
+.ty-page .grid > .card:nth-child(4),
+.ty-page .grid-cards > .ty-chart-card:nth-child(4) { animation-delay: calc(var(--stagger-step) * 3); }
+
+.ty-page .ty-list > .ty-row:nth-child(5),
+.ty-page .tracks tbody tr:nth-child(5),
+.ty-page .grid > .card:nth-child(5),
+.ty-page .grid-cards > .ty-chart-card:nth-child(5) { animation-delay: calc(var(--stagger-step) * 4); }
+
+.ty-page .ty-list > .ty-row:nth-child(6),
+.ty-page .tracks tbody tr:nth-child(6),
+.ty-page .grid > .card:nth-child(6),
+.ty-page .grid-cards > .ty-chart-card:nth-child(6) { animation-delay: calc(var(--stagger-step) * 5); }
+
+.ty-page .ty-list > .ty-row:nth-child(7),
+.ty-page .tracks tbody tr:nth-child(7),
+.ty-page .grid > .card:nth-child(7),
+.ty-page .grid-cards > .ty-chart-card:nth-child(7) { animation-delay: calc(var(--stagger-step) * 6); }
+
+.ty-page .ty-list > .ty-row:nth-child(8),
+.ty-page .tracks tbody tr:nth-child(8),
+.ty-page .grid > .card:nth-child(8),
+.ty-page .grid-cards > .ty-chart-card:nth-child(8) { animation-delay: calc(var(--stagger-step) * 7); }
+
+.ty-page .ty-list > .ty-row:nth-child(9),
+.ty-page .tracks tbody tr:nth-child(9),
+.ty-page .grid > .card:nth-child(9),
+.ty-page .grid-cards > .ty-chart-card:nth-child(9) { animation-delay: calc(var(--stagger-step) * 8); }
+
+.ty-page .ty-list > .ty-row:nth-child(10),
+.ty-page .tracks tbody tr:nth-child(10),
+.ty-page .grid > .card:nth-child(10),
+.ty-page .grid-cards > .ty-chart-card:nth-child(10) { animation-delay: calc(var(--stagger-step) * 9); }
+
+.ty-page .ty-list > .ty-row:nth-child(11),
+.ty-page .tracks tbody tr:nth-child(11),
+.ty-page .grid > .card:nth-child(11),
+.ty-page .grid-cards > .ty-chart-card:nth-child(11) { animation-delay: calc(var(--stagger-step) * 10); }
+
+.ty-page .ty-list > .ty-row:nth-child(12),
+.ty-page .tracks tbody tr:nth-child(12),
+.ty-page .grid > .card:nth-child(12),
+.ty-page .grid-cards > .ty-chart-card:nth-child(12) { animation-delay: var(--stagger-max); }
+
+/* ------------------------------------------------------- 3. hover / 按压 */
+/* 只给指针设备；触屏不做位移（避免「点一下弹一下」）。不动 padding/margin。 */
+@media (hover: hover) and (pointer: fine) {
+  .card,
+  .ty-chart-card,
+  .ty-list > .ty-row,
+  .tracks tbody tr,
+  .ty-card {
+    transition:
+      transform var(--dur-2) var(--ease-ios),
+      box-shadow var(--dur-2) var(--ease-ios),
+      background-color var(--dur-2) var(--ease-ios);
+  }
+
+  .card:hover,
+  .ty-chart-card:hover,
+  .ty-card:hover {
+    transform: translateY(-1px);
+    box-shadow: var(--elev-2);
+  }
+
+  .ty-list > .ty-row:hover,
+  .tracks tbody tr:hover {
+    transform: translateY(-1px);
+    box-shadow: var(--elev-1);
+  }
+}
+
+.card:active,
+.ty-chart-card:active,
+.ty-btn:active,
+.seg-btn:active,
+.icon-btn:active {
+  transform: scale(0.96);
+  transition-duration: var(--dur-1);
+}
+
+.tracks tbody tr:active,
+.ty-list > .ty-row:active {
+  transform: scale(0.995);
+  transition-duration: var(--dur-1);
+}
+
+/* ---------------------------------------------------------------- 4. 毛玻璃 */
+.ty-top {
+  background: var(--glass-bg);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  box-shadow: var(--hairline);
+  border-bottom: 0;
+  transition: box-shadow var(--dur-2) var(--ease-ios);
+}
+
+/* 滚动后加一层浅阴影（class 由 app.rs 的 scroll 监听切换，节流一帧） */
+.ty-top.scrolled {
+  box-shadow: var(--hairline), var(--elev-1);
+}
+
+.ty-rail {
+  background: var(--glass-bg);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  box-shadow: inset -0.5px 0 0 var(--line);
+  border-right: 0;
+}
+
+.player {
+  background: var(--glass-bg);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  border: 0.5px solid var(--line);
+  will-change: transform;
+}
+
+.drawer {
+  background: var(--glass-bg);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  border-left: 0.5px solid var(--line);
+}
+
+/* --------------------------------------------------- 5. 侧栏当前项指示条 */
+/* 共享元素指示条需要跨路由的单一元素（Leptos 里每个 nav 项是独立节点，
+   拿不到稳定共享节点），按工单给的降级方案：每项 ::before 的 scaleY(0)→1
+   + 颜色渐变，绝不用 left/top 动画。 */
+.ty-nav-item {
+  position: relative;
+}
+
+.ty-nav-item::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 3px;
+  height: 18px;
+  margin-top: -9px;
+  border-radius: var(--r-pill);
+  background: linear-gradient(180deg, var(--accent-fill), var(--accent));
+  transform: scaleY(0);
+  transform-origin: center;
+  opacity: 0;
+  transition:
+    transform var(--dur-3) var(--ease-spring),
+    opacity var(--dur-2) var(--ease-ios);
+  will-change: transform;
+}
+
+.ty-nav-item.on::before {
+  transform: scaleY(1);
+  opacity: 1;
+}
+
+.ty-nav-item.on {
+  background: var(--accent-wash);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* ---------------------------------------------------------------- 6. 按钮 */
+.ty-btn {
+  background: var(--accent-fill);
+  color: var(--accent-ink);
+  transition:
+    filter var(--dur-1) var(--ease-ios),
+    background-color var(--dur-2) var(--ease-ios),
+    box-shadow var(--dur-2) var(--ease-ios),
+    transform var(--dur-1) var(--ease-ios);
+}
+
+.ty-btn:hover {
+  filter: brightness(1.04);
+}
+
+.ty-btn:active {
+  filter: brightness(0.97);
+}
+
+.ty-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  filter: none;
+  transform: none;
+}
+
+.ty-btn.ghost {
+  background: transparent;
+  border: 1px solid var(--line);
+  color: var(--content);
+}
+
+.ty-btn.ghost:hover {
+  background: var(--row-hover);
+  border-color: var(--line-strong);
+}
+
+.icon-btn {
+  transition:
+    background-color var(--dur-1) var(--ease-ios),
+    color var(--dur-1) var(--ease-ios),
+    transform var(--dur-1) var(--ease-ios);
+}
+
+.icon-btn:active {
+  transform: scale(0.92);
+}
+
+/* -------------------------------------------------------- 7. 骨架屏 shimmer */
+/* 现有骨架是 .ph 占位块（早期 JS 时代的 .skeleton 已不存在），统一在这里给扫光。 */
+@keyframes shimmer {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(100%); }
+}
+
+.ph,
+.skel {
+  position: relative;
+  overflow: hidden;
+  background: var(--surface-sunken);
+}
+
+.ph::after,
+.skel::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--surface-raised) 60%, transparent) 50%,
+    transparent 100%
+  );
+  transform: translateX(-100%);
+  animation: shimmer var(--dur-4) linear infinite;
+  animation-duration: 1.2s;
+}
+
+/* ------------------------------------------- 8. 播放器进度/音量：scaleX 填充 */
+/* 填充改由 --fill（0..1，player_bar.rs 在每次 value 变化时写）驱动，
+   不再依赖原生 ::-moz-range-progress 的宽度增长；webkit 用同一变量画渐变。 */
+input[type="range"]::-webkit-slider-runnable-track {
+  background:
+    linear-gradient(
+        to right,
+        var(--accent-fill) 0 calc(var(--fill, 0) * 100%),
+        var(--track) calc(var(--fill, 0) * 100%) 100%
+      );
+}
+
+input[type="range"]::-moz-range-progress {
+  background: var(--accent-fill);
+}
+
+input[type="range"]:hover::-webkit-slider-thumb,
+input[type="range"]:focus-visible::-webkit-slider-thumb {
+  transform: scale(1.15);
+  box-shadow:
+    0 0 0 3px var(--thumb-halo),
+    0 0 0 calc(3px + var(--ring-width)) var(--ring-color),
+    var(--elev-1);
+}
+
+input[type="range"]:active::-webkit-slider-thumb {
+  transform: scale(1.15);
+}
+
+/* ------------------------------------------------------------ 9. 焦点可见性 */
+/* 全站统一：2px + offset 2px，颜色走 --accent-ring（高对比档自动变 3px）。 */
+:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: var(--ring);
+  outline-offset: var(--ring-offset);
+  border-radius: var(--r-xs);
+}
+
+/* 已有分散覆盖收敛到这里（原来的 2px solid var(--accent) / offset 1px 各写各的） */
+.seg-btn:focus-visible,
+input[type="range"]:focus-visible,
+.search input:focus-visible {
+  outline: var(--ring);
+  outline-offset: var(--ring-offset);
+}
+
+/* 搜索框：input 自身不再画环，由 .ty-search 的 focus-within 画（看得见，且不双环） */
+.ty-search input:focus-visible {
+  outline: none;
+}
+
+.ty-search:focus-within {
+  border-color: var(--accent-ring);
+  box-shadow: 0 0 0 3px var(--accent-wash);
+}
+
+/* ------------------------------------------------ 10. segmented / sheet 语汇 */
+.seg {
+  background: var(--surface-sunken);
+  border: 0.5px solid var(--line);
+  border-radius: var(--r-sm);
+  padding: 3px;
+}
+
+.seg-btn {
+  border-radius: calc(var(--r-sm) - 2px);
+  transition:
+    background-color var(--dur-2) var(--ease-ios),
+    color var(--dur-2) var(--ease-ios),
+    box-shadow var(--dur-2) var(--ease-ios),
+    transform var(--dur-1) var(--ease-ios);
+}
+
+.seg-btn.on {
+  background: var(--surface-raised);
+  color: var(--content);
+  border-color: transparent;
+  box-shadow: var(--elev-1);
+}
+
+@keyframes sheet-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.modal {
+  background: var(--scrim);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+}
+
+.modal-card {
+  border-radius: 22px;
+  animation: sheet-in var(--dur-4) var(--ease-ios) both;
+  box-shadow: var(--elev-3);
+}
+
+/* 抓手条：纯装饰，不占 DOM（sheet 语汇的一部分） */
+.modal-card::before {
+  content: "";
+  display: block;
+  width: 36px;
+  height: 5px;
+  margin: 6px auto 0;
+  border-radius: var(--r-pill);
+  background: var(--line-strong);
+  opacity: 0.7;
+  flex: none;
+}
+
+.drawer {
+  transition:
+    transform var(--dur-3) var(--ease-ios),
+    visibility 0s linear var(--dur-3);
+}
+
+/* ---------------------------------------------------- 11. inset grouped 列表 */
+.ty-list,
+.ty-dirlist,
+.tracks-wrap {
+  border: 0.5px solid var(--line);
+  border-radius: var(--r-md);
+  overflow: hidden;
+}
+
+.ty-row,
+.ty-dirlist > *,
+.tracks tbody tr {
+  border-bottom: 0.5px solid var(--line);
+}
+
+.ty-row:last-child,
+.ty-dirlist > *:last-child,
+.tracks tbody tr:last-child {
+  border-bottom: 0;
+}
+
+/* ------------------------------------------------------------- 12. 滚动条 */
+* {
+  scrollbar-width: thin;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--line-strong) 40%, transparent);
+  border: 0;
+  border-radius: var(--r-pill);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--line-strong) 80%, transparent);
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* --------------------------------------------------- 13. 数字列 tabular */
+.num,
+.mono,
+.t,
+td.num,
+.pl-seek .t {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+/* =============================================================================
+   14. 减弱动效：全部降到 1ms，页面切换只留透明度，stagger 取消
+   ============================================================================= */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-delay: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
+
+  /* 页面切换只保留透明度（不位移） */
+  .ty-main > .ty-page {
+    animation: page-fade 1ms linear both;
+  }
+
+  /* stagger 取消：所有行同时出现 */
+  /* 注意 specificity：基准规则是 `…:nth-child(-n+12)`（0,3,1），这里必须 !important
+     才压得住，否则只改了时长、名字仍是 row-enter（实测踩过） */
+  .ty-page .ty-list > .ty-row:nth-child(-n+12),
+  .ty-page .tracks tbody tr:nth-child(-n+12),
+  .ty-page .grid > .card:nth-child(-n+12),
+  .ty-page .grid-cards > .ty-chart-card:nth-child(-n+12) {
+    animation-name: page-fade !important;
+    animation-delay: 0ms !important;
+    animation-duration: 1ms !important;
+  }
+
+  /* 骨架屏变静态灰块 */
+  .ph::after,
+  .skel::after {
+    animation: none;
+    display: none;
+  }
+
+  /* hover 位移与按压缩放一并取消（只保留颜色/阴影变化） */
+  .card:hover,
+  .ty-chart-card:hover,
+  .ty-card:hover,
+  .ty-list > .ty-row:hover,
+  .tracks tbody tr:hover,
+  .card:active,
+  .ty-chart-card:active,
+  .ty-btn:active,
+  .seg-btn:active,
+  .icon-btn:active {
+    transform: none;
+  }
+}

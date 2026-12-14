@@ -1,6 +1,9 @@
 //! 根组件与布局壳：侧栏 / 顶栏 / 主区 / 播放条 / 抽屉 / 全局弹层。
 
 use leptos::prelude::*;
+use std::cell::Cell;
+use std::rc::Rc;
+use wasm_bindgen::JsCast;
 
 use crate::components::dialog::DialogHost;
 use crate::components::drawers::{LyricsDrawer, QueueDrawer};
@@ -34,6 +37,21 @@ pub fn App() -> impl IntoView {
     let s = store();
     let key = move || nav_key(&s.route.get()).to_string();
     let logged = move || s.user.get().is_some();
+
+    // 顶栏「滚动后加阴影」：监听 .ty-main 的 scroll（被动 + 100ms 节流）。
+    // 用自由函数而不是在 view! 里直接 dyn_into —— 事件处理器纯净性闸门
+    // (tools/verify/probe_purity_check.py) 禁止在视图宏里做 DOM 类型转换。
+    let scrolled = RwSignal::new(false);
+    let last_ms: Rc<Cell<f64>> = Rc::new(Cell::new(0.0));
+    // 路由变化回到内容区顶部：.ty-main 是滚动容器，不 reset 会让新页面停在半腰
+    let main_ref = NodeRef::<leptos::html::Main>::new();
+    Effect::new(move |_| {
+        let _ = s.route.get();
+        if let Some(el) = main_ref.get() {
+            el.set_scroll_top(0);
+            scrolled.set(false);
+        }
+    });
 
     view! {
         <div class="ty-shell" class:side-open=move || s.sidebar.get()>
@@ -77,7 +95,7 @@ pub fn App() -> impl IntoView {
                 </div>
             </aside>
 
-            <header class="ty-top">
+            <header class="ty-top" class:scrolled=move || scrolled.get()>
                 <button
                     class="icon-btn ty-burger"
                     title="菜单"
@@ -91,7 +109,11 @@ pub fn App() -> impl IntoView {
                 </div>
             </header>
 
-            <main class="ty-main">
+            <main
+                class="ty-main"
+                node_ref=main_ref
+                on:scroll=move |ev| on_main_scroll(&ev, scrolled, &last_ms)
+            >
                 <Show when=logged fallback=|| view! { <views::login::Login /> }>
                     <Router s=s />
                 </Show>
@@ -103,6 +125,21 @@ pub fn App() -> impl IntoView {
             <DialogHost />
             <Toast />
         </div>
+    }
+}
+
+/// `.ty-main` 滚动回调：离顶超过 4px 就给顶栏加 `.scrolled`（阴影），
+/// 100ms 节流避免每帧写信号。放在视图宏外，闸门允许。
+fn on_main_scroll(ev: &web_sys::Event, out: RwSignal<bool>, last: &Rc<Cell<f64>>) {
+    let now = js_sys::Date::now();
+    if now - last.get() < 100.0 {
+        return;
+    }
+    last.set(now);
+    if let Some(t) = ev.current_target() {
+        if let Ok(el) = t.dyn_into::<web_sys::Element>() {
+            out.set(el.scroll_top() > 4);
+        }
     }
 }
 

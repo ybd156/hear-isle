@@ -118,6 +118,7 @@ pub fn PlayerBar() -> impl IntoView {
                         max="100"
                         step="0.1"
                         prop:value=move || format!("{:.2}", pct())
+                        style=move || format!("--fill:{:.4}", pct() / 100.0)
                         on:input=seek
                     />
                     <span class="t num">{move || fmt_dur(s.dur.get())}</span>
@@ -146,6 +147,10 @@ pub fn PlayerBar() -> impl IntoView {
                     prop:value=move || {
                         let v = if s.muted.get() { 0.0 } else { s.volume.get() };
                         format!("{:.0}", v * 100.0)
+                    }
+                    style=move || {
+                        let v = if s.muted.get() { 0.0 } else { s.volume.get() };
+                        format!("--fill:{v:.4}")
                     }
                     on:input=vol
                 />
