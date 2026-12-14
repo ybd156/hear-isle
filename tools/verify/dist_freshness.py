@@ -20,7 +20,10 @@ wasm 与 22:36 那个包 sha256 逐字节相同（95530822EB06C273 / 84,529,296 
 软 WARN（只提示，不进 RESULT: FAIL）
   4. rust/crates/tingyu-web/src/** 的最新 mtime 比 dist 产物新 → 「dist 可能过期
      （内容相同则无害）」；
-  5. 被测 exe 的 mtime 早于 dist 最新产物 → 「exe 内嵌的可能是旧包」（-SkipBuild 场景）。
+5. 被测 exe 与 dist 的新旧对比 → **恒定输出一行**，只读参考、永不参与判定（t91）。
+   exe 早于 dist 打 WARN，晚于则 PASS(exe newer)，未传 --exe 记 SKIP；都是为了
+   `TOTAL` 与「谁先构建」无关。t77 实证 mtime 会被 trunk 的 CopyFile 保留源 mtime
+   污染（重建后 wasm 逐字节相同），所以这一行从来不是判据。
 
 只能证明「包自身一致 / 齐全」，不能证明「exe 里嵌的就是这份 dist」——那要等 t82 的
 `GET /api/system/web-meta`（source=dist|exe-side|explicit|embedded）。
@@ -332,19 +335,53 @@ def check(dist_dir: str, src_dir: str = "", exe: str = ""):
                 % ((src_new - newest_src_from_stamp) / 60.0)
             )
 
-    # ---- 5) WARN：exe 比 dist 旧
+    # ---- 5) 只读参考：exe 与 dist 的新旧对比
+    #     这一行**恒定输出**（t91）：它曾经是条件行，导致同一条命令在不同构建态势下
+    #     dist 组少一行，TOTAL 于是 128/129 之间跳，读者分不清「掉断言」还是「自然少一行」。
+    #     方向永远不影响退出码与 DIST_RESULT —— 只是给人看的一行。
+    #     t77 实证：`trunk build` 用 CopyFile 复制 wasm 并保留源 mtime，且
+    #     `cargo clean -p tingyu-web` 不重跑 bindgen → 重建后的 wasm 可能**逐字节相同**
+    #     却 mtime 更旧。mtime 因此不能当判据（包是否当前看 build-stamp.json 与
+    #     index.html 引用齐全度，即上面 1)-3) 那几条）。
+    exe_row = "exe vs dist 新旧（只读参考，不进 RESULT）"
+    mtime_caveat = (
+        "只读参考，不作判据：mtime 会被 trunk 的 CopyFile 保留源 mtime 污染"
+        "（t77 实证：重建后 wasm 与旧包逐字节相同）"
+    )
     if exe and os.path.isfile(exe) and os.path.isdir(dist_dir):
         exe_m = os.path.getmtime(exe)
         dist_new, dist_p = _newest(
             _walk_files(dist_dir, exts=(".js", ".css", ".wasm", ".html", ".json", ".svg"))
         )
-        if dist_new and exe_m < dist_new - 1:
+        if not dist_new:
+            rows.append(
+                {"name": exe_row, "status": "SKIP", "detail": "dist 里没有可比对的产物文件；" + mtime_caveat}
+            )
+        elif exe_m < dist_new - 1:
             msg = (
-                "exe 早于 dist（%s < %s，差 %.1f 分钟）——-SkipBuild 时 exe 内嵌的可能是旧包"
-                % (_fmt_ts(exe_m), _fmt_ts(dist_new), (dist_new - exe_m) / 60.0)
+                "exe 早于 dist（%s < %s，差 %.1f 分钟）——-%s"
+                % (_fmt_ts(exe_m), _fmt_ts(dist_new), (dist_new - exe_m) / 60.0, mtime_caveat)
             )
             warns.append(msg)
-            rows.append({"name": "exe vs dist 新旧（只 WARN）", "status": "PASS", "detail": "WARN| " + msg})
+            rows.append({"name": exe_row, "status": "PASS", "detail": "WARN| " + msg})
+        else:
+            rows.append(
+                {
+                    "name": exe_row,
+                    "status": "PASS",
+                    "detail": "PASS(exe newer)| exe 不早于 dist（exe=%s ≥ dist=%s）；%s"
+                    % (_fmt_ts(exe_m), _fmt_ts(dist_new), mtime_caveat),
+                }
+            )
+    else:
+        why = "未传 --exe" if not exe else "exe 不存在：%s" % _rel(exe)
+        rows.append(
+            {
+                "name": exe_row,
+                "status": "SKIP",
+                "detail": "SKIP| %s（该行只为让 dist 组行数恒定，不参与判定）" % why,
+            }
+        )
 
     counts = {"pass": 0, "fail": 0, "skip": 0, "warn": len(warns)}
     for r in rows:
