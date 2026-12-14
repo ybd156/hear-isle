@@ -467,7 +467,14 @@ def check_dist_gate(ctx):
 
     # ---- 前端源码纯净度（PURITY）：伪造 handler 一律 FAIL
     purity = os.path.join(os.path.dirname(os.path.abspath(__file__)), "probe_purity_check.py")
+    if ctx.get("skip_purity"):
+        ctx["purity_info"] = {"status": "SKIP", "reason": "-skip-purity"}
+        rep.purity = ctx["purity_info"]
+        rep.add("purity", "PURITY|hits==0", SKIP, "-", "按 -SkipPurity 跳过（ps1 会单独打印 PURITY| 行）")
+        return
     if not (src_dir and os.path.isdir(src_dir) and os.path.isfile(purity)):
+        ctx["purity_info"] = {"status": "SKIP", "reason": "缺 src 目录或脚本"}
+        rep.purity = ctx["purity_info"]
         rep.add("purity", "PURITY|hits==0", SKIP, "-", "缺 src 目录或 probe_purity_check.py，跳过")
         return
     try:
@@ -481,13 +488,24 @@ def check_dist_gate(ctx):
         )
         out = (proc.stdout or "") + (proc.stderr or "")
     except Exception as e:  # noqa: BLE001
+        ctx["purity_info"] = {"status": "SKIP", "reason": "执行失败：%s" % e}
+        rep.purity = ctx["purity_info"]
         rep.add("purity", "PURITY|hits==0", SKIP, "-", "执行失败：%s" % e)
         return
     m = re.search(r"PURITY\|files=(\d+)\|handlers=(\d+)\|hits=(\d+)", out)
     if not m:
+        ctx["purity_info"] = {"status": "SKIP", "reason": "无汇总行"}
+        rep.purity = ctx["purity_info"]
         rep.add("purity", "PURITY|hits==0", SKIP, "-", "输出里没有 PURITY| 汇总行：%s" % brief(out, 160))
         return
     files, handlers, hits = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    ctx["purity_info"] = {
+        "status": "FAIL" if hits else "PASS",
+        "files": files,
+        "handlers": handlers,
+        "hits": hits,
+    }
+    rep.purity = ctx["purity_info"]
     detail = "files=%d handlers=%d hits=%d" % (files, handlers, hits)
     if hits:
         first = [ln for ln in out.splitlines() if ln.startswith("HIT")][:3]
@@ -2822,6 +2840,8 @@ def mode_run(args):
         "dist_dir": getattr(args, "dist", "") or "",
         "web_src": getattr(args, "web_src", "") or "",
         "exe_path": getattr(args, "exe", "") or "",
+        "skip_purity": bool(getattr(args, "skip_purity", False)),
+        "purity_info": {},
     }
 
     # 扫描是后台任务：等曲库出现曲目（最多 20s）
@@ -2870,6 +2890,8 @@ def emit(rep, args):
             "total": len(rep.rows),
             "retried": rep.retried,
             "flaky_fail": len(rep.flaky_failed()),
+            # t81：ps1 的 `PURITY|files=…|hits=…` 汇总行直接读这里，避免两个进程各扫一遍
+            "purity": getattr(rep, "purity", None),
             "retry_policy": {
                 "max": RETRY_MAX,
                 "backoff_s": list(RETRY_BACKOFF),
@@ -2969,6 +2991,11 @@ def main(argv=None):
         "--authz",
         action="store_true",
         help="额外跑全量越权矩阵（authz_matrix.py，TOTAL 会 +23 条）",
+    )
+    p2.add_argument(
+        "--skip-purity",
+        action="store_true",
+        help="跳过前端源码纯净度扫描（ps1 的 -SkipPurity；该行记 SKIP，不影响其余断言）",
     )
 
     sub.add_parser("selftest-log", help="自测：ERROR 窗口断言能不能变红（本地，不起服务）")

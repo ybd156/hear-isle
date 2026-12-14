@@ -42,6 +42,7 @@ param(
     [switch]$Authz,                     # 额外跑全量越权矩阵（authz_matrix.py，TOTAL +21）
     [switch]$Backfill,                  # 额外跑 cover_backfill 四段复核（cover_backfill_check.py）
     [switch]$UiProbe,                   # 真鼠标收藏回归（默认关：要 Chrome；结论单列 UIPROBE_RESULT）
+    [switch]$SkipPurity,                # 跳过前端源码纯净度闸门（该行记 SKIP；默认必跑）
     [switch]$UiHeaded,                  # -UiProbe 时显示 Chrome 窗口（默认 --headless=new）
     [int]$UiClicks = 10,                # -UiProbe 点击次数
     [string]$Node = 'node',             # -UiProbe 用的 node（≥20，需全局 fetch/WebSocket）
@@ -411,6 +412,8 @@ $exitCode = 1
     $uiNote = ''                     # -UiProbe 时的汇总行（UIPROBE|PASS|…），单独打印
     $uiFail = $false                 # -UiProbe 有 FAIL 时置真（同样不污染 e2e 的 RESULT）
     $uiJson = Join-Path $tmp 'uiprobe.json'
+    $purityNote = '；PURITY|SKIP'   # -SkipPurity 或脚本缺失时
+    $purityFail = $false            # hits>0 时置真（同时 e2e 已记 FAIL → RESULT 自然是 FAIL）
 try {
     if (-not $ready) {
         Write-Host '!! 服务在超时前未就绪，打印启动日志：' -ForegroundColor Red
@@ -429,6 +432,8 @@ try {
             '--json-out', $resultJson
         )
         if ($Authz) { $pyArgs += '--authz' }
+        # 纯净度闸门是默认路径的一部分；-SkipPurity 只是把它记成 SKIP（不让它拖红 RESULT）。
+        if ($SkipPurity) { $pyArgs += '--skip-purity' }
         & $Python @pyArgs
         $exitCode = $LASTEXITCODE
         # 断言的 TOTAL / RETRIED / FLAKY_FAIL 由 python 写进结果 JSON，
@@ -439,6 +444,18 @@ try {
                 $pyTotal = [int]$rj.total
                 $pyRetried = [int]$rj.retried
                 $pyFlaky = [int]$rj.flaky_fail
+                # t81：纯净度闸门的汇总行由 python 侧扫描结果带出来（同一份扫描，不重复跑）。
+                if ($rj.purity) {
+                    $pStatus = [string]$rj.purity.status
+                    if ($pStatus -eq 'PASS' -or $pStatus -eq 'FAIL') {
+                        $purityNote = '；PURITY|files={0}|handlers={1}|hits={2}' -f $rj.purity.files, $rj.purity.handlers, $rj.purity.hits
+                        if ($pStatus -eq 'FAIL') { $purityFail = $true }
+                    } else {
+                        $purityNote = '；PURITY|SKIP ' + [string]$rj.purity.reason
+                    }
+                } else {
+                    $purityNote = '；PURITY|SKIP 结果里没有 purity 字段'
+                }
             } catch {
                 Warn "解析结果 JSON 失败（RETRIED 将显示 n/a）：$($_.Exception.Message)"
             }
@@ -539,6 +556,10 @@ Write-Host ''
 Write-Host ("BUILD_TARGET_DIR={0}" -f $buildTarget)
 Write-Host ("BUILD_REUSED={0}" -f $(if ($BuildDir) { 'explicit' } else { $buildReused }))
 Write-Host ("EXE_BYTES={0}  EXE_MTIME={1}  GIT_DIRTY_COUNT={2}" -f $exeBytes, $exeMtime, $dirty)
+# 纯净度闸门的汇总行（默认路径必跑；-SkipPurity 时是 SKIP）：hits>0 时 e2e 侧已记 FAIL，
+# 所以 RESULT 自然是 FAIL，这里只是把「扫了多少文件、命中几条」显式写出来。
+Write-Host ($purityNote -replace '^；', '') -ForegroundColor $(if ($purityFail) { 'Red' } else { 'Gray' })
+
 if ($exitCode -eq 0) {
     Write-Host ("RESULT: PASS  (TOTAL={0} RETRIED={1} FLAKY_FAIL={2} BUILD_TARGET_DIR={3} BUILD_REUSED={4} EXE_BYTES={5} EXE_MTIME={6} GIT_DIRTY_COUNT={7}；无 FAIL 项，SKIP 见上方明细)" -f $pyTotal, $pyRetried, $pyFlaky, $buildTarget, $(if ($BuildDir) { 'explicit' } else { $buildReused }), $exeBytes, $exeMtime, $dirty) -ForegroundColor Green
 } else {
@@ -563,5 +584,5 @@ if ($uiNote -and $uiNote -ne '') {
 }
 
 # 任一附加闸门失败都让整轮非零退出（CI 才能拦住），但 RESULT 行仍只描述 e2e 矩阵。
-if ($bfFail -or $uiFail) { if ($exitCode -eq 0) { $exitCode = 1 } }
+if ($bfFail -or $uiFail -or $purityFail) { if ($exitCode -eq 0) { $exitCode = 1 } }
 exit $exitCode

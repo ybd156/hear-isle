@@ -2,7 +2,12 @@
 
 > 历史档案：本文的 Go 行号引用指向已移除的 Go 实现，原文见 3bfb1a0（归档复算命令见 docs/README.md）。
 
-> **最新（t78 包完整性闸门落地，`tingyu.exe` 111,435,776 B / mtime 2026-12-15 00:12:39，`BUILD_TARGET_DIR=D:\AItool\rust\target`、`-SkipBuild`）**：
+> **最新（t81：t76/t77 修好后复验 + 纯净度进默认流程，`tingyu.exe` 111,974,400 B / mtime 2026-12-15 01:39:05，全量构建，`BUILD_TARGET_DIR=D:\AItool\rust\target`）**：
+> `TOTAL=128 PASS=122 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（54.9s）→ **`RESULT: PASS`**，`PURITY|files=50|handlers=168|hits=0`，`UIPROBE|PASS|clicks=10 posts=10 codes=200×10 flips=10/10 panics=0 favs=0→2 dom=2`。
+> 两轮一致：`-SkipBuild -UiProbe` 复跑同为 `128/122/0/6`（56.3s）、`favs=0→2 dom=2`；`-SkipPurity` 时 `128/121/0/7`（多 1 条 SKIP）。TOTAL 比 t78 少 1 行**不是掉断言**：`dist` 组里的 `exe-vs-dist 时间戳` 只在 exe 早于 dist 时出现（`-SkipBuild` 才会撞上），这次 exe 01:39 > dist 01:17，该行自然不出现；`dist` 仍 5 行 + `purity` 1 行。
+> t67 报的那条真缺陷已关闭：`POST /api/favorite {"on":true,"trackId":"…"}` 现在 10/10 回 200（t76 补 alias），并且服务端**真的落库**——探针把计数 fetch 补上 `Authorization: Bearer <localStorage.ty_token>` 后读回 `favs=0→2`、DOM `aria-pressed=true` 也是 2，两者对账一致（改之前这个计数恒为 0，是**探针自己瞎**，不是产品没落库，详见 §12.2）。
+>
+> **前一轮（t78 包完整性闸门落地，`tingyu.exe` 111,435,776 B / mtime 2026-12-15 00:12:39，`BUILD_TARGET_DIR=D:\AItool\rust\target`、`-SkipBuild`）**：
 > `TOTAL=129 PASS=123 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（57.7s）→ **`RESULT: PASS`**。新增 7 行：`dist` 6 行（index 存在 / 引用资源齐全 12 个 / build-stamp 缺失记 SKIP / SRI 2 个匹配 / src-vs-dist 只 WARN / exe-vs-dist 只 WARN）+ `purity` 1 行（`files=50 handlers=168 hits=0`）。**mtime 只出 WARN，不进 FAIL**——判据与实证见 §10.11 ⑥、§3.9。
 >
 > **前一轮（t66 半开连接真断言落地，`tingyu.exe` 111,393,792 B / mtime 2026-12-14 23:18:06，`BUILD_TARGET_DIR=D:\AItool\rust\target`、服务端带 `SY_ONLINE_DIRECT_HOSTS=httpbin.org,127.0.0.1`）**：
@@ -89,7 +94,7 @@ pwsh -NoProfile -File tools\verify\run-e2e.ps1 -SkipBuild -CleanStale
 
 ---
 
-## 3. 断言矩阵与逐项结果（t11 快照 47 条 → t33 基线 65 条 → 收口 97 条 → t37/t47 复核 102 条 → t56 复验 115 条 → t66 121 条 → t78 包完整性闸门 129 条）
+## 3. 断言矩阵与逐项结果（t11 快照 47 条 → t33 基线 65 条 → 收口 97 条 → t37/t47 复核 102 条 → t56 复验 115 条 → t66 121 条 → t78 包完整性闸门 129 条 → t81 纯净度并入默认 128 条）
 
 标记：**PASS** 契约满足；**FAIL** 契约被违反；**SKIP** 环境/素材不具备（原因见第 4 节）。
 
@@ -1050,9 +1055,13 @@ Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" |
 同样的原则适用于其它会起子进程的验收（ffmpeg 转码、node LX 宿主）：**谁的子进程谁负责收**，收不掉就在 `RESULT` 里标出来，别留给下一个人。
 ---
 
-## 12. UI 与源码闸门（t67 新增：`-UiProbe` + `probe_purity_check.py`）
+## 12. 三道闸门：源码纯净度 / UI 真点击 / 包完整性（t67 建，t78·t81 定稿）
 
-HTTP 断言再全，也覆盖不到两件事：**网页里的点击到底成不成**、**探针自己有没有动被测对象**。t67 给这两件事各装了一道闸门，默认都**不**参与基线判定（基线仍然是 §2 那条命令），需要时显式打开。
+HTTP 断言再全，也覆盖不到三件事：**网页里的点击到底成不成**（前端契约、DOM 落点）、**探针自己有没有动被测对象**（wasm 反噬）、**被测的包是不是当前这份**（产物陈旧）。t67 先把前两件装成闸门，t78 把第三件从「mtime 判陈旧」改成内容判据，t81 把纯净度接进默认路径。**分工与判读见 §12.3，第一次接手建议先读那一节。**
+
+- 纯净度：**默认跑**（`-SkipPurity` 可跳），`hits>0` → 直接进 `RESULT: FAIL`。
+- UI 真点击：**默认关**，`-UiProbe` 打开，独立结论行 `UIPROBE_RESULT`（失败也让脚本 exit 1）。
+- 包完整性：**默认跑**（e2e 的 `check_dist_gate`），硬 FAIL 进 `RESULT`，时间戳只 WARN。
 
 ### 12.1 静态纯净性闸门 `tools/verify/probe_purity_check.py`
 
@@ -1068,6 +1077,24 @@ python tools\verify\probe_purity_check.py --root . --list-handlers   # 打印 16
 - **自测（证明这闸门会红）**：往 `tracklist.rs` 注入 3 处（花括号体 `console::log_1`、`e.get_attribute("class")`、单表达式 `on:mouseup=|_| console::log_1(..)`）→ 扫描器报 **3 条 HIT**、`PURITY_RESULT: FAIL`、退出码 1；按原始字节写回后 `SHA_BEFORE == SHA_AFTER`（`6401bdf3…507b`），`git diff --stat -- rust` 与注入前逐字节一致，再扫回到 0 命中。
 - 实现上踩过的两个坑，写在这里免得后人重踩：`\bconsole::log\b` **匹配不到** `console::log_1(`（右边界失效）→ 用 `console::log\w*`；闭包体定位若按「遇到 `>` 结束」，会把 JSX 标签的 `>` 当成闭包结尾、把后面兄弟节点的处理器一起吞掉（首测时同一处重复报 2 条）→ 改为扫到「深度 0 的换行」为止，行尾是 `,([={.+-&|:?` 再续行。
 
+**t81：接进默认路径（不再需要手动跑）**
+
+```powershell
+pwsh -NoProfile -File tools\verify\run-e2e.ps1              # 默认就扫；汇总行 PURITY|files=50|handlers=168|hits=0
+pwsh -NoProfile -File tools\verify\run-e2e.ps1 -SkipPurity  # 跳过 → 该行记 SKIP（PURITY|SKIP -skip-purity），RESULT 不受影响
+```
+
+- 扫描**只发生一次**：由 python 侧 `check_dist_gate` 调 `probe_purity_check.py`，结果同时写进断言行和 `result.json` 的 `purity{status,files,handlers,hits}`；ps1 只把这个字段格式化成汇总行打印，**不重复扫**。别在 ps1 里再加一次调用——那会得到两份数字，耗时也翻倍。
+- `hits>0` 的传导链：`[FAIL] purity PURITY|hits==0  files=…|handlers=…|hits=N；前 3 条：…` → `rep.failed()` 非空 → python `exit 1` → `RESULT: FAIL`；ps1 另把 `$purityFail` 并进最终退出码，双保险。
+- **这条闸门会红的证明**（不用碰仓库源码）：`python tools\verify\selftest_purity_gate.py` 把 `tingyu-web/src` 复制到 `%TEMP%` 副本，塞一个伪造 handler（`on:click=move |ev| { ev.target().unwrap().get_attribute("data-row") }`），用**同一份** `check_dist_gate()` 判三次：
+  ```
+  A clean: purity=PASS failed=False detail=files=50 handlers=168 hits=0
+  B poison: purity=FAIL failed=True detail=files=51 handlers=169 hits=1
+  C restored: purity=PASS failed=False
+  PURITY_GATE_SELFTEST: PASS
+  ```
+- **与包完整性的互补（一句话）**：纯净度扫的是**源码**（`tingyu-web/src/**`），包完整性扫的是**产物**（`dist/**`）；「源码改了但 dist 没重建」纯净度仍然说得上话，「dist 被换名/构建中断」只有包完整性看得见——两者不能互相替代。
+
 ### 12.2 UI 点击探针 `tools/verify/ui_favorite_probe.mjs` + `-UiProbe`
 
 ```powershell
@@ -1079,7 +1106,8 @@ pwsh -NoProfile -File tools\verify\run-e2e.ps1 -SkipBuild -UiProbe
 ```
 
 - 三条判据（同时校验**请求条数 + 每条响应码 + 页面状态 + 崩溃栈**）：①`POST /api/favorite` 次数 == 点击数；②**每次响应都是 2xx**；③`aria-pressed` 每次点击都翻转，且结束时收藏总数按点击奇偶变化；④0 条 `old_size > 0` / `panicked at` / `__wbindgen_realloc`。
-- 输出 `UIPROBE|PASS|clicks=10 posts=10 codes=200/… flips=10/10 panics=0 favs=2→2`；失败时附 `UIPROBE|favbody|post=…`（把**浏览器实际发出的 body** 打印出来，这一段是定位契约错位的关键）。
+- 输出 `UIPROBE|PASS|clicks=10 posts=10 codes=200/… flips=10/10 panics=0 favs=0→2 dom=2` + 一行 `UIPROBE|checks|{"posts_equal_clicks":true,…}`（逐条判据留痕，FAIL 时不用回头翻 JSON）；失败时附 `UIPROBE|favbody|post=…`（把**浏览器实际发出的 body** 打印出来，这一段是定位契约错位的关键）。
+- **t81 修掉了探针自己的一个计数 bug（重要）**：`favs=` 原来用页面内 `fetch('/api/favorites')` 读总数，但**没带 `Authorization`**——原生 `/api` 认 `Bearer`（`ty_token` cookie 只是登录回执），于是这条恒读 `0`，10 次点击后仍显示 `favs=0→0`，看上去像「POST 都 200 但没落库」。补上 `headers:{Authorization:'Bearer '+localStorage.ty_token}` 后立刻读到 `0→2`，与 DOM 的 `aria-pressed=true` 计数（`dom=2`）对账一致；真机手测同样证实落库：`POST {"on":true,"trackId":…}` → `GET /api/favorites` 出现该曲目 → `{"on":false}` → 列表清空。⇒ 判据由 4 条增至 7 条：`posts_equal_clicks`、`posts_all_2xx`、`aria_flipped_each`、`no_panic`，加 `favs_readable`（两个读数都 ≥0）、`favs_delta_positive`（点完必须变多）、`favs_match_dom`（服务端总数 == 界面按下数）。
 - `run-e2e.ps1 -UiProbe` 的语义：**独立结论行** `UIPROBE_RESULT: PASS|FAIL`，**不影响** `RESULT:`（e2e 主判定），但 UI 探针失败会让脚本 `exit 1`；缺 node / 缺脚本 / 无 Chrome 时打印 `UIPROBE|SKIP 原因` 或 `UIPROBE|missing-script`，不静默通过。默认**关**。
 - profile / 端口 / 清理按 §11 五条实现：一次性 `%TEMP%\uiprobe-*`、`--remote-debugging-port=0` + `DevToolsActivePort`、`try/finally` 里 `Browser.close()` → PID `taskkill /T /F` → 删目录，删不掉打 `LEAK=`。
 
@@ -1104,3 +1132,22 @@ UIPROBE_RESULT: FAIL；UIPROBE|cleanup|killed=0 profile=removed
 修法（都不在验收脚本范围内，已按此报给 captain）：①服务端 `FavBody` 加 `#[serde(alias = "trackId")]`，把 Go 字段名兼容补回来（老前端/第三方脚本按 Go 契约发 `trackId` 本来该成功）——**这是 t76**；②要真正强制重打 wasm，得删 `target/wasm32-*` 或改 `tingyu-web` 源码触发 bindgen，`cargo clean -p` 不算（见上格）。修完再跑本条应转 `UIPROBE|PASS|… codes=200/… flips=10/10`。
 
 **判读提醒**：`-UiProbe` 是**加法**，不改变基线门槛；基线仍然是「`RESULT: PASS` + `TOTAL/PASS/FAIL/SKIP`」，而 UI 探针的结论看 `UIPROBE_RESULT`。两道闸门都不是为了刷绿——它们红的时候，先按 §10.11 分清是「测量方式错」还是「产品错」。
+
+### 12.3 三道闸门的分工：各自拦什么、拦不住什么、什么时候可以 SKIP
+
+这一段是给**下一个接手的人**写的。三件事都容易混成一句「验收过了」，但它们的失败含义完全不同，混着读会得出错误结论（t67 就把它误判成「包旧」，实际是服务端缺字段，见 §10.11 ⑥）。
+
+| 闸门 | 谁在跑 / 怎么开 | 拦什么（真错） | 拦不住什么（盲区） | 可以 SKIP 的情形 | SKIP 时怎么读 |
+|---|---|---|---|---|---|
+| **源码纯净度** `probe_purity_check.py` | 默认跑；`-SkipPurity` 跳过；python 侧扫一次，ps1 打 `PURITY\|files=…\|handlers=…\|hits=…` | 在 `on:click/input/change…` 的处理闭包里读 DOM（`get_attribute`/`tag_name`/`closest`/`class_name`）、`.dyn_into::<HtmlElement>`、`console::log*`——这些会把 wasm 侧 `__wbindgen_realloc` 打炸（`assertion failed: old_size > 0`），点一下页面就死 | ①不看产物，dist 换名/缺文件它一无所知；②只认那几类调用，`web_sys::window().document()` 之类绕道写法扫不到；③注释里的字样会误报，靠 `mask_code` + 白名单压掉，新写法可能需要扩白名单 | 只想验证产物、不打算碰前端源码时（例如纯 server 改动） | 记录 `PURITY\|SKIP <原因>`；**不要**把它读成「源码干净」——它只是「这次没看」 |
+| **UI 真点击** `ui_favorite_probe.mjs` | 默认关；`-UiProbe`（需 node≥20 + Chrome）；独立结论 `UIPROBE_RESULT` | 前端发的 body 与服务端契约错位（t67 的 `trackId` 400）、点击落点没打到按钮、`aria` 不翻转、页面 panic | ①只覆盖「曲目列表里点收藏」这一条链路，播放/搜索/歌单没覆盖；②看不到服务端内部错误，只看到它的响应码；③headless 下 CSS 命中区域与真机有差异 | 无非 Chrome 环境、或无 node；或本轮改的是 server-only 且 §3 的 HTTP 断言已覆盖该端点 | `UIPROBE\|SKIP <原因>` 或 `missing-script`——**不许当成通过**；若需要这条证据，就去装 node/Chrome 或手工按 `docs/ui-walkthrough.md` 点一遍 |
+| **包完整性** `dist_freshness.py`（e2e 的 `check_dist_gate`） | 默认跑（随 e2e）；硬 FAIL 进 `RESULT`，时间戳只 WARN | `index.html` 引用的资源缺文件（构建中断/换名/删了没重建）、`build-stamp.json` 的 wasm 哈希与实际 wasm 不符、SRI 与实际字节不符（浏览器会直接拒载） | ①**证明不了 exe 里嵌的就是这份 dist**（`-SkipBuild` 时只 WARN；等 t82 的 `/api/system/web-meta` 才好比对）；②mtime 只是提示，不构成判决；③不检查资源内容是否「新」，只保证自洽 | `--dist` 没传 / 目录不存在；或刻意只跑 HTTP 断言 | `[SKIP] dist 目录参数` 表示**没测**；`WARN` 表示「可能旧但内容自洽」，可继续跑，但 UI 异常时要回头查 dist 是否真的重建过 |
+
+怎么用这一张表，按顺序：
+
+1. **`RESULT: FAIL` 先看是哪一类行红的**。`[FAIL] purity` → 前端源码里有人写了会炸 wasm 的代码，改 `.rs`（别改闸门）。`[FAIL] dist` → 产物残缺/SRI 不符，重建 `trunk build`。`[FAIL]` 出现在 native/subsonic/fnos → 产品行为，按 §5/§10.9 的老路子查。
+2. **`UIPROBE_RESULT: FAIL` 不要先怀疑包新旧**。t77 已经证过：`trunk build` 用 CopyFile 复制 wasm 并保留源 mtime，重建后字节与旧包完全相同；真正的原因是服务端 `FavBody` 缺 `trackId` alias。顺序永远是：先看 `UIPROBE|favbody|post=…`（浏览器到底发了什么）→ 再 curl 同一 body 打服务端（收不收）→ 最后才谈产物。
+3. **SKIP 必须点名原因**。三条闸门都不许静默通过：纯净度 SKIP 会打 `PURITY|SKIP <reason>`，UI 探针 SKIP 会打 `UIPROBE|SKIP why`，dist SKIP 会打 `dist 目录参数 / build-stamp 缺失（先由引用齐全 + SRI 兜底）`。看到 SKIP 就当作「这一项没证据」，**不要写进报告的 PASS 列**。
+4. **三个数字一起读**：`PURITY|hits`（源码污染）、`UIPROBE|flips/posts/panics`（点击链路）、`DIST|fail/warn`（产物自洽）。任何一个非绿，`RESULT: PASS` 都不能当成「网页没问题」。
+
+**t81 的实测锚点**（这三条第一次同时为绿，可作为日后的对照基线）：`tingyu.exe` 111,974,400 B / `2026-12-15 01:39:05`、`TOTAL=128 PASS=122 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（54.9s）、`PURITY|files=50|handlers=168|hits=0`、`UIPROBE|PASS|clicks=10 posts=10 codes=200×10 flips=10/10 panics=0 favs=0→2 dom=2`、`dist` 5 行（`build-stamp.json` 缺失记 SKIP）。

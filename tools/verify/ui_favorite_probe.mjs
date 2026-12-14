@@ -332,11 +332,13 @@ async function main() {
     );
     result.favorite_buttons = total;
 
-    const before = await evalIn(
-      cdp,
-      `fetch('/api/favorites').then(r=>r.json()).then(j=>{const d=j&&j.data;if(!d)return 0;return (typeof d.total==='number')?d.total:((d.items||[]).length)}).catch(()=>-1)`,
-      true,
-    );
+    // t81：这里的 fetch 必须自带 Authorization。原生 /api 认 Bearer（cookie 只是登录回执），
+    // 页面自己的请求走 localStorage 里的 ty_token；早先这行没带 header → 401 → 永远读 0，
+    // 于是 favs=0→0 看着像「没落库」，其实是计数器瞎了。
+    const FAV_JS = `fetch('/api/favorites',{headers:{Authorization:'Bearer '+(localStorage.getItem('ty_token')||'')}})
+      .then(r=>r.json()).then(j=>{const d=j&&j.data;if(!d)return -1;
+      return (typeof d.total==='number')?d.total:((d.items||[]).length)}).catch(()=>-1)`;
+    const before = await evalIn(cdp, FAV_JS, true);
     result.favorites_before = before;
 
     for (let i = 0; i < args.clicks; i++) {
@@ -377,12 +379,14 @@ async function main() {
       result.toggles.push({ click: i + 1, button: idx, before: rect.pressed, after });
     }
 
-    const afterFav = await evalIn(
-      cdp,
-      `fetch('/api/favorites').then(r=>r.json()).then(j=>{const d=j&&j.data;if(!d)return 0;return (typeof d.total==='number')?d.total:((d.items||[]).length)}).catch(()=>-1)`,
-      true,
-    );
+    const afterFav = await evalIn(cdp, FAV_JS, true);
     result.favorites_after = afterFav;
+    // DOM 侧真实按下状态（aria-pressed=true 的按钮数），用来跟服务端列表对账：
+    // 只翻 aria 不落库、或落库了但界面没跟上，都会在这里露馅。
+    result.dom_pressed = await evalIn(
+      cdp,
+      `document.querySelectorAll('table.tracks tbody tr button[title="收藏"][aria-pressed="true"]').length`,
+    );
 
     // 判据
     const flips = result.toggles.filter((t) => t.before !== t.after).length;
@@ -394,10 +398,21 @@ async function main() {
         result.fav_statuses.every((s) => s >= 200 && s < 300),
       aria_flipped_each: flips === args.clicks,
       no_panic: result.panics.length === 0,
+      // t81：服务端真的落库了（读得到且确实变了），且界面与服务端列表对得上。
+      // 10 次点击轮流打前 3 行 ⇒ 结束时至少 1 行是「已收藏」，所以 after>before 是安全下界。
+      favs_readable: result.favorites_before >= 0 && result.favorites_after >= 0,
+      favs_delta_positive: result.favorites_after > result.favorites_before,
+      favs_match_dom: result.dom_pressed === result.favorites_after,
     };
     result.checks = checks;
     result.ok =
-      checks.posts_equal_clicks && checks.posts_all_2xx && checks.aria_flipped_each && checks.no_panic;
+      checks.posts_equal_clicks &&
+      checks.posts_all_2xx &&
+      checks.aria_flipped_each &&
+      checks.no_panic &&
+      checks.favs_readable &&
+      checks.favs_delta_positive &&
+      checks.favs_match_dom;
     result.result = result.ok ? "PASS" : "FAIL";
   } catch (e) {
     result.errors.push(String(e && e.message ? e.message : e));
@@ -457,8 +472,11 @@ async function main() {
     "flips=" + (result.flips ?? "-") + "/" + result.clicks,
     "panics=" + result.panics.length,
     "favs=" + (result.favorites_before ?? "?") + "→" + (result.favorites_after ?? "?"),
+    "dom=" + (result.dom_pressed ?? "?"),
   ].join(" ");
   console.log("UIPROBE|" + result.result + "|" + detail);
+  // 判据逐条留痕：FAIL 时不用回头翻 JSON 也知道是哪一条崩的
+  console.log("UIPROBE|checks|" + JSON.stringify(result.checks || {}));
   if (result.panics.length) console.log("UIPROBE|panic|" + result.panics[0]);
   if (result.fav_bodies.length) console.log("UIPROBE|favbody|" + result.fav_bodies[0]);
   if (result.errors.length) console.log("UIPROBE|error|" + result.errors[0]);
