@@ -23,7 +23,6 @@ on:
     branches: [main]
     paths:
       - "rust/**"
-      - "online/**"          # musicdl sidecar（Python，构建上下文仍是仓库根的 online/）
       - "deploy/**"          # 主镜像 Dockerfile / compose
       - ".github/workflows/image.yml"
   workflow_dispatch:
@@ -135,23 +134,11 @@ jobs:
             -t "ghcr.io/$OWNER/tingyu:latest" -t "ghcr.io/$OWNER/tingyu:${GITHUB_SHA::12}" \
             --target runtime --load deploy
 
-      # sidecar 的构建上下文是仓库根的 online/：它在 deploy-tingyu/ 之外，service.py 只有这一份。
-      # （曾经有一份 deploy-tingyu/online/ 副本，靠 tingyu/tools/gates/check_deploy_sync.mjs
-      #  比对防漂移；删树后副本没了，正好不再需要门禁——别再复制第二份。）
-      - name: build sidecar image
-        run: |
-          set -euo pipefail
-          docker buildx build --platform linux/amd64 \
-            -t "ghcr.io/$OWNER/tingyu-online:latest" -t "ghcr.io/$OWNER/tingyu-online:${GITHUB_SHA::12}" \
-            --load online
-
       - name: push
         run: |
           set -euo pipefail
           docker push "ghcr.io/$OWNER/tingyu:latest"
           docker push "ghcr.io/$OWNER/tingyu:${GITHUB_SHA::12}"
-          docker push "ghcr.io/$OWNER/tingyu-online:latest"
-          docker push "ghcr.io/$OWNER/tingyu-online:${GITHUB_SHA::12}"
 
       # 离线兜底：整个 tar.gz 作为 artifact，下载后 scp 到 NAS 上 docker load。
       - name: save images
@@ -159,7 +146,6 @@ jobs:
           set -euo pipefail
           docker save \
             "ghcr.io/$OWNER/tingyu:latest" "ghcr.io/$OWNER/tingyu:${GITHUB_SHA::12}" \
-            "ghcr.io/$OWNER/tingyu-online:latest" "ghcr.io/$OWNER/tingyu-online:${GITHUB_SHA::12}" \
             | gzip -1 > tingyu-images.tar.gz
           ls -lh tingyu-images.tar.gz
           sha256sum tingyu-images.tar.gz | tee tingyu-images.tar.gz.sha256
