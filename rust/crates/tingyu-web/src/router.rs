@@ -23,6 +23,8 @@ pub enum Route {
     Logs,
     Album(String),
     Artist(String),
+    /// 歌单列表页（`#/playlists`，侧栏「歌单」入口）
+    Playlists,
     Playlist(String),
     Search(String),
 }
@@ -114,6 +116,9 @@ pub fn parse(hash: &str) -> Route {
     if let Some(rest) = rest_after(h, "/artist/") {
         return Route::Artist(decode(rest));
     }
+    if h.starts_with("/playlists") {
+        return Route::Playlists;
+    }
     if let Some(rest) = rest_after(h, "/playlist/") {
         return Route::Playlist(decode(rest));
     }
@@ -160,6 +165,7 @@ pub fn hash_of(r: &Route) -> String {
         Route::Logs => "#/logs".into(),
         Route::Album(id) => format!("#/album/{}", crate::util::enc(id)),
         Route::Artist(id) => format!("#/artist/{}", crate::util::enc(id)),
+        Route::Playlists => "#/playlists".into(),
         Route::Playlist(id) => format!("#/playlist/{}", crate::util::enc(id)),
         Route::Search(q) => format!("#/search/{}", crate::util::enc(q)),
     }
@@ -181,7 +187,7 @@ pub fn nav_key(r: &Route) -> &'static str {
         Route::Logs => "#/logs",
         Route::Scrape => "#/scrape",
         Route::Settings(_) => "#/settings",
-        Route::Playlist(_) => "#/playlists",
+        Route::Playlists | Route::Playlist(_) => "#/playlists",
         Route::Search(_) => "#/search",
     }
 }

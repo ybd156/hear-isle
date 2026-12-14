@@ -15,6 +15,9 @@ pub fn Login() -> impl IntoView {
     let busy = RwSignal::new(false);
     let err = RwSignal::new(String::new());
 
+    // 深链：进登录页前记住原本要去的路由，登录成功后回跳（见 util::take_login_target）。
+    crate::util::remember_login_target();
+
     let submit = move || {
         let u = user.get();
         let p = pw.get();

@@ -65,8 +65,12 @@ pub fn AlbumPage(#[prop(into)] id: String) -> impl IntoView {
             .map(|d| album_cover(&d.album))
             .unwrap_or_default()
     };
-    let id_a = id_play.clone();
-    let id_b = id_play.clone();
+    // 放 StoredValue 里：Show 的 children 必须可重复渲染（Fn 而非 FnOnce），
+    // 直接 move String 进去会被内层闭包消费掉 → E0525。
+    let id_a = StoredValue::new(id_play.clone());
+    let id_b = StoredValue::new(id_play.clone());
+    // 404 / 数据缺失时：只渲染空态 + 返回，不渲染任何可执行按钮。
+    let has_detail = move || detail.get().is_some();
 
     view! {
         <div class="ty-page">
@@ -78,25 +82,35 @@ pub fn AlbumPage(#[prop(into)] id: String) -> impl IntoView {
                     <p class="eyebrow">"专辑"</p>
                     <h1>{title}</h1>
                     <p class="dim">{sub}</p>
-                    <div class="ty-actions">
-                        <button class="ty-btn" on:click=move |_| library::play_album(s, id_a.clone())>
-                            <Icon name="i-play" />
-                            "播放"
-                        </button>
-                        <button class="ty-btn ghost" on:click=move |_| library::play_album(s, id_b.clone())>
-                            <Icon name="i-swap" />
-                            "随机播放"
-                        </button>
-                        <a class="ty-btn ghost" href=move || {
-                            detail.get().map(|d| format!("#/artist/{}", d.album.artist)).unwrap_or_default()
-                        }>
-                            <Icon name="i-artist" />
-                            "艺术家"
-                        </a>
-                    </div>
+                    <Show when=has_detail fallback=|| ()>
+                        <div class="ty-actions">
+                            <button class="ty-btn" on:click=move |_| library::play_album(s, id_a.get_value())>
+                                <Icon name="i-play" />
+                                "播放"
+                            </button>
+                            <button class="ty-btn ghost" on:click=move |_| library::play_album(s, id_b.get_value())>
+                                <Icon name="i-swap" />
+                                "随机播放"
+                            </button>
+                            <a class="ty-btn ghost" href=move || {
+                                detail.get().map(|d| format!("#/artist/{}", d.album.artist)).unwrap_or_default()
+                            }>
+                                <Icon name="i-artist" />
+                                "艺术家"
+                            </a>
+                        </div>
+                    </Show>
                 </div>
             </div>
-            <ErrLine err=err />
+            <Show
+                when=move || !loading.get() && !has_detail() && !err.get().is_empty()
+                fallback=move || view! { <ErrLine err=err /> }
+            >
+                <div class="empty">
+                    <p class="hint">{move || err.get()}</p>
+                    <a class="ty-btn ghost" href="#/albums">"返回专辑列表"</a>
+                </div>
+            </Show>
             <Show when=move || loading.get() fallback=|| ()>
                 <Spinner />
             </Show>

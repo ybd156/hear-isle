@@ -33,6 +33,47 @@ pub fn ls_del(k: &str) {
     }
 }
 
+// ------------------------------------------------------------ sessionStorage
+
+fn sstore() -> Option<web_sys::Storage> {
+    win().session_storage().ok().flatten()
+}
+
+pub fn ss_get(k: &str) -> Option<String> {
+    sstore()?.get_item(k).ok().flatten()
+}
+
+pub fn ss_set(k: &str, v: &str) {
+    if let Some(s) = sstore() {
+        let _ = s.set_item(k, v);
+    }
+}
+
+pub fn ss_del(k: &str) {
+    if let Some(s) = sstore() {
+        let _ = s.remove_item(k);
+    }
+}
+
+/// 深链登录回跳的目标（sessionStorage 键）。登录页挂载时写入，登录成功后取走。
+pub const LOGIN_TARGET_KEY: &str = "ty_login_target";
+
+/// 进登录页前记住「原本想去哪」：只接受真实路由，跳过空 hash 与 `#/login` 自身（防循环）。
+pub fn remember_login_target() {
+    let h = current_hash();
+    if h.is_empty() || h == "#/" || h == "#" || h == "#/login" {
+        return;
+    }
+    ss_set(LOGIN_TARGET_KEY, &h);
+}
+
+/// 取走登录目标（一次性）：没有、或已被登录页自身覆盖成 `#/login` 时返回 None。
+pub fn take_login_target() -> Option<String> {
+    let v = ss_get(LOGIN_TARGET_KEY);
+    ss_del(LOGIN_TARGET_KEY);
+    v.filter(|h| !h.is_empty() && h != "#" && h != "#/" && h != "#/login")
+}
+
 // ------------------------------------------------------------ 字符串
 
 pub fn enc(s: &str) -> String {

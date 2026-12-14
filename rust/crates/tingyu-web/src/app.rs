@@ -23,6 +23,7 @@ const NAV: &[(&str, &str, &str)] = &[
     ("#/artists", "i-artist", "艺术家"),
     ("#/tracks", "i-music", "曲目"),
     ("#/favorites", "i-heart", "收藏"),
+    ("#/playlists", "i-queue", "歌单"),
     ("#/history", "i-history", "最近播放"),
     ("#/folders", "i-folder", "文件夹"),
     ("#/online", "i-cloud", "在线"),
@@ -220,6 +221,7 @@ fn Router(s: Store) -> impl IntoView {
             }
             Route::Album(id) => view! { <views::album::AlbumPage id=id /> }.into_any(),
             Route::Artist(id) => view! { <views::artist::ArtistPage id=id /> }.into_any(),
+            Route::Playlists => view! { <views::playlists::Playlists /> }.into_any(),
             Route::Playlist(id) => view! { <views::playlist::PlaylistPage id=id /> }.into_any(),
             Route::Search(q) => view! { <views::search::SearchPage q=q /> }.into_any(),
             Route::Online => view! { <views::online::Online /> }.into_any(),

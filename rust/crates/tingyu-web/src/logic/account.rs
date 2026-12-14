@@ -37,7 +37,9 @@ pub fn login(s: Store, user: String, pw: String) {
                 } else {
                     "欢迎回来"
                 });
-                navigate("#/home");
+                // 深链回跳：登录前记住的原始路由优先；没有才落首页。
+                let back = crate::util::take_login_target();
+                navigate(back.as_deref().unwrap_or("#/home"));
                 if let Ok(f) = crate::logic::library::favorites().await {
                     s.favs.set(f.into_iter().map(|t| t.id).collect());
                 }
