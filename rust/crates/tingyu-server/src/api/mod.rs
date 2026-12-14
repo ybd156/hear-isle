@@ -11,6 +11,7 @@ pub mod media_api;
 pub mod online_api;
 pub mod share;
 pub mod system_api;
+pub mod web_meta;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -228,7 +229,9 @@ pub fn router() -> Router<St> {
             "/api/net/listen",
             get(system_api::net_listen_get).post(system_api::net_listen_set),
         )
-        .route("/api/system/restart", post(system_api::system_restart))
+    .route("/api/system/restart", post(system_api::system_restart))
+    // 「这枚二进制里的前端到底是哪一份」：只读、需登录，验收脚本用它替代 mtime 判定。
+    .route("/api/system/web-meta", get(web_meta::web_meta))
         .route("/api/tools", get(system_api::tools))
         .route("/api/tools/install", post(system_api::tools_install))
         .route(

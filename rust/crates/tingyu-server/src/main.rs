@@ -12,6 +12,7 @@ mod envelope;
 mod guard;
 mod logfile;
 mod state;
+mod sha256;
 mod util;
 mod web;
 
@@ -121,11 +122,8 @@ fn build_router(state: Arc<AppState>) -> Router {
         // `on_failure` 默认是 ERROR 级，而且它由「服务/响应体内部报错」触发——
         // 上游超时也会从这里漏出一条 `response failed classification=504`。
         // 显式压到 WARN，才能让 ERROR 只对应 `log_response` 里那类「我们自己坏了」。
-        .layer(
-            TraceLayer::new_for_http()
-                .on_response(log_response)
-                .on_failure(tower_http::trace::DefaultOnFailure::new().level(tracing::Level::WARN)),
-        );
+        // 配置本体在 `http_trace_layer!`（与单测共用，见其文档里的「谁走 on_failure」）。
+        .layer(http_trace_layer!());
 
     // 反代子路径部署：把整棵树挂到前缀下。
     if state.cfg.base_path.is_empty() {
@@ -169,6 +167,33 @@ fn log_response<B>(
     } else if status.is_client_error() {
         tracing::debug!(classification = %status, latency = ms, "response client error");
     }
+}
+
+/// 生产与单测**共用**的 `TraceLayer` 配置。
+///
+/// 为什么是宏而不是函数：`on_response(log_response)` 传的是泛型 fn item，它的类型
+/// 写不进函数签名（`TraceLayer<M, MakeSpan, OnRequest, OnResponse, OnBodyChunk, OnEos, OnFailure>`
+/// 里的 `OnResponse` 会绑定到一个无法命名的闭包式类型），而宏能保证生产链与单测链
+/// **逐字同一份**配置 —— 有人删掉/改回默认的 `on_failure`，`trace_tests` 立刻红。
+///
+/// ## 哪些故障走 `on_failure`，哪些不走（t69 的坑，务必分清）
+///
+/// - **`on_response`**：只要 handler 正常返回了一个 `Response` 就走这里。包括
+///   4xx（DEBUG）、502/504（WARN）、其它 5xx（ERROR）。**上游超时/上游 502 都属这一类**，
+///   它们是「我们成功地把上游的错误转成了响应」，不是本进程内部错误。
+/// - **`on_failure`**：只有**服务链自己返回 `Err`**（handler 的 `Result` 里那个 `E`
+///   逃出到 `Service::Error`，或响应体在发送中途报错）时才走。`tower-http` 的
+///   `DefaultOnFailure` **默认是 ERROR 级**，正是 t69 里「504 又漏出一条 ERROR」的第二来源；
+///   这里显式压到 WARN，ERROR 只留给 `log_response` 判定的「我们自己坏了」。
+///
+/// 也就是说：e2e 「运行窗口里没有 ERROR 级日志」那条断言覆盖的是 `on_response` 的映射，
+/// **拦不住** `on_failure` 被删 —— 那件事只能靠 `trace_tests` 的构造型单测兜。
+macro_rules! http_trace_layer {
+    () => {
+        tower_http::trace::TraceLayer::new_for_http()
+            .on_response(log_response)
+            .on_failure(tower_http::trace::DefaultOnFailure::new().level(tracing::Level::WARN))
+    };
 }
 
 async fn shutdown_signal(state: Arc<AppState>) {

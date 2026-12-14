@@ -11,10 +11,21 @@
 //!   `src/web.rs` 用 `#[cfg(has_web_dist)]` 把这个清单编进二进制；
 //! - **未命中**：只打一条 `cargo:warning`，**不 panic、不 compile_error**，
 //!   `web.rs` 走「资产缺失 → 503 + 明确提示」的分支。
+//!
+//! 除清单外还输出一组**编译期指纹**（`TY_WEB_*`，见 `emit_fingerprint`）：
+//! mtime 判不出「二进制里嵌的是哪份 dist」（trunk 用 CopyFile，重建后 wasm
+//! 与旧包逐字节相同），所以把 wasm / index / js 的 sha256 与文件数直接编进去，
+//! 由 `GET /api/system/web-meta` 原样吐出，供验收脚本比对。
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+// 与运行时共用同一份 SHA-256 实现（不引第三方依赖）：
+// 用 `#[path]` 直接把源文件包含进 build script，因此 `src/sha256.rs` 里
+// 不许出现 `crate::` 路径或外部 crate。
+#[path = "src/sha256.rs"]
+mod sha256;
 
 /// 递归收集 `dir` 下的普通文件，相对路径用 `/` 分隔。
 fn collect(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) -> std::io::Result<()> {
@@ -40,6 +51,62 @@ fn collect(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) -> std::i
     Ok(())
 }
 
+/// 缺 dist（或读不出来）时：把所有指纹变量置成空串。
+///
+/// 必须**定义**而不是不定义：`env!("TY_WEB_WASM_SHA")` 在未定义时是编译错误，
+/// 置空串后运行时用 `option_env!(..).unwrap_or("")` 一视同仁，代码里不必分叉。
+fn emit_empty_fingerprint() {
+    for key in [
+        "TY_WEB_WASM_SHA",
+        "TY_WEB_INDEX_SHA",
+        "TY_WEB_JS_SHA",
+        "TY_WEB_BUILT_AT",
+        "TY_WEB_FILES",
+        "TY_WEB_BYTES",
+    ] {
+        println!("cargo:rustc-env={key}=");
+    }
+}
+
+/// 把「这次真正编进去的是哪份 dist」写死进二进制。
+///
+/// `TY_WEB_BUILT_AT` 取 dist 里**最新文件**的 mtime，单位是 epoch 秒（UTC）。
+/// 它只说明「这份 dist 最后一次被改是什么时候」，**不**说明它是从哪份源码编的；
+/// 判断后者只能看 `TY_WEB_WASM_SHA` 与 trunk build 后重新算出的摘要是否一致。
+fn emit_fingerprint(dist: &Path, files: &[(String, PathBuf)]) {
+    let one = |name: &str| -> String {
+        sha256::sha256_file_hex(&dist.join(name)).unwrap_or_default()
+    };
+    let wasm_sha = one("tingyu-web_bg.wasm");
+    let index_sha = one("index.html");
+    let js_sha = one("tingyu-web.js");
+
+    let mut bytes: u64 = 0;
+    let mut newest: Option<std::time::SystemTime> = None;
+    for (_, p) in files {
+        if let Ok(m) = fs::metadata(p) {
+            bytes += m.len();
+            if let Ok(t) = m.modified() {
+                newest = Some(match newest {
+                    Some(prev) if prev > t => prev,
+                    _ => t,
+                });
+            }
+        }
+    }
+    let built_at = newest
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    println!("cargo:rustc-env=TY_WEB_WASM_SHA={wasm_sha}");
+    println!("cargo:rustc-env=TY_WEB_INDEX_SHA={index_sha}");
+    println!("cargo:rustc-env=TY_WEB_JS_SHA={js_sha}");
+    println!("cargo:rustc-env=TY_WEB_BUILT_AT={built_at}");
+    println!("cargo:rustc-env=TY_WEB_FILES={}", files.len());
+    println!("cargo:rustc-env=TY_WEB_BYTES={bytes}");
+}
+
 fn main() {
     // 声明自定义 cfg，避免 `unexpected_cfgs` 警告。
     println!("cargo:rustc-check-cfg=cfg(has_web_dist)");
@@ -57,6 +124,7 @@ fn main() {
     // 入口页是「这份 dist 是否可用」的判据：只有 wasm 没有 index.html 说明
     // trunk 跑到一半，同样按缺失处理。
     if !dist.join("index.html").is_file() {
+        emit_empty_fingerprint();
         println!(
             "cargo:warning=web dist 缺失：先跑 trunk build（rust/crates/tingyu-web），或运行期用 -web 指定目录"
         );
@@ -65,6 +133,7 @@ fn main() {
 
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     if let Err(e) = collect(&dist, "", &mut files) {
+        emit_empty_fingerprint();
         println!("cargo:warning=web dist 读取失败（{e}）：前端将只能靠 -web 或 exe 旁 web/ 提供");
         return;
     }
@@ -85,9 +154,13 @@ fn main() {
     body.push_str("];\n");
 
     if let Err(e) = fs::write(out_dir.join("dist_manifest.rs"), body) {
+        emit_empty_fingerprint();
         println!("cargo:warning=dist_manifest.rs 写入失败（{e}）：前端将只能靠 -web 或 exe 旁 web/ 提供");
         return;
     }
+
+    // 清单写成了才输出指纹：两者必须描述同一批文件。
+    emit_fingerprint(&dist, &files);
 
     let total: u64 = files
         .iter()
