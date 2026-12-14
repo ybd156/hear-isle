@@ -87,6 +87,8 @@ jobs:
       # 前端产物 dist/ 被 .gitignore 忽略、不进 git，但 build.rs 会把它**编译期内嵌**进
       # 二进制（rust/crates/tingyu-server/build.rs:73-103）。不跑这一步，镜像里的二进制
       # 就只有 API、页面 503。所以这一步失败就让整个构建红掉，不许悄悄产出「没前端」的镜像。
+      # ⚠ 顺序不能反：cargo build 会把 dist 静态内嵌，先 trunk 后 cargo。
+      #   （把这两步对调会打出「old 前端 / 没前端」的镜像，t107 的登录 P0 就是 old 前端。）
       - name: build web dist (trunk)
         working-directory: rust/crates/tingyu-web
         run: |

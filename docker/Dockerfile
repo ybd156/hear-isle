@@ -15,6 +15,14 @@
 #      要么 `SY_FFMPEG=/data/tools/ffmpeg`（该值被直接采信，指向的文件必须真存在）。
 #   5) 前端：Leptos 产物由 `rust/crates/tingyu-server/build.rs` 编译期内嵌，
 #      所以**镜像里没有前端文件也要先有 dist**（否则二进制只提供 API，页面 503）。
+#      dist 不进 git（根 `.gitignore` 的 `dist/` 规则），必须先在构建机上生成。
+#
+# ⚠ 构建顺序不能反（改了会打出「没前端 / old 前端」的镜像，t107 的 P0 就是 old 前端）：
+#      trunk build --release（生成 rust/crates/tingyu-web/dist）
+#        → cargo build（build.rs 把 dist 逐文件 include_bytes! 进二进制）
+#        → docker build（只是装载这个二进制）
+#      Dockerfile 的 builder 阶段**不再**替你跑 trunk（见下面 ALLOW_MISSING_DIST 的说明），
+#      而是在 cargo 之前加了一道守卫：dist 三件套缺任何一件就 fail。
 #
 # 两种构建方式：
 #   A) 已有 linux/amd64 二进制（CI 走这条，秒级，与 Go 版命令行一致）：
@@ -23,7 +31,10 @@
 #        docker buildx build --platform linux/amd64 --target runtime -t tingyu:local docker
 #   B) 源码多阶段构建（不想在本机装 Rust；在**仓库根**执行，默认 target）：
 #        docker build -f docker/Dockerfile -t tingyu:local .
-#      （B 要求 `rust/crates/tingyu-web/dist` 已由 `trunk build --release` 生成并留在树里）
+#      （B 要求 `rust/crates/tingyu-web/dist` 已由 `trunk build --release` 生成并留在树里；
+#        缺 dist 时 builder 会在 cargo 之前直接 fail 并打印补救命令——这是**故意的**，
+#        见下方守卫；只想打 API-only 镜像（页面 503）要显式传
+#        `--build-arg ALLOW_MISSING_DIST=1`）
 #
 # 验证状态：本机 docker daemon 未运行（npipe 连不上），**未做镜像构建验证**；
 # 可用的验证命令见上两行与 README「部署」一节。
@@ -38,6 +49,35 @@ FROM ${RUST_IMAGE} AS builder
 ENV CARGO_TARGET_DIR=/src/target
 WORKDIR /src/rust
 COPY rust/ /src/rust/
+
+# ── 前端 dist 守卫（必须在 cargo 之前）────────────────────────────────────────────
+# 为什么是「守卫」而不是「builder 里自己跑 trunk」：
+#   ① `cargo install --locked trunk` 在容器里要多编 3~5 分钟，且 trunk 运行期还会去下载
+#      wasm-bindgen 等外部二进制——依赖网络，镜像构建的不确定性反而更大；
+#   ② trunk 产物是内容相关的（wasm 80 MB + `.trunk-lock`），容器内生成的结果与构建机上的
+#      dist 未必一致，出了「old 前端」问题更难对照；
+#   ③ 守卫把「前置条件不满足」提前到 cargo 之前，错误信息直接给出补救命令——而 build.rs
+#      遇到缺 dist 只**打一条 warning 继续编**（build.rs:9-12），结果是镜像构建成功、
+#      页面 503，正是 t107 那类「悄悄产出坏镜像」。
+# 只想打 API-only 镜像（页面 503）时，显式传 `--build-arg ALLOW_MISSING_DIST=1`。
+ARG ALLOW_MISSING_DIST=0
+RUN set -eu; \
+    if [ "${ALLOW_MISSING_DIST:-0}" = "1" ]; then \
+      echo "ALLOW_MISSING_DIST=1：跳过 web dist 校验（镜像将只有 API，页面 503）"; \
+    else \
+      missing=""; \
+      for f in index.html tingyu-web.js tingyu-web_bg.wasm; do \
+        [ -f "crates/tingyu-web/dist/$f" ] || missing="$missing $f"; \
+      done; \
+      if [ -n "$missing" ]; then \
+        echo "缺少 web dist:$missing"; \
+        echo "先在本机跑：cd rust/crates/tingyu-web && trunk build --release"; \
+        echo "（dist 不进 git；只想打 API-only 镜像时传 --build-arg ALLOW_MISSING_DIST=1）"; \
+        exit 1; \
+      fi; \
+      echo "web dist 就绪：$(ls -1 crates/tingyu-web/dist | tr '\n' ' ')"; \
+    fi
+
 RUN cargo build --release --locked -p tingyu-server
 
 # ── 运行时公共层 ────────────────────────────────────────────────────────────────
