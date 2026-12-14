@@ -152,6 +152,57 @@ fn dry_run_never_touches_db() {
     assert_eq!(after.year, 0, "干跑不该改年份");
 }
 
+/// t84：`dryRun` / `dry_run` 是同一个开关，解析层必须一视同仁。
+#[test]
+fn parse_accepts_both_dry_run_spellings() {
+    for key in ["dryRun", "dry_run"] {
+        let mut req = json!({"ids": ["a"], "fields": ["cover"]});
+        req[key] = json!(true);
+        let input = scrape_parse(&req).expect("应通过");
+        assert!(input.dry_run, "{key} 必须被认成 dry-run：{req}");
+    }
+    // 反向：不给就是不给（别把「没写」当 true）。
+    let input = scrape_parse(&json!({"ids": ["a"], "fields": ["cover"]})).expect("应通过");
+    assert!(!input.dry_run);
+}
+
+/// t84：只给下划线拼写时，端点级行为要和不给一样 —— 统计照做，一律不写盘。
+#[test]
+fn snake_case_dry_run_never_touches_db() {
+    let (deps, id) = deps_with_track(track("t-dry-snake"));
+    let req = json!({
+        "ids": [id.clone()],
+        "fields": ["album", "artist", "year", "genre"],
+        "dry_run": true,
+    });
+    let input = scrape_parse(&req).expect("应通过");
+    assert!(input.dry_run, "下划线拼写要被认成 dry-run");
+
+    let plan = core_scrape::plan(
+        &snap(),
+        std::slice::from_ref(&cand()),
+        &ScrapeRequest::new(&input.fields, input.dry_run),
+    );
+    assert!(plan.write_count() > 0, "计划里应有可写项");
+    let wrote = write_plan_to_db(&deps.db, &id, &plan);
+    assert_eq!(wrote, 0, "dry_run 不许写库");
+
+    let after = deps.db.track(&id).expect("曲目还在");
+    assert_eq!(after.album, "", "干跑不该改专辑");
+    assert_eq!(after.year, 0, "干跑不该改年份");
+}
+
+/// t84：`overwrite` 只认 Go 名（`scrape.go` 的 tag 就是驼峰），
+/// 不要顺手加下划线别名 —— 多认一个键就是给前端造一个隐式契约。
+#[test]
+fn overwrite_only_accepts_the_go_spelling() {
+    let req = json!({"ids": ["a"], "fields": ["cover"], "over_write": true});
+    let input = scrape_parse(&req).expect("应通过");
+    assert!(!input.overwrite, "`over_write` 不该被认成 overwrite");
+    let req = json!({"ids": ["a"], "fields": ["cover"], "overwrite": true});
+    assert!(scrape_parse(&req).expect("应通过").overwrite);
+}
+
 #[test]
 fn apply_writes_scalars_and_counts() {
     let (deps, id) = deps_with_track(track("t-apply"));

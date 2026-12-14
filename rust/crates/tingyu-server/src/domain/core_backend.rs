@@ -1637,7 +1637,7 @@ pub(crate) fn scrape_parse(req: &Value) -> Result<ScrapeInput, String> {
         ids,
         fields,
         overwrite: v_bool(req, "overwrite"),
-        dry_run: v_bool(req, "dryRun"),
+        dry_run: dry_run_flag(req),
     })
 }
 
@@ -1787,6 +1787,19 @@ fn v_bool(v: &Value, key: &str) -> bool {
         ),
         _ => false,
     }
+}
+
+/// `dryRun` 的**唯一**解析入口：驼峰与下划线都认。
+///
+/// Go 侧（`tingyu/scrape.go` 的 struct tag）只有驼峰 `dryRun`；下划线是 query /
+/// 脚本化调用常见的写法，`/api/online/cover-backfill` 早就两种都认了，
+/// `/api/scrape` 一度只认驼峰 —— 同一个仓库两套口径，就是下一处「前端说干了、
+/// 服务端说没干」的温床。以后要改口径只改这一处。
+///
+/// 注意：**只给 `dryRun` 用**。`overwrite` 这类 Go 只有驼峰的名字不要顺手加
+/// 下划线别名 —— 多认一个键等于给前端造一个 Go 里不存在的隐式契约。
+fn dry_run_flag(req: &Value) -> bool {
+    v_bool(req, "dryRun") || v_bool(req, "dry_run")
 }
 
 #[cfg(test)]
@@ -3365,7 +3378,7 @@ impl BackfillParams {
             .filter(|s| !s.is_empty());
         Self {
             limit,
-            dry_run: truthy(req, "dryRun") || truthy(req, "dry_run"),
+            dry_run: dry_run_flag(req),
             source,
         }
     }
@@ -3390,19 +3403,6 @@ fn req_str<'a>(req: &'a Value, key: &str) -> &'a str {
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("")
-}
-
-/// 参数里的「真值」：`true` / `1` / `"true"` / `"1"` / `"yes"` / `"on"` 都算真。
-fn truthy(req: &Value, key: &str) -> bool {
-    match req.get(key) {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
-        Some(Value::String(s)) => matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        ),
-        _ => false,
-    }
 }
 
 /// 曲目是否已有**在盘**的封面：`cover_key` 非空且 `covers/` 里那张图还在。
@@ -4813,6 +4813,37 @@ mod backfill_tests {
         assert_eq!(p.limit, COVER_BACKFILL_LIMIT_DEFAULT, "0/缺省 → 默认 50");
         assert!(p.dry_run, "`dry_run: 1` 也算真");
         assert!(!BackfillParams::parse(&json!({"dryRun": false})).dry_run);
+    }
+
+    /// t84：`dryRun` / `dry_run` 走同一个解析入口，两种拼写的干跑都不落盘。
+    #[tokio::test]
+    async fn dry_run_alias_spellings_both_skip_writes() {
+        for spelling in ["dryRun", "dry_run"] {
+            let body = jpeg(12288);
+            let srv = tingyu_core::online::mock::MockServer::start(vec![
+                tingyu_core::online::mock::full_body("image/jpeg", &body),
+            ])
+            .await;
+            let url = format!("{}/c.jpg", srv.base());
+            let (deps, dir) = seed("alias", vec![track("a", "晴天")]);
+            let store = deps.cover_store();
+            let f = FakeFetcher::new(url, Vec::new());
+
+            let mut req = json!({});
+            req[spelling] = json!(true);
+            let p = BackfillParams::parse(&req);
+            assert!(p.dry_run, "{spelling} 必须被认成 dry-run");
+
+            let out = backfill_drive(&p, &deps, &store, &f).await;
+            assert_eq!(out["written"], json!(1), "{spelling} 也要报能补几首：{out}");
+            assert_eq!(store.count(), 0, "{spelling} 不许落盘");
+            assert!(
+                deps.db.track("a").expect("曲目还在").cover_key.is_empty(),
+                "{spelling} 不许写 cover_key"
+            );
+            drop(srv);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     /// dryRun：该统计的都统计，但一张图都不落盘、一个字段都不写库。
