@@ -8,6 +8,7 @@ use crate::components::icons::Icon;
 use crate::logic::online;
 use crate::state::store;
 use crate::util::{enc, fmt_dur, img_src};
+use crate::components::state_view::{self, StateView, ViewState};
 use crate::views::{Empty, ErrLine, PageHead, Spinner};
 
 fn preview(url: &str) {
@@ -381,6 +382,111 @@ pub fn Online() -> impl IntoView {
             .unwrap_or_default()
     };
 
+    // t109：搜索结果也走互斥五态 ——「出错」与「没有内容」不可能同屏。
+    //
+    // 重试不能用 `Callback` 直接装 `do_search`：它是 `Rc<dyn Fn()>`（!Send），
+    // 而 `Callback`/`Signal` 都要求 Send + Sync。这里改走「信号打点 + Effect 触发」，
+    // 回调里只捕获 Copy 的 RwSignal，`do_search` 留在闭包里不出现在信号中。
+    let retry_tick = RwSignal::new(0u32);
+    let retry_srcs = RwSignal::new(Option::<Vec<String>>::None);
+    let retry_search = Callback::new(move |_| {
+        retry_srcs.set(None);
+        retry_tick.update(|n| *n += 1);
+    });
+    // 「重试失败源」：do_search 是同步读 picked 生成 src 快照，这里临时收窄再还原，
+    // 用户的音源勾选不会被改掉。
+    let retry_failed = Callback::new(move |_| {
+        retry_srcs.set(Some(
+            stream_errs
+                .get_untracked()
+                .into_iter()
+                .map(|(s, _, _)| s)
+                .collect(),
+        ));
+        retry_tick.update(|n| *n += 1);
+    });
+    {
+        let ds = do_search.clone();
+        Effect::new(move |_| {
+            if retry_tick.get() == 0 {
+                return;
+            }
+            match retry_srcs.get_untracked() {
+                Some(list) if !list.is_empty() => {
+                    let prev = picked.get_untracked();
+                    picked.set(list.into_iter().collect());
+                    ds();
+                    picked.set(prev);
+                }
+                _ => ds(),
+            }
+        });
+    }
+    let search_vs = {
+        let retry = retry_search;
+        Signal::derive(move || {
+            if loading.get() && blocks.get().is_empty() {
+                return ViewState::Loading;
+            }
+            if items.get().is_empty() {
+                // 整条链路失败（流式与非流式都挂）时 api 层把错误塞进 `err`：
+                // 这里必须先消化它，否则页面会「上面一条红字 + 下面『输入关键词』」自相矛盾。
+                let hard = err.get();
+                if !hard.is_empty() {
+                    return state_view::from_error(hard, retry);
+                }
+                let legacy = errors.get();
+                if !legacy.is_empty() {
+                    let msg = legacy.join("；");
+                    return state_view::from_error(msg, retry);
+                }
+                if done.get().is_some() && !stream_errs.get().is_empty() {
+                    let msg = stream_errs
+                        .get()
+                        .into_iter()
+                        .map(|(s, e, k)| {
+                            let tail = if k.is_empty() {
+                                String::new()
+                            } else {
+                                format!("（{k}）")
+                            };
+                            format!("{}：{e}{tail}", crate::source::label(&s))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("；");
+                    return state_view::from_error(msg, retry);
+                }
+                if done.get().is_some() {
+                    return ViewState::Empty {
+                        text: "没有搜到结果".to_string(),
+                        hint: Some("换个关键词，或在「音源」里添加更多源".to_string()),
+                    };
+                }
+                return ViewState::Empty {
+                    text: "输入关键词后回车搜索".to_string(),
+                    hint: None,
+                };
+            }
+            ViewState::Ready
+        })
+    };
+    let partial = move || -> Option<String> {
+        if items.get().is_empty() || stream_errs.get().is_empty() {
+            return None;
+        }
+        let errs = stream_errs.get();
+        let names: Vec<String> = errs
+            .iter()
+            .map(|(s, _, _)| crate::source::label(s))
+            .collect();
+        Some(format!(
+            "{} 个源失败（{}），已显示 {} 个源的结果",
+            names.len(),
+            names.join("、"),
+            blocks.get().len()
+        ))
+    };
+
     view! {
         <div class="ty-page">
             <PageHead title="在线" sub="多源聚合搜索与下载" />
@@ -439,26 +545,31 @@ pub fn Online() -> impl IntoView {
                 </button>
             </div>
 
-            <ErrLine err=err />
-
-            <Show when=move || !errors.get().is_empty() fallback=|| ()>
-                <p class="ty-warn">{move || errors.get().join("；")}</p>
+            <Show when=move || tab.get() != "search" fallback=|| ()>
+                <ErrLine err=err />
             </Show>
 
             <Show when=move || tab.get() == "search" fallback=|| ()>
-                <Show when=move || loading.get() fallback=|| ()>
-                    <Spinner text="搜索中…" />
-                </Show>
+                <StateView state=search_vs rows=6 />
                 <Show when=move || !still().is_empty() fallback=|| ()>
                     <p class="ty-dim-sm">{still}</p>
                 </Show>
-                <Show when=move || !stream_errs.get().is_empty() fallback=|| ()>
-                    <div class="src-errs">{stream_err_rows}</div>
-                </Show>
+                // 部分失败：结果照常给，但顶部一行说清「哪个源挂了」，并给重试
                 <Show
-                    when=move || !items.get().is_empty()
-                    fallback=|| view! { <Empty text="输入关键词后回车搜索" /> }
+                    when=move || !items.get().is_empty() && !stream_errs.get().is_empty()
+                    fallback=|| ()
                 >
+                    <div class="src-errs">
+                        <div class="src-partial" style="display:flex;align-items:center;gap:var(--sp-2)">
+                            <span class="dim">{partial}</span>
+                            <button class="ty-btn ghost" on:click=move |_| retry_failed.run(())>
+                                "重试失败源"
+                            </button>
+                        </div>
+                        {stream_err_rows}
+                    </div>
+                </Show>
+                <Show when=move || search_vs.get().is_ready() fallback=|| ()>
                     <div class="ty-actions">
                         <button
                             class="ty-btn ghost"
@@ -659,3 +770,6 @@ pub fn OnlinePlaylistPage(
         </div>
     }
 }
+
+
+

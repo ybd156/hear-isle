@@ -7,6 +7,7 @@ use crate::api::{self, Album, Artist, FolderResp, RootItem, Track};
 use crate::components::cards::{AlbumCard, ArtistCard};
 use crate::components::icons::Icon;
 use crate::components::pager::Pager;
+use crate::components::state_view::{self, StateView};
 use crate::components::tracklist::TrackTable;
 use crate::logic::library;
 use crate::state::store;
@@ -79,6 +80,10 @@ pub fn Albums(#[prop(default = false)] recent: bool) -> impl IntoView {
             .map(|a| view! { <AlbumCard album=a /> })
             .collect_view()
     };
+    // t109：与曲目页同一套五态判定（错误/离线/空互斥，重试 = 重拉本页）
+    let count = Signal::derive(move || albums.get().len());
+    let retry = Callback::new(move |_| s.reload.update(|n| *n += 1));
+    let vs = state_view::derive_state(loading, err, count, "没有找到专辑", retry);
 
     view! {
         <div class="ty-page">
@@ -97,14 +102,8 @@ pub fn Albums(#[prop(default = false)] recent: bool) -> impl IntoView {
                     {move || format!("共 {} 张", albums.get().len())}
                 </span>
             </div>
-            <ErrLine err=err />
-            <Show when=move || loading.get() fallback=|| ()>
-                <Spinner />
-            </Show>
-            <Show
-                when=move || !albums.get().is_empty()
-                fallback=|| view! { <Empty text="没有找到专辑" /> }
-            >
+            <StateView state=vs rows=6 />
+            <Show when=move || vs.get().is_ready() fallback=|| ()>
                 <div class="grid-cards">{cards}</div>
             </Show>
         </div>
@@ -271,6 +270,9 @@ pub fn Tracks() -> impl IntoView {
     });
 
     let total = Signal::derive(move || tracks.get().len());
+    // t109：加载/错误/离线/空 走互斥的 StateView，重试 = 重新触发本页 Effect
+    let retry = Callback::new(move |_| s.reload.update(|n| *n += 1));
+    let vs = state_view::derive_state(loading, err, total, "没有曲目", retry);
 
     view! {
         <div class="ty-page">
@@ -293,14 +295,8 @@ pub fn Tracks() -> impl IntoView {
                     "重新扫描"
                 </button>
             </div>
-            <ErrLine err=err />
-            <Show when=move || loading.get() fallback=|| ()>
-                <Spinner />
-            </Show>
-            <Show
-                when=move || !tracks.get().is_empty()
-                fallback=|| view! { <Empty text="没有曲目" /> }
-            >
+            <StateView state=vs rows=8 />
+            <Show when=move || vs.get().is_ready() fallback=|| ()>
                 <TrackTable tracks=shown removable=true remove_label="删除" />
                 <Pager page=page total=total per=100 />
             </Show>

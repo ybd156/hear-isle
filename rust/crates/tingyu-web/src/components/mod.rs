@@ -4,5 +4,6 @@ pub mod icons;
 pub mod pager;
 pub mod drawers;
 pub mod player_bar;
+pub mod state_view;
 pub mod toast;
 pub mod tracklist;

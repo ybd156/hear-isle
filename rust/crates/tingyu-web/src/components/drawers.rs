@@ -5,9 +5,30 @@ use crate::player;
 use crate::state::store;
 use crate::util::{fmt_dur, track_cover};
 
+/// 抽屉「关闭态」的唯一开关点（t108 待定项 / t109）。
+///
+/// 关闭时：`visibility:hidden`（视觉 + 命中）、`pointer-events:none`（防误点）、
+/// `aria-hidden="true"`（读屏）、`tabindex="-1"`（Tab 顺序）；打开时逐项撤掉。
+/// **刻意不用 `display:none`** —— 那会让 t104 的 `transform` 滑入过渡失去起始帧，
+/// 动画会变成「啪一下出现」。模板里也不再散写 `class:hidden`。
+fn set_sheet_closed(el: Option<web_sys::HtmlElement>, closed: bool) {
+    let Some(el) = el else { return };
+    let st = el.style();
+    let _ = st.set_property("visibility", if closed { "hidden" } else { "visible" });
+    let _ = st.set_property("pointer-events", if closed { "none" } else { "" });
+    let _ = el.set_attribute("aria-hidden", if closed { "true" } else { "false" });
+    if closed {
+        let _ = el.set_attribute("tabindex", "-1");
+    } else {
+        let _ = el.remove_attribute("tabindex");
+    }
+}
+
 #[component]
 pub fn LyricsDrawer() -> impl IntoView {
     let s = store();
+    let sheet = NodeRef::<leptos::html::Aside>::new();
+    Effect::new(move |_| set_sheet_closed(sheet.get(), !s.lyrics_open.get()));
     let empty = move || s.lyric_lines.get().is_empty();
     let lines = move || {
         s.lyric_lines
@@ -29,7 +50,13 @@ pub fn LyricsDrawer() -> impl IntoView {
     };
 
     view! {
-        <aside class="drawer lyrics" class:open=move || s.lyrics_open.get()>
+        <aside
+            node_ref=sheet
+            class="drawer lyrics"
+            class:open=move || s.lyrics_open.get()
+            aria-hidden="true"
+            tabindex="-1"
+        >
             <header class="drawer-head">
                 <span class="grow">"歌词"</span>
                 <button class="icon-btn" title="关闭" on:click=move |_| s.lyrics_open.set(false)>
@@ -49,6 +76,8 @@ pub fn LyricsDrawer() -> impl IntoView {
 #[component]
 pub fn QueueDrawer() -> impl IntoView {
     let s = store();
+    let sheet = NodeRef::<leptos::html::Aside>::new();
+    Effect::new(move |_| set_sheet_closed(sheet.get(), !s.queue_open.get()));
     let total = move || {
         s.queue
             .get()
@@ -110,7 +139,13 @@ pub fn QueueDrawer() -> impl IntoView {
     };
 
     view! {
-        <aside class="drawer queue" class:open=move || s.queue_open.get()>
+        <aside
+            node_ref=sheet
+            class="drawer queue"
+            class:open=move || s.queue_open.get()
+            aria-hidden="true"
+            tabindex="-1"
+        >
             <header class="drawer-head">
                 <span class="grow">"播放队列"</span>
                 <span class="dim">
