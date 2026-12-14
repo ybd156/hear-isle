@@ -254,3 +254,18 @@ RuntimeError: unreachable  ← __rust_abort ← __rust_start_panic ← panic_fmt
 2. **profile 一次性**：目录用 `%TEMP%\tNN-<随机>`，结束时递归删；**不要跨轮复用同名目录**——复用会把上一轮的 Cookie / Service Worker / 图片缓存带进本轮结论（t65 的两轮对比正是在排除这个变量，所以那两轮刻意用了两个不同目录，收尾时一并删）。需要"已缓存/未缓存"对照时，在同一次运行里建两个目录，而不是留到下一轮。
 3. **端口不要写死**：`--remote-debugging-port=0` 让 Chrome 自选，再从 profile 下的 `DevToolsActivePort` 文件（首行=端口）读实际端口。写死端口会撞上"端口无监听 / 被别人占用"，t41 的 `browser.json` 指向死端口 57046 就是这么来的。
 4. **只杀自己起的**：清理判据看命令行里的 `--user-data-dir` 是否落在自己的 `%TEMP%\tNN*` 下，**不要按 `chrome.exe` 名字一把梭**——本机默认 profile 的 Chrome 与 DSH 托管浏览器进程都不能碰。
+
+### 9.3 固化规则：异步块里读信号一律 `get_untracked()`（2026-12-15，t83）
+
+**规则（给下一个人）：`spawn_local` / `spawn_local_scoped` / 纯 `async` 块里读信号一律 `get_untracked()`；要响应式就显式建 `Effect::new` / `Memo::new` 依赖。** `view!` 里的 `move || …get()` 与 `on:*` 事件闭包保持不变——前者本来就是响应式绑定，后者由 Leptos 分发时带 owner。
+
+判据：操作（点收藏、切页签、提交表单）之后，控制台 `outside a reactive tracking context` **必须为 0**。页面加载时就该是 0（`state.rs:150/151` 在 t48 已修），所以这条只看「交互时新增」。
+
+失效代价（t83 实测，`#/tracks` 真鼠标点收藏 10 次）：
+
+| 状态 | `outside a reactive tracking context` | `POST /api/favorite` | `aria-pressed` |
+| --- | --- | --- | --- |
+| 改前 `state.rs:220` `me.favs.get()`（在 `spawn_local` 内） | **10**（每条都指向 `state.rs:220:43`，信号定义在 `state.rs:123:19`） | 10 条，全 200 | 每击翻转 |
+| 改后 `me.favs.get_untracked()` | **0** | 10 条，全 200 | 每击翻转 |
+
+同类扫描口径（`src/**`，脚本按 `spawn_local` / `on:*=move |…|` / `Effect::new|Memo::new` 划区间后统计区间内裸 `.get()`，共 392 行）：**`spawn_local` 5 行 → 改 1 保留 4**（`api.rs:1635/1642/1663/1713` 的 `my_dead.get()` 是 `Rc<Cell<bool>>`，Cell 不是信号）；**`Effect`/`Memo` 内 31 行保留**（真响应式上下文，改了会丢依赖）；**事件闭包 27 行保留**（实测 `#/scrape`「全选 / 反选」`on:click` 读 `picked.get()`：chips 6→0 证明 handler 执行，警告 delta = 0）；**其余 329 行为 `view!` 响应式绑定，保留**。

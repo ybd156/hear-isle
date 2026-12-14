@@ -217,7 +217,9 @@ impl Store {
             let body = serde_json::json!({ "track_id": id, "on": on }).to_string();
             match api::post_json::<serde_json::Value>("/api/favorite", &body).await {
                 Ok(_) => {
-                    let mut set = me.favs.get();
+                    // spawn_local 里没有 reactive owner，裸 .get() 会刷
+                    // 「outside a reactive tracking context」警告；这里要的是快照，不是依赖追踪。
+                    let mut set = me.favs.get_untracked();
                     if on {
                         set.insert(id);
                     } else {
