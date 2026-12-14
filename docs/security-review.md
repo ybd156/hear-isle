@@ -94,6 +94,8 @@ done; echo
 
 **修复建议**：① `SY_TRUST_PROXY=1` 时**强制**要求显式 `SY_TRUSTED_CIDRS`（不给就拒绝启动或退回不采信），删掉“私网+回环全默认可信”的便利默认；② 限流 key 增补“账号维度”全局桶（`user` 单独计数，不随 IP 变化），即使 IP 轮换也有 10 次/300s 的天花板；③ 文档明确“反代必须用 `$proxy_add_x_forwarded_for`”。
 
+> **①已实现（t94 / SEC-4）**：`config.rs:549 enforce_trust_policy` —— 开了 `SY_TRUST_PROXY` 但 `SY_TRUSTED_CIDRS` 为空（含只写空白）时，启动打一条带修复指引的 WARN 并**强制关闭信任**（不拒绝启动：配置错误不该变成宕机）。单测 `trust_proxy_without_cidrs_is_forced_off_with_warning`（`config.rs:569`）用四段断言钉住四态：空串 / 纯空白 → 关闭 + 一条含 `172.17.0.0/16` 示例的告警；显式网段 → 保持开启且不告警；未开启 → 不告警。
+
 ### 1.5 非 admin 打管理端点（挡住，证据）
 
 `auth.nonadmin-admin-endpoints`：10 个管理级端点（`/api/config` PUT、`/api/settings` PUT、`/api/library/roots`、`/api/library/scan`、`/api/users`、`/api/online/sources*` 写、FNOS `sys/config` 写…）非 admin 全部 **401/403**；匿名更早一步 401。
@@ -339,7 +341,7 @@ curl -s http://127.0.0.1:18789/api/share/<token> | head -c 400
 | **SEC-1** | **P1** | 给 `/api/proxy/image` 加主机策略 + 禁重定向 + 私网拦截 | `api/media_api.rs:147-159`、`:177-226` | `sec_probe.py` 中 `proxy-self/decimal/octal/nipio/redirect/metadata` 6 条必须转 **blocked** |
 | **SEC-2** | **P1** | `pick_mime` 去 svg + `Cache-Control: private` + `nosniff` | `api/media_api.rs:123-128`（连单测 `:669-676` 一起改）、`:220-223` | `proxy-svg` 转 blocked 且响应头含 `nosniff`/`private` |
 | **SEC-3** | **P2** | `?token=` 收敛通道 + `redact_query` 接线 + `/api/logs` 打码 | `auth.rs:22-45`、`main.rs:257-263`（加 `.make_span_with` 用 `redact_query`）、`util.rs:380-395` | `auth.token-in-logs` 转 blocked（日志与 `/api/logs` 均无明文） |
-| **SEC-4** | **P2** | 限流加账号维度桶 + `SY_TRUST_PROXY` 必须配 `SY_TRUSTED_CIDRS` | `auth.rs:126-132`、`guard.rs:11-38`、`config.rs:250` | `auth.xff-ratelimit-trust-on` 转 blocked（第 11 次起 429） |
+| **SEC-4** | **P2** | 限流加账号维度桶 + `SY_TRUST_PROXY` 必须配 `SY_TRUSTED_CIDRS`（信任侧**已实现 t94**：`config.rs:549`，缺网段则告警 + 强制关闭） | `auth.rs:126-132`、`guard.rs:11-38`、`config.rs:250`、`config.rs:533-561`、`config.rs:569` | `auth.xff-ratelimit-trust-on` 转 blocked（第 11 次起 429）；另 `cargo test -p tingyu-server config::trust_proxy_` 2 条须绿 |
 | **SEC-5** | **P2** | 用户上传一律落 `data/uploads` + 配额 | `domain/sharing.rs:176-190` | `auth.nonadmin-write-upload` 落盘路径不再是曲库根 |
 | **SEC-6** | **P2** | `get_share` 鉴权或 `PublicTrack` 投影 | `api/collections_api.rs:428-438` | 匿名 `GET /api/share/<tok>` 不再 200 或响应无 `path` |
 | **SEC-7** | **P3** | 错误体统一化（不拼 reqwest/io 原串）+ 上传名白名单 | `api/media_api.rs:177-226`、`domain/sharing.rs:197` | `proxy-metadata` 体不含 `error sending request`；`CON`/超长名回 `400 文件名不合法` |

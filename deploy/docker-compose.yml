@@ -21,7 +21,9 @@
 #   - 曲库目录：Go `SY_LIBRARY` → Rust **`SY_MUSIC_DIR`**（旧名继续生效）
 #   - 日志文件：Go `SY_LOG_FILE` → Rust **`SY_LOG`**（旧名继续生效）
 #   - 扫描间隔：Go `SY_SCAN_INTERVAL` → Rust **`SY_SCAN_INTERVAL`**（只播种首次设置，之后以设置页为准）
-#   - 反代信任：Go `SY_TRUST_PROXY` / `SY_TRUSTED_CIDRS` → Rust 同语义（更严：只信可信网段的 XFF）
+#   - 反代信任：Go `SY_TRUST_PROXY` / `SY_TRUSTED_CIDRS` → Rust 同语义（更严：只信可信网段的 XFF；
+#     只开 TRUST_PROXY 不配 TRUSTED_CIDRS 会告警并强制关掉）。反代在容器网桥里时，要么显式写
+#     网段（`SY_TRUSTED_CIDRS: "172.17.0.0/16"` 或 compose 自定义网段），要么别开 TRUST_PROXY。
 #   - 在线源：Rust 已把 musicdl/洛雪源内嵌进进程，Go 时代的 Python sidecar（online/）
 #     对 Rust 不是必需件，故默认不启动（见文件末尾注释块）。
 services:
@@ -54,6 +56,10 @@ services:
       # SY_FNOS_COMPAT: "0"
       # ffmpeg 不随镜像分发；设置页装到 /data/tools 后要指给程序（该值被直接采信）
       # SY_FFMPEG: /data/tools/ffmpeg
+      # 部署在反向代理后面时打开。⚠ 两项必须成对：只开 TRUST_PROXY 会被忽略并告警；
+      # 反代在容器网桥里时写网桥网段（默认 bridge = 172.17.0.0/16），别写整段私网。
+      # SY_TRUST_PROXY: "1"
+      # SY_TRUSTED_CIDRS: "172.17.0.0/16"
       TZ: Asia/Shanghai
     volumes:
       # 曲库只读；在线下载落在 /opt/music/在线

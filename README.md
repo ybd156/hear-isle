@@ -54,6 +54,7 @@ docker compose up -d
 > 外网访问请在前面挂反向代理（1Panel / nginx / Caddy）并开 HTTPS。
 > 程序本身**只监听明文 HTTP**，不自签证书、不内置 TLS。
 > 反代不在私有网段时，把它的地址段写进 `SY_TRUSTED_CIDRS`，否则客户端 IP 会全变成反代 IP。
+> **开了 `SY_TRUST_PROXY` 就必须配 `SY_TRUSTED_CIDRS`**，否则启动时告警并**忽略**这个开关（t94）。
 
 ### 4. 安装可选组件
 
@@ -99,8 +100,8 @@ Windows 上 `build.bat` 会一次跑完：同步构建上下文 → Go 格式/�
 | `-log` / `-log-file` | `SY_LOG` | `SY_LOG_FILE` | 空 | 日志路径，留空写 `<data>/tingyu.log` |
 | `-log-rotate-mb` | `SY_LOG_ROTATE_MB` | — | `8` | 单个日志文件上限（MiB） |
 | `-log-keep` | `SY_LOG_KEEP` | — | `5` | 轮转保留份数（含当前） |
-| `-trust-proxy` | `SY_TRUST_PROXY` | — | 关 | 采信反代的 `X-Forwarded-Proto/Host/For` |
-| `-trusted-cidrs` | `SY_TRUSTED_CIDRS` | — | `10/8,172.16/12,192.168/16,127.0.0.1/32,::1/128` | 可信反代地址段，逗号分隔 |
+| `-trust-proxy` | `SY_TRUST_PROXY` | — | 关 | 采信反代的 `X-Forwarded-Proto/Host/For`。**必须同时配 `SY_TRUSTED_CIDRS`**，否则启动时告警并忽略（信任被强制关闭，`config.rs:549` `enforce_trust_policy`） |
+| `-trusted-cidrs` | `SY_TRUSTED_CIDRS` | — | `10/8,172.16/12,192.168/16,127.0.0.1/32,::1/128` | 可信反代地址段，逗号分隔。**只列真正在链路上的反代网段**：默认是整段私网，把 docker 网桥 `172.17.0.0/16` 也算进去了，端口映射下 peer 就是网桥地址——等于任何客户端都能自报 IP、限流按伪造 IP 分包（t94 / SEC-4） |
 | `-base-path` | `SY_BASE_PATH` | — | 空 | 挂在子路径下时的前缀，如 `/tingyu` |
 
 **旧名仍然生效**：`SY_LIBRARY`、`SY_LOG_FILE` 照旧能读，启动时会打一条 WARN 提醒改用新名；
@@ -116,7 +117,7 @@ WARN。需要动手的只有这几项：
 | `SY_LIBRARY` | 生效，打 WARN | 有机会时改成 `SY_MUSIC_DIR` |
 | `SY_LOG_FILE` | 生效，打 WARN | 改成 `SY_LOG` |
 | `SY_SCAN_INTERVAL` | 生效，但只在**空库首次启动**时播种设置；老库里的值以设置页为准 | 想改扫描间隔请用设置页 |
-| `SY_TRUST_PROXY` / `SY_TRUSTED_CIDRS` | 生效，但**语义变严**：只有 TCP 对端落在可信网段时才采信 `X-Forwarded-For`，且不再只看回环就放行 | 反代不在私有网段时必须显式写 `SY_TRUSTED_CIDRS` |
+| `SY_TRUST_PROXY` / `SY_TRUSTED_CIDRS` | 生效，但**语义变严**：只有 TCP 对端落在可信网段时才采信 `X-Forwarded-For`，且不再只看回环就放行；**只开 `SY_TRUST_PROXY` 不给网段 = 启动告警 + 强制关闭信任** | 反代不在私有网段时必须显式写 `SY_TRUSTED_CIDRS`；容器里反代在网桥上时写 `172.17.0.0/16`（或 compose 自定义网段） |
 | `SY_ONLINE_URL` | 生效，但**语义变了**：以前指「外部 Python sidecar」，现在指「洛雪宿主」的地址；内置源不需要它 | 纯内嵌源部署请**删掉**这一行 |
 | `SY_ONLINE_TOKEN` | **不再读**（内嵌源不需要共享 token），启动会打 WARN | 可以删掉 |
 | `SY_LX_PORT` / `SY_CFG_RAW` / `SY_CFG_OVERRIDE` | 不再读，启动会打 WARN | 可以删掉 |

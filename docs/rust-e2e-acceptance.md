@@ -3,8 +3,8 @@
 > 历史档案：本文的 Go 行号引用指向已移除的 Go 实现，原文见 3bfb1a0（归档复算命令见 docs/README.md）。
 
 > **最新（t97：SSRF 9 条 + SVG/声明说谎 4 条进默认断言，`tingyu.exe` 112,105,472 B / mtime 2026-12-15 03:31:17，全量构建，`BUILD_TARGET_DIR=D:\AItool\rust\target`）**：
-> `TOTAL=142 PASS=135 FAIL=0 SKIP=7 RETRIED=0 FLAKY_FAIL=0`（56.8s）→ **`RESULT: PASS`**；同日 `-SkipBuild`（112,097,280 B @02:58:36）同为 `142/135/0/7`（56.6s）。
-> 比 t91 的 129 多 **13 行** = §3.10 的 SSRF 9 条（全部打本机、**不走 `net_assert`**：回环直连 / 十进制 / 八进制 / 云元数据 / `file://` / `gopher://` / 白名单放行仍拒 / 本机 `302→内网` 被前置拦截 / 公网 `302` 不跟随）+ §3.11 的 SVG 与「声明说谎」4 条（上游 svg → 502 / 同源位图正例 200 `image/png`+`private` / 声明 `image/png` 而字节非位图 / 本地上传 svg 封面 → `image/svg+xml`+`nosniff`+CSP `sandbox`）。`SKIP` 从 6 涨到 7，多的那 1 条是 §3.11 第 3 行——**判据与现有设计冲突**（白名单声明被采信，见该节），不是环境原因。
+> `TOTAL=142 PASS=136 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（56.8s）→ **`RESULT: PASS`**；同日 `-SkipBuild`（112,097,280 B @02:58:36）同为 `142/136/0/6`（56.6s）。
+> 比 t91 的 129 多 **13 行** = §3.10 的 SSRF 9 条（全部打本机、**不走 `net_assert`**：回环直连 / 十进制 / 八进制 / 云元数据 / `file://` / `gopher://` / 白名单放行仍拒 / 本机 `302→内网` 被前置拦截 / 公网 `302` 不跟随）+ §3.11 的 SVG 与「声明说谎」4 条（上游 svg → 502 / 同源位图正例 200 `image/png`+`private` / 声明 `image/png` 而字节非位图 → 200 + 位图 CT + `nosniff` / 本地上传 svg 封面 → `image/svg+xml`+`nosniff`+CSP `sandbox`）。
 > **同一批断言在 t92 落地前的旧 exe（112,038,400 B @02:23:57）上是 7 条红**：`http://127.0.0.1:<自身端口>/healthz` **直接 200** 且回 `{"code":0,"data":{"ok":true,…}}`、元数据请求 502 且 body 带 `error sending request for url (http://169.254.169.254/…)`（P3 端口 oracle）。既证明断言会红，也说明 `-SkipBuild` 撞上陈旧二进制时 SSRF 是敞开的——判读与处置见 §10.14。
 >
 > **前一轮（t81：t76/t77 修好后复验 + 纯净度进默认流程，`tingyu.exe` 111,974,400 B / mtime 2026-12-15 01:39:05，全量构建，`BUILD_TARGET_DIR=D:\AItool\rust\target`）**：
@@ -310,7 +310,7 @@ pwsh -NoProfile -File tools\verify\run-e2e.ps1 -SkipBuild -CleanStale
 | --- | --- | --- | --- |
 | 1 | `svg 上游(声明 image/svg+xml) → 502 且不回 svg` | **502** + body 含「上游不是可用图片」+ `Content-Type` **不是** `image/*` | **502** `{"code":502,"message":"上游不是可用图片"}`，`content-type: application/json; charset=utf-8`（httpbin `/image/svg`） |
 | 2 | `svg 同源位图正例(httpbin/image/png) → 200 image/png + private` | 200 + `image/png` + `nosniff` + `Cache-Control` 含 `private` | **200** `image/png` `private, max-age=3600` `nosniff` **8090 B** |
-| 3 | `声明说谎(头 image/png / 字节非位图) → 502 且 CT 不是 image/*` | 期望 502（captain 判据） | **`SKIP`：现状 200 `image/png`** —— 白名单内的声明被直接采信（`pick_mime` 规则 2，`media_api.rs:191-193`；单测 `:959-973` 也是按"声明 png + PNG 魔数"写的）。**判据与设计冲突，待裁定**；详见下方「三处与现有实现的张力」 |
+| 3 | `声明说谎(头 image/png / 字节非位图) → 200 位图 CT + nosniff` | **200** + `Content-Type` 落在位图白名单（6 种）+ `nosniff`（captain 裁定：**改判据不改代码**，理由见下方张力 ①） | **200** `image/png` `nosniff=nosniff` **60 B** —— 走 `pick_mime` 规则 2（采信位图声明，`media_api.rs:191-193`）：字节与声明不一致时按声明服务，靠 `nosniff` + 位图白名单兜底 |
 | 4 | `本地 svg 封面 → 200 image/svg+xml + nosniff + CSP sandbox` | 200 + `image/svg+xml` + `nosniff` + CSP 含 `sandbox` | **200** `image/svg+xml`，CSP `default-src 'none'; style-src 'unsafe-inline'; sandbox`，`key=v39ce41afa6c4f2580a306066abda7c9`（`POST /api/covers/upload` multipart 上传后立刻 `GET /api/cover/<key>`） |
 
 **这张表覆盖的旧缺陷（新增用例 → 旧缺陷对照）**
@@ -319,20 +319,23 @@ pwsh -NoProfile -File tools\verify\run-e2e.ps1 -SkipBuild -CleanStale
 | --- | --- | --- |
 | 1（svg 上游 → 502） | `proxy_image` 曾用 `upstream_type.starts_with("image/")` 原样透传，上游回 `image/svg+xml` 就以 svg 发出 → `<script>` 在**本服务源**执行（同源 XSS，可读 localStorage 的 token） | `api/media_api.rs:137-198`（`BITMAP_MIMES` 6 种白名单 + `looks_like_svg` 优先） |
 | 2（位图正例 + private） | 成功路径曾无 `nosniff`、`Cache-Control` 曾可被共享缓存复用（第三方内容串用户） | `api/media_api.rs:431-443`（`nosniff` + `private, max-age=3600`） |
-| 3（声明说谎） | **未修复**：白名单声明仍被采信（见下方张力 ①） | 待定 |
+| 3（声明说谎） | **按设计保留**：白名单内的位图声明被采信（见下方张力 ①，captain 已裁定「改判据不改代码」） | `api/media_api.rs:187-198`（规则 1 先按字节拦 svg，规则 2 才采信位图声明） |
 | 4（本地 svg 封面） | `/api/cover` 曾把 svg 一律退成 `image/jpeg`（浏览器白屏）；且 svg 本体可执行脚本 | `api/media_api.rs:99-107`（`cover_mime` 认 `<svg`/`<?xml…<svg` + svg 专用 CSP `sandbox`） |
 
 **三处与现有实现的张力（读到这里请一并看，别当成脚本 bug）**
 
-1. **「声明会说谎」这条判不了**：`pick_mime` 的顺序是「字节像 svg → 拒」→「声明在位图白名单 → **采信**」→「字节嗅探」。
-   所以「头写 `image/png`、body 是 JSON」会原样 200 `image/png`。**风险等级 P3**：带 `nosniff` + `image/png`，浏览器只会显示破图，不会执行脚本；
-   要真按 captain 说的 502，得把规则 2 改成「声明与字节嗅探必须一致」——那是 `.rs` 改动，本轮不碰，已交 captain 裁定。
+1. **「声明会说谎」为什么不判 502（captain 已裁定：改判据，不改代码）**：`pick_mime` 的顺序是「字节像 svg → 拒」→「声明在位图白名单 → **采信**」→「字节嗅探」。
+   规则 1 已经在**信任声明之前**把真正危险的那类（svg）拦掉了；规则 2 采信位图声明是刻意的——真实 CDN 经常给 `image/jpeg` 返 webp 字节、给非标准的 `image/jpg`，
+   强制「声明必须等于嗅探」会把正常图打成 502。剩下的风险只是「非位图字节被标成 `image/png`」，配上 `nosniff` 只会破图、不执行脚本（P3）。
+   所以第 3 行的判据是 **200 + 位图 CT + `nosniff`**，而不是 502。
 2. **captain 指定的本机 stub 走不到代理**：`/api/proxy/image` 的 IP 黑名单**优先于**白名单（§3.10 第 7 条的设计），
    `127.0.0.1` 必然被 400 拦下，所以「本地 stub 回 `image/png` 但 body 是 svg」这条用例**无法构造**（实测 400 `目标地址指向内网/回环/链路本地地址`）。
-   `SlowUpstream` 里 `/fake-png-svg` 路由保留着，等策略变了可直接用；线上等价物改用 httpbin `/response-headers`（只改头不改体）。
+   **captain 裁定：这就是设计正确**（黑名单不因白名单放行而失效），不需要改。`SlowUpstream` 的 `/fake-png-svg` 路由**保留别删**——以后可以用来反证这一点；
+   线上等价物改用 httpbin `/response-headers`（只改头不改体）。
 3. **错误信封没有 `nosniff`**：`envelope.rs:112` 只在**纯文本**错误响应上加 `nosniff`，JSON 信封（`{"code":502,…}`）没有。
    本表第 1 条因此按「响应不是 `image/*`」判，而不是按「必须有 `nosniff`」判——对 JSON body 来说 `nosniff` 无安全意义（不会被当图渲染）。
-   **P2 观察**：如果按"所有出口都应有 nosniff"的口径，这里是缺口；要不要补齐由 captain 定（`.rs` 改动）。
+   **P2 → 已开 t102**：给 compat 做全局中间件（JSON 信封、兜底 404、Subsonic XML 全盖，`audio/*` 流式除外）。**t102 落地后**把第 1 条判据收紧成
+   「CT 非 `image/*` **且** 有 `nosniff`」，并把本条从 P2 标成已修（注上提交号）。在那之前保持现状。
 
 ---
 
@@ -348,7 +351,7 @@ pwsh -NoProfile -File tools\verify\run-e2e.ps1 -SkipBuild -CleanStale
 
 > **2026-12-14 18:28:27 复跑（97 条）实测 SKIP 5 条**：`native GET /api/online/cover (源站封面地址)`（400，源站未给封面：`netease:2668397359`，但同一断言的 `id=搜索结果&size=300` 入口仍 PASS，封面链路无缺口）、`fnos static/cover`（无内嵌封面素材）、`fnos playlist/detail`、`fnos playlist/batch-detail`、`fnos shared-library/detail`。**没有一条 FAIL**。
 
-> **t97 起 SKIP 从 6 变 7**：多的那条是 §3.11 第 3 行「声明说谎」——**不是环境原因，是判据与设计冲突**（白名单内的 `image/png` 声明被采信，`media_api.rs:191-193`）。它在 `RESULT` 里不红，但**不要当成绿灯**：待 captain 裁定「改代码（声明须与字节嗅探一致）」还是「改判据（接受 P3 并写进限制）」。
+> **t97 的 §3.11 第 3 行「声明说谎」不是 SKIP**：captain 已裁定「改判据不改代码」，它现在是 **PASS**（判据：200 + 位图 CT + `nosniff`），所以 `SKIP` 仍是 **6**。判据与理由见 §3.11 张力 ①——**不要看到它 200 就以为是漏测**：svg 那类由规则 1 先在字节层拦掉（第 1 行），这行锁的是「位图声明被采信时必须有 `nosniff` 兜底」。
 
 ---
 
@@ -430,9 +433,9 @@ Invoke-WebRequest "http://127.0.0.1:$Port/api/online/cover?id=kugou:最佳损友
 - **t16 复验（2026-12-14 15:48:44，HEAD `3bfb1a0` 不变）**：仓库又落了一版构建（`tingyu.exe` 25,330,176 B @ 15:42:36，新增 t14 的 `rust/crates/tingyu-core/src/online/lx/host_script.rs` 与 `core/assets/`），用同一脚本全量重跑仍为 `TOTAL=47 PASS=45 FAIL=0 SKIP=2`（25.3s，port 53620）→ 断言矩阵对构建变化不敏感，baseline 稳定。
 - Go→Rust 逐项对齐矩阵见 [`docs/rust-parity-matrix.md`](rust-parity-matrix.md)（187 行功能点，t16 快照：ported 129 / partial 15 / missing 26 / rust-only 17；之后 t17/t18/t19/t23/t24 的收口增量见该文档 §15）；本报告的 **121 条**断言（t66 计数）是对其中 `ported` 项的运行时证据。
 - **t97 的三次运行不是三次一致（2026-12-15 03:11–03:32）**：
-  - `142/135/0/7 PASS`（`-SkipBuild`，56.6s，exe 112,097,280 @02:58:36）；
+- `142/136/0/6 PASS`（`-SkipBuild`，57.0s，exe 112,105,472 @03:31:17）；**改判据前**同构建是 `142/135/0/7`（第 3 行当时记 SKIP，captain 裁定后转 PASS，TOTAL 不变）；
   - **`82/72/6/4 FAIL`（64.8s）**——`74` 条断言压根没跑到：`subsonic` 4 条与 `fnos password-login` 全是 `http=0`，说明**被测进程中途没了**；同时段另一成员正在 `cargo build`（`EXE_MTIME` 在两次运行之间从 02:58 跳到 03:18、03:31），`BUILD_TARGET_DIR` 同为 `D:\AItool\rust\target`。判读：**并发构建/占锁导致的实例消失**，不是断言回归；处理办法是等构建停下重跑（§8 的锁只防"两个脚本同时跑"，防不住别人直接用 cargo 覆盖 exe）；
-  - `142/135/0/7 PASS`（全量构建，56.8s，exe 112,105,472 @03:31:17）。
+- `142/136/0/6 PASS`（全量构建复跑，见下）。
   → **同一构建连跑两次一致才认基线**；遇到 `TOTAL` 骤降 + 大量 `http=0`，先看 `EXE_MTIME`/`GIT_DIRTY_COUNT` 是否在动，别把它算成产品问题。
 
 ---

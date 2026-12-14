@@ -35,7 +35,7 @@
 | B2 | `docker-compose.yml:8` | 注释「需要自己从源码构建镜像时，用 `deploy-tingyu/docker-compose.yml`」 | **软引用**，改成指向 Rust 构建方式即可（改注释 1 行）。 |
 | B3 | `README.md:201,208,210,211,232,233` | 「完整列表见 `docs/tingyu/code-map.md` 与 `tingyu/api.go` 的路由表」、仓库结构表里的 `tingyu/`、`deploy-tingyu/`、`docs/tingyu/` 三行、「改了 `tingyu/web/` 必须重编二进制」「改了 `online/service.py` 要同步到 `deploy-tingyu/online/`」 | **必改**（README 是门面，删后直接指向不存在的目录）。结构表应改为 `rust/` 五 crate + `online/` + `tools/verify/`。 |
 | B4 | `docs/README.md:7-9` | 文档索引三行全部指向 `tingyu/code-map.md`、`tingyu/DESIGN.md`、`tingyu/musicdl-sources.md`，末行指向 `tingyu/tools/gates/README.md` | **必改**：这是 docs 的门面索引，删后 4 条全死。见 §5 待办 2。 |
-| B5 | `tingyu/build.bat`、`tingyu/start-tingyu.ps1`、`tingyu/start-tingyu.vbs`、`tingyu/stop-tingyu.bat`、`tingyu/tools/gates/*.mjs`（含 `check_deploy_sync.mjs`：比对 `online/service.py` ↔ `deploy-tingyu/online/service.py`） | Go 构建/启动脚本 + Go 时代门禁 | **随树一起删**，Rust 侧无需替代（`tools/verify/run-e2e.ps1` 已覆盖验收；`build.rs` 覆盖前端内嵌）。 |
+| B5 | `tingyu/build.bat`、`tingyu/start-tingyu.ps1`、`tingyu/start-tingyu.vbs`、`tingyu/stop-tingyu.bat`、`tingyu/tools/gates/*.mjs`（含 `check_deploy_sync.mjs`：比对 `online/service.py` ↔ `deploy-tingyu/online/service.py`） | Go 构建/启动脚本 + Go 时代门禁 | **随树一起删**，Rust 侧无需替代（`tools/verify/run-e2e.ps1` 已覆盖验收；`build.rs` 覆盖前端内嵌）。**额外收益**：一并移除 `stop-tingyu.bat:4` 的 `taskkill /IM tingyu.exe /F`——它**按镜像名杀**，会把同机所有 `tingyu.exe`（含正在跑 e2e 的那个）一起杀掉，是 t96「服务端零日志消失 + `EXIT=0xFFFFFFFF`」的唯一已知同机成因（见 `docs/rust-e2e-acceptance.md` §11.2）。删树后这台机上不再有按名 killers。 |
 | B6 | `run-e2e.ps1:14,17,269,293,311` 的 `tingyu.exe` | 指 **Rust 自己的** `rust/target*/debug/tingyu.exe`（同名二进制） | **假阳性，不需要动**。 |
 | B7 | `rust/crates/tingyu-server/src/api/system_api.rs:421` | 注释里的注册表值 `"C:\path\tingyu.exe" -data …` | **假阳性**（注释）。 |
 
