@@ -75,3 +75,7 @@ online/musicdl_outputs/
 # ---- Rust 工具链缓存（若有人把 CARGO_HOME 指进工作区）----
 .rustup/
 .cargo/
+
+# 运行期数据（曲库索引/下载/日志），不属于源码
+/data/
+
