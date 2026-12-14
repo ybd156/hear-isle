@@ -257,9 +257,25 @@ async fn main() {
 macro_rules! http_trace_layer {
     () => {
         tower_http::trace::TraceLayer::new_for_http()
+            .make_span_with(make_span)
             .on_response(log_response)
             .on_failure(tower_http::trace::DefaultOnFailure::new().level(tracing::Level::WARN))
     };
+}
+
+/// 请求 span：`uri` 字段**必须**过 `util::redact_uri`。
+///
+/// 为什么不让 `TraceLayer` 用默认 span：默认把 `req.uri()` 原样写进 `uri=/api/auth/me?token=<64hex>`，
+/// 于是「登录后用 `?token=` 调一次接口」就把令牌永久留在了日志文件与 `/api/logs` 里
+/// （t94 / SEC-3）。默认 span 的字段名保持兼容（`method` / `uri` / `version`），
+/// 只是 `uri` 的值换成了打码后的串，日志格式不用改。
+fn make_span<B>(req: &axum::http::Request<B>) -> tracing::Span {
+    tracing::info_span!(
+        "request",
+        method = %req.method(),
+        uri = %crate::util::redact_uri(&req.uri().to_string()),
+        version = ?req.version(),
+    )
 }
 
 fn build_router(state: Arc<AppState>) -> Router {

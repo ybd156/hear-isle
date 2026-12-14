@@ -437,7 +437,28 @@ pub async fn get_share(
         return Err(ApiError::not_found("分享不存在或已过期"));
     };
     let tracks = st.coll.tracks_by_ids(&s.track_ids);
+    // t94 / SEC-4：这条端点**不需要登录**（就是分享的本意），所以绝不能把完整 `Track`
+    // 直接吐出去 —— 里面带 `path` / `root` / `rel_path` / `lyric_path` 四个绝对路径，
+    // 等于把服务端目录结构、用户名、曲库布局白送。
+    let tracks: Vec<serde_json::Value> = tracks.iter().map(share_track).collect();
     Ok(ok(json!({"share": s, "tracks": tracks})))
+}
+
+/// 分享页对外只给「展示 + 播放定位」需要的字段：**任何路径都不许出去**。
+///
+/// `id` 保留是功能必需（`/api/share/{token}/stream/{trackId}` 要用它取流）。
+fn share_track(t: &tingyu_core::Track) -> serde_json::Value {
+    json!({
+        "id": t.id,
+        "title": t.title,
+        "artist": t.artist,
+        "album": t.album,
+        "duration": t.duration,
+        "year": t.year,
+        "albumId": t.album_id,
+        "artistId": t.artist_id,
+        "coverKey": t.cover_key,
+    })
 }
 
 pub async fn delete_share(
@@ -1125,5 +1146,32 @@ mod tests {
         assert_eq!(old.track_ids, vec!["a".to_string()]);
         assert_eq!(old.ttl_days, Some(7));
         assert_eq!(old.kind, None);
+    }
+
+    /// t94 / SEC-4：`GET /api/share/{token}` 免登录，回包必须不含任何绝对路径。
+    ///
+    /// 这条以前直接吐完整 `Track`，把 `path`/`root`/`rel_path`/`lyric_path` 全给了匿名访客。
+    #[test]
+    fn share_track_never_exposes_paths() {
+        let t = tingyu_core::Track {
+            id: "tr1".into(),
+            path: "D:/music/private/01.flac".into(),
+            root: "D:/music".into(),
+            rel_path: "private/01.flac".into(),
+            lyric_path: "D:/music/private/01.lrc".into(),
+            title: "歌".into(),
+            artist: "人".into(),
+            album: "辑".into(),
+            duration: 210,
+            ..Default::default()
+        };
+        let v = share_track(&t);
+        let text = v.to_string();
+        for leaked in ["D:/music", "private/01", ".flac", ".lrc", "lyric"] {
+            assert!(!text.contains(leaked), "分享回包泄露了 {leaked}：{text}");
+        }
+        assert_eq!(v["id"], "tr1", "id 是取流定位必需，必须保留");
+        assert_eq!(v["title"], "歌");
+        assert!(v.get("path").is_none() && v.get("root").is_none());
     }
 }

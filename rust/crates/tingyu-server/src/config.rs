@@ -530,13 +530,65 @@ pub fn load() -> Config {
         }
     }
 
+    // t94 / SEC-4：开了「采信转发头」却没指名可信网段，等于允许私网里的任何人自报来源 IP。
+    //
+    // 默认的 `auth::DEFAULT_TRUSTED_CIDRS` 是整段私网（含 `172.17.0.0/16` 这种 docker 网桥），
+    // 而 docker 端口映射的 peer 恰好就是网桥地址 —— 于是**任何一个**能连进来的客户端都能
+    // 自带 `X-Forwarded-For`，限流按伪造 IP 分包，撞库失去上限。
+    // 这里选择保守：打一条带修复指引的告警并强制关闭；显式给了网段（反代所在网段）才采信。
+    cfg.trust_proxy = enforce_trust_policy(cfg.trust_proxy, &cfg.trusted_cidrs, &mut cfg.boot_warnings);
+
     cfg.base_path = tingyu_core::infra::basepath::normalize_prefix(&cfg.base_path);
     cfg
+}
+
+/// 采信转发头的前置条件检查：开了开关就必须显式给可信网段。
+///
+/// 规则本身与「从哪读配置」无关，所以拆成纯函数，单测直接打它（`Config::load()` 读
+/// 进程 argv，测试里没法安全地伪造）。
+fn enforce_trust_policy(enabled: bool, cidrs: &str, warnings: &mut Vec<String>) -> bool {
+    if !enabled || !cidrs.trim().is_empty() {
+        return enabled;
+    }
+    warnings.push(
+        "SY_TRUST_PROXY 已开启但未配置 SY_TRUSTED_CIDRS：此时会信任整段私网（含 docker 网桥 \
+         172.17.0.0/16）转发的 X-Forwarded-For，任何能从私网地址连进来的客户端都能自报 IP，\
+         登录限流会被按伪造 IP 分包（等于关掉限流）。已强制关闭信任代理；\
+         请把反代/网桥所在网段写进 SY_TRUSTED_CIDRS（如 172.17.0.0/16）后再开启。"
+            .to_string(),
+    );
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// t94 / SEC-4：只开开关、不给网段 → 强制关闭 + 一条带修复指引的告警。
+    #[test]
+    fn trust_proxy_without_cidrs_is_forced_off_with_warning() {
+        let mut warns = Vec::new();
+        // 开了、但没给网段：关掉并告警。
+        assert!(!enforce_trust_policy(true, "", &mut warns));
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].contains("SY_TRUSTED_CIDRS"), "{:?}", warns);
+        assert!(warns[0].contains("172.17.0.0/16"), "告警要给出可照抄的网段例子");
+
+        // 只有空白也算没给。
+        let mut warns = Vec::new();
+        assert!(!enforce_trust_policy(true, "   ", &mut warns));
+        assert_eq!(warns.len(), 1);
+
+        // 给了网段：保持开启、不告警。
+        let mut warns = Vec::new();
+        assert!(enforce_trust_policy(true, "172.17.0.0/16", &mut warns));
+        assert!(warns.is_empty());
+
+        // 没开：无论如何都不该告警（用了默认私网也不会被这条规则误伤）。
+        let mut warns = Vec::new();
+        assert!(!enforce_trust_policy(false, "", &mut warns));
+        assert!(warns.is_empty());
+    }
 
     /// 默认配置 = Go 口径：表里没有自建主机 → 内网直链默认拒。
     #[test]

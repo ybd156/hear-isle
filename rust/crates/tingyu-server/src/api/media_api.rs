@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tingyu_core::online::link::{host_matches, split_url, DirectPolicy};
 
-use super::{auth, json_body, St};
+use super::{admin, auth, json_body, St};
 use crate::domain::playback::{StreamOpts, TranscodeSession};
 use crate::domain::sharing::{parse_multipart, UploadedFile};
 use crate::envelope::{ok, ApiError};
@@ -455,7 +455,9 @@ pub async fn upload(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
+    // t94 / SEC-4：上传落点优先是「曲库根/<sub>」（见 `domain::sharing::Uploader::target_dir`），
+    // 普通用户能写进曲库就等于能往被扫描的目录里投毒 —— 这条必须 admin。
+    admin(&st, &headers, &method, &q)?;
     let ct = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -486,7 +488,8 @@ pub async fn upload_cover(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
+    // 封面写的是全局封面库（`CoverStore`），与上传同理：只让管理员动。
+    admin(&st, &headers, &method, &q)?;
     let ct = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -1341,5 +1344,27 @@ mod tests {
             "不许把 reqwest 原始错误串/端口回显出去，实际: {}",
             err.message
         );
+    }
+
+    /// t94 / SEC-4：上传必须 admin。
+    ///
+    /// 为什么不打真 handler：`upload` 要走完整 multipart + 登录态，单测里搭这套
+    /// 成本远高于收益；这里锁的是「调用的是哪个鉴权函数」，一旦有人把它改回
+    /// `auth(...)`（普通用户即可写曲库根）就会红。
+    #[test]
+    fn upload_handlers_require_admin() {
+        let src = include_str!("media_api.rs");
+        for fname in ["pub async fn upload(", "pub async fn upload_cover("] {
+            let idx = src.find(fname).expect("handler 一定还在");
+            let window = &src[idx..(idx + 900).min(src.len())];
+            assert!(
+                window.contains("admin(&st, &headers"),
+                "{fname} 必须用 admin 鉴权"
+            );
+            assert!(
+                !window.contains("auth(&st, &headers"),
+                "{fname} 不能让普通用户写"
+            );
+        }
     }
 }

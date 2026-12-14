@@ -429,7 +429,12 @@ impl Ops {
         let text = std::fs::read_to_string(log_path).map_err(|e| format!("读日志失败：{e}"))?;
         let all: Vec<&str> = text.lines().collect();
         let start = all.len().saturating_sub(tail);
-        let lines: Vec<String> = all[start..].iter().map(|s| s.to_string()).collect();
+        // t94 / SEC-3：日志里可能留着历史明文（`?token=<64hex>`、`?stoken=` 之类），
+        // tail 出去之前逐行打码 —— 打的是「最近 N 行」这份副本，磁盘文件不动。
+        let lines: Vec<String> = all[start..]
+            .iter()
+            .map(|s| crate::util::redact_log_line(s))
+            .collect();
         Ok(json!({
             "lines": lines,
             "enabled": true,
