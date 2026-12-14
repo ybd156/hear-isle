@@ -189,10 +189,85 @@ pub struct MusicInfo {
     pub singer: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
+    /// 源内 id 在脚本里的别名，全部按需出现（`None` 不序列化）。
+    ///
+    /// 真脚本读的是**协议字段**而不是 `id`：4a30 的 `kg` 读 `musicInfo.hash`，
+    /// `tx/wy/kw/mg` 读 `musicInfo.songmid`；5dac 的 `getSongId` 依次取
+    /// `hash || songmid || id || rid || songId`。
+    /// 所以要按源把同一个源内 id 摆到脚本期望的名字下，而不是全塞进扁平结构：
+    /// 塞错位置（或塞空串）脚本会走另一条分支——`'songmid' in musicInfo` 这类
+    /// 判断在生态里很常见。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub songmid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copyright_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_id: Option<String>,
+    /// 脚本自用的附加结构（`meta.qq.mid`、`meta.wy.url_id` 等）。
+    /// 宿主不解释、不补造，只在调用方确实拿到源站原始结构时透传。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
 }
 
 fn is_zero(v: &i64) -> bool {
     *v == 0
+}
+
+/// 某个源内 id 在各脚本里读的名字。
+///
+/// 只有 `songmid` / `hash` / `rid` 是「同一个源内 id 的别名」；
+/// `copyright_id` / `content_id` / `album_id` 是**源站另外给的字段**，
+/// 拿不到就留 `None`（别用空串或拿 id 顶替——脚本对空串和 undefined 反应不同）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MusicAliases {
+    pub hash: Option<String>,
+    pub songmid: Option<String>,
+    pub rid: Option<String>,
+    pub copyright_id: Option<String>,
+    pub content_id: Option<String>,
+    pub album_id: Option<String>,
+}
+
+/// 按源把源内 id 摆到脚本期望的字段名下。
+///
+/// 依据（真脚本 + `tingyu-sources` 的 `Song.id` 语义）：
+///
+/// - kg：`Song.id` 是酷狗 `hash`，4a30 的 kg 读 `musicInfo.hash` → `hash = id`
+/// - kw：`Song.id` 是酷我 `rid`，4a30 的 kw 读 `musicInfo.songmid`（5dac 的
+///   `getSongId` 也认 `rid`）→ `songmid = id`、`rid = id`
+/// - wy：`Song.id` 是网易云数字 id，4a30 的 wy 读 `musicInfo.songmid` → `songmid = id`
+/// - mg：`Song.id` 是咪咕 id，4a30 的 mg 读 `musicInfo.songmid` → `songmid = id`
+/// - tx：QQ 的 `songmid` 就是源内 id → `songmid = id`
+///
+/// 其它源（含本地）不猜：只留 `id`。
+pub fn music_aliases(source: &str, id: &str) -> MusicAliases {
+    let id = id.trim();
+    if id.is_empty() {
+        return MusicAliases::default();
+    }
+    let same = || Some(id.to_string());
+    match source_key(source) {
+        Some("kg") => MusicAliases {
+            hash: same(),
+            ..Default::default()
+        },
+        Some("kw") => MusicAliases {
+            songmid: same(),
+            rid: same(),
+            ..Default::default()
+        },
+        Some("wy") | Some("mg") | Some("tx") => MusicAliases {
+            songmid: same(),
+            ..Default::default()
+        },
+        _ => MusicAliases::default(),
+    }
 }
 
 /// 按源拼 `id`：各源要的字段不同，拼错脚本就查不到歌。
@@ -367,6 +442,7 @@ mod tests {
             interval: 200,
             singer: "某某".into(),
             id: "123".into(),
+            ..Default::default()
         };
         let j = serde_json::to_string(&info).unwrap();
         assert!(j.contains("\"albumName\":\"专辑\""), "{j}");
@@ -385,5 +461,65 @@ mod tests {
         let list = vec!["MusicUrl".to_string()];
         assert!(has_string_fold(&list, "musicurl"));
         assert!(!has_string_fold(&list, "lyric"));
+    }
+
+    #[test]
+    fn music_aliases_follow_source_conventions() {
+        // 酷狗：源内 id 就是 hash，脚本（4a30 kg）读 musicInfo.hash。
+        let kg = music_aliases("kugou", " CBFA7DDE592B23322E21E4BDAA9BE9F9 ");
+        assert_eq!(kg.hash.as_deref(), Some("CBFA7DDE592B23322E21E4BDAA9BE9F9"));
+        assert_eq!(kg.songmid, None, "kg 不该凭空多出 songmid");
+        assert_eq!(kg.rid, None);
+
+        // 酷我：源内 id 是 rid，脚本读 songmid（5dac 的 getSongId 也认 rid）。
+        let kw = music_aliases("kw", "228908");
+        assert_eq!(kw.songmid.as_deref(), Some("228908"));
+        assert_eq!(kw.rid.as_deref(), Some("228908"));
+        assert_eq!(kw.hash, None);
+
+        // 网易云 / 咪咕 / QQ：脚本一律读 songmid。
+        for src in ["netease", "wy", "migu", "mg", "qq", "tx"] {
+            let a = music_aliases(src, "2668397359");
+            assert_eq!(a.songmid.as_deref(), Some("2668397359"), "{src}");
+            assert_eq!(a.hash, None, "{src}");
+        }
+
+        // 别名收敛：大写/空格/长名都算同一源。
+        assert_eq!(music_aliases(" KuGou ", "abc").hash.as_deref(), Some("abc"));
+
+        // 未知源与空 id 都不猜。
+        let local = music_aliases("local", "abc");
+        assert_eq!(local, MusicAliases::default());
+        assert_eq!(music_aliases("kg", "  "), MusicAliases::default());
+    }
+
+    #[test]
+    fn alias_fields_appear_only_when_set() {
+        // 没设就别出现：node 路径与既有脚本靠 `'songmid' in info` 分支。
+        let bare = MusicInfo {
+            source: "wy".into(),
+            name: "x".into(),
+            ..Default::default()
+        };
+        let j = serde_json::to_string(&bare).unwrap();
+        for key in ["hash", "songmid", "rid", "copyrightId", "contentId", "albumId", "meta"] {
+            assert!(!j.contains(key), "未设置的 {key} 不该被序列化：{j}");
+        }
+
+        // 设了就按协议名出现（camelCase）。
+        let a = music_aliases("kg", "deadbeef");
+        let info = MusicInfo {
+            source: "kg".into(),
+            name: "晴天".into(),
+            singer: "周杰伦".into(),
+            id: "deadbeef".into(),
+            hash: a.hash,
+            songmid: a.songmid,
+            rid: a.rid,
+            ..Default::default()
+        };
+        let j = serde_json::to_string(&info).unwrap();
+        assert!(j.contains("\"hash\":\"deadbeef\""), "{j}");
+        assert!(!j.contains("songmid"), "{j}");
     }
 }

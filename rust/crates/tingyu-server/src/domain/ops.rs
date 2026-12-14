@@ -487,7 +487,7 @@ fn truthy(v: &Value) -> bool {
 }
 
 /// `30m` / `2h` / `1h30m` / `90s` 这类时长，最小 1 分钟。
-fn valid_duration(raw: &str) -> bool {
+pub fn valid_duration(raw: &str) -> bool {
     let mut total = 0f64;
     let mut num = String::new();
     let mut saw_unit = false;

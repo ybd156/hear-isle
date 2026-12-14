@@ -114,7 +114,14 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/", get(web::index))
         .route("/*path", get(web::asset))
         .fallback(web::not_found)
-        .layer(TraceLayer::new_for_http());
+        // `on_failure` 默认是 ERROR 级，而且它由「服务/响应体内部报错」触发——
+        // 上游超时也会从这里漏出一条 `response failed classification=504`。
+        // 显式压到 WARN，才能让 ERROR 只对应 `log_response` 里那类「我们自己坏了」。
+        .layer(
+            TraceLayer::new_for_http()
+                .on_response(log_response)
+                .on_failure(tower_http::trace::DefaultOnFailure::new().level(tracing::Level::WARN)),
+        );
 
     // 反代子路径部署：把整棵树挂到前缀下。
     if state.cfg.base_path.is_empty() {
@@ -133,6 +140,31 @@ fn build_router(state: Arc<AppState>) -> Router {
         .merge(redirect_root)
         .fallback(web::not_found)
         .with_state(state)
+}
+
+/// 响应日志口径：**ERROR 只留给「我们自己坏了」**。
+///
+/// 502/504 是「上游坏了 / 上游不理我们」——不是本服务的缺陷，一律 WARN。
+/// 这样 e2e 的「日志里不得有 ERROR」才是真护栏：它一红就说明真 bug（panic 兜底、
+/// 不变量被破坏、响应构造失败），而不是某个源站抽风一次就把 ERROR 刷满。
+///
+/// 4xx 是客户端自己传错（或需要登录），降到 DEBUG：它们数量最多、信息量最低。
+fn log_response<B>(
+    response: &axum::http::Response<B>,
+    latency: std::time::Duration,
+    _span: &tracing::Span,
+) {
+    let status = response.status();
+    let ms = latency.as_millis();
+    if status == axum::http::StatusCode::BAD_GATEWAY
+        || status == axum::http::StatusCode::GATEWAY_TIMEOUT
+    {
+        tracing::warn!(classification = %status, latency = ms, "response upstream fault");
+    } else if status.is_server_error() {
+        tracing::error!(classification = %status, latency = ms, "response failed");
+    } else if status.is_client_error() {
+        tracing::debug!(classification = %status, latency = ms, "response client error");
+    }
 }
 
 async fn shutdown_signal(state: Arc<AppState>) {

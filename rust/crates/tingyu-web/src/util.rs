@@ -112,9 +112,12 @@ pub fn fmt_when_iso(s: &str) -> String {
 
 // ------------------------------------------------------------ 封面 / URL
 
+/// 无封面时的占位图：内联 SVG（灰底 + ♪），避免 `<img src="">` 造成的破图图标。
+pub const COVER_PLACEHOLDER: &str = "data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23e9e6e1'/%3E%3Ctext x='32' y='43' font-size='30' text-anchor='middle' fill='%23b0aaa2'%3E%E2%99%AA%3C/text%3E%3C/svg%3E";
+
 pub fn cover_url(key: &str) -> String {
     if key.is_empty() {
-        String::new()
+        COVER_PLACEHOLDER.to_string()
     } else {
         format!("/api/cover/{}", enc(key))
     }
@@ -123,7 +126,7 @@ pub fn cover_url(key: &str) -> String {
 /// 在线图床对 Referer 敏感，统一走服务端代理。
 pub fn img_src(u: &str) -> String {
     if u.is_empty() {
-        String::new()
+        COVER_PLACEHOLDER.to_string()
     } else {
         format!("/api/proxy/image?url={}", enc(u))
     }
@@ -135,7 +138,7 @@ pub fn track_cover(t: &crate::api::Track) -> String {
     } else if !t.online_cover.is_empty() {
         img_src(&t.online_cover)
     } else {
-        String::new()
+        COVER_PLACEHOLDER.to_string()
     }
 }
 
@@ -279,3 +282,19 @@ pub fn copy_text(t: &str) {
     }
     crate::state::toast(t);
 }
+
+// ------------------------------------------------------- 诊断（click 派发）
+
+// 注意：**不要在事件处理器（尤其是 Leptos 的 `on:click` 闭包）里加「读 DOM 字符串」的
+// 临时探针**。本仓 wasm-bindgen 0.2.130 + debug 构建下，t53/t65 排查期间这类探针
+// （`element.tag_name()` / `element.get_attribute(..)` / `closest(..)`，即使是常量消息
+// 走 `console.log` 或 `Reflect` 写数组）会让点击路径稳定 trap：
+//
+//   panicked at wasm-bindgen-0.2.130\src\rt\mod.rs:843:5:
+//   assertion failed: old_size > 0        // 来自 __wbindgen_realloc
+//   RuntimeError: unreachable ... __rust_abort
+//
+// 表现为「按钮点了完全没反应」（handler 被打断，不发请求、不改 aria 状态），
+// 极易被误判成产品 bug。去掉探针后同一条路径 20/20 次点击全部正常。
+// 需要观测点击行为时，用 CDP 的 `Network.*` / `DOM.*` / `Page.captureScreenshot`
+// 或给元素加静态 `data-*` 属性，不要在 handler 内部塞探针。

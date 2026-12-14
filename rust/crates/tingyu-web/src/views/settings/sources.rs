@@ -19,10 +19,15 @@ pub fn Sources() -> impl IntoView {
     let loading = RwSignal::new(true);
     let new_name = RwSignal::new(String::new());
     let new_code = RwSignal::new(String::new());
+    // 宿主真值来自 `/api/online/setup` 的 host 段；`/api/lx/status` 负责计数。
+    let setup = RwSignal::new(Option::<api::OnlineSetup>::None);
+    let status = RwSignal::new(Option::<api::LxStatus>::None);
+    let host_err = RwSignal::new(String::new());
 
     Effect::new(move |_| {
         let _ = s.reload.get();
         loading.set(true);
+        host_err.set(String::new());
         spawn_local(async move {
             match settings_logic::load().await {
                 Ok(v) => resp.set(Some(v)),
@@ -31,6 +36,14 @@ pub fn Sources() -> impl IntoView {
             match api::lx_scripts().await {
                 Ok(v) => lx.set(Some(v)),
                 Err(e) => err.set(e),
+            }
+            match api::online_setup().await {
+                Ok(v) => setup.set(Some(v)),
+                Err(e) => err.set(e),
+            }
+            // 状态接口是可选增强：服务端还没实现时保持默认值，不打扰主面板。
+            if let Ok(v) = api::lx_status().await {
+                status.set(Some(v));
             }
             loading.set(false);
         });
@@ -123,44 +136,184 @@ pub fn Sources() -> impl IntoView {
             .unwrap_or_default()
     };
 
-    let host_line = move || {
-        lx.get()
-            .map(|v| {
-                let h = v.host;
-                if h.running {
-                    view! {
-                        <span class="tag ok">"已运行"</span>
-                        <span class="dim">{h.base.clone()}</span>
-                    }
-                    .into_any()
-                } else if h.can_start {
-                    view! {
-                        <span class="tag">"未运行"</span>
-                        <button
-                            class="ty-btn ghost"
-                            on:click=move |_| {
-                                spawn_local(async move {
-                                    match api::lx_host_start().await {
-                                        Ok(_) => crate::state::toast("正在启动脚本宿主…"),
-                                        Err(e) => crate::state::toast_err(&e),
-                                    }
-                                });
+    // 宿主真值以 setup.host 为准（路径/来源/node/是否在跑都在这里）。
+    let host_info = move || setup.get().map(|v| v.host).unwrap_or_default();
+
+    let host_state = move || {
+        if setup.get().is_none() {
+            return view! { <span class="dim">"读取中…"</span> }.into_any();
+        }
+        let h = host_info();
+        if h.running {
+            view! {
+                <span class="tag ok">"运行中"</span>
+                <span class="dim small">{h.base.clone()}</span>
+            }
+            .into_any()
+        } else if h.can_start {
+            view! { <span class="tag">"未启动"</span> }.into_any()
+        } else {
+            view! { <span class="tag">"不适用"</span> }.into_any()
+        }
+    };
+
+    let host_actions = move || {
+        let h = host_info();
+        if !(h.can_start && h.installed && !h.running) {
+            return view! { <span></span> }.into_any();
+        }
+        view! {
+            <button
+                class="ty-btn ghost"
+                on:click=move |_| {
+                    host_err.set(String::new());
+                    spawn_local(async move {
+                        match api::lx_host_start().await {
+                            Ok(v) => {
+                                let base = v
+                                    .get("base")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                if base.is_empty() {
+                                    crate::state::toast("宿主已启动");
+                                } else {
+                                    crate::state::toast(&format!("宿主已启动：{base}"));
+                                }
+                                // 成功后整页重读，setup 与 status 一起刷新。
+                                s.reload.update(|n| *n += 1);
                             }
-                        >
-                            <Icon name="i-play" />
-                            "启动宿主"
-                        </button>
-                    }
-                    .into_any()
+                            Err(e) => {
+                                host_err.set(e.clone());
+                                crate::state::toast_err(&e);
+                            }
+                        }
+                    });
+                }
+            >
+                <Icon name="i-play" />
+                "启动宿主"
+            </button>
+        }
+        .into_any()
+    };
+
+    let host_meta = move || {
+        let h = host_info();
+        let src = match h.source.as_str() {
+            "embedded" => "内嵌（随程序）".to_string(),
+            "data" => "数据目录".to_string(),
+            "exe" => "程序目录".to_string(),
+            "env" => "环境变量".to_string(),
+            "" => "未知".to_string(),
+            other => other.to_string(),
+        };
+        let node = h.node.clone().unwrap_or_else(|| "未检测到".to_string());
+        // 空值不再显示「—」占位：整行不渲染，避免一排「—」占据版面。
+        let backend = h.backend.clone();
+        let path = h.path.clone();
+        let has_backend = !backend.is_empty();
+        let has_path = !path.is_empty();
+        let note = h.note.clone().unwrap_or_default();
+        let has_note = !note.is_empty();
+        view! {
+            <div class="ty-field">
+                <label>"脚本来源"</label>
+                <span>{src}</span>
+            </div>
+            <div class="ty-field">
+                <label>"Node"</label>
+                <span>{node}</span>
+            </div>
+            <Show when=move || has_backend fallback=|| ()>
+                <div class="ty-field">
+                    <label>"宿主后端"</label>
+                    <span>{backend.clone()}</span>
+                </div>
+            </Show>
+            <Show when=move || has_path fallback=|| ()>
+                <div class="ty-field">
+                    <label>"宿主脚本"</label>
+                    <span class="dim small">{path.clone()}</span>
+                </div>
+            </Show>
+            <Show when=move || has_note fallback=|| ()>
+                <p class="dim small">{note.clone()}</p>
+            </Show>
+        }
+    };
+
+    // missing 分级：宿主脚本/Node 这类可自动解决的项不再是红色错误。
+    let check_rows = move || {
+        let (miss, hints) = match setup.get() {
+            Some(v) => (v.missing, v.hints),
+            None => (Vec::new(), Vec::new()),
+        };
+        let rows = miss
+            .into_iter()
+            .map(|m| {
+                let soft = m.contains("宿主脚本") || m.starts_with("Node");
+                let (tag, cls) = if soft {
+                    ("可自动", "tag")
                 } else {
-                    view! {
-                        <span class="tag bad">"不可用"</span>
-                        <span class="dim">{h.reason}</span>
-                    }
-                    .into_any()
+                    ("待处理", "tag bad")
+                };
+                let text_cls = if soft { "dim small" } else { "small" };
+                view! {
+                    <div class="ty-row">
+                        <span class=cls>{tag}</span>
+                        <span class=text_cls>{m}</span>
+                    </div>
                 }
             })
-            .unwrap_or_else(|| view! { <span class="dim">"读取中…"</span> }.into_any())
+            .collect_view();
+        let hints_view = if hints.is_empty() {
+            ().into_any()
+        } else {
+            let hint_items = hints
+                .into_iter()
+                .take(4)
+                .map(|h| view! { <li>{h}</li> })
+                .collect_view();
+            view! { <ul class="ty-hints dim small">{hint_items}</ul> }.into_any()
+        };
+        view! {
+            <div class="ty-list">{rows}</div>
+            {hints_view}
+        }
+        .into_any()
+    };
+
+    let ready_tag = move || {
+        let ready = setup.get().map(|v| v.ready).unwrap_or(false);
+        if ready {
+            view! { <span class="tag ok">"就绪"</span> }.into_any()
+        } else {
+            let n = setup.get().map(|v| v.missing.len()).unwrap_or(0);
+            view! { <span class="tag">{format!("{n} 项待处理")}</span> }.into_any()
+        }
+    };
+
+    // 脚本库计数来自 `/api/lx/status`；服务端未跟上时退回本地脚本列表。
+    let lib_counts = move || {
+        let st = status.get().unwrap_or_default();
+        let total = if st.scripts > 0 {
+            st.scripts
+        } else {
+            lx.get().map(|v| v.scripts.len() as i64).unwrap_or(0)
+        };
+        let mut text = format!(
+            "{total} 个脚本 · 已启用 {} · 可用源 {}",
+            st.enabled_scripts,
+            st.sources.len()
+        );
+        let note = st.note.clone();
+        let show_note = !note.is_empty()
+            && (st.enabled || st.scripts > 0 || !st.sources.is_empty());
+        if show_note {
+            text.push_str(&format!(" · {note}"));
+        }
+        text
     };
 
     view! {
@@ -259,13 +412,29 @@ pub fn Sources() -> impl IntoView {
             <section class="ty-card">
                 <div class="ty-sec-head">
                     <h2>"脚本宿主"</h2>
-                    <div class="ty-actions">{host_line}</div>
+                    <div class="ty-actions">
+                        {host_state}
+                        {host_actions}
+                    </div>
                 </div>
+                <Show when=move || !host_err.get().is_empty() fallback=|| ()>
+                    <p class="tag bad small">{move || host_err.get()}</p>
+                </Show>
+                {host_meta}
+            </section>
+
+            <section class="ty-card">
+                <div class="ty-sec-head">
+                    <h2>"自检"</h2>
+                    <div class="ty-actions">{ready_tag}</div>
+                </div>
+                {check_rows}
+            </section>
+
+            <section class="ty-card">
                 <div class="ty-sec-head">
                     <h2>"已安装脚本"</h2>
-                    <span class="dim">
-                        {move || format!("{} 个", lx.get().map(|v| v.scripts.len()).unwrap_or(0))}
-                    </span>
+                    <span class="dim small">{lib_counts}</span>
                 </div>
                 <Show
                     when=move || lx.get().map(|v| !v.scripts.is_empty()).unwrap_or(false)

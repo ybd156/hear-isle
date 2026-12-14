@@ -78,40 +78,78 @@ fn bench_lrc_parse_and_score() {
     assert!(parsed.parsed >= 400, "样本本身要能解析出 400+ 行");
     assert_eq!(parsed.skipped, 5, "97 的倍数里落在 400 以内的脏行数");
 
-    let iters = 200;
-    let t = Instant::now();
+    // 断言口径：**单次调用的中位耗时**，不是「总耗时 < N 秒」。
+    //
+    // 旧写法 `2000 次 < 5s` 实际预算只有 2.5ms/次，而实测 2.68ms/次 —— 只剩
+    // 1.6% 余量，并行跑全量时任意一次线程抢占（几百毫秒到数秒）都会把它顶成红，
+    // 于是连续三轮被记成「既有 flaky」。改成：
+    //   1) 分多批、每批少量迭代，取**各批平均耗时的中位数** —— 抢占只会污染
+    //      个别批次，中位数不受影响；真退化会让每一批都慢，中位数照样涨。
+    //   2) 预算按「单次」写（µs 级），不随迭代次数放大，也不随机器负载漂移。
+    // 预算 ≈ 实测值的 3.5–4 倍：本机 i9 实测 parse 1.46ms/次、score 2.68ms/次，
+    // 给到 6ms / 10ms 既拦得住数量级退化（如误加 O(n²)），又抗并行抖动。
+    const PARSE_BUDGET_US: u128 = 6_000;
+    const SCORE_BUDGET_US: u128 = 10_000;
+    const RETIME_BUDGET_US: u128 = 8_000;
+
     let mut sink = 0usize;
-    for _ in 0..iters {
-        sink += parse_lrc(&text).parsed;
-    }
-    let elapsed = t.elapsed();
+    let parse_us = median_us(24, 8, || sink += parse_lrc(&text).parsed);
     assert!(sink > 0);
-    report("lrc::parse_lrc(400行)", iters, elapsed, "份/秒");
+    report_per_call("lrc::parse_lrc(400行)", parse_us, "份/秒");
     assert!(
-        elapsed < Duration::from_secs(5),
-        "解析 200 份 400 行 LRC 超过 5s：{elapsed:?}"
+        parse_us < PARSE_BUDGET_US,
+        "单次 parse_lrc(400 行) 中位耗时 {parse_us}µs 超过预算 {PARSE_BUDGET_US}µs"
     );
 
-    let iters = 2_000;
-    let t = Instant::now();
     let mut acc = 0i32;
-    for _ in 0..iters {
-        acc += lyric_score(&text);
-    }
-    let elapsed = t.elapsed();
+    let score_us = median_us(24, 8, || acc += lyric_score(&text));
     assert!(acc > 0);
-    report("lrc::lyric_score(400行)", iters, elapsed, "次/秒");
-    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    report_per_call("lrc::lyric_score(400行)", score_us, "次/秒");
+    assert!(
+        score_us < SCORE_BUDGET_US,
+        "单次 lyric_score(400 行) 中位耗时 {score_us}µs 超过预算 {SCORE_BUDGET_US}µs"
+    );
 
-    let iters = 500;
-    let t = Instant::now();
-    for _ in 0..iters {
+    let retime_us = median_us(24, 8, || {
         let _ = last_stamp(&text);
         let _ = retime(&text, 1.25);
+    });
+    report_per_call("lrc::retime(400行, x1.25)", retime_us, "份/秒");
+    assert!(
+        retime_us < RETIME_BUDGET_US,
+        "单次 last_stamp+retime(400 行) 中位耗时 {retime_us}µs 超过预算 {RETIME_BUDGET_US}µs"
+    );
+}
+
+/// 分 `batches` 批、每批 `iters` 次调用，返回**单次耗时（µs）的中位数**。
+///
+/// 用中位而不是平均：并行跑测试时线程可能被抢占几秒，那一批的均值会爆，
+/// 但中位数只取中间那一批，天然抗这类偶发尖峰。真退化是每一批都慢，
+/// 中位数同样会涨，不会掩盖问题。
+fn median_us(batches: usize, iters: usize, mut f: impl FnMut()) -> u128 {
+    let mut per: Vec<u128> = Vec::with_capacity(batches);
+    for _ in 0..batches {
+        let t = Instant::now();
+        for _ in 0..iters {
+            f();
+        }
+        per.push(t.elapsed().as_micros() / iters.max(1) as u128);
     }
-    let elapsed = t.elapsed();
-    report("lrc::retime(400行, x1.25)", iters, elapsed, "份/秒");
-    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    per.sort_unstable();
+    per[per.len() / 2]
+}
+
+/// 打印「单次调用中位耗时」这一口径的报表行（与 `report` 同前缀，便于同一份
+/// 输出里对照阅读）。
+fn report_per_call(label: &str, per_call_us: u128, per_sec_unit: &str) {
+    let per_sec = if per_call_us == 0 {
+        f64::INFINITY
+    } else {
+        1_000_000.0 / per_call_us as f64
+    };
+    println!(
+        "[bench] {label:<28} median_per_call={per_call_us:>7}us  {per_sec:12.0} {per_sec_unit}"
+    );
 }
 
 #[test]

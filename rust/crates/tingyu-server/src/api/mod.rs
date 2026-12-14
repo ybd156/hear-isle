@@ -3,11 +3,13 @@
 //! 每个 handler 只做三件事：解析参数、调领域服务、包信封。业务规则不写在这里，
 //! 否则飞牛兼容层（`compat`）就没法复用同一套语义。
 
+pub mod assets;
 pub mod auth_api;
 pub mod collections_api;
 pub mod library_api;
 pub mod media_api;
 pub mod online_api;
+pub mod share;
 pub mod system_api;
 
 use std::collections::HashMap;
@@ -17,7 +19,7 @@ use axum::body::Bytes;
 use axum::extract::Query;
 use axum::http::{HeaderMap, Method};
 use axum::response::Response;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{any, delete, get, post, put};
 use axum::Router;
 
 use crate::auth::Ctx;
@@ -129,7 +131,9 @@ pub fn router() -> Router<St> {
             "/api/share/:token/stream/:trackId",
             get(media_api::share_stream),
         )
-        .route("/s/:token", get(collections_api::share_page))
+        // 分享页是服务端渲染的 HTML（对齐 `tingyu/share.go:380-393`）。
+        // 早期简化版已由 `api/share.rs` 取代并删除。
+        .route("/s/:token", get(share::page))
         .route("/api/trash", get(collections_api::trash_list))
         .route("/api/trash/restore", post(collections_api::trash_restore))
         .route("/api/trash/empty", post(collections_api::trash_empty))
@@ -186,6 +190,9 @@ pub fn router() -> Router<St> {
         .route("/api/online/status", get(online_api::status))
         .route("/api/online/search", get(online_api::search))
         .route("/api/online/url", get(online_api::url))
+        // 在线流式播放（边转发边落盘 + 完成转正 + 启动扫描）。路径由 handler 自己
+        // 声明为完整 `/api/online/stream`，这里只挂一次，别再加前缀。
+        .route("/api/online/stream", get(online_api::online_stream))
         .route("/api/online/cover", get(online_api::cover))
         .route("/api/online/lyric", get(online_api::lyric))
         .route("/api/online/charts", get(online_api::charts))
@@ -231,7 +238,24 @@ pub fn router() -> Router<St> {
         .route("/api/cache/stats", get(system_api::cache_stats))
         .route("/api/cache/prune", post(system_api::cache_prune))
         .route("/api/cache/tee/clean", post(system_api::cache_clean_tee))
-        .route("/api/users/:name/admin", post(system_api::set_user_admin));
+        .route("/api/users/:name/admin", post(system_api::set_user_admin))
+        // ── 客户端启动必查的静态资源清单（`compat.go:85-86`，两条路径同一 handler）──
+        .route(
+            "/music/static/assets/config/assets-manifest.json",
+            get(assets::manifest),
+        )
+        .route("/music/static/config/assets-manifest.json", get(assets::manifest))
+        // ── 官方顶层 `/api/v1/*`：Go 里只有这四条，且**没有** `/music` 前缀版本
+        //    （`compat.go:69-74`；双前缀的只有 check-update，见 `compat/fnos/mod.rs:62-63`）──
+        .route("/api/v1/visit/info", get(compat_visit_info))
+        .route("/api/v1/visit/domain", get(compat_visit_info))
+        .route("/api/v1/fn/con", get(compat_visit_info))
+        // ── `/api/` 兜底：JSON 404，绝不能落 SPA（`api.go:296-300`）──
+        //
+        // Go 的注释写得很清楚：200 + 一整页 HTML 会让 App 判定「服务端不支持这个接口」，
+        // 用户看到的是「音乐应用版本过低」。axum 的静态路由优先于通配，所以这行不会
+        // 抢掉上面任何已注册路径（含 `compat/fnos` 的 `/api/v1/check-update`）。
+        .route("/api/*rest", any(api_not_found));
 
     // 上传走单独的子路由，放开体积限制（默认 2MB 太小）。
     let upload = Router::new()
@@ -295,4 +319,282 @@ pub fn ok<T: serde::Serialize>(v: T) -> Response {
 /// 取路径参数（axum 0.7 的 `Path` 用元组或单值都行）。
 pub fn path_param(p: &str) -> String {
     p.trim().to_string()
+}
+
+// ── 官方顶层 `/api/v1/*` 的两条小事 ────────────────────────────────────────
+
+/// `GET /api/v1/visit/info`、`GET /api/v1/visit/domain`、`GET /api/v1/fn/con`。
+///
+/// 三条路径共用一个 handler，data 恒为 `{"enabled":false,"domain":"","status":0}`
+/// ——对齐 `compat.go:1156-1160`（`compatVisitInfo`）。
+///
+/// # 信封是**飞牛信封**，不是听屿原生信封
+///
+/// Go 用的是 `compatOK(w, …)`（`compat.go:1159`），产出 `{"code":0,"msg":"ok","data":…}`
+/// ——注意字段是 **`msg`**。这三条虽然挂在顶层 `/api/v1`，但调用方是官方 App，
+/// 它按飞牛信封解析；写成原生信封的 `message` 就会被判「msg 缺失」。
+///
+/// # 前缀语义（为什么单独写在这里，不跟着 FNOS 树走）
+///
+/// Go 的 `/api/v1/*` 只有四条（`compat.go:69-74`）：check-update 与这三条。
+/// **check-update 同时挂了 `/music/api/v1/check-update`**（`compat.go:70`），是唯一
+/// 的双前缀端点；这三条访问域/中转接口没有 `/music` 版本。所以「双前缀复用」
+/// 不能整树 nest，只能按端点挑——把它们塞进 FNOS 路由表等于凭空多出三条
+/// Go 里不存在的路径，客户端日志对不上。
+pub async fn compat_visit_info() -> Response {
+    // 信封走**唯一实现** `compat/fnos/envelope.rs:59` 的 `ok()`（`{code,msg,data}` +
+    // `no-store` + 两条版本头，与 Go `compatOK` 同形）。t40 时这层还是私有
+    // `mod envelope;`，只能在 api/ 里复刻一份；t45 放开成 `pub(crate)` 后复刻件已删，
+    // 于是「visit 三条」与「/music 的 ~100 条」共用同一构造，不会再各改各的。
+    crate::compat::fnos::envelope::ok(
+        serde_json::json!({"enabled": false, "domain": "", "status": 0}),
+    )
+}
+
+/// `/api/` 下未注册路径的兜底：**JSON 404**，绝不能落 SPA。
+///
+/// 对齐 `api.go:296-300`：
+/// ```text
+/// mux.Handle("/api/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+///     writeErr(w, http.StatusNotFound, "接口不存在："+r.Method+" "+r.URL.Path)
+/// }))
+/// ```
+/// 动机见 `api.go:291-292`：官方面向 `/music/` 的 404 也是一样的理由——客户端拿到
+/// 200 + 一整页 HTML，会当成「服务端不支持」，用户侧表现为「音乐应用版本过低」。
+///
+/// 响应体走 `envelope::err_response`，形状是 `{"code":404,"message":"接口不存在：GET /api/xx"}`
+/// （Go 的 `writeErr` 同形，见 `api.go:2122-2126`）。路径用 `Uri::path()`，即
+/// 「已剥掉 base_path 之后的路径」，与 Go 的 `r.URL.Path` 语义一致。
+pub async fn api_not_found(method: Method, uri: axum::http::Uri) -> Response {
+    crate::envelope::err_response(
+        axum::http::StatusCode::NOT_FOUND,
+        &format!("接口不存在：{} {}", method, uri.path()),
+    )
+}
+
+#[cfg(test)]
+mod router_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header, Method, Request, StatusCode};
+    use http_body_util::BodyExt;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    struct H {
+        app: axum::Router,
+        dir: std::path::PathBuf,
+        st: Arc<AppState>,
+    }
+
+    async fn harness(tag: &str) -> H {
+        let dir = std::env::temp_dir().join(format!(
+            "tingyu-router-{tag}-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(4)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时数据目录");
+        let mut cfg = crate::config::Config::default();
+        cfg.data_dir = dir.clone();
+        cfg.admin_name = "admin".to_string();
+        cfg.admin_pass = "admin12345".to_string();
+        let st = Arc::new(AppState::boot(cfg).await.expect("boot 应成功"));
+        H {
+            app: crate::build_router(st.clone()),
+            dir,
+            st,
+        }
+    }
+
+    impl H {
+        async fn req(&self, method: Method, uri: &str) -> (StatusCode, header::HeaderMap, String) {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::empty())
+                .expect("造请求");
+            let resp = self.app.clone().oneshot(req).await.expect("取响应");
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .expect("读 body")
+                .to_bytes()
+                .to_vec();
+            (status, headers, String::from_utf8_lossy(&bytes).to_string())
+        }
+
+        async fn get(&self, uri: &str) -> (StatusCode, header::HeaderMap, String) {
+            self.req(Method::GET, uri).await
+        }
+    }
+
+    impl Drop for H {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// 双前缀一致性：`/api/v1/check-update` 与 `/music/api/v1/check-update`
+    /// 打同一个 handler，响应体必须逐字节相同（版本头也相同）。
+    ///
+    /// 注意这两个路径分别由 `compat/fnos/mod.rs:62`、`:63` 注册，本文件不重复注册
+    /// ——这里测的正是「没有第二份实现」这件事。
+    #[tokio::test]
+    async fn check_update_is_byte_identical_under_both_prefixes() {
+        let h = harness("dual").await;
+        let (s1, h1, b1) = h.get("/api/v1/check-update").await;
+        let (s2, h2, b2) = h.get("/music/api/v1/check-update").await;
+
+        assert_eq!(s1, StatusCode::OK, "顶层 check-update 必须 200");
+        assert_eq!(s2, StatusCode::OK, "带 /music 的 check-update 必须 200");
+        assert_eq!(b1, b2, "两套前缀的响应体必须逐字节一致");
+        for name in ["x-server-version", "content-type"] {
+            assert_eq!(
+                h1.get(name),
+                h2.get(name),
+                "{name} 头在两套前缀下必须一致"
+            );
+        }
+        let v: serde_json::Value = serde_json::from_str(&b1).expect("必须是 JSON");
+        assert!(v.get("data").is_some(), "check-update 要有 data 段");
+    }
+
+    /// 客户端拼 `…/music/api/v1/`（末尾斜杠）时也得能用——挂载根容忍尾斜杠
+    /// （Go 侧 `HandleFunc` 也容忍）。
+    #[tokio::test]
+    async fn prefix_root_tolerates_trailing_slash() {
+        let h = harness("slash").await;
+        for uri in ["/music/api/v1", "/music/api/v1/"] {
+            let (status, _, body) = h.get(uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri} 应该 200，实际 body={body}");
+        }
+    }
+
+    /// `/api/` 下未注册路径 → **JSON 404**，不能落 SPA（否则 App 判「版本过低」）。
+    #[tokio::test]
+    async fn unknown_api_path_is_json_404_not_the_spa() {
+        let h = harness("404").await;
+        let (status, headers, body) = h.get("/api/nope/whatever").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/json; charset=utf-8"),
+            "必须给 JSON，不能给 HTML"
+        );
+        assert!(
+            body.contains("接口不存在：GET /api/nope/whatever"),
+            "文案要对齐 Go 的 writeErr，实际：{body}"
+        );
+        let v: serde_json::Value = serde_json::from_str(&body).expect("必须是 JSON");
+        assert_eq!(v["code"], 404, "Go writeErr 把 HTTP 状态塞进 code 字段");
+        assert!(v.get("message").is_some(), "键是 message，不是 error");
+        assert!(!body.contains("<!doctype html"), "绝不能落 SPA");
+
+        // POST 也要走同一个兜底（`any(...)`），且文案带方法名。
+        let (status, _, body) = h.req(Method::POST, "/api/definitely/not/here").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(
+            body.contains("接口不存在：POST /api/definitely/not/here"),
+            "实际：{body}"
+        );
+    }
+
+    /// `/api/*` 兜底不能抢已注册路由：`/api/stats` 没带 token 应是 401（认证失败），
+    /// 不是 404。
+    #[tokio::test]
+    async fn registered_api_routes_win_over_the_catch_all() {
+        let h = harness("prec").await;
+        let (status, _, body) = h.get("/api/stats").await;
+        assert_ne!(status, StatusCode::NOT_FOUND, "已注册路由被兜底抢了：{body}");
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "未带 token 应当 401");
+
+        // `/s/{token}` 也在 `/api` 之外，同样不能被兜底抢走。
+        let (status, _, body) = h.get("/s/not-a-real-token").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.contains("<!doctype html"), "分享页应是 HTML，实际：{body}");
+    }
+
+    /// `/api/v1/visit/info` 等三条**只**在 `/api/v1` 下存在（Go 里没有 `/music` 版本），
+    /// visit 三条 **走飞牛信封（`msg`）而非原生信封（`message`）**，且与
+    /// `/api/v1/check-update`（`compat/fnos/envelope::ok` 的另一处调用）逐字段、
+    /// 逐版本头对齐 —— t51 把本地复刻换成 `envelope::ok` 之后，这条测试的作用
+    /// 从「证明两份复刻没漂」变成「证明共用同一实现且行为未变」。
+    ///
+    /// 另外钉住前缀语义：这三条只在顶层，`/music/api/v1/visit/info` 在 Go 里不存在。
+    #[tokio::test]
+    async fn visit_info_uses_the_fnos_envelope() {
+        let h = harness("visit").await;
+        // 拿 check-update 当「飞牛信封」的基准（它是 `compat/fnos/envelope::ok` 产出的）。
+        let (_, cu_headers, _) = h.get("/api/v1/check-update").await;
+        for uri in ["/api/v1/visit/info", "/api/v1/visit/domain", "/api/v1/fn/con"] {
+            let (status, headers, body) = h.get(uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri} 必须 200，实际 {body}");
+            let v: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+            assert_eq!(v["code"], 0, "{uri} 的信封 code 应为 0");
+            assert_eq!(v["data"]["enabled"], false);
+            assert_eq!(v["data"]["domain"], "");
+            assert_eq!(v["data"]["status"], 0);
+
+            // 信封字段名必须是飞牛口径的 `msg`（`compat.go:1159` 用 compatOK）。
+            assert_eq!(v["msg"], "ok", "{uri} 缺 msg 字段：{body}");
+            assert!(v.get("message").is_none(), "{uri} 用了听屿原生信封：{body}");
+            // 版本头与 check-update 完全一致（同一套 env 口径）。
+            for name in ["x-server-version", "x-media-server-version"] {
+                assert_eq!(
+                    headers.get(name),
+                    cu_headers.get(name),
+                    "{uri} 的 {name} 与 check-update 不一致"
+                );
+            }
+        }
+        // 带 /music 的版本在 Go 里不存在 → 落到 FNOS 的 404（注意 FNOS 信封是
+        // **HTTP 200 + code=404**，见 `compat/fnos/envelope.rs` 的 `fail`）。
+        let (status, _, body) = h.get("/music/api/v1/visit/info").await;
+        assert_eq!(status, StatusCode::OK, "FNOS 信封走 HTTP 200，实际：{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("FNOS 信封必须是 JSON");
+        assert_eq!(v["code"], 404, "不能凭空多出这条端点：{body}");
+        assert!(
+            v.get("data").map_or(true, |d| d.is_null()),
+            "错误信封不该带 data：{body}"
+        );
+    }
+
+    /// 双前缀差异的**证据性断言**：Go 只有 check-update 双挂（`compat.go:69-70`），
+    /// 其余 `/music/api/v1/*` 端点没有顶层副本。抽样两条确认顶层是 404 兜底。
+    #[tokio::test]
+    async fn fnos_endpoints_have_no_top_level_twin() {
+        let h = harness("twin").await;
+        let (status, headers, body) = h.get("/api/v1/track/list").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "顶层不该有 track/list：{body}");
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/json; charset=utf-8"),
+        );
+        // 同一端点打带 /music 的路径时，答案是「要登录」（FNOS 信封：HTTP 200 +
+        // code=401，见 `compat/fnos/envelope.rs:78-80`）而不是顶层的 404——
+        // 说明这套端点只有一份实现，只挂在 /music 前缀下。
+        let (status, _, body) = h.get("/music/api/v1/track/list").await;
+        assert_ne!(status, StatusCode::NOT_FOUND, "带 /music 的路径不该 404：{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("FNOS 信封必须是 JSON");
+        assert_ne!(v["code"], 0, "未带 token 不该成功：{body}");
+    }
+
+    /// 清单两条路径（`compat.go:85-86`）在本路由表里，且不是 404。
+    #[tokio::test]
+    async fn both_manifest_paths_are_routed() {
+        let h = harness("man").await;
+        for uri in [
+            "/music/static/assets/config/assets-manifest.json",
+            "/music/static/config/assets-manifest.json",
+        ] {
+            let (status, _, body) = h.get(uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri} → {body}");
+            assert!(body.contains("\"version\""), "{uri} 的 body：{body}");
+        }
+        let _ = &h.st;
+    }
 }

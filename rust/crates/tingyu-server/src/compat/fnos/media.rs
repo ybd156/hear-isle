@@ -98,9 +98,9 @@ fn resolve_key(st: &AppState, cover_id: &str) -> Option<String> {
 }
 
 fn read_cover(st: &AppState, key: &str) -> Option<(Vec<u8>, &'static str)> {
-    let dir = st.covers_dir();
-    let path = cover::CoverStore::open(&dir).ok()?.path(key)?;
-    let data = std::fs::read(path).ok()?;
+    // 与原生 `/api/cover` 走同一个实例、同一个解析函数：这里以前每次请求都
+    // `CoverStore::open()`（建索引 = 扫一遍封面目录），万张封面时是纯浪费。
+    let data = st.covers().read(key)?;
     let ext = cover::sniff_ext(&data).trim_start_matches('.');
     Some((data, image_mime(ext)))
 }
@@ -192,12 +192,16 @@ fn store_cover(st: &AppState, data: &[u8]) -> Result<String, Response> {
     if key.is_empty() {
         return Err(envelope::bad_param("image too small or unsupported"));
     }
-    let dir = st.covers_dir();
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| envelope::fail(envelope::CODE_INTERNAL, e.to_string()))?;
-    std::fs::write(dir.join(&key), data)
-        .map_err(|e| envelope::fail(envelope::CODE_INTERNAL, e.to_string()))?;
-    Ok(key)
+    // 落盘同样交给 `CoverStore::put()`：以前这里写的是**无后缀**文件名，与
+    // `put()` 的 `key + sniff_ext` 不一致，磁盘上会长出两种命名；而且不更新索引，
+    // 读侧只能靠原样读兜底。现在写侧统一、索引增量更新，读侧立刻可见。
+    match st.covers().put(data) {
+        Some(k) => Ok(k),
+        None => Err(envelope::fail(
+            envelope::CODE_INTERNAL,
+            "cover write failed",
+        )),
+    }
 }
 
 /// `POST /static/cover/track` —— multipart 字段 `file`，返回 `{coverId:"track_<guid>"}`。
@@ -260,7 +264,7 @@ pub async fn cover_upload_playlist(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Ok(_who) = require(&st, &headers) else {
+    let Ok(who) = require(&st, &headers) else {
         return envelope::unauthorized();
     };
     let form = form_of(&headers, &body);
@@ -275,8 +279,13 @@ pub async fn cover_upload_playlist(
     if pid.is_empty() {
         return envelope::bad_param("guid required");
     }
-    if st.db.playlist(&pid).is_none() {
-        return envelope::fail(envelope::CODE_NOT_FOUND, "playlist not found");
+    let Some(p) = st.db.playlist(&pid) else {
+        return envelope::fail(envelope::CODE_NOT_FOUND, "歌单不存在");
+    };
+    // 这条端点是 Rust 扩展（Go 兼容层没有 playlist 封面上传），但既然它按
+    // guid 改他人歌单的封面，就必须同 owner 档：否则 bob 能覆盖 alice 的封面。
+    if !st.coll.can_view(&p, &who.user, who.admin) {
+        return envelope::fail(envelope::CODE_FORBIDDEN, "无权修改该歌单");
     }
     st.coll.set_cover(&pid, &key);
     envelope::ok(json!({

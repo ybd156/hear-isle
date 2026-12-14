@@ -1,4 +1,4 @@
-//! FNOS 音乐 API 兼容层（`/music/api/v1/*`，45 个端点）。
+//! FNOS 音乐 API 兼容层（`/music/api/v1/*`，72 个端点 = 规格 45 条 + t28 增补 27 条）。
 //!
 //! 这是**纯适配器**：只做「飞牛协议 ↔ domain service」的映射，不复制业务规则。
 //! 跟踪曲目过滤、排序、分页、转码会话、漫游、收藏、封面存储全部由 `crate::domain`
@@ -17,17 +17,27 @@
 //! # 目录
 //!
 //! - `envelope` 信封 / `auth` 登录与 Cookie / `view` JSON 映射
-//! - `track` 曲目与流与转码 / `catalog` 专辑歌手风格搜索 / `collection` 歌单收藏历史
-//! - `media` 歌词封面 / `folder` 文件夹视图 / `event` 事件上报
+//! - `track` 曲目与流与转码 / `hls` 标准音质分片 / `catalog` 专辑歌手风格搜索
+//! - `collection` 歌单收藏历史 / `task` 任务中心 / `media` 歌词封面
+//! - `folder` 文件夹视图与共享库 / `event` 事件上报
+//! - `sys` 系统与会话（`initialization/state`、`sys/config`、`sys/info`、
+//!   `settings/server`、`user/{me,logout,check-password}`、`check-update`）
 
 mod auth;
 mod catalog;
 mod collection;
 mod credentials;
-mod envelope;
+// 信封形状（`{code,msg,data}`）在 `/api/v1/visit/*` 这类「Go 也走 compatOK」的
+// 路径上需要被 `crate::api` 复用。`api/mod.rs` 曾在本地复刻过一份信封构造，两处
+// 各改各的必然漂移；已收敛到 `envelope::ok`（t51），调用方只调用、不再复刻。
+// 只放开**可见性**，内部逻辑一个字没动 —— 仍然是唯一一份信封构造。
+pub(crate) mod envelope;
 mod event;
 mod folder;
+mod hls;
 mod media;
+mod sys;
+mod task;
 mod track;
 mod view;
 
@@ -50,6 +60,30 @@ pub fn router() -> Router<Arc<AppState>> {
         // 客户端可能把 baseUrl 拼成 `…/music/api/v1/`，挂载根容忍末尾斜杠。
         .route("/music/api/v1", get(root_ok))
         .route("/music/api/v1/", get(root_ok))
+        // ── 系统 / 会话（App 登录后立刻读，缺一条就被判「版本过低」）──────────
+        // 顶层 `check-update` 不带 `/music`：客户端请求的是 `/api/v1/check-update`，
+        // 以前落到 SPA 兜底返回 HTML（Go `compat.go:69-70` 两个前缀都注册）。
+        .route("/api/v1/check-update", get(sys::check_update))
+        .route("/music/api/v1/check-update", get(sys::check_update))
+        // App 的原生网络层 `trim-network/0.1.x` 在**登录前**先探这条，判断这台
+        // NAS 是直连还是走中继；404 会被判成「NAS 能力未知 = 过旧」，于是点删除
+        // 一个业务请求都不发、直接弹「音乐应用版本过低」。
+        // Go `compat.go:77-79` 在根路径注册 `GET|POST /trimcon` + `GET /trimcon/`，
+        // **不带** `/music` 前缀，也不挂鉴权（登录前请求，带不了 token）。
+        // axum 同一路径重复 `route()` 会 panic，所以两个方法合成一条。
+        .route("/trimcon", get(sys::trimcon).post(sys::trimcon))
+        .route("/trimcon/", get(sys::trimcon))
+        // 未登录也能读：客户端绑定 NAS 时就先探这三条（Go `compat.go:80-83`）。
+        .route(
+            "/music/api/v1/initialization/state",
+            get(sys::init_state),
+        )
+        .route("/music/api/v1/sys/config", get(sys::sys_config))
+        .route("/music/api/v1/sys/info", get(sys::sys_info))
+        .route("/music/api/v1/settings/server", get(sys::settings_server))
+        .route("/music/api/v1/user/logout", post(sys::logout))
+        .route("/music/api/v1/user/me", get(sys::me))
+        .route("/music/api/v1/user/check-password", post(sys::check_password))
         // ── 认证 ───────────────────────────────────────────────────────────
         .route(
             "/music/api/v1/user/password-login",
@@ -79,18 +113,12 @@ pub fn router() -> Router<Arc<AppState>> {
         )
         .route("/music/api/v1/track/stream", get(track::stream))
         .route(
-        "/music/api/v1/track/transcode",
-        post(track::transcode_create),
-    )
-    // 客户端历史版本用过 `/create` 后缀，两个路径都收。
-    .route(
-        "/music/api/v1/track/transcode/create",
-        post(track::transcode_create),
-    )
-        .route(
-            "/music/api/v1/track/transcode/stream",
-            get(track::transcode_stream),
+            "/music/api/v1/track/transcode",
+            post(track::transcode_create),
         )
+        // Go 只有 `transcode` / `heartbeat` / `quit` / `hls` 四条
+        // （`tingyu/compat.go:160-163`）。早期 Rust 版自造的 `/transcode/create`
+        // 与 `/transcode/stream` 没有客户端会走，已删除（t36 对齐）。
         .route(
             "/music/api/v1/track/transcode/quit",
             post(track::transcode_quit),
@@ -101,14 +129,34 @@ pub fn router() -> Router<Arc<AppState>> {
         )
         .route("/music/api/v1/track/roam-start", get(track::roam_start))
         .route("/music/api/v1/track/roam-next", get(track::roam_next))
+        .route(
+            "/music/api/v1/track/roam-previous",
+            get(track::roam_previous),
+        )
+        .route("/music/api/v1/track/audio-info", get(track::audio_info))
+        // `track/delete` 等 10 条**管理端点**不在这条主链上，统一挂在
+        // `admin_router()` 里（Go `compat.go:102/147-152/154-155/170-171`
+        // 都走 `compatAdmin`）。axum 同路径重复 `route()` 会 panic，
+        // 所以每一条只允许出现在那一处。
+        // 标准音质：`preset.m3u8` + fMP4 分片，按需起 ffmpeg 切。
+        .route(
+            "/music/api/v1/track/hls/:guid/:file",
+            get(hls::hls),
+        )
         // ── 专辑 / 歌手 / 风格 ─────────────────────────────────────────────
         .route("/music/api/v1/album/list", get(catalog::album_list))
         .route("/music/api/v1/album/list-all", get(catalog::album_list_all))
+        .route("/music/api/v1/album/detail", get(catalog::album_detail))
+        .route(
+            "/music/api/v1/album/artist-detail/list",
+            get(catalog::album_artist_list),
+        )
         .route("/music/api/v1/artist/list", get(catalog::artist_list))
         .route(
             "/music/api/v1/artist/list-all",
             get(catalog::artist_list_all),
         )
+        .route("/music/api/v1/artist/detail", get(catalog::artist_detail))
         .route("/music/api/v1/artist/create", post(catalog::artist_create))
         .route("/music/api/v1/genre/list", get(catalog::genre_list))
         // ── 歌单 ───────────────────────────────────────────────────────────
@@ -141,6 +189,14 @@ pub fn router() -> Router<Arc<AppState>> {
             "/music/api/v1/playlist/purge-track",
             post(collection::playlist_purge),
         )
+        .route(
+            "/music/api/v1/playlist/detail",
+            get(collection::playlist_detail),
+        )
+        .route(
+            "/music/api/v1/playlist/batch-detail",
+            get(collection::playlist_batch),
+        )
         // ── 收藏 / 歌词 / 搜索 / 历史 ──────────────────────────────────────
         .route(
             "/music/api/v1/favorite-track/create",
@@ -158,6 +214,9 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/music/api/v1/search/track", get(catalog::search_track))
         .route("/music/api/v1/search/album", get(catalog::search_album))
         .route("/music/api/v1/search/artist", get(catalog::search_artist))
+        .route("/music/api/v1/search/playlist", get(catalog::search_playlist))
+        .route("/music/api/v1/search/suggest", get(catalog::search_suggest))
+        // `search/index/rebuild` 也是管理端点，见 `admin_router()`。
         .route(
             "/music/api/v1/play-history/list",
             get(collection::history_list),
@@ -186,14 +245,136 @@ pub fn router() -> Router<Arc<AppState>> {
             "/music/api/v1/shared-library/list",
             get(folder::shared_library),
         )
-        .route("/music/api/v1/folder-view/list", get(folder::folder_view))
         .route(
-            "/music/api/v1/folder-view/delete",
-            post(folder::folder_delete),
+            "/music/api/v1/shared-library/detail",
+            get(folder::shared_library_detail),
+        )
+        // 共享库的 create/edit/delete/scan/scan-all 都是管理端点，
+        // 见 `admin_router()`。
+        .route("/music/api/v1/folder-view/list", get(folder::folder_view))
+        // 文件夹删除/恢复（动磁盘）同样是管理端点，见 `admin_router()`。
+        .route(
+            "/music/api/v1/folder-view/playable-tracks",
+            post(folder::folder_playable),
+        )
+        .route(
+            "/music/api/v1/folder-view/add-to-playlist",
+            post(folder::folder_add_to_playlist),
+        )
+        // ── 任务中心 ──────────────────────────────────────────────────────
+        .route("/music/api/v1/task/list", get(task::task_list))
+        // `task/cancel`（Go 原名，`compat.go:153`）与 `task/ack`（Rust 早期
+        // 起的名字）是**同一个 handler**：Go 的路由表里只有 `task/cancel`，
+        // 但 App 端历史版本发过 `ack`，两个都留着不吃亏 —— 同一 handler、
+        // 同一鉴权级别（`compatAuth`，不要求管理员），语义也不会分叉。
+        // 只要求登录，**不要**管理员：普通账号取消自己的任务是被允许的。
+        .route("/music/api/v1/task/cancel", post(task::task_ack))
+        .route("/music/api/v1/task/ack", post(task::task_ack))
+        // `task/retry` 是管理端点，见 `admin_router()`。
+        // ── app-center：目录浏览器 ────────────────────────────────────────
+        .route(
+            "/music/api/v1/app-center/authed-dir/list",
+            get(sys::authed_dirs),
+        )
+        .route(
+            "/music/api/v1/app-center/authed-dir/sub/list",
+            get(sys::authed_sub_dirs),
         )
         .route("/music/api/v1/event/report", post(event::report))
         // 未知路径：也回 FNOS 信封（不能落到本体 `/api/` 的 404 上）。
         .route("/music/api/v1/*rest", any(not_found))
+        // 管理端点子树：唯一一处权限门禁（Go `compatAdmin` 的等价物）。
+        .merge(admin_router())
+        // `?token=` 通道：Go `compatTokenUser` 在**所有** compatAuth 路由上都认
+        // query token（`compat.go:241-245`），而需要它的恰是 `track/stream`、
+        // hls 分段、封面这些不取 `Query` 的 handler。中间件统一搬进 header，
+        // 一处生效，不用逐 handler 传参。
+        .layer(axum::middleware::from_fn(auth::token_query_bridge))
+}
+
+/// FNOS 的管理端点子树 —— Go `a.compatAdmin(...)` 注册的那 10 条
+/// （`compat.go:102/147-152/154-155/170-171`）。
+///
+/// 单独一棵子树，为的是**清单可核对**：这张表就是 Go 路由表的投影，逐条对着
+/// `compat.go` 抄，审查时看路径就知道该不该带 admin，也方便和 Go 的
+/// `compat.go:212-217` 那段注释对照（Go 明说这些端点以前只过 `compatAuth`，
+/// 等于任何能登录的账号都能删库）。
+///
+/// 门禁本身不在中间件里，而在 handler 第一行调 `require_admin()` —— 原因写在
+/// `require_admin` 的注释里：`Router::<S>::layer(from_fn(...))` 的内层 service
+/// 状态是 `()`，`State<Arc<AppState>>` 提取器在那里不成立，所以守卫必须和
+/// 「已经拿到 `State` 的 handler」同处一地。
+fn admin_router() -> Router<Arc<AppState>> {
+    Router::new()
+        // Go `compat.go:102`
+        .route("/music/api/v1/track/delete", post(track::track_delete))
+        // Go `compat.go:147-149`
+        .route(
+            "/music/api/v1/shared-library/create",
+            post(folder::shared_library_create),
+        )
+        .route(
+            "/music/api/v1/shared-library/edit",
+            post(folder::shared_library_edit),
+        )
+        .route(
+            "/music/api/v1/shared-library/delete",
+            post(folder::shared_library_delete),
+        )
+        // Go `compat.go:151-152`（两条都指向 `compatScan`）
+        .route(
+            "/music/api/v1/shared-library/scan",
+            post(folder::shared_library_scan),
+        )
+        .route(
+            "/music/api/v1/shared-library/scan-all",
+            post(folder::shared_library_scan_all),
+        )
+        // Go `compat.go:154`
+        .route("/music/api/v1/task/retry", post(task::task_retry))
+        // Go `compat.go:155`
+        .route(
+            "/music/api/v1/search/index/rebuild",
+            post(task::rebuild_index),
+        )
+        // Go `compat.go:170-171`
+        .route(
+            "/music/api/v1/folder-view/delete",
+            post(folder::folder_delete),
+        )
+        .route(
+            "/music/api/v1/folder-view/recover",
+            post(folder::folder_recover),
+        )
+}
+
+/// 管理端点门禁 —— Go `compatAdmin`（`compat.go:218-227`）的等价物。
+///
+/// 用法与 `require` 一模一样（`let Ok(who) = require_admin(&st, &headers) else { return ... }`），
+/// 只是多一层管理员判定：
+///
+/// * 没登录 → **真 HTTP 401** + `未登录或登录已过期`（Go `compat.go:203`；先 401
+///   后 403 的次序照抄 `compatAdmin` = `compatAuth` + 套层，客户端拿到 401 会去
+///   重新登录；拿到 403 会以为权限不够、永远重试同一条）；
+/// * 登录了但不是管理员 → **真 HTTP 403** + `{code:403,msg:"需要管理员权限"}`。
+///
+/// 为什么不是 `middleware::from_fn`：`Router::<S>::layer` 包住的内层 service
+/// 状态是 `()`，`State<Arc<AppState>>` 在那里无法提取（axum 0.7 的
+/// `FromFn<_, (), Route, _>` 不是 `Service`）。改用 `from_fn_with_state` 得在
+/// 建路由时就拿到 state 实例，而 `router()` 是**只描述路由、不带 state** 的
+/// （state 由外层 `with_state` 注入）。所以门禁放在 handler 第一行——它本来
+/// 就紧挨着 `require()`，删掉一次调用换一次调用，成本为零。
+pub fn require_admin(st: &AppState, headers: &HeaderMap) -> Result<auth::Who, Response> {
+    match require(st, headers) {
+        // 401 语义完全交给 `require`，两条路径不可能分叉。
+        Err(resp) => Err(resp),
+        Ok(who) if who.admin => Ok(who),
+        Ok(who) => {
+            tracing::info!(user = %who.user, "FNOS 管理端点拒绝非管理员");
+            // Go `compat.go:222`：HTTP 403 + `{code:403,msg:"需要管理员权限"}`。
+            Err(envelope::forbidden_admin())
+        }
+    }
 }
 
 /// `GET /music/api/v1[/]`：只回一个空信封，证明服务在、前缀对。
@@ -210,7 +391,9 @@ pub async fn not_found(method: axum::http::Method, uri: axum::http::Uri) -> Resp
     )
 }
 
-/// 取会话；失败直接给出 `code:401` 响应（handler 里 `let Some(who) = ... else return r;`）。
+/// 取会话；失败直接给出**真 HTTP 401** 响应（handler 里
+/// `let Some(who) = ... else return r;`）。鉴权失败是「业务失败恒 200」的唯一例外
+/// （与 403 同族），文案与状态码照抄 Go `compat.go:203`。
 pub fn require(st: &AppState, headers: &HeaderMap) -> Result<auth::Who, Response> {
     match auth::session(st, headers) {
         Some(w) => Ok(w),
@@ -267,5 +450,577 @@ mod tests {
             assert_eq!(view::strip_cover_prefix(&id), "guid123");
         }
         assert_eq!(view::strip_cover_prefix("rawkey"), "rawkey");
+    }
+
+    // ── axum 层：直接打 Router（`oneshot`），覆盖 t28 新挂的 27 条端点 ──────
+    //
+    // 这里不手调 handler：中间件、Query/Body 提取、路由占位符全走真实链路，
+    // 否则「路由没挂上」「占位符写错」「提取器签名不匹配」这三类错测不出来
+    // （`router_builds_without_route_conflict` 只能挡重复路由）。
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use http_body_util::BodyExt;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    fn tmp_cfg(tag: &str) -> crate::config::Config {
+        let dir = std::env::temp_dir().join(format!(
+            "tingyu-fnos-{tag}-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(4)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时数据目录");
+        let mut cfg = crate::config::Config::default();
+        cfg.data_dir = dir;
+        cfg.admin_name = "admin".to_string();
+        cfg.admin_pass = "admin12345".to_string();
+        cfg
+    }
+
+    struct H {
+        app: axum::Router,
+        st: Arc<crate::state::AppState>,
+        dir: std::path::PathBuf,
+        cookie: String,
+    }
+
+    async fn harness(tag: &str) -> H {
+        let cfg = tmp_cfg(tag);
+        let dir = cfg.data_dir.clone();
+        let st = Arc::new(crate::state::AppState::boot(cfg).await.expect("boot 应成功"));
+        // 直接塞会话：登录链路在 sys.rs 的测试里已覆盖，这里只关心端点本身。
+        let token = crate::util::random_hex(16);
+        st.put_token(&token, "admin", 0);
+        let cookie = format!("music-token={token}");
+        H {
+            app: router().with_state(st.clone()),
+            st,
+            dir,
+            cookie,
+        }
+    }
+
+    impl H {
+        /// 原始响应：**不**断言 HTTP 200，返回 (状态码, 信封)。
+        ///
+        /// 管理端点现在会有真 403（Go `compat.go:222`），所以校验权限的测试
+        /// 必须能读到非 200 的状态码，不能走 `call()` 的 200 断言。
+        async fn call_raw(
+            &self,
+            method: Method,
+            uri: &str,
+            auth: Option<&str>,
+            body: Option<&str>,
+        ) -> (StatusCode, serde_json::Value) {
+            let mut b = Request::builder().method(method).uri(uri);
+            if let Some(cookie) = auth {
+                b = b.header("Cookie", cookie);
+            }
+            let req = match body {
+                Some(t) => b
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(t.to_string()))
+                    .expect("造请求"),
+                None => b.body(Body::empty()).expect("造请求"),
+            };
+            let resp = self.app.clone().oneshot(req).await.expect("router 应可用");
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.expect("读 body").to_bytes();
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+            )
+        }
+        async fn call(
+            &self,
+            method: Method,
+            uri: &str,
+            auth: bool,
+            body: Option<&str>,
+        ) -> serde_json::Value {
+            let cookie = if auth { Some(self.cookie.as_str()) } else { None };
+            let (status, v) = self.call_raw(method, uri, cookie, body).await;
+            // FNOS 的红线：业务失败默认是 HTTP 200，错误码在信封里。
+            // 鉴权失败是唯一例外（401/403 真状态码），要断那些请用 `call_raw`。
+            assert_eq!(status, StatusCode::OK, "{uri} 必须是 HTTP 200");
+            v
+        }
+
+        /// 带任意请求头的原始请求（验 Bearer / 混合凭据时用）。
+        async fn call_hdrs(
+            &self,
+            method: Method,
+            uri: &str,
+            headers: &[(&str, &str)],
+            body: Option<&str>,
+        ) -> (StatusCode, serde_json::Value) {
+            let mut b = Request::builder().method(method).uri(uri);
+            for (k, v) in headers {
+                b = b.header(*k, *v);
+            }
+            let req = match body {
+                Some(t) => b
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(t.to_string()))
+                    .expect("造请求"),
+                None => b.body(Body::empty()).expect("造请求"),
+            };
+            let resp = self.app.clone().oneshot(req).await.expect("router 应可用");
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.expect("读 body").to_bytes();
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+            )
+        }
+        async fn get(&self, uri: &str) -> serde_json::Value {
+            self.call(Method::GET, uri, true, None).await
+        }
+        async fn post(&self, uri: &str, body: &str) -> serde_json::Value {
+            self.call(Method::POST, uri, true, Some(body)).await
+        }
+    }
+
+    impl Drop for H {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn code(v: &serde_json::Value) -> i64 {
+        v.get("code").and_then(|c| c.as_i64()).unwrap_or(-1)
+    }
+    fn msg(v: &serde_json::Value) -> &str {
+        v.get("msg").and_then(|m| m.as_str()).unwrap_or("")
+    }
+    fn data(v: &serde_json::Value) -> &serde_json::Value {
+        v.get("data").unwrap_or(&serde_json::Value::Null)
+    }
+
+    #[tokio::test]
+    async fn every_new_route_answers_code_401_without_token() {
+        let h = harness("auth401").await;
+        let gets = [
+            "/music/api/v1/track/audio-info?guid=deadbeef",
+            "/music/api/v1/track/roam-previous?roamId=",
+            "/music/api/v1/track/hls/deadbeef/preset.m3u8",
+            "/music/api/v1/album/detail?guid=deadbeef",
+            "/music/api/v1/artist/detail?guid=deadbeef",
+            "/music/api/v1/album/artist-detail/list?artistGUID=deadbeef",
+            "/music/api/v1/playlist/detail?guid=deadbeef",
+            "/music/api/v1/playlist/batch-detail?guids=deadbeef",
+            "/music/api/v1/search/suggest?q=a",
+            "/music/api/v1/search/playlist?q=a",
+            "/music/api/v1/task/list",
+            "/music/api/v1/shared-library/list",
+            "/music/api/v1/shared-library/detail?guid=deadbeef",
+            "/music/api/v1/app-center/authed-dir/list",
+            "/music/api/v1/app-center/authed-dir/sub/list?parent=a",
+        ];
+        let posts = [
+            "/music/api/v1/track/delete",
+            "/music/api/v1/search/index/rebuild",
+            "/music/api/v1/task/ack",
+            "/music/api/v1/task/retry",
+            "/music/api/v1/shared-library/create",
+            "/music/api/v1/shared-library/edit",
+            "/music/api/v1/shared-library/delete",
+            "/music/api/v1/shared-library/scan",
+            "/music/api/v1/shared-library/scan-all",
+            "/music/api/v1/folder-view/playable-tracks",
+            "/music/api/v1/folder-view/add-to-playlist",
+            "/music/api/v1/folder-view/recover",
+        ];
+        assert_eq!(gets.len() + posts.len(), 27, "t28 端点数量应为 27");
+        for uri in gets {
+            // 未登录现在是**真 HTTP 401**（Go `compat.go:203`），不能再走 `call()`
+            // 的 200 断言。
+            let (status, v) = h.call_raw(Method::GET, uri, None, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri} 必须是真 401: {v}");
+            assert_eq!(code(&v), envelope::CODE_UNAUTHORIZED, "{uri} 少了 401");
+            assert_eq!(msg(&v), "未登录或登录已过期", "{uri} 文案: {v}");
+        }
+        for uri in posts {
+            let (status, v) = h.call_raw(Method::POST, uri, None, Some("{}")).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri} 必须是真 401: {v}");
+            assert_eq!(code(&v), envelope::CODE_UNAUTHORIZED, "{uri} 少了 401");
+            assert_eq!(msg(&v), "未登录或登录已过期", "{uri} 文案: {v}");
+        }
+    }
+
+    /// 三条凭据通道：Cookie / `Authorization: Bearer` / `?token=`，顺序与回落照
+    /// Go `compatTokenUser`（`compat.go:229-247`）。
+    #[tokio::test]
+    async fn bearer_and_query_token_channels_match_go() {
+        let h = harness("tokchannels").await;
+        let token = h
+            .cookie
+            .trim_start_matches("music-token=")
+            .to_string();
+        let bearer = format!("Bearer {token}");
+
+        // ① `Authorization: Bearer`（Go `compat.go:236-240`）。
+        let (status, v) = h
+            .call_hdrs(
+                Method::GET,
+                "/music/api/v1/user/me",
+                &[("Authorization", bearer.as_str())],
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "Bearer 应打通: {v}");
+        assert_eq!(code(&v), 0, "Bearer: {v}");
+
+        // ② `?token=`（Go `compat.go:241-245`）：App 的 `<audio src="…?token=">` 走这条。
+        let uri = format!("/music/api/v1/user/me?token={token}");
+        let (status, v) = h.call_hdrs(Method::GET, &uri, &[], None).await;
+        assert_eq!(status, StatusCode::OK, "?token= 应打通: {v}");
+        assert_eq!(code(&v), 0, "?token=: {v}");
+
+        // ③ cookie 里是过期 token、Bearer 是新的：Go 逐个来源试，必须回落成功。
+        let mixed = [
+            ("Cookie", "music-token=deadbeefdeadbeef"),
+            ("Authorization", bearer.as_str()),
+        ];
+        let (status, v) = h
+            .call_hdrs(Method::GET, "/music/api/v1/user/me", &mixed, None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "cookie 失效时须回落到 Bearer: {v}");
+        assert_eq!(code(&v), 0, "回落: {v}");
+
+        // ④ 流媒体端点最需要 query token —— 它拿不到 `Query` 提取器，靠中间件搬 header。
+        let stream = format!("/music/api/v1/track/stream?guid=deadbeef&token={token}");
+        let (status, v) = h.call_hdrs(Method::GET, &stream, &[], None).await;
+        assert_ne!(
+            code(&v),
+            envelope::CODE_UNAUTHORIZED,
+            "stream 不该再 401: {v}"
+        );
+        assert_eq!(status, StatusCode::OK, "stream 的业务失败仍是 200: {v}");
+
+        // ⑤ 错 token 仍然是真 401 + Go 文案。
+        let (status, v) = h
+            .call_hdrs(
+                Method::GET,
+                "/music/api/v1/user/me?token=deadbeef",
+                &[],
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "错 token 必须真 401: {v}");
+        assert_eq!(msg(&v), "未登录或登录已过期", "文案: {v}");
+    }
+
+    #[tokio::test]
+    async fn admin_endpoints_answer_403_to_plain_users_and_pass_for_admins() {
+        let h = harness("admin403").await;
+        // 造一个普通账号（admin=false）。走 db 直写而不是 `/api/users`：
+        // 原生用户 API 有它自己的测试，这里只关心 FNOS 门禁怎么判 `Who::admin`。
+        h.st.db.put_user(tingyu_core::User {
+            name: "bob".to_string(),
+            salt: String::new(),
+            hash: String::new(),
+            enc: String::new(),
+            weak_password: false,
+            admin: false,
+            created_at: crate::util::now_unix(),
+        });
+        let bob_token = crate::util::random_hex(16);
+        h.st.put_token(&bob_token, "bob", 0);
+        let bob = format!("music-token={bob_token}");
+
+        // ① 没登录：**真 HTTP 401** + Go 原文案（`compat.go:203`）。
+        let (status, v) = h
+            .call_raw(Method::POST, "/music/api/v1/track/delete", None, Some("{}"))
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "无 token 必须是 401，不是 403");
+        assert_eq!(code(&v), envelope::CODE_UNAUTHORIZED, "无 token: {v}");
+        assert_eq!(msg(&v), "未登录或登录已过期", "无 token 文案: {v}");
+
+        // ② 普通用户打管理端点：**真 HTTP 403** + Go 原文文案（`compat.go:222`）。
+        //    这十条就是 `admin_router()` 的全量清单，少一条这里就会红。
+        let admin_only = [
+            "/music/api/v1/track/delete",
+            "/music/api/v1/shared-library/create",
+            "/music/api/v1/shared-library/edit",
+            "/music/api/v1/shared-library/delete",
+            "/music/api/v1/shared-library/scan",
+            "/music/api/v1/shared-library/scan-all",
+            "/music/api/v1/task/retry",
+            "/music/api/v1/search/index/rebuild",
+            "/music/api/v1/folder-view/delete",
+            "/music/api/v1/folder-view/recover",
+        ];
+        assert_eq!(admin_only.len(), 10, "Go compatAdmin 一共 10 条");
+        for uri in admin_only {
+            let (status, v) = h
+                .call_raw(Method::POST, uri, Some(&bob), Some("{}"))
+                .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri} 必须是真 HTTP 403: {v}");
+            assert_eq!(code(&v), 403, "{uri} 的 code 必须是 403: {v}");
+            assert_eq!(msg(&v), "需要管理员权限", "{uri} 的文案: {v}");
+        }
+
+        // ③ 普通用户取消自己的任务：Go `compat.go:153` 用的是 `compatAuth`，
+        //    被 403 拦掉就是回归。`task/cancel` 与 `task/ack` 同一 handler，
+        //    行为必须一致。
+        let (s_cancel, v_cancel) = h
+            .call_raw(
+                Method::POST,
+                "/music/api/v1/task/cancel",
+                Some(&bob),
+                Some("{}"),
+            )
+            .await;
+        assert_eq!(s_cancel, StatusCode::OK, "task/cancel 不该被管理员门禁拦");
+        assert_eq!(code(&v_cancel), 0, "普通账号取消任务应成功: {v_cancel}");
+        let (s_ack, v_ack) = h
+            .call_raw(
+                Method::POST,
+                "/music/api/v1/task/ack",
+                Some(&bob),
+                Some("{}"),
+            )
+            .await;
+        assert_eq!(s_ack, StatusCode::OK);
+        assert_eq!(code(&v_ack), code(&v_cancel), "cancel 与 ack 必须同一行为");
+
+        // ④ admin 过门禁：不再是 403（业务码另说，比如 create 空路径是 100001）。
+        for uri in [
+            "/music/api/v1/shared-library/create",
+            "/music/api/v1/search/index/rebuild",
+            // Go `compat.go:151` 的扫描：admin 必须放行。
+            "/music/api/v1/shared-library/scan",
+        ] {
+            let (status, v) = h
+                .call_raw(Method::POST, uri, Some(&h.cookie), Some("{}"))
+                .await;
+            assert_eq!(status, StatusCode::OK, "admin 打 {uri} 不该 403: {v}");
+            assert_ne!(code(&v), 403, "admin 打 {uri} 的 code 不该是 403: {v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn audio_info_reports_missing_track_and_bad_param() {
+        let h = harness("audioinfo").await;
+        let v = h.get("/music/api/v1/track/audio-info?guid=deadbeef").await;
+        assert_eq!(code(&v), envelope::CODE_NOT_FOUND);
+        assert!(msg(&v).contains("曲目不存在"), "文案: {v}");
+
+        // 缺 guid 也是 404「曲目不存在」：Go `compat.go:1122` 用
+        // `a.db.Track("")` 查，查不到就同一条文案（不是 400），照抄。
+        let v = h.get("/music/api/v1/track/audio-info").await;
+        assert_eq!(code(&v), envelope::CODE_NOT_FOUND);
+        assert!(msg(&v).contains("曲目不存在"), "文案: {v}");
+    }
+
+    #[tokio::test]
+    async fn playlist_and_library_lookup_use_404_for_unknown_ids() {
+        let h = harness("lookup").await;
+        for uri in [
+            "/music/api/v1/playlist/detail?guid=deadbeef",
+            "/music/api/v1/shared-library/detail?guid=deadbeef",
+            "/music/api/v1/album/detail?guid=deadbeef",
+            "/music/api/v1/artist/detail?guid=deadbeef",
+        ] {
+            let v = h.get(uri).await;
+            assert_eq!(code(&v), envelope::CODE_NOT_FOUND, "{uri} 应 404: {v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn task_list_returns_fnos_paged_shape() {
+        let h = harness("tasks").await;
+        let v = h.get("/music/api/v1/task/list").await;
+        assert_eq!(code(&v), envelope::CODE_OK);
+        assert_eq!(msg(&v), "ok");
+        // Go `compat.go:783` 只回 `{"list": [...]}`，没有 total / page / size；
+        // 客户端按 list 长度自己算，多给字段反而要防它误判。
+        let list = data(&v).get("list").expect("缺 list");
+        assert!(list.is_array(), "{v}");
+        assert_eq!(data(&v).get("total"), None, "Go 没有 total，别加: {v}");
+        // 空库时 list 里至多有一条扫描任务；没有扫描过就该是空数组。
+        assert!(list.as_array().map(|l| l.len() <= 1).unwrap_or(false), "{v}");
+    }
+
+    #[tokio::test]
+    async fn shared_library_create_rejects_empty_path() {
+        let h = harness("libcreate").await;
+        let v = h
+            .post("/music/api/v1/shared-library/create", r#"{"path":"  "}"#)
+            .await;
+        assert_eq!(code(&v), envelope::CODE_BAD_PARAM, "空路径应 400: {v}");
+    }
+
+    #[tokio::test]
+    async fn add_to_playlist_requires_playlist_guid() {
+        let h = harness("addpl").await;
+        let v = h
+            .post(
+                "/music/api/v1/folder-view/add-to-playlist",
+                r#"{"playlistGUID":"","trackGUIDs":[]}"#,
+            )
+            .await;
+        assert_eq!(code(&v), envelope::CODE_BAD_PARAM, "{v}");
+    }
+
+    #[tokio::test]
+    async fn search_suggest_has_singular_keys() {
+        let h = harness("suggest").await;
+        let v = h.get("/music/api/v1/search/suggest?q=love").await;
+        assert_eq!(code(&v), envelope::CODE_OK);
+        for key in ["track", "album", "artist", "playlist"] {
+            assert!(
+                data(&v).get(key).map(|x| x.is_array()).unwrap_or(false),
+                "缺 {key} 数组: {v}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn authed_sub_dir_needs_a_library_root() {
+        // 没配曲库根时：明确回 404「没有配置曲库目录」，而不是空列表 ——
+        // 客户端据此区分「目录为空」和「还没授权音乐应用」。
+        let h = harness("authedsub").await;
+        assert!(h.st.ops.roots().is_empty(), "测试环境不该带根");
+        let v = h
+            .get("/music/api/v1/app-center/authed-dir/sub/list?parent=/vol1/1000/music")
+            .await;
+        assert_eq!(code(&v), envelope::CODE_NOT_FOUND, "{v}");
+    }
+
+    #[tokio::test]
+    async fn trimcon_answers_before_login_on_all_three_registrations() {
+        // trim-network 在登录前探 `/trimcon`：不带 Cookie 也必须命中 FNOS 信封
+        // （既不能 401，也不能落到 SPA 的 `/*path` 兜底变 404/HTML）。
+        let h = harness("trimcon").await;
+        let cases = [
+            (Method::GET, "/trimcon"),
+            (Method::GET, "/trimcon/"),
+            (Method::POST, "/trimcon"),
+        ];
+        for (method, uri) in cases {
+            let v = h.call(method.clone(), uri, false, None).await;
+            assert_eq!(code(&v), envelope::CODE_OK, "{method} {uri} 应成功: {v}");
+            let d = data(&v);
+            assert_eq!(d.get("mode"), Some(&serde_json::json!("direct")), "{uri}: {v}");
+            assert_eq!(
+                d.get("connectMode"),
+                Some(&serde_json::json!("direct")),
+                "{uri}: {v}"
+            );
+            assert_eq!(d.get("relay"), Some(&serde_json::json!(false)), "{uri}: {v}");
+            assert_eq!(
+                d.get("connected"),
+                Some(&serde_json::json!(true)),
+                "{uri}: {v}"
+            );
+            // 版本块 / 能力块 / nasOAuth 缺一个就回到「未知 = 过旧」分支。
+            assert!(
+                d.get("capabilities").is_some_and(|x| x.is_object()),
+                "{uri}: {v}"
+            );
+            assert!(
+                d.get("nasOAuth").is_some_and(|x| x.is_object()),
+                "{uri}: {v}"
+            );
+            assert!(d.get("serverVersion").is_some(), "{uri}: {v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn transcode_answers_go_contract_without_a_session() {
+        // Go 契约（`tingyu/compat.go:2210-2418`）：body 非法 → 400「请求体不是合法 JSON」；
+        // 曲目不存在 → 404「曲目不存在」；心跳/quit **没有会话也回 code 0 + {ok:true}。
+        let h = harness("transcode").await;
+
+        let bad = h
+            .post("/music/api/v1/track/transcode", "{oops")
+            .await;
+        assert_eq!(code(&bad), envelope::CODE_BAD_PARAM, "{bad}");
+        assert_eq!(msg(&bad), "请求体不是合法 JSON");
+
+        let miss = h
+            .post("/music/api/v1/track/transcode", r#"{"guid":"nope"}"#)
+            .await;
+        assert_eq!(code(&miss), envelope::CODE_NOT_FOUND, "{miss}");
+        assert_eq!(msg(&miss), "曲目不存在");
+
+        for path in [
+            "/music/api/v1/track/transcode/heartbeat",
+            "/music/api/v1/track/transcode/quit",
+        ] {
+            let v = h.post(path, r#"{"guid":"nope","timestamp":1}"#).await;
+            assert_eq!(code(&v), envelope::CODE_OK, "{path} 应放行: {v}");
+            assert_eq!(
+                data(&v).get("ok"),
+                Some(&serde_json::json!(true)),
+                "{path}: {v}"
+            );
+            // 早期 Rust 版的 `{renewed}` / `{released}` 形状已被 Go 的 `{ok:true}` 取代。
+            assert!(data(&v).get("renewed").is_none(), "{path}: {v}");
+            assert!(data(&v).get("released").is_none(), "{path}: {v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn hls_only_serves_a_live_session_like_go() {
+        // Go `compat.go:2327-2380`：HLS 只认**已在跑**的会话，没会话就回 404
+        // 「转码会话不存在，请重新请求 transcode」。早期 Rust 版是「按需自建」，
+        // 结果 quit 之后的请求又会悄悄起一份 ffmpeg —— 与 Go 的 404 正好相反。
+        let h = harness("hls-no-session").await;
+        let (status, v) = h
+            .call_raw(
+                Method::GET,
+                "/music/api/v1/track/hls/nosuchguid/preset.m3u8",
+                Some(&h.cookie),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(code(&v), envelope::CODE_NOT_FOUND, "{v}");
+        assert_eq!(msg(&v), "转码会话不存在，请重新请求 transcode");
+
+        // 文件名里带 `..` 一律 400（Go 的「文件名非法」）。
+        let (_, bad) = h
+            .call_raw(
+                Method::GET,
+                "/music/api/v1/track/hls/nosuchguid/seg..m4s",
+                Some(&h.cookie),
+                None,
+            )
+            .await;
+        assert_eq!(code(&bad), envelope::CODE_BAD_PARAM, "{bad}");
+        assert_eq!(msg(&bad), "文件名非法");
+    }
+
+    #[tokio::test]
+    async fn transcode_opts_follow_go_normalization() {
+        // Go `compat.go:2232-2259`：只有明确 opus 才用 opus；码率缺省取设置（192k）
+        // 并夹进 64..320；有损源不许把码率抬到源码率以上；声道只认 1/2。
+        let h = harness("transcode-opts").await;
+        let mut t = tingyu_core::Track::default();
+        t.bitrate = 128;
+        t.format = "mp3".to_string();
+        let want320 = serde_json::json!({"output": {"codec": "FLAC", "bitrate": 320, "channel": 6}});
+        let o = track::transcode_opts(&h.st, &t, &want320);
+        assert_eq!(o.codec, "aac", "非 opus 一律回落 aac");
+        assert_eq!(o.bitrate, 128, "128k 有损源不许虚标成 320k");
+        assert_eq!(o.channel, 2, "非法声道回落 2");
+
+        t.bitrate = 900;
+        t.format = "flac".to_string();
+        let opus = serde_json::json!({"output": {"codec": "opus", "bitrate": 500, "channel": 1}});
+        let o = track::transcode_opts(&h.st, &t, &opus);
+        assert_eq!(o.codec, "opus");
+        assert_eq!(o.bitrate, 320, "超出上限夹到 320");
+        assert_eq!(o.channel, 1, "单声道保留");
+
+        let none = serde_json::json!({});
+        let o = track::transcode_opts(&h.st, &t, &none);
+        assert_eq!(o.codec, "aac");
+        assert_eq!(o.bitrate, 192, "缺省取设置里的 192k");
+        assert_eq!(o.channel, 2);
     }
 }

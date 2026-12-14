@@ -37,19 +37,26 @@ pub trait JsRuntime: Send + Sync {
 
     /// 调用脚本的 `request` 处理器，返回它交给宿主的原始结果。
     fn invoke(&self, req: &HostRequest) -> Result<Value, String>;
+
+    /// 脚本 `lx.send('inited', …)` 的原始载荷（`/list` 的声明来源）。
+    ///
+    /// 默认 `None`：不是所有引擎都能回读这条事件（占位实现、测试桩不需要）。
+    fn inited(&self) -> Option<Value> {
+        None
+    }
 }
 
 /// 内嵌后端是否可用，以及不可用的原因。
 pub fn availability() -> (bool, &'static str) {
-    #[cfg(feature = "lx-embedded")]
+    #[cfg(feature = "lx-rquickjs")]
     {
         (true, "")
     }
-    #[cfg(not(feature = "lx-embedded"))]
+    #[cfg(not(feature = "lx-rquickjs"))]
     {
         (
             false,
-            "进程内嵌引擎未编译进来（离线 registry 无 rquickjs；开启 lx-embedded feature 后可用）",
+            "进程内嵌引擎未编译进来（开启 lx-rquickjs feature 后可用；默认走 node 后端）",
         )
     }
 }
@@ -61,8 +68,10 @@ pub struct UnavailableRuntime {
 
 impl UnavailableRuntime {
     pub fn new() -> Self {
+        // 注意：不能拿 `availability().1` 当文案 —— 开了 lx-rquickjs 后它是空串
+        // （可用的 Runtime 不该由 UnavailableRuntime 代表）。这里给一句独立的自述。
         UnavailableRuntime {
-            reason: availability().1,
+            reason: "内嵌 JS 引擎不可用（未启用 lx-rquickjs feature，或宿主线程未起来）",
         }
     }
 
@@ -91,87 +100,12 @@ impl JsRuntime for UnavailableRuntime {
     }
 }
 
-/// rquickjs 后端。
+/// rquickjs 后端的可用入口。
 ///
-/// 结构说明：`AsyncRuntime` + `AsyncContext` 由 `rquickjs` 提供；原生原语
-/// （`__tingyu_native.request/setTimer/clearTimer/send`）用 Rust 闭包注册到
-/// 全局对象上；HTTP 用 `reqwest` 发，结果通过 `Ctx::spawn` 回灌 JS 回调。
-///
-/// 代码放在 feature 后面，避免离线构建时因为缺依赖而整体失败。
-#[cfg(feature = "lx-embedded")]
-pub mod quickjs {
-    use super::*;
-    use std::sync::Mutex;
-
-    pub struct QuickJsRuntime {
-        rt: rquickjs::AsyncRuntime,
-        ctx: rquickjs::AsyncContext,
-        loaded: Mutex<Option<String>>,
-    }
-
-    impl QuickJsRuntime {
-        pub fn new() -> Result<Self, String> {
-            let rt = rquickjs::AsyncRuntime::new().map_err(|e| format!("创建 JS 运行时失败：{e}"))?;
-            let ctx = rquickjs::AsyncContext::full(&rt)
-                .map_err(|e| format!("创建 JS 上下文失败：{e}"))?;
-            Ok(QuickJsRuntime {
-                rt,
-                ctx,
-                loaded: Mutex::new(None),
-            })
-        }
-    }
-
-    impl JsRuntime for QuickJsRuntime {
-        fn name(&self) -> &'static str {
-            "embedded"
-        }
-
-        fn load(&self, script_name: &str, code: &str) -> Result<(), String> {
-            let mut guard = self.loaded.lock().map_err(|_| "引擎锁中毒".to_string())?;
-            if guard.as_deref() == Some(script_name) {
-                return Ok(());
-            }
-            let prelude = super::super::host_api::prelude();
-            let name = script_name.to_string();
-            let body = code.to_string();
-            let rt = self.rt.clone();
-            let ctx = self.ctx.clone();
-            rt.block_on(async move {
-                ctx.with(|ctx| {
-                    ctx.globals()
-                        .set("__tingyu_script_name", name.clone())
-                        .map_err(|e| format!("设置脚本名失败：{e}"))?;
-                    ctx.eval::<(), _>(prelude.as_bytes())
-                        .map_err(|e| format!("prelude 装载失败：{e}"))?;
-                    ctx.eval::<(), _>(body.as_bytes())
-                        .map_err(|e| format!("脚本装载失败：{e}"))?;
-                    Ok::<(), String>(())
-                })
-                .await
-            })?;
-            *guard = Some(script_name.to_string());
-            Ok(())
-        }
-
-        fn invoke(&self, req: &HostRequest) -> Result<Value, String> {
-            // 引擎侧只做「把请求塞进脚本的 request 处理器」这一件事，
-            // 处理器本身由 prelude 的 lx.on('request') 注册。
-            let payload = serde_json::to_string(req).map_err(|e| e.to_string())?;
-            let rt = self.rt.clone();
-            let ctx = self.ctx.clone();
-            rt.block_on(async move {
-                ctx.with(|ctx| {
-                    let out: String = ctx
-                        .eval::<String, _>(format!("__tingyu_invoke({payload})").as_bytes())
-                        .map_err(|e| format!("脚本执行失败：{e}"))?;
-                    serde_json::from_str::<Value>(&out).map_err(|e| format!("脚本返回非法 JSON：{e}"))
-                })
-                .await
-            })
-        }
-    }
-}
+/// 实现在 `embedded_quickjs.rs`（工作线程 + 命令通道，因为 `Runtime`/`Context`
+/// 是 `!Send`）。这里只做「按特性暴露」这一件事，避免 `mod.rs` 里到处写 cfg。
+#[cfg(feature = "lx-rquickjs")]
+pub use super::embedded_quickjs::{backend, RquickjsBackend};
 
 #[cfg(test)]
 mod tests {
@@ -225,7 +159,8 @@ mod tests {
     fn unavailable_runtime_explains_itself() {
         let rt = UnavailableRuntime::new();
         assert_eq!(rt.name(), "unavailable");
-        assert!(rt.load("a.js", "x=1").unwrap_err().contains("引擎"));
+        let err = rt.load("a.js", "x=1").unwrap_err();
+        assert!(err.contains("引擎") || err.contains("rquickjs"), "{err}");
         let err = rt.invoke(&HostRequest::default()).unwrap_err();
         assert!(err.contains("rquickjs") || err.contains("引擎"), "{err}");
     }
@@ -233,7 +168,7 @@ mod tests {
     #[test]
     fn availability_matches_feature() {
         let (ok, reason) = availability();
-        if cfg!(feature = "lx-embedded") {
+        if cfg!(feature = "lx-rquickjs") {
             assert!(ok);
             assert!(reason.is_empty());
         } else {

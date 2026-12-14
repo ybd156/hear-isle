@@ -9,50 +9,64 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+/// 后端分派返回的 future 别名。`/api/online/*` 与 `/api/lx/*` 里的操作要打
+/// 真实网络、要等脚本宿主，所以这条路必须是异步的；`&str`/`&Value` 用同一个
+/// 生命周期，避免给每个实现都写一遍 `Pin<Box<...>>`。
+pub type BoxFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// 兼容别名：`call` 与既有的 `core_backend` 实现都按这个名字取类型。
+pub type BackendFuture<'a> = BoxFuture<'a, Result<Value, String>>;
+
 /// 在线源后端接口。t3 实现它，HTTP 层只调这些方法。
 pub trait OnlineBackend: Send + Sync {
     fn name(&self) -> &'static str {
         "unconfigured"
     }
-    fn search(&self, _q: &str, _kind: &str, _limit: usize) -> Result<Value, String> {
-        Err(NOT_CONFIGURED.to_string())
+    fn search<'a>(
+        &'a self,
+        _q: &'a str,
+        _kind: &'a str,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
     }
-    fn url(&self, _id: &str, _quality: &str) -> Result<Value, String> {
-        Err(NOT_CONFIGURED.to_string())
+    fn url<'a>(&'a self, _id: &'a str, _quality: &'a str) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
     }
-    fn cover(&self, _id: &str, _size: i64) -> Result<Vec<u8>, String> {
-        Err(NOT_CONFIGURED.to_string())
+    fn cover<'a>(&'a self, _id: &'a str, _size: i64) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
     }
-    fn lyric(&self, _id: &str) -> Result<Value, String> {
-        Err(NOT_CONFIGURED.to_string())
+    fn lyric<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
     }
-    fn charts(&self, _kind: &str, _limit: usize) -> Result<Value, String> {
-        Err(NOT_CONFIGURED.to_string())
+    fn charts<'a>(&'a self, _kind: &'a str, _limit: usize) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
     }
-    fn download(&self, _req: &Value) -> Result<Value, String> {
-        Err(NOT_CONFIGURED.to_string())
+    fn download<'a>(&'a self, _req: &'a Value) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
     }
-    fn scrape(&self, _req: &Value) -> Result<Value, String> {
-        Err(NOT_CONFIGURED.to_string())
+    fn scrape<'a>(&'a self, _req: &'a Value) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
     }
-    fn lx_search(&self, _req: &Value) -> Result<Value, String> {
-        Err(NOT_CONFIGURED.to_string())
+    fn lx_search<'a>(&'a self, _req: &'a Value) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
     }
-    fn lx_play(&self, _req: &Value) -> Result<Value, String> {
-        Err(NOT_CONFIGURED.to_string())
+    fn lx_play<'a>(&'a self, _req: &'a Value) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
     }
-    fn cover_backfill(&self, _limit: usize) -> Result<Value, String> {
-        Err(NOT_CONFIGURED.to_string())
+    fn cover_backfill<'a>(&'a self, _limit: usize) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
     }
-    fn covers_enrich(&self, _limit: usize) -> Result<Value, String> {
-        Err(NOT_CONFIGURED.to_string())
+    fn covers_enrich<'a>(&'a self, _limit: usize) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
     }
 
     /// 通用入口：`/api/online/*` 与 `/api/lx/*` 里那些只在特定后端才有意义的
     /// 操作（health/setup/playlist/scripts/…）都从这里进，后端按 `op` 分派。
     /// 默认返回「未配置」，所以路由可以先全部注册、后端后补实现。
-    fn call(&self, _op: &str, _req: &Value) -> Result<Value, String> {
-        Err(NOT_CONFIGURED.to_string())
+    fn call<'a>(&'a self, _op: &'a str, _req: &'a Value) -> BackendFuture<'a> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
     }
 }
 
@@ -98,41 +112,43 @@ impl Online {
         })
     }
 
-    pub fn search(&self, q: &str, kind: &str, limit: usize) -> Result<Value, String> {
-        self.backend.search(q, kind, limit.min(self.source_limit.max(limit)))
+    pub async fn search(&self, q: &str, kind: &str, limit: usize) -> Result<Value, String> {
+        self.backend
+            .search(q, kind, limit.min(self.source_limit.max(limit)))
+            .await
     }
-    pub fn url(&self, id: &str, quality: &str) -> Result<Value, String> {
-        self.backend.url(id, quality)
+    pub async fn url(&self, id: &str, quality: &str) -> Result<Value, String> {
+        self.backend.url(id, quality).await
     }
-    pub fn cover(&self, id: &str, size: i64) -> Result<Vec<u8>, String> {
-        self.backend.cover(id, size)
+    pub async fn cover(&self, id: &str, size: i64) -> Result<Vec<u8>, String> {
+        self.backend.cover(id, size).await
     }
-    pub fn lyric(&self, id: &str) -> Result<Value, String> {
-        self.backend.lyric(id)
+    pub async fn lyric(&self, id: &str) -> Result<Value, String> {
+        self.backend.lyric(id).await
     }
-    pub fn charts(&self, kind: &str, limit: usize) -> Result<Value, String> {
-        self.backend.charts(kind, limit)
+    pub async fn charts(&self, kind: &str, limit: usize) -> Result<Value, String> {
+        self.backend.charts(kind, limit).await
     }
-    pub fn download(&self, req: &Value) -> Result<Value, String> {
-        self.backend.download(req)
+    pub async fn download(&self, req: &Value) -> Result<Value, String> {
+        self.backend.download(req).await
     }
-    pub fn scrape(&self, req: &Value) -> Result<Value, String> {
-        self.backend.scrape(req)
+    pub async fn scrape(&self, req: &Value) -> Result<Value, String> {
+        self.backend.scrape(req).await
     }
-    pub fn lx_search(&self, req: &Value) -> Result<Value, String> {
-        self.backend.lx_search(req)
+    pub async fn lx_search(&self, req: &Value) -> Result<Value, String> {
+        self.backend.lx_search(req).await
     }
-    pub fn lx_play(&self, req: &Value) -> Result<Value, String> {
-        self.backend.lx_play(req)
+    pub async fn lx_play(&self, req: &Value) -> Result<Value, String> {
+        self.backend.lx_play(req).await
     }
-    pub fn cover_backfill(&self, limit: usize) -> Result<Value, String> {
-        self.backend.cover_backfill(limit)
+    pub async fn cover_backfill(&self, limit: usize) -> Result<Value, String> {
+        self.backend.cover_backfill(limit).await
     }
-    pub fn covers_enrich(&self, limit: usize) -> Result<Value, String> {
-        self.backend.covers_enrich(limit)
+    pub async fn covers_enrich(&self, limit: usize) -> Result<Value, String> {
+        self.backend.covers_enrich(limit).await
     }
-    pub fn call(&self, op: &str, req: &Value) -> Result<Value, String> {
-        self.backend.call(op, req)
+    pub async fn call(&self, op: &str, req: &Value) -> Result<Value, String> {
+        self.backend.call(op, req).await
     }
 }
 

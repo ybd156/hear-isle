@@ -24,7 +24,7 @@ fn body_json(body: &Bytes) -> Option<Value> {
     serde_json::from_slice(body).ok()
 }
 
-fn playlist_json(p: &Playlist) -> Value {
+pub(super) fn playlist_json(p: &Playlist) -> Value {
     json!({
         "guid": p.id,
         "name": p.name,
@@ -120,10 +120,10 @@ pub async fn playlist_delete(
     };
     let guid = v.get("guid").and_then(|x| x.as_str()).unwrap_or("").trim();
     let Some(p) = st.db.playlist(guid) else {
-        return envelope::fail(envelope::CODE_NOT_FOUND, "playlist not found");
+        return envelope::fail(envelope::CODE_NOT_FOUND, "歌单不存在");
     };
     if !st.coll.can_edit(&p, &who.user, who.admin) {
-        return envelope::fail(envelope::CODE_FORBIDDEN, "playlist not yours");
+        return envelope::fail(envelope::CODE_FORBIDDEN, "无权删除该歌单");
     }
     st.coll.delete(guid);
     envelope::ok_empty()
@@ -143,10 +143,10 @@ pub async fn playlist_edit(
     };
     let guid = v.get("guid").and_then(|x| x.as_str()).unwrap_or("").trim();
     let Some(p) = st.db.playlist(guid) else {
-        return envelope::fail(envelope::CODE_NOT_FOUND, "playlist not found");
+        return envelope::fail(envelope::CODE_NOT_FOUND, "歌单不存在");
     };
     if !st.coll.can_edit(&p, &who.user, who.admin) {
-        return envelope::fail(envelope::CODE_FORBIDDEN, "playlist not yours");
+        return envelope::fail(envelope::CODE_FORBIDDEN, "无权修改该歌单");
     }
     let name = v.get("name").and_then(|x| x.as_str());
     st.coll.update(guid, name, None);
@@ -176,10 +176,10 @@ pub async fn playlist_add_track(
     };
     let guid = v.get("guid").and_then(|x| x.as_str()).unwrap_or("").trim();
     let Some(p) = st.db.playlist(guid) else {
-        return envelope::fail(envelope::CODE_NOT_FOUND, "playlist not found");
+        return envelope::fail(envelope::CODE_NOT_FOUND, "歌单不存在");
     };
     if !st.coll.can_edit(&p, &who.user, who.admin) {
-        return envelope::fail(envelope::CODE_FORBIDDEN, "playlist not yours");
+        return envelope::fail(envelope::CODE_FORBIDDEN, "无权修改该歌单");
     }
     let mut ids = guids_of(&v, "trackGUIDs");
     // 在线源直塞：先登记虚拟曲目，再按生成的 id 入库。
@@ -198,7 +198,7 @@ pub async fn playlist_add_track(
     }
     match st.coll.add_tracks(guid, &ids) {
         Some(added) => envelope::ok(json!({"added": added})),
-        None => envelope::fail(envelope::CODE_NOT_FOUND, "playlist not found"),
+        None => envelope::fail(envelope::CODE_NOT_FOUND, "歌单不存在"),
     }
 }
 
@@ -216,10 +216,10 @@ pub async fn playlist_remove_track(
     };
     let guid = v.get("guid").and_then(|x| x.as_str()).unwrap_or("").trim();
     let Some(p) = st.db.playlist(guid) else {
-        return envelope::fail(envelope::CODE_NOT_FOUND, "playlist not found");
+        return envelope::fail(envelope::CODE_NOT_FOUND, "歌单不存在");
     };
     if !st.coll.can_edit(&p, &who.user, who.admin) {
-        return envelope::fail(envelope::CODE_FORBIDDEN, "playlist not yours");
+        return envelope::fail(envelope::CODE_FORBIDDEN, "无权修改该歌单");
     }
     let ids = guids_of(&v, "trackGUIDs");
     if ids.is_empty() {
@@ -259,12 +259,17 @@ pub async fn playlist_purge_count(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let Ok(_who) = require(&st, &headers) else {
+    let Ok(who) = require(&st, &headers) else {
         return envelope::unauthorized();
     };
     let guid = crate::util::q_first(&q, &["guid", "playlistGUID", "playlistGuid", "id"]);
-    if st.db.playlist(guid.trim()).is_none() {
-        return envelope::fail(envelope::CODE_NOT_FOUND, "playlist not found");
+    let Some(p) = st.db.playlist(guid.trim()) else {
+        return envelope::fail(envelope::CODE_NOT_FOUND, "歌单不存在");
+    };
+    // Go `compat.go:2672` 的 canEditPlaylist：只查数量也不能让非 owner 看到
+    // 「这个歌单有多少失效曲目」（隐私级泄漏，t62 实测 bob 曾拿到 total）。
+    if !st.coll.can_view(&p, &who.user, who.admin) {
+        return envelope::fail(envelope::CODE_FORBIDDEN, "无权访问该歌单");
     }
     let ids = invalid_ids(&st, guid.trim());
     envelope::ok(json!({"total": ids.len()}))
@@ -284,10 +289,10 @@ pub async fn playlist_purge(
     };
     let guid = v.get("guid").and_then(|x| x.as_str()).unwrap_or("").trim();
     let Some(p) = st.db.playlist(guid) else {
-        return envelope::fail(envelope::CODE_NOT_FOUND, "playlist not found");
+        return envelope::fail(envelope::CODE_NOT_FOUND, "歌单不存在");
     };
     if !st.coll.can_edit(&p, &who.user, who.admin) {
-        return envelope::fail(envelope::CODE_FORBIDDEN, "playlist not yours");
+        return envelope::fail(envelope::CODE_FORBIDDEN, "无权修改该歌单");
     }
     let ids = invalid_ids(&st, guid);
     let mut removed = 0usize;
@@ -411,4 +416,59 @@ pub async fn history_delete(
     }
     let removed = st.coll.delete_history(&who.user, &ids);
     envelope::ok(json!({"removed": removed}))
+}
+
+// ── 歌单详情 / 批量详情 ───────────────────────────────────────────────────
+
+/// `GET /playlist/detail?guid=`（也认 `playlistGUID`）。
+///
+/// 三个错误分支的 code 与文案照 Go `compat.go:1341`：不存在 404、无权 403，
+/// 都还是 HTTP 200 + 信封。
+pub async fn playlist_detail(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Ok(who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let id = crate::util::q_first(&q, &["guid", "playlistGUID", "playlistGuid", "id"]);
+    let id = id.trim();
+    if id.is_empty() {
+        return envelope::bad_param("guid required");
+    }
+    match st.coll.detail(id, &who.user, who.admin) {
+        Ok(d) => envelope::ok(playlist_json(&d.playlist)),
+        Err(crate::domain::collections::ViewError::NotFound) => {
+            envelope::fail(envelope::CODE_NOT_FOUND, "歌单不存在")
+        }
+        Err(crate::domain::collections::ViewError::Forbidden) => {
+            envelope::fail(envelope::CODE_FORBIDDEN, "无权访问该歌单")
+        }
+    }
+}
+
+/// `GET /playlist/batch-detail?guids=a,b,c` —— 找不到 / 无权的静默跳过。
+///
+/// data 里**只有 `list`**（Go `compat.go:1354` 没有 total，客户端按数组长度算）。
+pub async fn playlist_batch(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Ok(who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let raw = crate::util::q_first(&q, &["guids", "playlistGUIDs", "ids"]);
+    let mut list: Vec<Value> = Vec::new();
+    for id in raw.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let Some(p) = st.db.playlist(id) else {
+            continue;
+        };
+        if !st.coll.can_view(&p, &who.user, who.admin) {
+            continue;
+        }
+        list.push(playlist_json(&p));
+    }
+    envelope::ok(json!({"list": list}))
 }

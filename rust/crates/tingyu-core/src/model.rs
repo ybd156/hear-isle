@@ -2,6 +2,23 @@ use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::cmp::Ordering;
 
+/// 缺失或显式 `null` 一律取默认值。
+///
+/// `#[serde(default)]` 只覆盖「键不存在」：库里出现 `"album": null`（手写、
+/// 脚本导入、老工具降级写）时 serde 仍会报错，**一个 `null` 就让整库被判不可读**
+/// ——原文另存 `.broken-*`，再退回旧 `.bak`（少几十首新曲）或空库（首次升级
+/// 没有 `.bak` 时）。用户看到的是「曲库没了」，日志里只有一行 serde 错误。
+///
+/// 所以除了语义上必须有、缺了无法定位记录的字段（[`Track::id`]、[`Playlist::id`]），
+/// 其余字段统一走这个归一化：缺失 → 默认值，`null` → 默认值。
+pub(crate) fn de_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
 /// 一首歌的完整投影。
 ///
 /// ID 由「相对路径」稳定推导：重扫、重启、搬库（相对路径不变）都不会变，
@@ -9,113 +26,212 @@ use std::cmp::Ordering;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Track {
+    /// 身份键，收藏 / 歌单 / 客户端缓存都按它引用；缺了无法定位一条记录，
+    /// 因此这是唯一「缺了就解析失败」的字段（其余字段全部宽容加载）。
     pub id: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub path: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub root: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub rel_path: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub title: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub artist: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub album_artist: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub album: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub genre: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub year: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub track_no: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub disc_no: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub duration: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub bitrate: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub sample_rate: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub channels: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub bits_per_sample: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub format: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub size: i64,
+    #[serde(default, deserialize_with = "de_default")]
     pub mtime: i64,
+    #[serde(default, deserialize_with = "de_default")]
     pub cover_key: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub has_cover: bool,
+    #[serde(default, deserialize_with = "de_default")]
     pub lyric_path: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub added_at: i64,
 
     /// 同一首歌的重复副本（同艺人 + 标题 + 近似时长），默认不展示。
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "de_default"
+    )]
     pub hidden: bool,
 
     /// 在线虚拟曲目：没有本地文件，只记源站与那首歌的 id。
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "de_default"
+    )]
     pub online_source: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "de_default"
+    )]
     pub online_id: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "de_default"
+    )]
     pub online_cover: String,
 
     /// 运行时字段：每次重建索引时现算，不参与持久化语义。
+    #[serde(default, deserialize_with = "de_default")]
     pub album_id: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub artist_id: String,
 }
 
+/// 专辑是 `reindex` 现算的派生结构，任何字段都允许缺失（下次索引会覆盖）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Album {
+    #[serde(default, deserialize_with = "de_default")]
     pub id: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub name: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub artist: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub year: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub genre: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub cover_key: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "de_default"
+    )]
     pub cover: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub track_count: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub duration: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub added_at: i64,
 }
 
+/// 同 [`Album`]：艺术家索引也是派生结构，字段全部宽容加载。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Artist {
+    #[serde(default, deserialize_with = "de_default")]
     pub id: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub name: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub album_count: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub track_count: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub cover_key: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Playlist {
+    /// 歌单身份键（`add_tracks` / `detail` 都按它查）；缺了就是一条无法引用的
+    /// 歌单，所以与 [`Track::id`] 一样允许解析失败，其余字段宽容加载。
     pub id: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub name: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub comment: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub owner: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub track_ids: Vec<String>,
+    #[serde(default, deserialize_with = "de_default")]
     pub created_at: i64,
+    #[serde(default, deserialize_with = "de_default")]
     pub updated_at: i64,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "de_default"
+    )]
     pub cover: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryEntry {
+    #[serde(default, deserialize_with = "de_default")]
     pub track_id: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub at: i64,
+    #[serde(default, deserialize_with = "de_default")]
     pub source: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub position: i32,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "de_default"
+    )]
     pub user: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Download {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "de_default"
+    )]
     pub id: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub name: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub singer: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub album: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub source: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub path: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub bytes: i64,
+    #[serde(default, deserialize_with = "de_default")]
     pub at: i64,
+    #[serde(default, deserialize_with = "de_default")]
     pub ok: bool,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "de_default"
+    )]
     pub error: String,
 }
 
@@ -209,41 +325,78 @@ impl Default for Settings {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct User {
+    /// 与 `users` 映射的键一致；键才是权威，这里缺失时 `Db::open` 会用键补回。
+    #[serde(default, deserialize_with = "de_default")]
     pub name: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub salt: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub hash: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub enc: String,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "de_default"
+    )]
     pub weak_password: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "de_default"
+    )]
     pub admin: bool,
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero_i64",
+        deserialize_with = "de_default"
+    )]
     pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Token {
+    #[serde(default, deserialize_with = "de_default")]
     pub user: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub expires_at: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanState {
+    #[serde(default, deserialize_with = "de_default")]
     pub running: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "de_default"
+    )]
     pub stopping: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "de_default"
+    )]
     pub cancelled: bool,
+    #[serde(default, deserialize_with = "de_default")]
     pub started_at: i64,
+    #[serde(default, deserialize_with = "de_default")]
     pub ended_at: i64,
+    #[serde(default, deserialize_with = "de_default")]
     pub total: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub done: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub added: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub updated: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub removed: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub failed: i32,
+    #[serde(default, deserialize_with = "de_default")]
     pub error: String,
 }
 
@@ -255,23 +408,49 @@ pub struct ScanState {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pending {
+    #[serde(default, deserialize_with = "de_default")]
     pub id: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub source: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub track_id: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "de_default"
+    )]
     pub token: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub name: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub singer: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub album: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "de_default"
+    )]
     pub cover: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub target: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub status: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "de_default"
+    )]
     pub error: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "de_default"
+    )]
     pub local_track_id: String,
+    #[serde(default, deserialize_with = "de_default")]
     pub created_at: i64,
+    #[serde(default, deserialize_with = "de_default")]
     pub updated_at: i64,
 }
 

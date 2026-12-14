@@ -23,6 +23,26 @@ pub struct Config {
     pub web_dist: Option<PathBuf>,
     /// 兼容层（飞牛音乐 App）开关，默认开。
     pub fnos_compat: bool,
+    /// `?url=` 直链额外放行的主机名/域名（Go 同名环境变量 `SY_ONLINE_DIRECT_HOSTS`）。
+    ///
+    /// 默认空 = 只放行官方源站（见 `tingyu_core::online::link::DIRECT_HOSTS`）：
+    /// 自建 NAS 必须显式写进来才转发，别把内网默认放行。
+    pub online_direct_hosts: Vec<String>,
+    /// 放开任意 http(s) 直链（Go 同名环境变量 `SY_ONLINE_DIRECT_ANY`），默认关。
+    pub online_direct_any: bool,
+    /// 日志文件轮转上限（MiB，Go `SY_LOG_ROTATE_MB`，默认 8）。
+    pub log_rotate_mb: u64,
+    /// 日志轮转保留份数（含当前文件，Go `SY_LOG_KEEP`，默认 5）。
+    pub log_keep: usize,
+    /// 是否采信反代转发头（Go `SY_TRUST_PROXY`）。默认关：
+    /// 关着时 `X-Forwarded-For` 一律忽略，客户端 IP 只取 TCP 对端，防伪造。
+    pub trust_proxy: bool,
+    /// 可信反代网段原始串（Go `SY_TRUSTED_CIDRS`）；空 = 私有网段默认值。
+    pub trusted_cidrs: String,
+    /// `SY_SCAN_INTERVAL` 的初值：仅在启动时播种一次 `<data>` 里的设置。
+    pub scan_interval_seed: Option<String>,
+    /// 启动期攒下的告警（此时 tracing 还没初始化，`main` 里再打，避免静默）。
+    pub boot_warnings: Vec<String>,
 }
 
 impl Default for Config {
@@ -38,11 +58,26 @@ impl Default for Config {
             music_dirs: Vec::new(),
             web_dist: None,
             fnos_compat: true,
+            online_direct_hosts: Vec::new(),
+            online_direct_any: false,
+            log_rotate_mb: 8,
+            log_keep: 5,
+            trust_proxy: false,
+            trusted_cidrs: String::new(),
+            scan_interval_seed: None,
+            boot_warnings: Vec::new(),
         }
     }
 }
 
 impl Config {
+    /// 生效的直链白名单（配置文件 + 环境变量合并；`any` 取或）。
+    pub fn direct_policy(&self) -> tingyu_core::online::link::DirectPolicy {
+        tingyu_core::online::link::DirectPolicy::resolve(
+            self.online_direct_any,
+            &self.online_direct_hosts,
+        )
+    }
     pub fn covers_dir(&self) -> PathBuf {
         self.data_dir.join("covers")
     }
@@ -78,6 +113,44 @@ fn env_or(name: &str, def: &str) -> String {
     match std::env::var(name) {
         Ok(v) if !v.trim().is_empty() => v,
         _ => def.to_string(),
+    }
+}
+
+/// 读一个「新名优先、旧名兜底」的环境变量，并在旧名生效时记一条启动告警。
+///
+/// 为什么要有这层：这是给**已经在跑的 NAS** 升级用的。Go 版叫 `SY_LIBRARY` /
+/// `SY_LOG_FILE`，Rust 版改成了 `SY_MUSIC_DIR` / `SY_LOG`；照抄旧 `.env` 的机器
+/// 一旦因为改名而静默失效，曲库和日志会整个落空——用户看不到任何报错，
+/// 只看到「歌没了」。所以旧名继续生效，但每次启动都提醒一次，直到用户改名。
+fn env_renamed(new: &str, old: &str, warns: &mut Vec<String>) -> Option<String> {
+    let newv = std::env::var(new).ok().filter(|v| !v.trim().is_empty());
+    let oldv = std::env::var(old).ok().filter(|v| !v.trim().is_empty());
+    match (newv, oldv) {
+        (Some(n), Some(_)) => {
+            warns.push(format!(
+                "环境变量 {old} 已改名为 {new}：两个都设了，以 {new} 为准（{old} 已弃用，建议删掉）"
+            ));
+            Some(n)
+        }
+        (Some(n), None) => Some(n),
+        (None, Some(o)) => {
+            warns.push(format!(
+                "环境变量 {old} 已改名为 {new}（旧名仍生效，已弃用）— 下次改配置时请写成 {new}"
+            ));
+            Some(o)
+        }
+        (None, None) => None,
+    }
+}
+
+/// 对「Rust 版确实不再需要 / 语义已经不同」的旧变量，启动时明确说一声。
+///
+/// 静默忽略是最坏的选择：运维以为配置生效了，实际没有。
+fn warn_unused(name: &str, reason: &str, warns: &mut Vec<String>) {
+    if let Ok(v) = std::env::var(name) {
+        if !v.trim().is_empty() {
+            warns.push(format!("环境变量 {name} 已不再生效：{reason}"));
+        }
     }
 }
 
@@ -138,12 +211,13 @@ pub fn load() -> Config {
     cfg.admin_name = env_or("SY_ADMIN_USER", "admin");
     cfg.admin_pass = env_or("SY_ADMIN_PASS", "");
     cfg.base_path = env_or("SY_BASE_PATH", "");
-    if let Ok(v) = std::env::var("SY_LOG") {
-        if !v.trim().is_empty() {
-            cfg.log_file = Some(PathBuf::from(v));
-        }
+    // 日志文件：Rust 叫 `SY_LOG`，Go 叫 `SY_LOG_FILE`（旧名继续生效，见 env_renamed）。
+    let env_log = env_renamed("SY_LOG", "SY_LOG_FILE", &mut cfg.boot_warnings);
+    if let Some(v) = env_log.clone() {
+        cfg.log_file = Some(PathBuf::from(v));
     }
-    if let Ok(v) = std::env::var("SY_MUSIC_DIR") {
+    // 曲库目录：Rust 叫 `SY_MUSIC_DIR`，Go 叫 `SY_LIBRARY`。
+    if let Some(v) = env_renamed("SY_MUSIC_DIR", "SY_LIBRARY", &mut cfg.boot_warnings) {
         cfg.music_dirs = v
             .split([';', ','])
             .map(|s| s.trim())
@@ -151,8 +225,121 @@ pub fn load() -> Config {
             .map(PathBuf::from)
             .collect();
     }
+    // 日志轮转（Go 同名变量；以前 Rust 没读，等于设了也不生效）。
+    if let Ok(v) = std::env::var("SY_LOG_ROTATE_MB") {
+        match v.trim().parse::<u64>() {
+            Ok(n) if n > 0 => cfg.log_rotate_mb = n,
+            _ if v.trim().is_empty() => {}
+            _ => cfg.boot_warnings.push(format!(
+                "环境变量 SY_LOG_ROTATE_MB=\"{v}\" 不是正整数（MiB），已忽略，仍用 {}",
+                cfg.log_rotate_mb
+            )),
+        }
+    }
+    if let Ok(v) = std::env::var("SY_LOG_KEEP") {
+        match v.trim().parse::<usize>() {
+            Ok(n) if n > 0 => cfg.log_keep = n,
+            _ if v.trim().is_empty() => {}
+            _ => cfg.boot_warnings.push(format!(
+                "环境变量 SY_LOG_KEEP=\"{v}\" 不是正整数，已忽略，仍用 {}",
+                cfg.log_keep
+            )),
+        }
+    }
+    // 反代信任：默认关，关着时所有 X-Forwarded-* 一律不采信（防伪造）。
+    if let Ok(v) = std::env::var("SY_TRUST_PROXY") {
+        if !v.trim().is_empty() {
+            cfg.trust_proxy = parse_bool(&v);
+        }
+    }
+    if let Ok(v) = std::env::var("SY_TRUSTED_CIDRS") {
+        if !v.trim().is_empty() {
+            cfg.trusted_cidrs = v;
+        }
+    }
+    // 定时扫描：Go 用它播种设置里的 scanInterval（之后以库里为准，设置页可改）。
+    if let Ok(v) = std::env::var("SY_SCAN_INTERVAL") {
+        let v = v.trim().to_string();
+        if !v.is_empty() && v != "0" {
+            if crate::domain::ops::valid_duration(&v) {
+                cfg.scan_interval_seed = Some(v);
+            } else {
+                cfg.boot_warnings.push(format!(
+                    "环境变量 SY_SCAN_INTERVAL=\"{v}\" 不是合法时长（最小 1m，如 30m / 2h），已忽略"
+                ));
+            }
+        }
+    }
+    // 以下四个是「Rust 版没有这个机制」，逐个说明理由，不静默忽略。
+    warn_unused(
+        "SY_ONLINE_TOKEN",
+        "Rust 版在同一进程里拉起洛雪宿主（node 子进程，走本机回环），\
+         没有需要配置的共享 API_TOKEN；Go 版那个 token 是给外部 sidecar 用的",
+        &mut cfg.boot_warnings,
+    );
+    warn_unused(
+        "SY_LX_PORT",
+        "Rust 版让宿主自己挑端口（`--port 0`）并从 ready 行读回，端口不能预先指定",
+        &mut cfg.boot_warnings,
+    );
+    warn_unused(
+        "SY_CFG_RAW",
+        "这是 Go 兼容层的调试开关（直接吞 sys/config 原始 JSON），Rust 版没有等价实现",
+        &mut cfg.boot_warnings,
+    );
+    warn_unused(
+        "SY_NODE",
+        "已改名为 `TINGYU_NODE`（下一条日志会说明）",
+        &mut cfg.boot_warnings,
+    );
+    // `SY_ONLINE_URL` 语义变了：Go 是「外部 sidecar 地址」，Rust 只有「是否自启进程内宿主」。
+    if let Ok(v) = std::env::var("SY_ONLINE_URL") {
+        let v = v.trim();
+        if !v.is_empty() {
+            cfg.boot_warnings.push(format!(
+                "SY_ONLINE_URL={v} 的语义与 Go 版不同：Go 表示「连接这个外部 sidecar 地址」，\
+                 Rust 版只把「这个变量非空」当作开启进程内 LX 宿主自启的开关，地址本身不被使用\
+                 （见 state.rs 的 boot 段；想关掉自启用 SY_ONLINE_AUTOSTART=0）"
+            ));
+        }
+    }
+    // Go→Rust 改名但只需要一处生效的：`SY_NODE` → `TINGYU_NODE`（洛雪宿主的 node 可执行文件）。
+    // 在进程内补一个旧名 → 新名的映射，免得旧 `.env` 里的自定义 node 路径失效。
+    if std::env::var("TINGYU_NODE").map(|v| v.trim().is_empty()).unwrap_or(true) {
+        if let Ok(old) = std::env::var("SY_NODE") {
+            let old = old.trim().to_string();
+            if !old.is_empty() {
+                std::env::set_var("TINGYU_NODE", &old);
+                cfg.boot_warnings.push(format!(
+                    "环境变量 SY_NODE 已改名为 TINGYU_NODE（已按旧值 {old} 生效，建议改名）"
+                ));
+            }
+        }
+    }
     if let Ok(v) = std::env::var("SY_FNOS_COMPAT") {
         cfg.fnos_compat = parse_bool(&v);
+    }
+    // 直链白名单：与 Go 同名环境变量（`onlineDirectAllowed` 的唯一配置入口）。
+    let env_direct_hosts = std::env::var(tingyu_core::online::link::DIRECT_HOSTS_ENV).ok();
+    if let Some(v) = env_direct_hosts.as_deref() {
+        let raw: Vec<String> = v
+            .split(',')
+            .map(str::to_string)
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        let (ok, bad) = tingyu_core::online::link::DirectPolicy::clean_extra(&raw);
+        if !bad.is_empty() {
+            // 非法项不静默吞掉：说清楚哪些被丢、为什么不生效。
+            tracing::warn!(
+                "[config] {} 里这些项不是合法主机名，已忽略：{}（只接受主机名，不支持通配符/协议/路径）",
+                tingyu_core::online::link::DIRECT_HOSTS_ENV,
+                bad.join(", ")
+            );
+        }
+        cfg.online_direct_hosts = ok;
+    }
+    if let Ok(v) = std::env::var(tingyu_core::online::link::DIRECT_ANY_ENV) {
+        cfg.online_direct_any = parse_bool(&v);
     }
 
     if let Some(v) = flags.get("data") {
@@ -196,6 +383,77 @@ pub fn load() -> Config {
             .map(PathBuf::from)
             .collect();
     }
+    // Go 版的命令行写法继续认：`-library`（= `-music`）、`-log-file`（= `-log`）。
+    // systemd 单元和启动脚本里的旧参数不该因为改名而静默失效。
+    if cfg.music_dirs.is_empty() {
+        if let Some(v) = flags.get("library") {
+            cfg.music_dirs = v
+                .split([';', ','])
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect();
+            if !cfg.music_dirs.is_empty() {
+                cfg.boot_warnings.push(
+                    "命令行参数 -library 已改名为 -music（旧写法仍生效，建议改名）".to_string(),
+                );
+            }
+        }
+    }
+    if let Some(v) = flags.get("log-file") {
+        cfg.log_file = if v.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(v))
+        };
+        if cfg.log_file.is_some() {
+            cfg.boot_warnings
+                .push("命令行参数 -log-file 已改名为 -log（旧写法仍生效，建议改名）".to_string());
+        }
+    }
+    if let Some(v) = flags.get("scan-interval") {
+        let v = v.trim().to_string();
+        if v.is_empty() || v == "0" {
+            cfg.scan_interval_seed = None;
+        } else if crate::domain::ops::valid_duration(&v) {
+            cfg.scan_interval_seed = Some(v);
+        } else {
+            cfg.boot_warnings.push(format!(
+                "命令行参数 -scan-interval=\"{v}\" 不是合法时长，已忽略"
+            ));
+        }
+    }
+    if let Some(v) = flags.get("trust-proxy") {
+        cfg.trust_proxy = v.trim().is_empty() || parse_bool(v);
+    }
+    if let Some(v) = flags.get("trusted-cidrs") {
+        cfg.trusted_cidrs = v.clone();
+    }
+    if let Some(v) = flags.get("log-rotate-mb") {
+        if let Ok(n) = v.trim().parse::<u64>() {
+            if n > 0 {
+                cfg.log_rotate_mb = n;
+            }
+        }
+    }
+    if let Some(v) = flags.get("log-keep") {
+        if let Ok(n) = v.trim().parse::<usize>() {
+            if n > 0 {
+                cfg.log_keep = n;
+            }
+        }
+    }
+    for gone in ["ffmpeg", "online-url", "online-token"] {
+        if flags.contains_key(gone) {
+            let reason = match gone {
+                "ffmpeg" => "Rust 版按 PATH 与 <data>/tools/ffmpeg 自动探测，不读该参数",
+                "online-url" => "语义已变：Rust 版在同进程内拉起 LX 宿主，外部 sidecar 地址不再使用",
+                _ => "Rust 版没有需要配置的共享 token（宿主走本机回环）",
+            };
+            cfg.boot_warnings
+                .push(format!("命令行参数 -{gone} 已不再生效：{reason}"));
+        }
+    }
     if let Some(v) = flags.get("web") {
         if !v.trim().is_empty() {
             cfg.web_dist = Some(PathBuf::from(v));
@@ -223,7 +481,8 @@ pub fn load() -> Config {
                 cfg.base_path = v.to_string();
             }
         }
-        if cfg.log_file.is_none() && std::env::var("SY_LOG").is_err() {
+        // 环境变量（含旧名 SY_LOG_FILE）优先于 `<data>/config.json`。
+        if cfg.log_file.is_none() && env_log.is_none() {
             if let Some(v) = obj.get("log").and_then(|v| v.as_str()) {
                 if !v.trim().is_empty() {
                     cfg.log_file = Some(PathBuf::from(v));
@@ -237,8 +496,67 @@ pub fn load() -> Config {
                 }
             }
         }
+        // 直链白名单：`onlineDirectHosts` 可以是数组或逗号串，`onlineDirectAny` 是布尔。
+        if env_direct_hosts.is_none() {
+            let mut raw: Vec<String> = Vec::new();
+            match obj.get("onlineDirectHosts") {
+                Some(serde_json::Value::Array(items)) => {
+                    for it in items {
+                        if let Some(s) = it.as_str() {
+                            raw.push(s.to_string());
+                        }
+                    }
+                }
+                Some(serde_json::Value::String(s)) => {
+                    raw.extend(s.split(',').map(str::to_string));
+                }
+                _ => {}
+            }
+            let (ok, bad) = tingyu_core::online::link::DirectPolicy::clean_extra(&raw);
+            if !bad.is_empty() {
+                tracing::warn!(
+                    "[config] config.json onlineDirectHosts 里这些项不是合法主机名，已忽略：{}",
+                    bad.join(", ")
+                );
+            }
+            if !ok.is_empty() {
+                cfg.online_direct_hosts = ok;
+            }
+        }
+        if std::env::var(tingyu_core::online::link::DIRECT_ANY_ENV).is_err() {
+            if let Some(v) = obj.get("onlineDirectAny").and_then(|v| v.as_bool()) {
+                cfg.online_direct_any = v;
+            }
+        }
     }
 
     cfg.base_path = tingyu_core::infra::basepath::normalize_prefix(&cfg.base_path);
     cfg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 默认配置 = Go 口径：表里没有自建主机 → 内网直链默认拒。
+    #[test]
+    fn default_config_keeps_direct_gate_closed() {
+        let cfg = Config::default();
+        assert!(cfg.online_direct_hosts.is_empty());
+        assert!(!cfg.online_direct_any);
+        let p = cfg.direct_policy();
+        assert!(p.check("http://192.168.1.9/x.mp3").is_err());
+        assert!(p.check("https://webfs.tx.kugou.com/a.mp3").is_ok());
+    }
+
+    /// 配了 config.json 的 onlineDirectHosts 就只放行那些主机。
+    #[test]
+    fn configured_hosts_open_only_that_host() {
+        let mut cfg = Config::default();
+        cfg.online_direct_hosts = vec!["192.168.1.9".to_string()];
+        let p = cfg.direct_policy();
+        assert!(p.check("http://192.168.1.9:5005/a.mp3").is_ok());
+        assert!(p.check("http://192.168.1.10/a.mp3").is_err());
+        assert!(p.describe().contains("192.168.1.9"));
+    }
 }

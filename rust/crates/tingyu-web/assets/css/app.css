@@ -8,12 +8,19 @@
 
 .ty-shell {
     display: grid;
-    grid-template-columns: var(--sidebar-w) 1fr;
+    /* 第二列用 minmax(0, 1fr)：1fr 的最小值是 auto（=内容 min-content），
+       窄屏时顶栏那条 nowrap 的 flex 会把列撑宽（420 视口实测撑到 469），
+       于是 .ty-main 比视口还宽、多出一条横向滚动。归零后列可收缩到容器宽度。 */
+    grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
     grid-template-rows: var(--topbar-h) 1fr;
     grid-template-areas:
         "rail top"
         "rail main";
-    min-height: 100dvh;
+    /* 固定一屏高：滚动只发生在 .ty-main 内部。
+       原来写 min-height，grid 的 1fr 行会被内容顶高，.ty-main 的 overflow-y:auto
+       永远不生效（scrollHeight == clientHeight），实际靠 html 滚动 —— 于是内容与
+       固定定位的播放条共用同一层视口，滚到底也未必让得开；还多出一层隐式滚动容器。 */
+    height: 100dvh;
     background: var(--surface);
     color: var(--content);
     font-family: var(--font-ui);
@@ -169,8 +176,14 @@
 
 .ty-main {
     grid-area: main;
+    /* 1fr 行的 min-height 默认是 auto（=内容高），必须显式归零才能让本行收缩，
+       否则 overflow-y:auto 仍不产生滚动条。 */
+    min-height: 0;
     overflow-y: auto;
-    padding: var(--sp-6) var(--sp-6) calc(var(--player-h) + var(--sp-8));
+    /* 底部避让播放条：高度/间隙都在 tokens.css 里算好（--player-clearance），
+       含 --player-inset，浮条抬高（安全区）时避让量同步变大。 */
+    padding: var(--sp-6) var(--sp-6) var(--player-clearance);
+    overscroll-behavior: contain;
 }
 
 /* ---------- 页面骨架 ---------- */
@@ -770,6 +783,20 @@
     accent-color: var(--accent);
 }
 
+/* 自检建议：可执行提示列表（不是错误红条） */
+.ty-hints {
+    margin: var(--sp-3) 0 0;
+    padding-left: 1.1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.ty-hints li {
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+
 /* ---------- 日志 / 键位 ---------- */
 
 .ty-logbox {
@@ -972,7 +999,7 @@
 
 @media (max-width: 1080px) {
     .ty-main {
-        padding: var(--sp-5) var(--sp-4) calc(var(--player-h) + var(--sp-7));
+        padding: var(--sp-5) var(--sp-4) var(--player-clearance);
     }
     .ty-field {
         grid-template-columns: 160px minmax(0, 1fr);
@@ -981,11 +1008,22 @@
 
 @media (max-width: 860px) {
     .ty-shell {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
         grid-template-areas:
             "top"
             "main";
     }
+
+    /* 顶栏是 nowrap 的 flex，搜索框默认按内容宽度占位（420 视口实测
+       44+223+146 ≈ 469），单靠列可收缩还不够，搜索框自己也要能压扁。 */
+    .ty-top {
+        min-width: 0;
+    }
+    .ty-search {
+        flex: 1 1 auto;
+        min-width: 0;
+    }
+
     .ty-rail {
         position: fixed;
         inset: 0 auto 0 0;
@@ -1071,4 +1109,145 @@
 
 .q-item.on .q-src {
     border-color: var(--accent-ring, var(--line-strong));
+}
+
+
+/* 播放条内部排版（player_bar.rs 用的是 .pl-* 类名）。
+   重写时类名从 .p-* 换成了 .pl-*，而样式表里仍只有旧名规则，这些子块一度全是
+   无排版 div：封面吃到了 views.css 里「歌单详情封面」的 168px 量级，三个子块又
+   各自按内容撑高，于是从固定高度的浮条里上下溢出、压住页面内容（420 视口实测：
+   封面顶部高出浮条上沿 62px，正好盖住「添加」按钮）。旧 .p-* 规则已在 t30 删除，
+   这里保留唯一一套排版：封面 48px、左栏 gap 10px、右栏 gap 2px；封面尺寸用
+   .player 前缀盖过 views.css 的歌单封面规则。 */
+.player .pl-left {
+    grid-area: left;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+}
+
+.player .pl-cover {
+    width: 48px;
+    height: 48px;
+    flex: none;
+    border-radius: var(--r-sm);
+    overflow: hidden;
+    background: var(--surface-sunken);
+    box-shadow: var(--shadow-1);
+}
+
+.player .pl-cover img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+.player .pl-meta {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+}
+
+.player .pl-title {
+    font-size: var(--fs-label);
+    font-weight: 600;
+    line-height: var(--lh-tight);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.player .pl-sub {
+    color: var(--content-secondary);
+    font-size: var(--fs-caption);
+    line-height: var(--lh-tight);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.player .pl-center {
+    grid-area: center;
+    justify-self: center;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+}
+
+.player .pl-btns {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+}
+
+.player .pl-seek {
+    display: grid;
+    grid-template-columns: minmax(44px, max-content) minmax(0, 1fr) minmax(44px, max-content);
+    align-items: center;
+    gap: var(--sp-2);
+    width: 100%;
+}
+
+.player .pl-right {
+    grid-area: right;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 2px;
+    min-width: 0;
+}
+
+.player .pl-right .vol {
+    width: 92px;
+    flex: none;
+}
+
+/* ---------- 在线：流式搜索结果（按源分组 + 单源报错行） ---------- */
+
+.q-groups {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-4);
+}
+
+.src-block {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+    min-width: 0;
+}
+
+.src-head {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: 0 var(--sp-1);
+    font-size: 0.8125rem;
+}
+
+.src-errs {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin: 0 0 var(--sp-2);
+}
+
+.src-err {
+    margin: 0;
+    padding: 2px var(--sp-1);
+    font-size: 0.8125rem;
+    color: var(--muted);
+}
+
+.ty-dim-sm {
+    margin: 0;
+    padding: 0 var(--sp-1);
+    font-size: 0.8125rem;
+    color: var(--muted);
 }

@@ -85,7 +85,11 @@ pub async fn get_cover_art(cx: &Ctx<'_>) -> Response {
     if key.is_empty() || key.contains("..") || key.contains('/') || key.contains('\\') {
         return not_found();
     }
-    let path = cx.st.covers_dir().join(&key);
+    // 与 `/api/cover`、FNOS `static/cover` 共用同一个索引实例：以前这里直接
+    // `covers_dir().join(key)`，无后缀 key 会 404（t35 同一个坑）。
+    let Some(path) = cx.st.covers().resolve(&key) else {
+        return not_found();
+    };
     let Ok(data) = tokio::fs::read(&path).await else {
         return not_found();
     };

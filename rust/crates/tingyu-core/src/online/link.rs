@@ -17,6 +17,11 @@ pub const DIRECT_HOSTS: &[&str] = &[
     "kuwo.cn",
 ];
 
+/// 放行任意 http(s) 直链的开关（与 Go `SY_ONLINE_DIRECT_ANY` 同名）。
+pub const DIRECT_ANY_ENV: &str = "SY_ONLINE_DIRECT_ANY";
+/// 追加放行的主机名/域名，逗号分隔（与 Go `SY_ONLINE_DIRECT_HOSTS` 同名）。
+pub const DIRECT_HOSTS_ENV: &str = "SY_ONLINE_DIRECT_HOSTS";
+
 /// 直链白名单策略。
 ///
 /// `any` 对应 env `SY_ONLINE_DIRECT_ANY=1`（自建/测试放行全部），
@@ -30,13 +35,13 @@ pub struct DirectPolicy {
 impl DirectPolicy {
     /// 从环境变量读（读一次即可，调用方自行缓存）。
     pub fn from_env() -> Self {
-        let any = std::env::var("SY_ONLINE_DIRECT_ANY")
+        let any = std::env::var(DIRECT_ANY_ENV)
             .map(|v| {
                 let v = v.trim().to_lowercase();
                 v == "1" || v == "true"
             })
             .unwrap_or(false);
-        let extra = std::env::var("SY_ONLINE_DIRECT_HOSTS")
+        let extra = std::env::var(DIRECT_HOSTS_ENV)
             .map(|v| {
                 v.split(',')
                     .map(|s| s.trim().to_lowercase())
@@ -45,6 +50,119 @@ impl DirectPolicy {
             })
             .unwrap_or_default();
         DirectPolicy { any, extra }
+    }
+
+    /// 把配置/环境里的字符串表规范化（小写、去空白、丢空项）。
+    ///
+    /// 只做规范化，不做合法性判定 —— 判定在 [`DirectPolicy::validate_extra`]。
+    pub fn normalize<S: AsRef<str>>(items: impl IntoIterator<Item = S>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for raw in items {
+            let v = raw.as_ref().trim().to_lowercase();
+            if v.is_empty() || out.contains(&v) {
+                continue;
+            }
+            out.push(v);
+        }
+        out
+    }
+
+    /// 校验一批「追加放行」项，返回规范化后的列表。
+    ///
+    /// Go 版这里只是 `strings.Split` + 丢空项，非法项会被当成一个永远匹配不上的
+    /// 字面量静默忽略。配置化以后静默忽略太容易让人摸黑（写 `*.mydomain.com`
+    /// 以为通配生效），所以这里显式拒绝并给出可操作的原因 —— 判定**只收紧不放宽**：
+    /// 合法项仍然走 Go 的「等于或后缀 `.域名`」匹配，不引入任何通配/正则/CIDR。
+    pub fn validate_extra<S: AsRef<str>>(items: &[S]) -> Result<Vec<String>, String> {
+        let mut out: Vec<String> = Vec::new();
+        for raw in items {
+            let v = raw.as_ref().trim().to_lowercase();
+            if v.is_empty() {
+                continue;
+            }
+            if let Some(c) = v
+                .chars()
+                .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_')))
+            {
+                return Err(format!(
+                    "直链白名单里的 {v:?} 含非法字符 {c:?}：只接受主机名（如 192.168.1.5 或 nas.example.com），不支持通配符/协议/路径"
+                ));
+            }
+            if v.starts_with('.') || v.ends_with('.') || v.starts_with('-') || v.ends_with('-') {
+                return Err(format!(
+                    "直链白名单里的 {v:?} 不是合法主机名：不能以 . 或 - 开头/结尾"
+                ));
+            }
+            if v.contains("..") {
+                return Err(format!("直链白名单里的 {v:?} 不是合法主机名：出现连续的点"));
+            }
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        }
+        Ok(out)
+    }
+
+    /// 逐项校验：返回（合法项, 被拒项）。配置加载用这个 —— 一项写错不该让整张表失效。
+    pub fn clean_extra<S: AsRef<str>>(items: &[S]) -> (Vec<String>, Vec<String>) {
+        let mut ok: Vec<String> = Vec::new();
+        let mut bad: Vec<String> = Vec::new();
+        for raw in items {
+            let v = raw.as_ref().trim().to_string();
+            if v.is_empty() {
+                continue;
+            }
+            match DirectPolicy::validate_extra(std::slice::from_ref(&v)) {
+                Ok(list) => {
+                    for h in list {
+                        if !ok.contains(&h) {
+                            ok.push(h);
+                        }
+                    }
+                }
+                Err(_) => bad.push(v),
+            }
+        }
+        (ok, bad)
+    }
+
+    /// 配置 + 环境变量合并后的生效策略（Go 只有环境变量，Rust 多一层配置文件）。
+    ///
+    /// 合并规则：`any` 取或；域名表 = 配置文件项 + 环境变量项（同一张表，去重）。
+    pub fn resolve<S: AsRef<str>>(any: bool, extra: &[S]) -> Self {
+        let env = DirectPolicy::from_env();
+        let mut list = DirectPolicy::normalize(extra.iter());
+        for h in DirectPolicy::normalize(env.extra) {
+            if !list.contains(&h) {
+                list.push(h);
+            }
+        }
+        DirectPolicy {
+            any: any || env.any,
+            extra: list,
+        }
+    }
+
+    /// 给 `/api/online/status` 用的人类可读说明（别让人摸黑）。
+    pub fn describe(&self) -> String {
+        if self.any {
+            return format!(
+                "直链白名单已放开：允许任意 http(s) 直链（{} 为真，自建/测试用，注意 SSRF 风险）",
+                DIRECT_ANY_ENV
+            );
+        }
+        if self.extra.is_empty() {
+            return format!(
+                "直链白名单为空：只允许官方源站直链（{} 个域名）。自建 NAS 请把主机名加进 config.json 的 onlineDirectHosts 或环境变量 {}",
+                DIRECT_HOSTS.len(),
+                DIRECT_HOSTS_ENV
+            );
+        }
+        return format!(
+            "官方源站 + {} 个自定义域名：{}（等号或子域匹配，不支持通配符）",
+            self.extra.len(),
+            self.extra.join(", ")
+        );
     }
 
     /// 默认策略 + 追加域名。
@@ -288,6 +406,91 @@ mod tests {
         );
         assert!(extra.check("https://other.test/a").is_err());
         assert_eq!(extra.extra.len(), 1, "空项应被丢弃");
+    }
+
+    /// 空配置 = Go 的默认口径（只有内置 8 个源站域名）：内网/自建 NAS 默认拒。
+    #[test]
+    fn empty_config_still_rejects_private_targets() {
+        let p = DirectPolicy::resolve(false, &[] as &[&str]);
+        for bad in [
+            "http://192.168.1.9/x.mp3",
+            "http://10.0.0.5/x.mp3",
+            "http://127.0.0.1/x.mp3",
+            "http://nas.local/x.mp3",
+        ] {
+            let err = p.check(bad).unwrap_err();
+            assert!(err.contains("不在直链白名单"), "{bad} → {err}");
+        }
+        assert!(p.extra.is_empty(), "空配置不该有追加项");
+        assert!(p.describe().contains("直链白名单为空"), "{}", p.describe());
+        // 内置源站照旧放行
+        assert!(p.check("https://webfs.tx.kugou.com/a.mp3").is_ok());
+    }
+
+    /// 配了具体主机名就只放行那台（等于 Go 的 `host == d`）。
+    #[test]
+    fn configured_host_allows_exactly_that_nas() {
+        let p = DirectPolicy::resolve(false, &["192.168.1.5"]);
+        assert_eq!(
+            p.check("http://192.168.1.5:8080/music/a.mp3").unwrap(),
+            "192.168.1.5"
+        );
+        assert!(
+            p.check("http://192.168.1.6/a.mp3").is_err(),
+            "同网段其它主机不该被顺带放行"
+        );
+        assert!(p.check("http://192.168.1.50/a.mp3").is_err());
+        assert!(p.describe().contains("192.168.1.5"), "{}", p.describe());
+    }
+
+    /// 子域通配由「后缀匹配」实现（Go 同款），不需要也不支持 `*`。
+    #[test]
+    fn configured_domain_covers_subdomains() {
+        let p = DirectPolicy::resolve(false, &["mydomain.com"]);
+        assert!(p.check("https://media.mydomain.com/a.mp3").is_ok());
+        assert!(p.check("https://a.b.mydomain.com/a.mp3").is_ok());
+        assert!(p.check("https://mydomain.com/a.mp3").is_ok());
+        assert!(
+            p.check("https://evil-mydomain.com/a.mp3").is_err(),
+            "后缀冒充必须仍然挡掉"
+        );
+    }
+
+    /// 非法配置项被拒（`*` 不支持，写通配要报错而不是静默无效）。
+    #[test]
+    fn invalid_entries_are_rejected_with_reason() {
+        for bad in [
+            "*.mydomain.com",
+            "http://nas.local",
+            "nas.local/a.mp3",
+            "user@nas.local",
+            ".leading.dot",
+            "trailing.dot.",
+        ] {
+            let err = DirectPolicy::validate_extra(&[bad]).unwrap_err();
+            assert!(err.contains("直链白名单"), "{bad} → {err}");
+        }
+        // 合法项（含端口写法）通过，并且去重、小写化
+        let ok = DirectPolicy::validate_extra(&[" NAS.Local ", "nas.local", ""]).unwrap();
+        assert_eq!(ok, vec!["nas.local".to_string()]);
+
+        // 逐项清洗：坏项只丢自己，好项照用
+        let (ok, bad) = DirectPolicy::clean_extra(&["192.168.1.5", "*.x.com", " Example.COM "]);
+        assert_eq!(ok, vec!["192.168.1.5".to_string(), "example.com".to_string()]);
+        assert_eq!(bad, vec!["*.x.com".to_string()]);
+    }
+
+    /// `resolve` 把配置项与环境变量合成同一张表，`any` 取或。
+    #[test]
+    fn resolve_merges_config_and_env() {
+        let p = DirectPolicy::resolve(true, &["cfg.example"]);
+        assert!(p.any, "配置里 any=true 必须生效");
+        assert!(p.check("http://anything.test/a.mp3").is_ok());
+
+        let p = DirectPolicy::resolve(false, &["cfg.example"]);
+        assert!(p.check("https://x.cfg.example/a.mp3").is_ok());
+        // 环境变量若也配了，两边都在表里（CI 里通常为空，断言只需包含配置项）
+        assert!(p.extra.iter().any(|h| h == "cfg.example"));
     }
 
     #[test]

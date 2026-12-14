@@ -58,4 +58,14 @@ features = [
     "MediaMetadata",
     "MediaSessionAction",
     "MediaSessionPlaybackState",
+    # 流式搜索（/api/online/search/stream 的 NDJSON 消费）
+    "Request",
+    "RequestInit",
+    "RequestMode",
+    "Response",
+    "Headers",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "AbortController",
+    "AbortSignal",
 ]

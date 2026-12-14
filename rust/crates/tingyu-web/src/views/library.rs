@@ -46,10 +46,23 @@ pub fn Albums(#[prop(default = false)] recent: bool) -> impl IntoView {
         let query = q.get();
         loading.set(true);
         spawn_local(async move {
+            // 「最近添加」= 固定 sort=recent，再叠用户输入的其他条件（若为空则只有 sort）
             let query = if recent {
-                format!("sort=recent {query}")
+                let q = query.trim();
+                if q.is_empty() {
+                    "?sort=recent".to_string()
+                } else {
+                    format!("?sort=recent&{q}")
+                }
             } else {
-                query
+                let q = query.trim();
+                if q.is_empty() {
+                    String::new()
+                } else if q.starts_with('?') {
+                    q.to_string()
+                } else {
+                    format!("?{q}")
+                }
             };
             match library::albums(query.trim()).await {
                 Ok(v) => albums.set(v),

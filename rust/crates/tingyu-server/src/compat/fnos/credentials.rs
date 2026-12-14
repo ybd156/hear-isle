@@ -12,7 +12,7 @@
 //! 明文本身从不落盘，落盘的只有摘要。
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -111,4 +111,28 @@ pub fn verify(data_dir: &Path, user: &tingyu_core::User, submitted: &str) -> boo
         return true;
     }
     false
+}
+
+/// `verify()` 的异步版：明文分支会跑一次完整 PBKDF2（release ~90ms、
+/// debug ~4s），必须在阻塞线程池里跑，否则并发登录会饿死同进程的其它请求。
+/// 64 位 hex 的摘要比对是常数时间比较，仍在当前线程，不额外切线程。
+pub async fn verify_async(data_dir: PathBuf, user: tingyu_core::User, submitted: String) -> bool {
+    let sub = submitted.trim().to_string();
+    if sub.is_empty() {
+        return false;
+    }
+    if is_hex64(&sub) {
+        let Some(saved) = stored(&data_dir, &user.name) else {
+            return false;
+        };
+        let got = sub.to_ascii_lowercase();
+        return password::ct_eq(saved.as_bytes(), got.as_bytes());
+    }
+    let dir = data_dir.clone();
+    let name = user.name.clone();
+    let ok = password::verify_async(&user.salt, &user.hash, &sub).await;
+    if ok {
+        remember(&dir, &name, &sub);
+    }
+    ok
 }

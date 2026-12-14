@@ -21,8 +21,8 @@ pub fn login(s: Store, user: String, pw: String) {
         return;
     }
     leptos::task::spawn_local(async move {
-        let body = serde_json::json!({ "user": user, "password": pw }).to_string();
-        match api::post::<_, LoginResp>("/api/auth/login", &body).await {
+        let body = serde_json::json!({ "username": user, "pw": pw }).to_string();
+        match api::post_json::<LoginResp>("/api/auth/login", &body).await {
             Ok(r) => {
                 api::set_token(&r.token);
                 ls_set(TOKEN_KEY, &r.token);

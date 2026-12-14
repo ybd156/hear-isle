@@ -37,35 +37,37 @@ impl LxHost for LxEngine {
         Box::pin(async move {
             // 进程内嵌优先；它报「不支持」就记一次降级，这次仍然往下走 node
             if self.backend() == "embedded" {
-                if let Some(rt) = self.embedded.as_ref() {
+                if let Some(rt) = self.embedded.clone() {
                     let body = self.script_body(script)?;
-                    match rt.load(&script.path, &body) {
-                        Ok(()) => match rt.invoke(&req) {
-                            Ok(value) => {
-                                return Ok(HostResponse::ok(
-                                    super::host_api::stage::REQUEST,
-                                    value,
-                                ))
-                            }
-                            Err(msg) => {
-                                if is_unsupported(&msg) {
-                                    self.note_degrade(format!(
-                                        "脚本 {} 用了内嵌引擎不支持的特性：{msg}",
-                                        script.name
-                                    ));
-                                } else {
-                                    return Ok(HostResponse::err(
-                                        super::host_api::stage::REQUEST,
-                                        msg,
-                                    ));
-                                }
-                            }
-                        },
+                    // 内嵌引擎是同步阻塞的（JS 执行 + 命令通道 recv），取链却可能
+                    // 等上游几秒：挪到 blocking 池，别占着 tokio worker。
+                    let path = script.path.clone();
+                    let payload = req.clone();
+                    let inline = tokio::task::spawn_blocking(move || match rt.load(&path, &body) {
+                        Ok(()) => rt.invoke(&payload),
+                        Err(msg) => Err(msg),
+                    })
+                    .await
+                    .map_err(|e| OnlineError::internal(format!("内嵌引擎任务失败：{e}")))?;
+                    match inline {
+                        Ok(value) => {
+                            return Ok(HostResponse::ok(
+                                super::host_api::stage::REQUEST,
+                                value,
+                            ))
+                        }
                         Err(msg) => {
-                            self.note_degrade(format!(
-                                "内嵌引擎装载脚本 {} 失败：{msg}",
-                                script.name
-                            ));
+                            if is_unsupported(&msg) {
+                                self.note_degrade(format!(
+                                    "脚本 {} 用了内嵌引擎不支持的特性：{msg}",
+                                    script.name
+                                ));
+                            } else {
+                                return Ok(HostResponse::err(
+                                    super::host_api::stage::REQUEST,
+                                    msg,
+                                ));
+                            }
                         }
                     }
                 }
@@ -97,14 +99,23 @@ impl LxHost for LxEngine {
     }
 }
 
-/// 内嵌引擎报的错里出现这些词，就当「引擎能力不够」处理 → 降级。
+/// 内嵌引擎**自己**说「这个能力我没有」时才降级。
+///
+/// 判据是引擎打的标记 `engine-unsupported:`，不是普通短语匹配 —— 脚本作者
+/// 完全可能抛 `new Error('source not supported')`（4a30 就干了这个），那属于
+/// **脚本级错误**，必须原样报给调用方，而不是把整个引擎切成 node。
 fn is_unsupported(msg: &str) -> bool {
     let m = msg.to_lowercase();
-    m.contains("unsupported")
-        || m.contains("not supported")
-        || m.contains("不支持")
+    // 脚本自己抛的「这个源不支持」是业务错误，先排除，避免误判成引擎能力不足
+    // 而把整个后端降级到 node（4a30 的 `new Error('source not supported')`）。
+    if m.contains("source not supported") || m.contains("源不支持") || m.contains("音源不支持") {
+        return false;
+    }
+    m.contains("engine-unsupported")
+        || m.contains("unsupported feature")
         || m.contains("not implemented")
-        || m.contains("not available")
+        || m.contains("该特性不支持")
+        || m.contains("不支持的特性")
 }
 
 impl LxEngine {
@@ -218,6 +229,10 @@ lx.on('request', (source, action, info) => {})
         assert!(is_unsupported("Error: unsupported feature"));
         assert!(is_unsupported("该特性不支持"));
         assert!(is_unsupported("not implemented"));
+        assert!(is_unsupported("engine-unsupported: Proxy"));
         assert!(!is_unsupported("接口 403"));
+        // 脚本级「源不支持」不能把引擎切成 node（t57 真脚本踩到过）。
+        assert!(!is_unsupported("Error: source not supported"));
+        assert!(!is_unsupported("该音源不支持"));
     }
 }

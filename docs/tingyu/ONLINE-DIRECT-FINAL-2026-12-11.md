@@ -1,5 +1,8 @@
 # 听屿 在线播放直连（OnlineDirect）终验报告 — 2026-12-12（服务器时间 2026-12-11 PST）
 
+> 历史档案：本文的 Go 行号引用指向已移除的 Go 实现，原文见 3bfb1a0（归档复算命令见 docs/README.md）。
+> 本文实测对象是 Go 二进制；Rust 侧的对应验收见 `docs/rust-e2e-acceptance.md`。
+
 任务：t6 · 终验 G1/G2/G3 修复后的真机行为
 执行人：verifier（attempt 1b4da326 / 1）
 目标机：192.168.150.100（Debian 12，systemd 原生部署，非 docker）

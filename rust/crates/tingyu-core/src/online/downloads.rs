@@ -146,6 +146,22 @@ impl TaskSnapshot {
         Some((self.bytes_done as f64 / self.bytes_total as f64).clamp(0.0, 1.0))
     }
 
+    /// 0 ~ 100 的整数百分比，直接给前端进度条用。
+    ///
+    /// 与 [`TaskSnapshot::progress`] 的差别只在两个边界：已完成的任务恒为 100
+    /// （最后一次进度回调可能停在 99，不能让它卡住），总量未知时给 0 而不是
+    /// `None`（前端拿不到 `Content-Length` 时进度条应显示「不确定」的 0，而不是 NaN）。
+    pub fn percent(&self) -> i64 {
+        if self.state == TaskState::Done {
+            return 100;
+        }
+        if self.bytes_total == 0 {
+            return 0;
+        }
+        let pct = (self.bytes_done as f64 / self.bytes_total as f64) * 100.0;
+        pct.round().clamp(0.0, 100.0) as i64
+    }
+
     pub fn state_str(&self) -> &'static str {
         self.state.as_str()
     }
@@ -1080,6 +1096,33 @@ mod tests {
         assert!(!retryable(&OnlineError::http_status(403, "x")));
         assert!(!retryable(&OnlineError::validation("x")));
         assert!(!retryable(&OnlineError::not_found("x")));
+    }
+
+    /// `/api/downloads` 的 `percent` 字段：整数、0-100、边界不外溢。
+    #[test]
+    fn percent_is_int_in_range() {
+        let mut snap = TaskSnapshot::default();
+        assert_eq!(snap.percent(), 0, "总量未知给 0，不能是 NaN/None");
+
+        snap.bytes_total = 1000;
+        snap.bytes_done = 0;
+        assert_eq!(snap.percent(), 0);
+        snap.bytes_done = 333;
+        assert_eq!(snap.percent(), 33);
+        snap.bytes_done = 999;
+        assert_eq!(snap.percent(), 100, "四舍五入但不超过 100");
+        snap.bytes_done = 5000;
+        assert_eq!(snap.percent(), 100, "超出总量也钳到 100");
+
+        // 已完成的最后一次进度回调可能停在 99，任务行必须显示 100。
+        snap.bytes_done = 990;
+        snap.state = TaskState::Done;
+        assert_eq!(snap.percent(), 100);
+
+        // 失败/取消的原样反映已传输比例，方便前端区分「失败前下了多少」。
+        snap.state = TaskState::Failed;
+        snap.bytes_done = 250;
+        assert_eq!(snap.percent(), 25);
     }
 
     #[test]

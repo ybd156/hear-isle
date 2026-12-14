@@ -92,7 +92,8 @@ pub async fn login(
 
     let user = st.db.user(&name);
     let verified = match &user {
-        Some(u) => password::verify(&u.salt, &u.hash, &pw),
+        // PBKDF2 是纯 CPU 活（210_000 轮），必须离开 async worker 跑。
+        Some(u) => password::verify_async(&u.salt, &u.hash, &pw).await,
         None => false,
     };
     if !verified {
@@ -118,7 +119,7 @@ pub async fn login(
 
     // 旧 sha1 摘要透明升级到 PBKDF2，用户无感。
     if password::needs_upgrade(&user.hash) {
-        let (hash, enc, weak) = password::set_password_fields(&pw);
+        let (hash, enc, weak) = password::set_password_fields_async(&pw).await;
         user.salt.clear();
         user.hash = hash;
         user.enc = enc;
@@ -193,10 +194,10 @@ pub async fn change_password(
     let Some(mut u) = st.db.user(&ctx.user) else {
         return Err(crate::auth::unauthorized());
     };
-    if !password::verify(&u.salt, &u.hash, &b.old) {
+    if !password::verify_async(&u.salt, &u.hash, &b.old).await {
         return Err(ApiError::bad_request("原密码不正确"));
     }
-    let (hash, enc, weak) = password::set_password_fields(new);
+    let (hash, enc, weak) = password::set_password_fields_async(new).await;
     u.salt.clear();
     u.hash = hash;
     u.enc = enc;
@@ -290,7 +291,7 @@ pub async fn create_user(
     if st.db.user(&name).is_some() {
         return Err(ApiError::bad_request("同名用户已存在"));
     }
-    let (hash, enc, weak) = password::set_password_fields(b.pw.trim());
+    let (hash, enc, weak) = password::set_password_fields_async(b.pw.trim()).await;
     st.db.put_user(User {
         name: name.clone(),
         salt: String::new(),
@@ -349,7 +350,7 @@ pub async fn reset_user_password(
     let Some(mut u) = st.db.user(&name) else {
         return Err(ApiError::not_found("用户不存在"));
     };
-    let (hash, enc, weak) = password::set_password_fields(pw.trim());
+    let (hash, enc, weak) = password::set_password_fields_async(pw.trim()).await;
     u.salt.clear();
     u.hash = hash;
     u.enc = enc;

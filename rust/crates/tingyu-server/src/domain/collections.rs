@@ -384,6 +384,13 @@ impl Collections {
     }
 
     /// 在线虚拟曲目入库（飞牛 App 的 `/playlist/track/add` 带 track 对象时用）。
+    ///
+    /// 两个调用方（都在服务端，都靠 `api/online_api.rs` 的 `inject_identity`
+    /// 拿到登录身份）：飞牛兼容层的 `/playlist/track/add`，以及
+    /// `CoreBackend::playlist_import` / `playlist_favorite` —— 在线曲目先登记成
+    /// `path=""` 的虚拟 Track，才能被 `add_tracks` / `set_favorite` 收下。
+    /// 下载/播放这条线不依赖它：那条线靠 `Db::set_online_ref` + `onlineRefs`
+    /// 映射回落本地。
     pub fn register_virtual_track(&self, v: &VirtualTrack) -> Option<String> {
         let source = v.source.trim().to_lowercase();
         let oid = v.id.trim();

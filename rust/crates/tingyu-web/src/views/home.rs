@@ -33,7 +33,7 @@ pub fn Home() -> impl IntoView {
                 Ok(v) => stats.set(v),
                 Err(e) => err.set(e),
             }
-            match library::albums("sort=recent&limit=12").await {
+            match library::albums("?sort=recent&limit=12").await {
                 Ok(v) => albums.set(v),
                 Err(e) => err.set(e),
             }

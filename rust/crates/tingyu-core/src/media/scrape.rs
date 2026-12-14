@@ -47,6 +47,12 @@ pub struct ScrapeRequest {
     pub fields: Vec<&'static str>,
     /// 干跑：只出计划，不落盘。
     pub dry_run: bool,
+    /// 覆盖：`false` 时只填空字段（已有值一律不动），`true` 时连已有的也换掉。
+    ///
+    /// 和 Go 版 `overwrite` 参数同口径：默认 `false`，只有前端显式勾了
+    /// 「覆盖已有信息」才置真。`ScrapeRequest::new` 保持两参（默认不覆盖），
+    /// 需要覆盖时用 [`ScrapeRequest::with_overwrite`]。
+    pub overwrite: bool,
 }
 
 impl ScrapeRequest {
@@ -54,7 +60,14 @@ impl ScrapeRequest {
         Self {
             fields: sanitize_fields(fields),
             dry_run,
+            overwrite: false,
         }
+    }
+
+    /// 覆盖已有值（Go 版 `overwrite=true`）。
+    pub fn with_overwrite(mut self, overwrite: bool) -> Self {
+        self.overwrite = overwrite;
+        self
     }
 }
 
@@ -293,8 +306,11 @@ pub fn plan(
             "cover" => (
                 if snap.has_cover { "1" } else { "" }.to_string(),
                 merged.cover_url.clone(),
-                true,
+                !req.overwrite,
             ),
+            // 标量标签永远按「有就纠正」处理：旧的元数据常是抓取残留的垃圾，
+            // 这一层不替用户决定保守与否 —— 「已有值不覆盖」由上层按 overwrite 降级
+            // （见 server 的 scrape_one），这样离线和在线两条路各自可控。
             "album" => (snap.album.clone(), merged.album.clone(), false),
             "artist" => (snap.artist.clone(), merged.artist.clone(), false),
             "year" => (snap.year.clone(), merged.year.clone(), false),
@@ -302,7 +318,7 @@ pub fn plan(
             "lyric" => (
                 if snap.has_lyric { "1" } else { "" }.to_string(),
                 merged.lyric.clone(),
-                true,
+                !req.overwrite,
             ),
             _ => continue,
         };

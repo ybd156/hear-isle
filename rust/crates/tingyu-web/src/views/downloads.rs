@@ -51,33 +51,63 @@ pub fn Downloads() -> impl IntoView {
             .into_iter()
             .map(|t| {
                 let name = t
-                    .get("name")
+                    .get("title")
+                    .or_else(|| t.get("name"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
                 let state = t
-                    .get("state")
+                    .get("status")
+                    .or_else(|| t.get("state"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let pct = t.get("percent").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                // 服务端（collections_api::list_downloads）只给 size/sizeText/status，
+                // 没有 percent；进度以 sizeText 展示，状态机是 queued/running/done/failed/cancelled。
+                let size_text = t
+                    .get("sizeText")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let artist = t
+                    .get("artist")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let album = t
+                    .get("album")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let sub = if artist.is_empty() && album.is_empty() {
+                    String::new()
+                } else {
+                    format!("{artist} · {album}")
+                };
                 let id = t
                     .get("id")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
                 let id_sv = StoredValue::new(id.clone());
-                let can_cancel = state == "running" || state == "pending";
+                let can_cancel = state == "running" || state == "queued" || state == "pending";
+                let state_label = match state.as_str() {
+                    "queued" | "pending" => "排队中",
+                    "running" => "下载中",
+                    "done" => "已完成",
+                    "failed" => "失败",
+                    "cancelled" => "已取消",
+                    other => other,
+                }
+                .to_string();
                 view! {
                     <div class="q-item">
                         <div class="q-main">
                             <div class="q-title">{name}</div>
                             <div class="q-sub">
-                                <span class="tag">{state.clone()}</span>
-                                <span>{format!("{pct:.0}%")}</span>
-                            </div>
-                            <div class="ty-progress">
-                                <span style=format!("width:{pct:.0}%")></span>
+                                <span class="tag">{state_label}</span>
+                                <span>{sub}</span>
+                                <span class="dim">{size_text}</span>
                             </div>
                         </div>
                         <div class="q-acts">

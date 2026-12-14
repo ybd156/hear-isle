@@ -23,6 +23,7 @@
 //! * **缓存有上限**：query/token/cooldown/memo 四类都是 LRU + TTL，不会无限涨。
 //! * **自定义源默认进程内嵌**：无端口、无子进程、无 IPC；脚本不支持时才降级到 node。
 
+pub mod autostart;
 pub mod budget;
 pub mod cache;
 pub mod charts;
@@ -40,6 +41,7 @@ pub mod pending;
 pub mod resolve;
 pub mod search;
 pub mod stream;
+pub mod tee;
 pub mod warm;
 
 #[cfg(test)]

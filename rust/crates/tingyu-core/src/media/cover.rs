@@ -109,32 +109,41 @@ pub struct CoverStore {
     index: RwLock<HashMap<String, PathBuf>>,
 }
 
+/// 扫一遍目录建索引（`open()` 与 `reload()` 共用）。
+///
+/// 只认「stem 是合法 key」的文件：磁盘上文件名可以带扩展名，索引键一律取 stem，
+/// 于是「无后缀 key」与「带后缀的历史链接」查同一张表就能同时命中。
+fn scan_dir(dir: &Path) -> io::Result<HashMap<String, PathBuf>> {
+    let mut index = HashMap::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let path = entry.path();
+        if path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let stem = match name.rfind('.') {
+            Some(i) => &name[..i],
+            None => name,
+        };
+        if valid_key(stem) {
+            index.insert(stem.to_string(), path);
+        }
+    }
+    Ok(index)
+}
+
 impl CoverStore {
     /// 打开（必要时创建）封面目录，并把已有文件载入索引。
     pub fn open(dir: impl AsRef<Path>) -> io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
-        let mut index = HashMap::new();
-        for entry in fs::read_dir(&dir)? {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            let path = entry.path();
-            if path.is_dir() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let stem = match name.rfind('.') {
-                Some(i) => &name[..i],
-                None => name,
-            };
-            if valid_key(stem) {
-                index.insert(stem.to_string(), path);
-            }
-        }
+        let index = scan_dir(&dir)?;
         Ok(Self {
             dir,
             index: RwLock::new(index),
@@ -174,6 +183,53 @@ impl CoverStore {
             return None;
         }
         self.index.read().unwrap().get(key).cloned()
+    }
+
+    /// 读侧的**唯一解析入口**：`/api/cover`、FNOS `static/cover`、Subsonic
+    /// `getCoverArt` 都走这里，避免三套「怎么拼路径」各自漂移。
+    ///
+    /// 与 [`Self::path`] 的差别：
+    /// * 允许 key 带扩展名（`v3ab.jpg` 这种历史链接），按 **stem** 查索引；
+    /// * 索引里没有时再试一次字面文件名（老数据里可能真叫 `v3ab` 无后缀）。
+    ///
+    /// 全程只查表 + 一次 `is_file()`，**不扫目录** —— 索引在 `open()` 时建一次，
+    /// 之后由 [`Self::put`] 增量维护。
+    pub fn resolve(&self, key: &str) -> Option<PathBuf> {
+        let key = key.trim();
+        if key.is_empty() || key.contains("..") || key.contains('/') || key.contains('\\') {
+            return None;
+        }
+        let stem = match key.rfind('.') {
+            Some(i) => &key[..i],
+            None => key,
+        };
+        if valid_key(stem) {
+            if let Some(p) = self.index.read().unwrap().get(stem).cloned() {
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        let direct = self.dir.join(key);
+        direct.is_file().then_some(direct)
+    }
+
+    /// key → 图片字节。`None` = 没有这张图（调用方按 404 处理）。
+    pub fn read(&self, key: &str) -> Option<Vec<u8>> {
+        let path = self.resolve(key)?;
+        fs::read(path).ok()
+    }
+
+    /// 重建索引（外部新增/删除过文件之后调，例如「清理封面缓存」）。
+    ///
+    /// 目录是唯一真源：索引丢了不会丢图，重扫一遍即可。
+    pub fn reload(&self) {
+        match scan_dir(&self.dir) {
+            Ok(index) => *self.index.write().unwrap() = index,
+            Err(err) => {
+                tracing::warn!(%err, dir = %self.dir.display(), "封面目录重扫失败，沿用旧索引")
+            }
+        }
     }
 
     pub fn count(&self) -> usize {

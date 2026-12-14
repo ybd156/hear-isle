@@ -35,6 +35,61 @@ pub fn cover_id(kind: &str, guid: &str, has: bool) -> Value {
     }
 }
 
+/// 容器是否无损（Go `compat.go:1108 isLosslessFormat`）：只看格式后缀。
+pub fn is_lossless_format(format: &str) -> bool {
+    let f = format.trim().trim_start_matches('.').to_ascii_lowercase();
+    matches!(
+        f.as_str(),
+        "flac" | "ape" | "wav" | "alac" | "dsf" | "dff" | "aiff"
+    )
+}
+
+/// 技术参数块 —— Go `compatAudioSpec`（`compat.go:848-873`）的逐字段实现。
+///
+/// **全层唯一一份**。Go 的注释（`compat.go:845-847`）就是这条规矩的出处：
+/// 以前 `track/list`、`track/metadata`、`track/audio-info` 三处各写一份，
+/// bitrate 一边 bps 一边 kbps，客户端「歌曲信息」页里码率/位深/大小时有时无。
+///
+/// 所以这里的 `duration` 是**毫秒**、`bitrate` 是 **bps**（客户端会再除 1000
+/// 显示 kbps），`bitsPerSample` 与 `bitDepth` 都是解码深度（有损格式补 16）。
+/// 内嵌的 `track.audioSpec` 和 `audio-info` 顶层那份必须逐字相同 —— 两处都调
+/// 这个函数，谁也别再各拼一次。
+pub fn audio_spec(t: &Track) -> Value {
+    let lossless = is_lossless_format(&t.format);
+    // 有损格式的位深标签里通常不写（mp3 根本没有），但客户端信息页会留一格空白；
+    // 按 16bit 展示与所有播放器一致，无损值缺失时不猜（Go `compat.go:852-855`）。
+    let depth = if t.bits_per_sample > 0 {
+        t.bits_per_sample
+    } else if lossless {
+        0
+    } else {
+        16
+    };
+    // 路径统一成 `/` 分隔：客户端是跨平台的，反斜杠在它的正则里会被当转义符。
+    let file_path = t.path.replace('\\', "/");
+    let folder = std::path::Path::new(&file_path)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    json!({
+        "format": t.format,
+        "suffix": t.format.trim().trim_start_matches('.').to_ascii_lowercase(),
+        "path": t.rel_path,
+        "size": t.size,
+        "bitrate": t.bitrate.saturating_mul(1000),
+        "bitrateKbps": t.bitrate,
+        "sampleRate": t.sample_rate,
+        "channels": t.channels,
+        "bitsPerSample": depth,
+        "bitDepth": depth,
+        "duration": t.duration.saturating_mul(1000),
+        "lossless": lossless,
+        "isLossless": lossless,
+        "filePath": file_path,
+        "folderPath": folder,
+    })
+}
+
 /// 剥掉 `track_` / `playlist_` 等前缀，拿回裸 guid。
 pub fn strip_cover_prefix(raw: &str) -> &str {
     let s = raw.trim();
@@ -123,7 +178,7 @@ impl<'a> View<'a> {
             "artists": artists,
             "isFavorite": self.favorite(&t.id),
             "hasLyric": !t.lyric_path.trim().is_empty(),
-            "audioSpec": self.audio_spec(t),
+            "audioSpec": audio_spec(t),
             "isrc": Value::Null,
             "genres": genres,
             "accessStatus": access_status(t),
@@ -137,21 +192,6 @@ impl<'a> View<'a> {
             obj.insert("score".to_string(), json!(score));
         }
         v
-    }
-
-    /// AudioSpec（bps / 字节 / 秒）。
-    pub fn audio_spec(&self, t: &Track) -> Value {
-        json!({
-            "bitDepth": t.bits_per_sample,
-            "sampleRate": t.sample_rate,
-            "channel": t.channels,
-            "bitrate": t.bitrate,
-            "codec": t.format.to_ascii_lowercase(),
-            "format": t.format.to_ascii_lowercase(),
-            "duration": t.duration,
-            "size": t.size,
-            "path": if t.path.trim().is_empty() { Value::Null } else { json!(t.path) },
-        })
     }
 
     fn album_cover_value(&self, album_id: &str, track_cover: &str) -> Value {

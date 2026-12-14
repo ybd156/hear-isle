@@ -58,6 +58,7 @@ fn TrackRow(
 ) -> impl IntoView {
     let s = store();
     let id = track.id.clone();
+    let id_row = id.clone();
     let id_fav = id.clone();
     let id_fav2a = id.clone();
     let id_fav2b = id.clone();
@@ -86,6 +87,7 @@ fn TrackRow(
     };
 
     let playing = move || {
+        let _ = s.queue.get(); // current() 是 untracked 快照，显式建立依赖
         s.qindex.get() >= 0
             && s.current()
                 .map(|c| c.id == id_playing)
@@ -96,7 +98,7 @@ fn TrackRow(
     let faved_b = move || s.favs.get().contains(&id_fav2b);
 
     view! {
-        <tr class="track-row" class:playing=playing>
+        <tr class="track-row" class:playing=playing data-row-id=id_row>
             <td class="idx">
                 <button
                     class="icon-btn mini"

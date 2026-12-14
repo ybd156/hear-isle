@@ -1,7 +1,11 @@
-# 听屿 `/api/*` 契约文档（从 `tingyu/api.go` 机械提取）
+# 听屿 `/api/*` 契约文档
 
-> 生成方式：正则扫描 `tingyu/api.go` 的 `mux.HandleFunc("METHOD /path", ...)` 注册（含 4 条 `mux.Handle`），与 `api-routes.csv` 的响应体列合并。
-> 本文档是 Rust 实现的唯一验收基准；Go 源码是唯一真源。行号指 `tingyu/api.go`。
+> **真源：本文档**。Rust 实现以本文为验收基准——改对外 API 先改这里，再改代码；两边不一致时以本文的
+> 信封/状态码/字段名为准。
+> 生成方式：最初由正则扫描 Go 时代 `tingyu/api.go` 的 `mux.HandleFunc("METHOD /path", ...)` 注册
+> （含 4 条 `mux.Handle`）与 `api-routes.csv` 的响应体列合并而成。**文中 `tingyu/api.go:行号` 是历史锚点**，
+> 原文见 `3bfb1a0`（归档复算命令见 `docs/README.md`），不是当前代码；
+> `api-routes.csv` 同为归档快照。
 
 ## 0. 条目数
 
@@ -188,4 +192,3 @@
 - 随机/派生物：`token`、`id`（分享/下载任务/转码会话）、`coverKey`（内容寻址实现可变，格式见 media 文档）、`path`/`root`/`relPath` 绝对路径前缀
 - 运行时统计：`uptime`、`goroutines`、`memAlloc`、`cpu`、`diskFree`、`scanState.progress`、下载进度百分比
 - 依赖外部服务的字段：`/api/online/*` 的 `latency`、`url`（临时签名链）、`/api/tools` 的版本号
-

@@ -29,7 +29,9 @@ pub fn start() {
     router::install(s.route);
     player::init(s);
     keys::init(s);
-    state::bootstrap(s);
 
+    // `bootstrap` 里用了 `spawn_local`，必须等 `mount_to_body` 把 executor 装好再调，
+    // 否则 any_spawner 会 panic（"before the Executor had been set"），整页白屏。
     leptos::mount::mount_to_body(app::App);
+    state::bootstrap(s);
 }

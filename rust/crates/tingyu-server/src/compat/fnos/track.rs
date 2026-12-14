@@ -12,10 +12,10 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
 use tingyu_core::{Artist, Track};
 
-use super::view::View;
-use super::{envelope, require};
+use super::view::{audio_spec, is_lossless_format, View};
+use super::{envelope, require, require_admin};
 use crate::domain::library::TrackQuery;
-use crate::domain::playback::{codec_for, StreamError, StreamOpts};
+use crate::domain::playback::{StreamError, StreamOpts};
 use crate::state::AppState;
 
 /// 默认页大小。飞牛客户端通常显式传 `size`，这里只是兜底。
@@ -37,6 +37,14 @@ fn sort_name(raw: &str) -> String {
 fn page_of(q: &HashMap<String, String>) -> (usize, usize) {
     crate::util::page_params_1based(q, DEF_SIZE)
 }
+
+// 技术参数块（`audioSpec`）和容器无损判定都搬到了 `view`：
+// `view::audio_spec` / `view::is_lossless_format`。
+//
+// 这两份以前在 `track.rs` 里各有一份**互相漂移**的副本 —— 那正是 Go 重构掉的
+// 东西（`compat.go:845-847` 的注释：以前三个端点各拼一次，客户端码率一边 bps
+// 一边 kbps）。现在全层只有一份实现，`track/list`、`track/metadata`、
+// `track/audio-info` 都调它，口径不可能再分开。
 
 fn tracks_response(st: &AppState, user: &str, page: crate::domain::Page<Track>, sort: &str) -> Response {
     let v = View::new(st, user);
@@ -161,8 +169,13 @@ pub async fn playlist_detail_list(
         return envelope::paged(Vec::new(), 0, "");
     }
     let Some(p) = st.db.playlist(id.trim()) else {
-        return envelope::fail(envelope::CODE_NOT_FOUND, "playlist not found");
+        return envelope::fail(envelope::CODE_NOT_FOUND, "歌单不存在");
     };
+    // Go `compat.go:1378` 的 canEditPlaylist：非 owner 连「歌单存在 + 成员 id +
+    // 分页总数」都不该看到（t62 实测 bob 曾拿到 code:0 的空列表）。
+    if !st.coll.can_view(&p, &who.user, who.admin) {
+        return envelope::fail(envelope::CODE_FORBIDDEN, "无权访问该歌单");
+    }
     let mut tracks = st.lib.tracks_by_ids(&p.track_ids);
     tracks.retain(|t| !t.hidden);
     let total = tracks.len();
@@ -186,7 +199,9 @@ pub async fn metadata_get(
         return envelope::fail(envelope::CODE_NOT_FOUND, "track not found");
     };
     let v = View::new(&st, &who.user);
-    envelope::ok(json!({"track": v.track(&t), "audioSpec": v.audio_spec(&t)}))
+    // `audioSpec` 与内嵌 `track.audioSpec` 是**同一个函数**的同一个结果
+    // （Go `compat.go:1120-1134`），客户端拿哪份都对得上。
+    envelope::ok(json!({"track": v.track(&t), "audioSpec": audio_spec(&t)}))
 }
 
 /// `POST /track/metadata`：改标题/专辑/歌手/风格/封面/碟号/音轨号/年份。
@@ -312,7 +327,7 @@ pub async fn stream(
     // 在线曲目（无本地文件）：交给在线层取链，302 过去。
     if st.play.local_path(&track).is_none() && !track.online_id.trim().is_empty() {
         let quality = crate::util::q_first(&q, &["quality", "level"]);
-        match st.online.url(&track.online_id, quality.trim()) {
+        match st.online.url(&track.online_id, quality.trim()).await {
             Ok(v) => {
                 if let Some(url) = v.get("url").and_then(|x| x.as_str()) {
                     if !url.trim().is_empty() {
@@ -358,7 +373,13 @@ fn stream_error(e: StreamError) -> Response {
 
 // ── 转码会话 ──────────────────────────────────────────────────────────────
 
-/// `POST /track/transcode`：`{guid, output:{codec,channel,bitrate}}` → `{url}`。
+/// `POST /track/transcode`：`{guid, output:{codec,bitrate,channel}}`。
+///
+/// Go 语义（`tingyu/compat.go:2210-2324`）：**建或复用一份 HLS 会话**，返回
+/// `{status:"ready"|"processing", guid, playlist:"preset.m3u8", codec, bitrate}`；
+/// 客户端拿到 ready 后自己去拉 `GET track/hls/{guid}/preset.m3u8`。
+/// 早期 Rust 版自作主张返回 `{url: /transcode/stream?sid=}`（Go 没有这条路径，
+/// 客户端也不会走），已随本轮对齐删除。
 pub async fn transcode_create(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -367,102 +388,73 @@ pub async fn transcode_create(
     let Ok(_who) = require(&st, &headers) else {
         return envelope::unauthorized();
     };
-    let v: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(_) => return envelope::bad_param("invalid json body"),
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return envelope::bad_param("请求体不是合法 JSON");
     };
-    let guid = v.get("guid").and_then(|x| x.as_str()).unwrap_or("").trim();
-    let Some(track) = st.lib.track(guid) else {
-        return envelope::fail(envelope::CODE_NOT_FOUND, "track not found");
-    };
-    if st.play.local_path(&track).is_none() {
-        return envelope::fail(envelope::CODE_NOT_FOUND, "audio file not found");
-    }
-    let output = v.get("output").cloned().unwrap_or(Value::Null);
-    let codec = output
-        .get("codec")
+    let guid = v
+        .get("guid")
         .and_then(|x| x.as_str())
-        .unwrap_or("mp3")
+        .unwrap_or("")
         .trim()
-        .to_ascii_lowercase();
-    // bitrate 只在 codec=flac 时下发音质参数；mp3/opus 带了会掉音质，规格 §4.2。
-    let bitrate = output.get("bitrate").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
-    let channel = output.get("channel").and_then(|x| x.as_i64()).unwrap_or(2) as i32;
-    if codec_for(&codec).is_none() {
-        return envelope::fail(envelope::CODE_BAD_PARAM, "unsupported codec");
+        .to_string();
+    let Some(track) = st.lib.track(&guid) else {
+        return envelope::fail(envelope::CODE_NOT_FOUND, "曲目不存在");
+    };
+    if !st.play.ffmpeg_available() {
+        return envelope::fail(envelope::CODE_INTERNAL, "服务端未安装 ffmpeg，无法转码");
     }
-    let s = st
-        .play
-        .session_create(&track.id, &codec, channel.max(1), if codec == "flac" { bitrate } else { 0 });
+    let opts = transcode_opts(&st, &track, &v);
+    // Go 不预先查本地文件：文件缺失时 ffmpeg 起不来、等不满 hlsReadyWait，
+    // 于是也是 `status:"processing"`（`compat.go:2323`）。这里保持同款可观测行为。
+    let ready = match st.play.local_path(&track) {
+        Some(src) => super::hls::ensure(&st, &guid, &src, opts.clone()).await.is_some(),
+        None => false,
+    };
     envelope::ok(json!({
-        "url": format!("/music/api/v1/track/transcode/stream?sid={}", s.id),
-        "sessionId": s.id,
-        "codec": s.codec,
+        "status": if ready { "ready" } else { "processing" },
+        "guid": guid,
+        "playlist": "preset.m3u8",
+        "codec": opts.codec,
+        "bitrate": opts.bitrate,
     }))
 }
 
-/// `GET /track/transcode/stream?sid=` —— `data.url` 落点，边转边发。
-pub async fn transcode_stream(
-    State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    let Ok(_who) = require(&st, &headers) else {
-        return envelope::unauthorized();
-    };
-    let sid = crate::util::q_first(&q, &["sid", "sessionId", "id"]);
-    let Some(s) = st.play.sessions().into_iter().find(|s| s.id == sid.trim()) else {
-        return envelope::fail(envelope::CODE_NOT_FOUND, "transcode session not found");
-    };
-    st.play.session_heartbeat(&s.id, crate::util::now_unix());
-    let Some(track) = st.lib.track(&s.track_id) else {
-        return envelope::fail(envelope::CODE_NOT_FOUND, "track not found");
-    };
-    let Some(path) = st.play.local_path(&track) else {
-        return envelope::fail(envelope::CODE_NOT_FOUND, "audio file not found");
-    };
-    let bitrate = if s.bitrate > 0 {
-        format!("{}k", s.bitrate)
-    } else {
-        String::new()
-    };
-    // 没装 ffmpeg 时转不了码：退回直接发原文件（App 至少还能放），
-    // 而不是给一个 200 + 空 body。
-    if !st.play.ffmpeg_available() {
-        let opts = crate::domain::playback::StreamOpts {
-            range: headers
-                .get(axum::http::header::RANGE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string(),
-            ..Default::default()
-        };
-        return match st.play.stream(&track, &opts).await {
-            Ok(resp) => resp,
-            Err(e) => stream_error(e),
-        };
+/// Go `compatTranscode` 的输出参数归一化（`tingyu/compat.go:2232-2259`）。
+///
+/// `pub(super)` 只为让 `compat::fnos::tests` 能直接验归一化规则（码率/声道/编码器），
+/// 不经 HTTP 也能测。
+pub(super) fn transcode_opts(st: &AppState, track: &Track, body: &Value) -> super::hls::Options {
+    let output = body.get("output").cloned().unwrap_or(Value::Null);
+    // 只有明确要 opus 才用 opus，其余（aac/mp3/flac/空/未知）统一 aac。
+    let wanted = output
+        .get("codec")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let codec = if wanted == "opus" { "opus" } else { "aac" }.to_string();
+    let mut bitrate = output.get("bitrate").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+    if bitrate <= 0 {
+        bitrate = super::hls::Options::parse_kbps(&st.db.settings().transcode_bitrate);
     }
-    match st.play.transcode(&path, &s.codec, &bitrate).await {
-        Ok(resp) => resp,
-        Err(e) => stream_error(e),
+    bitrate = bitrate.clamp(64, 320);
+    // 有损源不要转出比源更高的码率：128k 源转 320k 只是虚标。
+    if track.bitrate > 0 && !is_lossless_format(&track.format) && bitrate > track.bitrate {
+        bitrate = track.bitrate;
+    }
+    let channel = output.get("channel").and_then(|x| x.as_i64()).unwrap_or(2) as i32;
+    let channel = if channel == 1 || channel == 2 { channel } else { 2 };
+    super::hls::Options {
+        codec,
+        bitrate,
+        channel,
     }
 }
 
-/// 按 `guid` 找会话：先当 track_id 找，再当 session id 找。
-fn find_sessions(st: &AppState, guid: &str) -> Vec<String> {
-    let guid = guid.trim();
-    if guid.is_empty() {
-        return Vec::new();
-    }
-    st.play
-        .sessions()
-        .into_iter()
-        .filter(|s| s.track_id == guid || s.id == guid)
-        .map(|s| s.id)
-        .collect()
-}
-
-/// `POST /track/transcode/heartbeat`：`{guid,timestamp}`。
+/// `POST /track/transcode/heartbeat`：`{guid,timestamp}` → `{ok:true}`。
+///
+/// Go `compatTranscodeHeartbeat`（`tingyu/compat.go:2383-2397`）：按 `guid|` 前缀
+/// 给 HLS 会话续期，**没有会话也回 `{ok:true}`**（`timestamp` 解出来但没用）。
 pub async fn transcode_heartbeat(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -473,22 +465,14 @@ pub async fn transcode_heartbeat(
     };
     let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let guid = v.get("guid").and_then(|x| x.as_str()).unwrap_or("");
-    let ts = v.get("timestamp").and_then(|x| x.as_i64()).unwrap_or(0);
-    let ids = find_sessions(&st, guid);
-    if ids.is_empty() {
-        return envelope::fail(envelope::CODE_NOT_FOUND, "transcode session not found");
-    }
-    let mut renewed = 0;
-    for id in &ids {
-        // timestamp 非零才算有效心跳（规格 §4.2）。
-        if st.play.session_heartbeat(id, if ts > 0 { ts } else { 0 }) {
-            renewed += 1;
-        }
-    }
-    envelope::ok(json!({"renewed": renewed}))
+    let _ = super::hls::beat(&st, guid);
+    envelope::ok(json!({"ok": true}))
 }
 
-/// `POST /track/transcode/quit`：`{guid}`。
+/// `POST /track/transcode/quit`：`{guid}` → `{ok:true}`。
+///
+/// Go `compatTranscodeQuit`（`tingyu/compat.go:2400-2418`）：杀进程 + 删分片目录，
+/// 无论有没有会话都回 `{ok:true}`。
 pub async fn transcode_quit(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -499,17 +483,8 @@ pub async fn transcode_quit(
     };
     let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let guid = v.get("guid").and_then(|x| x.as_str()).unwrap_or("");
-    let ids = find_sessions(&st, guid);
-    if ids.is_empty() {
-        return envelope::ok(json!({"released": 0}));
-    }
-    let mut released = 0;
-    for id in &ids {
-        if st.play.session_quit(id) {
-            released += 1;
-        }
-    }
-    envelope::ok(json!({"released": released}))
+    super::hls::stop(guid.trim()).await;
+    envelope::ok(json!({"ok": true}))
 }
 
 // ── 漫游 ──────────────────────────────────────────────────────────────────
@@ -575,4 +550,187 @@ pub async fn roam_next(
         "current": roam_track(&v, &t),
         "next": Value::Null,
     }))
+}
+
+// ── 详情 / 删除 / 漫游回溯 / HLS ──────────────────────────────────────────
+
+/// `GET /track/audio-info?guid=` —— App 播放前必问；缺了就被判「版本过低」。
+pub async fn audio_info(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Ok(_who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let guid = crate::util::q_first(&q, &["guid", "trackGUID", "trackGuid", "id"]);
+    let Some(t) = st.lib.track(guid.trim()) else {
+        return envelope::fail(envelope::CODE_NOT_FOUND, "曲目不存在");
+    };
+    let lossless = is_lossless_format(&t.format);
+    // Go 里 `data.track.audioSpec`（`compatTrackObj` 951）和 `data.audioSpec`
+    // （`compatAudioInfo` 1128）调的是**同一个** `compatAudioSpec`，所以这里
+    // 不再需要「先渲染再覆盖内嵌字段」那一步 —— `View::track` 内嵌的已经是
+    // `view::audio_spec` 的结果，两份逐字相同。
+    let track = View::new(&st, &_who.user).track(&t);
+    envelope::ok(json!({
+        "guid": t.id,
+        "track": track,
+        "audioSpec": audio_spec(&t),
+        "lossless": lossless,
+        "streamUrl": format!("/music/api/v1/track/stream?guid={}", t.id),
+    }))
+}
+
+/// `POST /track/delete`：`{guid, trackGUIDs[], isPermanent, deleteFiles}`。
+///
+/// `isPermanent || deleteFiles` 才是物理删除，否则进回收站（Go `compat.go:1170`）。
+/// 删到东西才重建索引与重扫，否则空转一次扫描太贵。
+pub async fn track_delete(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // 管理端点：Go `compat.go:102` 用的是 `compatAdmin`。
+    // 注意错误必须**原样透传**：401 是掉线，403 才是「不是管理员」。
+    let _who = match require_admin(&st, &headers) {
+        Ok(w) => w,
+        Err(resp) => return resp,
+    };
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return envelope::bad_param("请求体不是合法 JSON"),
+    };
+    let permanent = v
+        .get("isPermanent")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false)
+        || v.get("deleteFiles")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+    let mut ids: Vec<String> = v
+        .get("trackGUIDs")
+        .and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if ids.is_empty() {
+        let one = v.get("guid").and_then(|x| x.as_str()).unwrap_or("").trim();
+        if !one.is_empty() {
+            ids.push(one.to_string());
+        }
+    }
+
+    let roots = st.db.roots();
+    let mut deleted = 0usize;
+    let mut files = 0usize;
+    let mut ok_ids: Vec<String> = Vec::new();
+    let mut failed = 0usize;
+    for id in &ids {
+        let Some(t) = st.db.track(id) else {
+            failed += 1;
+            continue;
+        };
+        let path = t.path.trim().to_string();
+        if !path.is_empty() && crate::util::within_any(&roots, &path) {
+            let p = std::path::Path::new(&path);
+            if permanent {
+                if std::fs::remove_file(p).is_ok() {
+                    files += 1;
+                }
+            } else if st.trash.move_in(p).is_some() {
+                files += 1;
+            }
+        }
+        if st.db.remove_track(id) {
+            deleted += 1;
+            ok_ids.push(id.clone());
+        } else {
+            failed += 1;
+        }
+    }
+    if deleted > 0 {
+        st.db.reindex_and_save();
+    }
+    let task_id = super::task::add("deleteTrack", "删除曲目", ids.len(), ok_ids.len(), failed);
+    envelope::ok(json!({
+        "deleted": deleted,
+        "files": files,
+        "permanent": permanent,
+        "taskId": task_id,
+        "successCount": ok_ids.len(),
+        "failCount": failed,
+    }))
+}
+
+/// 一首曲目的漫游窗口（Go `compatRoamWindow`）。
+fn roam_window(st: &AppState, rel: &str) -> (Option<Track>, Option<Track>, Option<Track>) {
+    let items = st.db.visible_tracks();
+    if items.is_empty() {
+        return (None, None, None);
+    }
+    let idx = items.iter().position(|t| t.id == rel);
+    let cur = match idx {
+        Some(i) => i,
+        // 定位不到就退回最后一个 —— 往回翻的语义下这是「从头开始」的镜像。
+        None => items.len() - 1,
+    };
+    let prev = if cur > 0 { Some(items[cur - 1].clone()) } else { None };
+    let cur_t = Some(items[cur].clone());
+    let next = items.get(cur + 1).cloned();
+    (prev, cur_t, next)
+}
+
+fn roam_slot(v: &View<'_>, t: &Option<Track>) -> Value {
+    match t {
+        Some(t) => roam_track(v, t),
+        None => json!({"roamId": "", "track": Value::Null}),
+    }
+}
+
+/// `GET /track/roam-previous?deviceId&relativeRoamId`。
+///
+/// Go 侧三个窗口字段（`previous/current/next`）恒存在，另外把 current 平铺一份到顶层
+/// （`roamId` + `track`）—— 客户端两种读法都有。
+pub async fn roam_previous(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Ok(who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let rel_raw = crate::util::q_first(&q, &["relativeRoamId", "roamId", "relativeId"]);
+    let rel = rel_raw.split('@').next().unwrap_or("").trim().to_string();
+    let (prev, cur, next) = roam_window(&st, &rel);
+    let v = View::new(&st, &who.user);
+    let current = roam_slot(&v, &cur);
+    envelope::ok(json!({
+        "previous": roam_slot(&v, &prev),
+        "current": current,
+        "next": roam_slot(&v, &next),
+        "roamId": current["roamId"].clone(),
+        "track": current["track"].clone(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lossless_detection_covers_go_table() {
+        // Go `isLosslessFormat`（compat.go:836）的表：漏一个会让 App 把无损显示成有损。
+        for f in ["flac", "FLAC", ".flac", "ape", "wav", "alac", "dsf", "dff", "aiff"] {
+            assert!(is_lossless_format(f), "{f} 应判无损");
+        }
+        for f in ["mp3", "aac", "m4a", "ogg", "opus", ""] {
+            assert!(!is_lossless_format(f), "{f} 不应判无损");
+        }
+    }
 }

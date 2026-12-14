@@ -28,7 +28,8 @@ use crate::online::stream::LinkMeta;
 use super::fetch::mirror_url;
 use super::host_api::{stage, HostRequest, HostResponse};
 use super::types::{
-    join_singer, music_id, pick_quality, result_url, LxAction, MusicInfo, ScriptSource,
+    join_singer, music_aliases, music_id, pick_quality, result_url, LxAction, MusicInfo,
+    ScriptSource,
 };
 use super::{attempt_timeout, EnabledScript, LxConfig};
 
@@ -217,6 +218,7 @@ async fn try_script(
         pick_quality(&declared, &q.quality)
     };
 
+    let aliases = music_aliases(&q.source, &q.id);
     let info = MusicInfo {
         source: q.source.clone(),
         name: q.name.clone(),
@@ -224,6 +226,16 @@ async fn try_script(
         interval: q.duration,
         singer: join_singer(&[q.singer.clone()]),
         id: music_id(&q.source, &[q.id.as_str()]),
+        // 各源脚本读的字段名不同（kg 读 hash、tx/wy/kw/mg 读 songmid），
+        // 同一个源内 id 要摆到脚本期望的名字下，见 `music_aliases` 的说明。
+        // 值只来自 search/source 层已有的 `Song.id`，这里不发新请求、不补造字段。
+        hash: aliases.hash,
+        songmid: aliases.songmid,
+        rid: aliases.rid,
+        copyright_id: aliases.copyright_id,
+        content_id: aliases.content_id,
+        album_id: aliases.album_id,
+        meta: None,
     };
     let req = HostRequest {
         script: Some(script.path.clone()),
@@ -231,7 +243,15 @@ async fn try_script(
         source: q.source.clone(),
         action: LxAction::MusicUrl.as_str().to_string(),
         quality: quality.clone(),
-        info: Some(serde_json::to_value(&info).unwrap_or(serde_json::Value::Null)),
+        // LX 协议里脚本的 musicUrl 处理器收到的是 `{ type, musicInfo }`，
+        // 不是裸的歌曲对象：真脚本一律写 `info.musicInfo.hash` / `info.type`
+        // （4a30、5dac 都是）。之前这里直接序列化 `MusicInfo`，脚本侧
+        // `info.musicInfo` 永远是 undefined —— 这才是「真直链取不到」的根因，
+        // 补再多的 songmid/hash 字段也到不了脚本手上。
+        info: Some(serde_json::json!({
+            "type": quality,
+            "musicInfo": serde_json::to_value(&info).unwrap_or(serde_json::Value::Null),
+        })),
         timeout: Some(timeout.as_millis().min(u64::MAX as u128) as u64),
         name: Some(script.name.clone()),
     };
@@ -322,6 +342,8 @@ mod tests {
         playable: BTreeMap<String, bool>,
         records: Mutex<Vec<(String, bool)>>,
         invokes: Mutex<Vec<String>>,
+        /// 每次 invoke 收到的 `info` 原文（验协议形状用）
+        infos: Mutex<Vec<serde_json::Value>>,
     }
 
     impl FakeHost {
@@ -333,6 +355,7 @@ mod tests {
                 playable: BTreeMap::new(),
                 records: Mutex::new(Vec::new()),
                 invokes: Mutex::new(Vec::new()),
+                infos: Mutex::new(Vec::new()),
             }
         }
         fn reply(mut self, id: &str, url: &str) -> Self {
@@ -356,6 +379,9 @@ mod tests {
         fn invokes(&self) -> Vec<String> {
             self.invokes.lock().map(|v| v.clone()).unwrap_or_default()
         }
+        fn infos(&self) -> Vec<serde_json::Value> {
+            self.infos.lock().map(|v| v.clone()).unwrap_or_default()
+        }
     }
 
     impl LxHost for FakeHost {
@@ -374,6 +400,9 @@ mod tests {
             Box::pin(async move {
                 if let Ok(mut v) = self.invokes.lock() {
                     v.push(format!("{}:{}", script.id, req.quality));
+                }
+                if let Ok(mut v) = self.infos.lock() {
+                    v.push(req.info.clone().unwrap_or(serde_json::Value::Null));
                 }
                 match self.replies.get(&script.id) {
                     Some(Ok(url)) => Ok(HostResponse::ok(
@@ -577,5 +606,52 @@ mod tests {
         let budget = Budget::new(Duration::from_secs(10));
         let err = link_for(&host, &cfg, &q(), &budget).await.unwrap_err();
         assert!(err.message().contains("脚本未给出原因"), "{err}");
+    }
+
+    /// 脚本的 musicUrl 处理器收到的是 `{ type, musicInfo }` —— 真脚本一律读
+    /// `info.musicInfo.hash` / `info.type`（4a30、5dac 都是）。这条测试锁死形状：
+    /// 退回「裸 MusicInfo」时脚本侧 `info.musicInfo` 会是 undefined，直链永远取不到。
+    #[tokio::test]
+    async fn music_url_request_uses_protocol_info_shape() {
+        let host = FakeHost::new(vec![script("s1", "甲", "/a.js")]).reply("s1", "https://a.test/1.mp3");
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(10));
+
+        // kg：源内 id 是 hash，脚本读 musicInfo.hash
+        let kg = LinkQuery::new("kg", "CBFA7DDE592B23322E21E4BDAA9BE9F9", "晴天", "周杰伦");
+        link_for(&host, &cfg, &kg, &budget).await.unwrap();
+        let infos = host.infos();
+        let info = infos.last().expect("应有一次 invoke");
+        assert!(
+            info.get("type").and_then(|v| v.as_str()).is_some(),
+            "脚本读 info.type 当音质：{info}"
+        );
+        let mi = info.get("musicInfo").unwrap_or(&serde_json::Value::Null);
+        assert!(!mi.is_null(), "脚本读 info.musicInfo（不是裸对象）：{info}");
+        assert_eq!(
+            mi.get("hash").and_then(|v| v.as_str()),
+            Some("CBFA7DDE592B23322E21E4BDAA9BE9F9"),
+            "kg 的 hash 必须到位：{info}"
+        );
+        assert!(
+            mi.get("songmid").is_none(),
+            "kg 不该凭空多出 songmid：{info}"
+        );
+
+        // kw：源内 id 是 rid，脚本读 musicInfo.songmid
+        let kw = LinkQuery::new("kw", "228908", "晴天", "周杰伦");
+        link_for(&host, &cfg, &kw, &budget).await.unwrap();
+        let infos = host.infos();
+        let mi = infos
+            .last()
+            .and_then(|i| i.get("musicInfo"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        assert_eq!(
+            mi.get("songmid").and_then(|v| v.as_str()),
+            Some("228908"),
+            "kw 的 songmid 必须到位：{mi}"
+        );
+        assert_eq!(mi.get("rid").and_then(|v| v.as_str()), Some("228908"));
     }
 }

@@ -1,5 +1,8 @@
 # 在线播放直连（OnlineDirect）部署与真链路验收
 
+> 历史档案：本文的 Go 行号引用指向已移除的 Go 实现，原文见 3bfb1a0（归档复算命令见 docs/README.md）。
+> 本文验收 Go 实现 + Go 二进制；Rust 侧验收见 `docs/rust-e2e-acceptance.md` 与 `docs/rust-parity-matrix.md`。
+
 - 验收对象：`HEAD=23219ea` 之上的**未提交工作树**（`tingyu/{api,model,lx,online,online_stream}.go`、`tingyu/web/js/views-settings.js`、`tingyu/online_direct_test.go`、`docs/tingyu/code-map.md`）
 - 部署目标：`192.168.150.100`（Debian 12，systemd 原生部署，非 docker；系统时区 PST=UTC-8，比 HKT 慢 16 小时）
 - 本地环境：`D:\Documents\飞牛音乐\tingyu`，go1.27.4 windows/amd64

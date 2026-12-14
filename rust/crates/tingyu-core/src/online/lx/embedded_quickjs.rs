@@ -1,0 +1,294 @@
+//! rquickjs 后端：在进程内跑 LX 脚本，不启 node 子进程。
+//!
+//! # 为什么是一个线程 + 一个通道
+//!
+//! `rquickjs::Runtime` / `Context` 是 `!Send`：只能留在创建它的那个线程上。
+//! 而 [`JsRuntime`] 要求 `Send + Sync`（`LxEngine` 会被多个 tokio 任务共享），
+//! 所以这里把引擎放进专用工作线程，外面只留一个命令发送端：
+//!
+//! ```text
+//! LxEngine ── load/invoke ──▶ cmd channel ──▶ worker thread（Runtime + Context + ProbeSession）
+//!            ◀── 结果 ────── reply channel ─┘
+//! ```
+//!
+//! 这样既满足 `Send + Sync`，又让一次装载的脚本常驻（取链是热路径，不能每首
+//! 歌重新 eval 一遍 639KB 的脚本）。调用方是同步阻塞的，`host.rs` 用
+//! `spawn_blocking` 把它挪出 async worker。
+//!
+//! # 与 node 后端的区别
+//!
+//! node 那边是 `host.mjs` 起子进程 + `GET /list`、`POST /invoke` 的 localhost
+//! 中转；这里是**进程内直接函数调用**，没有 HTTP、没有子进程、没有端口。
+//! 垫片能力差异见 `embedded_probe::api_gaps()`。
+
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::Value;
+
+use super::embedded::JsRuntime;
+use super::embedded_probe::ProbeSession;
+use super::host_api::HostRequest;
+
+/// 单条命令的等待上限。取链本身有 budget，这里只防「工作线程卡死」。
+const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 命令：只有装载与派发两种，外加一个退出。
+enum Cmd {
+    /// 装载脚本；回 `inited` 载荷（可能为 `None`，脚本没发）。
+    Load {
+        name: String,
+        code: String,
+        reply: Sender<Result<Option<Value>, String>>,
+    },
+    /// 派发 `request` 事件；回脚本返回值。
+    Invoke {
+        action: String,
+        source: String,
+        info: Value,
+        reply: Sender<Result<Value, String>>,
+    },
+    Shutdown,
+}
+
+/// 进程内 rquickjs 后端（`feature = "lx-rquickjs"`）。
+pub struct RquickjsBackend {
+    tx: Mutex<Option<Sender<Cmd>>>,
+    inited: Mutex<Option<Value>>,
+    loaded: Mutex<Option<String>>,
+}
+
+impl RquickjsBackend {
+    pub fn new() -> Self {
+        RquickjsBackend {
+            tx: Mutex::new(None),
+            inited: Mutex::new(None),
+            loaded: Mutex::new(None),
+        }
+    }
+
+    /// 懒启动工作线程（第一次 load/invoke 时才付线程与 Runtime 的成本）。
+    fn channel(&self) -> Result<Sender<Cmd>, String> {
+        let mut guard = self.tx.lock().map_err(|_| "内嵌引擎命令锁中毒".to_string())?;
+        if let Some(tx) = guard.as_ref() {
+            return Ok(tx.clone());
+        }
+        let (tx, rx) = mpsc::channel::<Cmd>();
+        std::thread::Builder::new()
+            .name("tingyu-lx-rquickjs".to_string())
+            .spawn(move || worker(rx))
+            .map_err(|e| format!("启动内嵌引擎线程失败：{e}"))?;
+        *guard = Some(tx.clone());
+        Ok(tx)
+    }
+
+    fn call_load(&self, name: &str, code: &str) -> Result<Option<Value>, String> {
+        let tx = self.channel()?;
+        let (rtx, rrx) = mpsc::channel();
+        tx.send(Cmd::Load {
+            name: name.to_string(),
+            code: code.to_string(),
+            reply: rtx,
+        })
+        .map_err(|_| "内嵌引擎线程已退出".to_string())?;
+        let inited = rrx
+            .recv_timeout(REPLY_TIMEOUT)
+            .map_err(|_| format!("内嵌引擎装载 {name} 超时（{}s）", REPLY_TIMEOUT.as_secs()))??;
+        if let Ok(mut slot) = self.inited.lock() {
+            *slot = inited.clone();
+        }
+        if let Ok(mut slot) = self.loaded.lock() {
+            *slot = Some(name.to_string());
+        }
+        Ok(inited)
+    }
+}
+
+impl Default for RquickjsBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JsRuntime for RquickjsBackend {
+    fn name(&self) -> &'static str {
+        "rquickjs"
+    }
+
+    fn load(&self, script_name: &str, code: &str) -> Result<(), String> {
+        self.call_load(script_name, code).map(|_| ())
+    }
+
+    fn invoke(&self, req: &HostRequest) -> Result<Value, String> {
+        // `/invoke` 允许带脚本正文：先装载再派发（与 node 宿主的语义一致）。
+        if let Some(code) = req.code.as_deref() {
+            let name = req.script.clone().unwrap_or_else(|| "inline.js".to_string());
+            self.call_load(&name, code)?;
+        } else if self.loaded.lock().map(|g| g.is_none()).unwrap_or(true) {
+            return Err("内嵌引擎还没装载脚本：先 load 或随请求带 code".to_string());
+        }
+        let tx = self.channel()?;
+        let (rtx, rrx) = mpsc::channel();
+        tx.send(Cmd::Invoke {
+            action: req.action.clone(),
+            source: req.source.clone(),
+            info: req.info.clone().unwrap_or_else(|| Value::Object(Default::default())),
+            reply: rtx,
+        })
+        .map_err(|_| "内嵌引擎线程已退出".to_string())?;
+        rrx.recv_timeout(REPLY_TIMEOUT)
+            .map_err(|_| format!("内嵌引擎派发超时（{}s）", REPLY_TIMEOUT.as_secs()))?
+    }
+
+    fn inited(&self) -> Option<Value> {
+        self.inited.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+impl Drop for RquickjsBackend {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.tx.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(Cmd::Shutdown);
+            }
+        }
+    }
+}
+
+/// 工作线程主循环：持有唯一的 `ProbeSession`，按命令装载/派发。
+fn worker(rx: Receiver<Cmd>) {
+    let mut session: Option<ProbeSession> = None;
+    let mut loaded_key = String::new();
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            Cmd::Load { name, code, reply } => {
+                // 同一份脚本重复装载直接复用：取链是热路径，不能每首歌重 eval。
+                let key = format!("{name}#{}", short_hash(&code));
+                if session.is_some() && key == loaded_key {
+                    let inited = session.as_ref().and_then(|s| s.inited());
+                    let _ = reply.send(Ok(inited));
+                    continue;
+                }
+                match ProbeSession::load(&code) {
+                    Ok(s) => {
+                        let inited = s.inited();
+                        // 装载后再推一轮：有些脚本把源声明放在 setTimeout 里。
+                        let _ = s.pump(64);
+                        let inited = inited.or_else(|| s.inited());
+                        session = Some(s);
+                        loaded_key = key;
+                        let _ = reply.send(Ok(inited));
+                    }
+                    Err(e) => {
+                        // 装载失败：旧会话不可信（可能是同一 Runtime 的半初始化状态），丢掉。
+                        session = None;
+                        loaded_key.clear();
+                        let _ = reply.send(Err(e));
+                    }
+                }
+            }
+            Cmd::Invoke {
+                action,
+                source,
+                info,
+                reply,
+            } => {
+                let Some(s) = session.as_ref() else {
+                    let _ = reply.send(Err("内嵌引擎里没有已装载的脚本".to_string()));
+                    continue;
+                };
+                let out = s.dispatch(&action, &source, &info);
+                let _ = reply.send(out);
+            }
+            Cmd::Shutdown => break,
+        }
+    }
+}
+
+/// 内容指纹（FNV-1a 64）：只为判断「同一份脚本」，不做安全用途。
+fn short_hash(text: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+/// 按当前编译特性给出可用的后端（`None` 表示没有装进来）。
+pub fn backend() -> Option<Arc<dyn JsRuntime>> {
+    Some(Arc::new(RquickjsBackend::new()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 最小可跑脚本：注册 request 处理器 + 发 inited。
+    const MINI: &str = r#"
+const sources = { kw: { name: 'mini', actions: ['musicUrl'], qualitys: ['128k'] } };
+lx.on(lx.EVENT_NAMES.request, ({ source, action, info }) => {
+  if (action === 'musicUrl') return Promise.resolve('http://kw.example.test/' + info.musicInfo.hash + '.mp3');
+  return Promise.resolve('');
+});
+lx.send(lx.EVENT_NAMES.inited, { openDevTools: false, sources });
+"#;
+
+    #[test]
+    fn loads_inited_and_dispatches_over_the_channel() {
+        let be = RquickjsBackend::new();
+        be.load("mini.js", MINI).expect("load");
+        // inited 必须被回读（/list 的声明来源）
+        let inited = be.inited().expect("inited");
+        assert_eq!(
+            inited["sources"]["kw"]["name"], "mini",
+            "inited 载荷没带源声明：{inited}"
+        );
+        let req = HostRequest {
+            action: "musicUrl".to_string(),
+            source: "kw".to_string(),
+            info: Some(json!({ "musicInfo": { "hash": "deadbeef" } })),
+            ..Default::default()
+        };
+        let out = be.invoke(&req).expect("invoke");
+        assert_eq!(out, json!("http://kw.example.test/deadbeef.mp3"));
+    }
+
+    #[test]
+    fn send_after_await_is_still_captured() {
+        // t43 的结构性坑：`send` 写在 `await` 之后。没有 pump 就永远 0 源。
+        let code = r#"
+const sources = { wy: { name: 'late', actions: ['musicUrl'], qualitys: ['128k'] } };
+lx.on(lx.EVENT_NAMES.request, () => Promise.resolve('x'));
+(async () => {
+  await new Promise((r) => setTimeout(r, 10));
+  lx.send(lx.EVENT_NAMES.inited, { sources });
+})();
+"#;
+        let be = RquickjsBackend::new();
+        be.load("late.js", code).expect("load");
+        let inited = be.inited().expect("await 之后的 send 必须被捕获");
+        assert_eq!(inited["sources"]["wy"]["name"], "late");
+    }
+
+    #[test]
+    fn load_failure_is_reported_and_not_cached() {
+        let be = RquickjsBackend::new();
+        let err = be.load("bad.js", "this is not js (((").unwrap_err();
+        assert!(err.contains("脚本执行失败") || err.contains("垫片"), "{err}");
+        assert!(be.inited().is_none());
+        // 失败后还能装载正常脚本（工作线程没被毒死）
+        be.load("mini.js", MINI).expect("recover");
+        assert!(be.inited().is_some());
+    }
+
+    #[test]
+    fn same_script_is_not_reloaded() {
+        let be = RquickjsBackend::new();
+        be.load("mini.js", MINI).expect("first");
+        be.load("mini.js", MINI).expect("second");
+        assert!(be.inited().is_some());
+    }
+}

@@ -705,6 +705,11 @@ pub async fn cache_prune(
         b.max_mb.saturating_mul(1 << 20),
         Duration::from_secs((b.min_age_min as u64).saturating_mul(60)),
     );
+    // 文件删了，索引里还留着死路径 —— 重扫一遍（万张封面也只在这里付一次成本，
+    // 读路径 `/api/cover` 不会再为它买单）。
+    if removed > 0 {
+        st.reload_covers();
+    }
     Ok(ok(json!({
         "removed": removed,
         "freed": freed,

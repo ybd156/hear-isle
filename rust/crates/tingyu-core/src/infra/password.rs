@@ -139,6 +139,38 @@ pub fn set_password_fields(pw: &str) -> (String, String, bool) {
     )
 }
 
+/// 异步包装：把 PBKDF2 校验挪到 tokio 阻塞线程池。
+///
+/// `verify()` 是纯 CPU 的 210_000 轮 PBKDF2-SHA256：release 实测约 90ms，
+/// debug 构建约 4s（无优化 + 纯 Rust 实现）。直接在 async handler 里调用会
+/// 占死一个 worker —— 并发登录时同进程的其它请求被饿死（t63 实测
+/// `/api/tracks` 偶发 4443ms）。所有请求路径因此一律走这个入口。
+///
+/// 阻塞池任务抛 panic 时退回调用线程重算，宁可慢也不放行/误拒。
+pub async fn verify_async(salt: &str, stored: &str, pw: &str) -> bool {
+    let (s, h, p) = (salt.to_owned(), stored.to_owned(), pw.to_owned());
+    match tokio::task::spawn_blocking(move || verify(&s, &h, &p)).await {
+        Ok(ok) => ok,
+        Err(err) => {
+            tracing::warn!(%err, "口令校验的阻塞任务失败，退回调用线程重算");
+            verify(salt, stored, pw)
+        }
+    }
+}
+
+/// `set_password_fields()` 的异步包装：建用户 / 改密 / 重置 / 透明升级
+/// 都要算一次完整 PBKDF2，同样不能占着 worker。语义与同步版逐项一致。
+pub async fn set_password_fields_async(pw: &str) -> (String, String, bool) {
+    let p = pw.to_owned();
+    match tokio::task::spawn_blocking(move || set_password_fields(&p)).await {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(%err, "口令摘要的阻塞任务失败，退回调用线程重算");
+            set_password_fields(pw)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,5 +252,36 @@ mod tests {
         assert!(!ct_eq(b"abc", b"abd"));
         assert!(!ct_eq(b"abc", b"ab"));
         assert!(ct_eq(b"", b""));
+    }
+
+    // 异步包装必须与同步版逐项等价：它只是换个线程跑，不是另一套算法。
+    #[tokio::test]
+    async fn verify_async_matches_sync_semantics() {
+        let h = hash_with_params("s3cret-pass", b"0123456789abcdef", 1000);
+        assert!(verify_async("", &h, "s3cret-pass").await);
+        assert!(!verify_async("", &h, "s3cret-pas").await);
+        assert!(!verify_async("", "", "s3cret-pass").await);
+        // 旧 sha1 摘要走 legacy 分支，同步/异步结论一致。
+        let legacy = legacy_hash("0123456789abcdef", "s3cret-pass");
+        assert_eq!(
+            verify_async("0123456789abcdef", &legacy, "s3cret-pass").await,
+            verify("0123456789abcdef", &legacy, "s3cret-pass")
+        );
+    }
+
+    #[tokio::test]
+    async fn set_password_fields_async_matches_sync() {
+        // 盐是随机的，所以两次摘要的字符串必然不同 —— 只比对「能被验回 + 同形」。
+        let (hash_a, enc_a, weak_a) = set_password_fields("admin");
+        let (hash_b, enc_b, weak_b) = set_password_fields_async("admin").await;
+        assert_eq!(enc_a, enc_b);
+        assert_eq!(weak_a, weak_b);
+        assert!(weak_b, "admin 属于内置弱口令表");
+        assert!(verify("", &hash_a, "admin"));
+        assert!(verify("", &hash_b, "admin"));
+        let parts: Vec<&str> = hash_b.split('$').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0], "pbkdf2");
+        assert_eq!(parts[1], PBKDF2_ITERATIONS.to_string());
     }
 }

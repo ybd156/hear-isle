@@ -34,6 +34,34 @@ const INVOKE_TIMEOUT: Duration = Duration::from_secs(20);
 /// 留多少行宿主日志。
 const LOG_TAIL: usize = 40;
 
+/// base64 编码（宿主约定：脚本正文一律 base64 传，见 host.mjs 的 `/list`、`/invoke`）。
+///
+/// 只为这一处用途手写，避免为 20 行逻辑引入依赖；离线环境下也编译得了。
+fn b64_encode(input: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(n >> 18) as usize & 0x3f] as char);
+        out.push(TABLE[(n >> 12) as usize & 0x3f] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 0x3f] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 0x3f] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 /// node 后端。
 pub struct NodeBackend {
     http: Client,
@@ -42,6 +70,11 @@ pub struct NodeBackend {
     port: u16,
     extra_args: Vec<String>,
     child: AsyncMutex<Option<Child>>,
+    /// 启动/停止串行化：`ensure()` 是「查缓存 → 探活 → 起进程」，不串行时
+    /// 并发调用（例如 `/api/lx/scripts` 一次列两个脚本）会各自起一个 node，
+    /// 后完成的那次会把先前的 child 收尸，但 `base` 可能仍指向已死的端口
+    /// —— 表现就是 `调用 LX 宿主失败：error sending request …/invoke`。
+    start_lock: AsyncMutex<()>,
     base: Mutex<Option<String>>,
     log_tail: Arc<Mutex<VecDeque<String>>>,
 }
@@ -58,6 +91,7 @@ impl NodeBackend {
             port,
             extra_args: Vec::new(),
             child: AsyncMutex::new(None),
+            start_lock: AsyncMutex::new(()),
             base: Mutex::new(None),
             log_tail: Arc::new(Mutex::new(VecDeque::new())),
         }
@@ -70,6 +104,17 @@ impl NodeBackend {
 
     pub fn host_script(&self) -> &str {
         &self.host_script
+    }
+
+    /// 宿主当前基址。没起过、或已经停掉时是 `None` —— 页面据此显示
+    /// 「未启动」而不是「不可用」，宿主的懒启动语义才不会被误读成故障。
+    pub fn base_url(&self) -> Option<String> {
+        self.base.lock().ok().and_then(|b| b.clone())
+    }
+
+    /// 宿主是否已经起来过一次（基址在册）。
+    pub fn is_running(&self) -> bool {
+        self.base_url().is_some()
     }
 
     /// 宿主最后说了什么（诊断用）。
@@ -92,6 +137,7 @@ impl NodeBackend {
 
     /// 确保宿主在跑，返回 base URL。
     pub async fn ensure(&self) -> OnlineResult<String> {
+        let _serial = self.start_lock.lock().await;
         if let Some(base) = self.base.lock().ok().and_then(|b| b.clone()) {
             if self.health_at(&base).await {
                 return Ok(base);
@@ -263,7 +309,9 @@ impl NodeBackend {
         if let Some(c) = code {
             url.push(sep);
             url.push_str("code=");
-            url.push_str(&url_encode(c));
+            // 宿主对 code 一律按 base64 解码（host.mjs 的 /list），原文会被当
+            // base64 解出乱码并报「脚本执行失败: Invalid or unexpected token」。
+            url.push_str(&url_encode(&b64_encode(c)));
         }
         let resp = tokio::time::timeout(INVOKE_TIMEOUT, self.http.get(&url).send())
             .await
@@ -289,7 +337,12 @@ impl NodeBackend {
     pub async fn invoke(&self, req: &HostRequest) -> OnlineResult<HostResponse> {
         let base = self.ensure().await?;
         let url = format!("{base}/invoke");
-        let body = serde_json::to_vec(req)
+        // 与 /list 同一约定：code 必须是 base64，否则宿主编译源码失败。
+        let mut payload = req.clone();
+        if let Some(code) = payload.code.take() {
+            payload.code = Some(b64_encode(&code));
+        }
+        let body = serde_json::to_vec(&payload)
             .map_err(|e| OnlineError::new(ErrKind::Parse, format!("序列化宿主请求失败：{e}")))?;
         let timeout = req
             .timeout
@@ -409,6 +462,21 @@ mod tests {
         assert_eq!(url_encode("a=1&b=2"), "a%3D1%26b%3D2");
     }
 
+    /// 宿主用 `Buffer.from(code, 'base64')` 还原源码，这里必须与之一致。
+    #[test]
+    fn b64_encode_matches_rfc4648() {
+        assert_eq!(b64_encode(""), "");
+        assert_eq!(b64_encode("f"), "Zg==");
+        assert_eq!(b64_encode("fo"), "Zm8=");
+        assert_eq!(b64_encode("foo"), "Zm9v");
+        assert_eq!(b64_encode("foob"), "Zm9vYg==");
+        assert_eq!(b64_encode("fooba"), "Zm9vYmE=");
+        assert_eq!(b64_encode("foobar"), "Zm9vYmFy");
+        // 中文（多字节 UTF-8）也要能编解码回原文
+        let zh = "听屿 host";
+        assert_eq!(b64_encode(zh), "5ZCs5bG/IGhvc3Q=");
+    }
+
     #[test]
     fn snippet_truncates_long_bodies() {
         let long = "x".repeat(500);
@@ -426,6 +494,37 @@ mod tests {
         let backend = NodeBackend::new(node, host, 0);
         let decl = backend.list(Some("/tmp/none.js"), None).await;
         assert!(decl.is_ok() || decl.is_err());
+        backend.stop().await;
+    }
+
+    /// 并发 `ensure()` 只能起一个宿主。
+    ///
+    /// 回归的是真机踩到的那次：`/api/lx/scripts` 一次列两个脚本 → 两次 `ensure()`
+    /// 同时走到「缓存空 → spawn」，各起一个 node；后完成的那次把先前的 child 收尸，
+    /// 但 `base` 可能仍指着已经死掉的端口，于是取链报
+    /// `调用 LX 宿主失败：error sending request …/invoke`。
+    #[tokio::test]
+    #[ignore = "需要本机装 node 与 lxhost/host.mjs"]
+    async fn concurrent_ensure_spawns_a_single_host() {
+        let node = std::env::var("TINGYU_NODE").unwrap_or_else(|_| "node".to_string());
+        let host = std::env::var("TINGYU_LX_HOST").unwrap_or_else(|_| "lxhost/host.mjs".to_string());
+        let backend = std::sync::Arc::new(NodeBackend::new(node, host, 0));
+
+        let (a, b) = tokio::join!(backend.ensure(), backend.ensure());
+        let (a, b) = (a.expect("第一次 ensure"), b.expect("第二次 ensure"));
+        assert_eq!(a, b, "并发 ensure 必须落在同一个宿主上");
+
+        let spawns = backend
+            .log_tail()
+            .iter()
+            .filter(|line| parse_ready_line(line).is_some())
+            .count();
+        assert_eq!(spawns, 1, "并发 ensure 只该拉起一个宿主，实际 {spawns} 次");
+
+        // 起来的那一个必须可用
+        assert!(backend.is_running());
+        let decl = backend.list(Some("/tmp/none.js"), None).await;
+        assert!(decl.is_ok(), "宿主应能应答 /list：{:?}", decl.err());
         backend.stop().await;
     }
 }

@@ -1,15 +1,22 @@
-//! FNOS 认证：Cookie `music-token` + `POST /user/password-login`。
+//! FNOS 认证：Cookie `music-token` / `Authorization: Bearer` / `?token=` + `POST /user/password-login`。
 //!
-//! **不能用 Authorization**（红线 1）。客户端把 `music-token` 写进 Cookie，静态
-//! 资源（封面/音频流）也带这一份。会话就复用听屿本体的 token 表，两套接口共享
-//! 登录态。
+//! 三种凭据按 Go `compatTokenUser`（`compat.go:229-247`）的顺序认：
+//! **Cookie `music-token` → `Authorization: Bearer <tok>` → `?token=<tok>`**，任一
+//! 命中即算登录（前者无效会继续试后者，不是「有 cookie 就不再认 header」）。
+//! `ty_token`（听屿本体）只在最后兜底。
+//!
+//! 为什么必须认 header 与 query：App 的 `<audio src="…?token=">`、ffmpeg 拉
+//! hls/stream 分段、第三方壳子都只会用这两种通道；只认 Cookie 会让它们全部 401。
+//! 会话仍复用听屿本体的 token 表，两套接口共享登录态。
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
 use axum::http::{header, HeaderMap, HeaderValue};
+use axum::middleware::Next;
 use axum::response::Response;
 use serde_json::{json, Value};
 
@@ -24,15 +31,102 @@ pub struct Who {
     pub token: String,
 }
 
-/// 从 Cookie 里取 token（FNOS 用 `music-token`，本体用 `ty_token`）。
-pub fn token_from(headers: &HeaderMap) -> String {
-    let t = crate::auth::cookie(headers, "music-token");
-    if !t.trim().is_empty() {
-        return t.trim().to_string();
+/// 中间件注入的查询串 token（`?token=`），避免每个 handler 都去取 `Query`。
+const QUERY_TOKEN_HEADER: &str = "x-fnos-query-token";
+
+/// 依次给出候选 token，顺序与 Go `compatTokenUser` 一致。
+///
+/// 注意是**候选列表**而不是「第一个」：Go 对每个来源都会 `TokenUser` 试一次，
+/// cookie 里的旧 token 失效时仍会用 header/query 里的新 token 登录成功。
+pub fn token_candidates(headers: &HeaderMap) -> Vec<String> {
+    let mut out = Vec::with_capacity(4);
+    let mut push = |t: String| {
+        let t = t.trim().to_string();
+        if !t.is_empty() && !out.contains(&t) {
+            out.push(t);
+        }
+    };
+    // 1) Cookie `music-token`（Go `compat.go:231`）。
+    push(crate::auth::cookie(headers, "music-token"));
+    // 2) `Authorization: Bearer <tok>`（Go `compat.go:236-240`，Go 只认大写 Bearer）。
+    if let Some(h) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some(rest) = h.strip_prefix("Bearer ") {
+            push(rest.to_string());
+        }
     }
-    // 少数第三方壳子会把本体 token 直接塞过来，兼容一下。
-    let t = crate::auth::cookie(headers, "ty_token");
-    t.trim().to_string()
+    // 3) `?token=<tok>`（Go `compat.go:241-245`），由 `token_query_bridge` 搬进 header。
+    if let Some(q) = headers.get(QUERY_TOKEN_HEADER).and_then(|v| v.to_str().ok()) {
+        push(q.to_string());
+    }
+    // 4) 听屿本体 token 兜底（少数第三方壳子直接塞过来）。
+    push(crate::auth::cookie(headers, "ty_token"));
+    out
+}
+
+/// 第一个非空 token（只用于日志/诊断；鉴权请走 `session`，它会逐个试）。
+pub fn token_from(headers: &HeaderMap) -> String {
+    token_candidates(headers).into_iter().next().unwrap_or_default()
+}
+
+/// 把 `?token=` 搬进 header，供 `token_candidates` 统一读取。
+///
+/// 放在中间件而不是每个 handler 里：需要 `?token=` 的恰恰是**最不取 `Query`** 的
+/// 那几条（`track/stream`、`hls` 分段、封面），逐个改 handler 既漏又吵。Go 对
+/// 所有 compatAuth 路由都认 query token，这里同样全局生效。
+pub async fn token_query_bridge(mut req: Request, next: Next) -> Response {
+    if let Some(q) = req.uri().query() {
+        if let Some(tok) = query_param(q, "token") {
+            if let Ok(v) = HeaderValue::from_str(&tok) {
+                req.headers_mut().insert(QUERY_TOKEN_HEADER, v);
+            }
+        }
+    }
+    next.run(req).await
+}
+
+/// 从 `application/x-www-form-urlencoded` 风格的查询串里取一个参数（含 %XX 解码）。
+fn query_param(query: &str, want: &str) -> Option<String> {
+    for kv in query.split('&') {
+        if let Some((k, v)) = kv.split_once('=') {
+            if k == want {
+                return Some(pct_decode(v));
+            }
+        }
+    }
+    None
+}
+
+fn pct_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                match (hi, lo) {
+                    (Some(h), Some(l)) => {
+                        out.push((h * 16 + l) as u8);
+                        i += 3;
+                    }
+                    _ => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// 是否经飞牛中继转发（`Cookie: mode=relay`）。
@@ -42,7 +136,7 @@ pub fn is_relay(headers: &HeaderMap) -> bool {
         .eq_ignore_ascii_case("relay")
 }
 
-/// 解析会话。失败返回 `None`，由调用方统一回 `code:401`。
+/// 解析会话。失败返回 `None`，由调用方统一回真 HTTP 401（Go `compat.go:203`）。
 pub fn session(st: &AppState, headers: &HeaderMap) -> Option<Who> {
     if !st.cfg.fnos_compat {
         return None;
@@ -50,16 +144,18 @@ pub fn session(st: &AppState, headers: &HeaderMap) -> Option<Who> {
     if !access_code_ok(headers) {
         return None;
     }
-    let token = token_from(headers);
-    if token.is_empty() {
-        return None;
+    // 逐个来源试，命中即算登录 —— 与 Go `compatTokenUser` 的短路顺序一致：
+    // cookie 里是过期 token、header 里是新 token 时，Go 会登录成功。
+    for token in token_candidates(headers) {
+        if let Some(u) = st.token_user(&token) {
+            return Some(Who {
+                admin: u.admin,
+                user: u.name,
+                token,
+            });
+        }
     }
-    let u = st.token_user(&token)?;
-    Some(Who {
-        admin: u.admin,
-        user: u.name,
-        token,
-    })
+    None
 }
 
 /// 安全码（可选）：客户端可能追加 `x-access-code: base64(utf8(code))` + `x-access-source: app`。
@@ -101,6 +197,18 @@ pub fn user_guid(name: &str) -> String {
 /// `POST /music/api/v1/user/password-login`。
 ///
 /// body: `{username, password: sha256hex | 明文, deviceId}`。
+/// 口令错（或用户不存在）回 **真 HTTP 401** + `{code:401,msg:"用户名或密码错误"}`，
+/// 逐字照抄 Go `compat.go:638`；这里**不用** 120001 —— 120001 是飞牛
+/// `check-password` 的业务码（本地 `user/check-password` 用），登录失败在 Go 里
+/// 是 401。
+fn bad_credentials() -> Response {
+    envelope::fail_status(
+        StatusCode::UNAUTHORIZED,
+        envelope::CODE_UNAUTHORIZED,
+        "用户名或密码错误",
+    )
+}
+
 pub async fn password_login(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -133,18 +241,18 @@ pub async fn password_login(
         .to_string();
     if username.is_empty() || password.is_empty() {
         tokio::time::sleep(Duration::from_millis(300)).await;
-        return envelope::fail(envelope::CODE_BAD_CREDENTIAL, "invalid username or password");
+        return bad_credentials();
     }
 
     let Some(user) = st.db.user(&username) else {
         tokio::time::sleep(Duration::from_millis(300)).await;
-        return envelope::fail(envelope::CODE_BAD_CREDENTIAL, "invalid username or password");
+        return bad_credentials();
     };
 
-    if !credentials::verify(st.data_dir(), &user, &password) {
+    if !credentials::verify_async(st.data_dir().to_path_buf(), user.clone(), password.clone()).await {
         st.logins.fail("", &username, crate::util::now_unix());
         tokio::time::sleep(Duration::from_millis(300)).await;
-        return envelope::fail(envelope::CODE_BAD_CREDENTIAL, "invalid username or password");
+        return bad_credentials();
     }
 
     let token = crate::util::random_hex(32);

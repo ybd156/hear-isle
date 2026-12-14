@@ -62,7 +62,7 @@ async fn entry(State(st): State<Arc<AppState>>, req: Request) -> Response {
             admin: false,
         }
     } else {
-        match auth::authenticate(&st, &parts.headers, &params) {
+        match auth::authenticate(&st, &parts.headers, &params).await {
             Some(a) => a,
             None => {
                 return respond::fail(
@@ -207,7 +207,7 @@ mod live {
     async fn serve(tag: &str) -> (String, Arc<AppState>) {
         let cfg = temp_config(tag);
         seed_admin(&cfg);
-        let st = AppState::boot(cfg).expect("启动 AppState");
+        let st = AppState::boot(cfg).await.expect("启动 AppState");
         let st = Arc::new(st);
         let app = router().with_state(st.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

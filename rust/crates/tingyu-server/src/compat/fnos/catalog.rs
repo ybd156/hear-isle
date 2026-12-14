@@ -269,3 +269,165 @@ fn all_artists(st: &AppState) -> Vec<Artist> {
     }
     items
 }
+
+// ── 专辑 / 歌手详情（App 的详情页首屏）────────────────────────────────────
+
+/// `GET /album/detail?guid=` —— data 就是专辑对象本身（Go 没有包裹层）。
+pub async fn album_detail(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Ok(who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let guid = crate::util::q_first(&q, &["guid", "albumGUID", "albumGuid", "id"]);
+    let Some(a) = st.lib.album(guid.trim()) else {
+        return envelope::fail(envelope::CODE_NOT_FOUND, "专辑不存在");
+    };
+    let v = View::new(&st, &who.user);
+    envelope::ok(v.album(&a))
+}
+
+/// `GET /artist/detail?guid=` —— data 就是歌手对象本身。
+pub async fn artist_detail(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Ok(who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let guid = crate::util::q_first(&q, &["guid", "artistGUID", "artistGuid", "id"]);
+    let guid = guid.trim();
+    let Some(a) = pick_artist(all_artists(&st), guid) else {
+        return envelope::fail(envelope::CODE_NOT_FOUND, "艺术家不存在");
+    };
+    let v = View::new(&st, &who.user);
+    envelope::ok(v.artist(&a))
+}
+
+/// 按 id 在（派生 + 旁挂）歌手表里定位。抽出来是为了能单测「旁挂歌手也能被详情页找到」。
+fn pick_artist(items: Vec<Artist>, guid: &str) -> Option<Artist> {
+    items.into_iter().find(|a| a.id == guid)
+}
+
+// ── 其它列表变体 ──────────────────────────────────────────────────────────
+
+/// `GET /album/artist-detail/list?artistGUID=` —— 某歌手的专辑，按年份倒序。
+pub async fn album_artist_list(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Ok(who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let guid = crate::util::q_first(&q, &["artistGUID", "artistGuid", "guid", "id"]);
+    let (limit, offset) = crate::util::page_params_1based(&q, DEF_SIZE);
+    let mut items = st.lib.artist_albums(guid.trim());
+    // 发行日期在本地只有年份可用；同年的保持索引顺序（稳定排序）。
+    items.sort_by(|a, b| b.year.cmp(&a.year));
+    let total = items.len();
+    let v = View::new(&st, &who.user);
+    let list: Vec<Value> = crate::domain::paginate(&items, limit, offset)
+        .iter()
+        .map(|a| v.album(a))
+        .collect();
+    envelope::paged(list, total, "releaseDate,desc")
+}
+
+/// `GET /search/suggest?q=` —— 搜索框联想。
+///
+/// 键名是**单数**（`track` / `album` / `artist`），每项最多 10 条，
+/// `playlist` 恒为空数组（Go `compat.go:1468` 就是这么返回的）。
+pub async fn search_suggest(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Ok(who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let needle = crate::util::q_first(&q, &["q", "keyword", "query", "key"]);
+    let needle = needle.trim().to_lowercase();
+    if needle.is_empty() {
+        return envelope::ok(json!({
+            "track": [],
+            "album": [],
+            "artist": [],
+            "playlist": [],
+        }));
+    }
+    let v = View::new(&st, &who.user);
+    let res = st.lib.search(&needle, 10);
+    let track: Vec<Value> = res
+        .tracks
+        .iter()
+        .take(10)
+        .map(|s| v.scored_track(&s.track, s.score))
+        .collect();
+    let album: Vec<Value> = res.albums.iter().take(10).map(|a| v.album(a)).collect();
+    let artist: Vec<Value> = all_artists(&st)
+        .into_iter()
+        .filter(|a| a.name.to_lowercase().contains(&needle))
+        .take(10)
+        .map(|a| v.artist(&a))
+        .collect();
+    envelope::ok(json!({
+        "track": track,
+        "album": album,
+        "artist": artist,
+        "playlist": [],
+    }))
+}
+
+/// `GET /search/playlist?q&page&size` —— 只按歌单名匹配。
+pub async fn search_playlist(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Ok(who) = require(&st, &headers) else {
+        return envelope::unauthorized();
+    };
+    let needle = crate::util::q_first(&q, &["q", "keyword", "query", "key"]);
+    let needle = needle.trim().to_lowercase();
+    let (limit, offset) = crate::util::page_params_1based(&q, DEF_SIZE);
+    if needle.is_empty() {
+        return envelope::ok(json!({"list": [], "total": 0}));
+    }
+    let all = st.db.playlists();
+    let hits: Vec<tingyu_core::Playlist> = all
+        .into_iter()
+        .filter(|p| st.coll.can_view(p, &who.user, who.admin))
+        .filter(|p| p.name.to_lowercase().contains(&needle))
+        .collect();
+    let total = hits.len();
+    let list: Vec<Value> = crate::domain::paginate(&hits, limit, offset)
+        .iter()
+        .map(super::collection::playlist_json)
+        .collect();
+    envelope::ok(json!({"list": list, "total": total}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn artist(id: &str, name: &str) -> Artist {
+        Artist {
+            id: id.to_string(),
+            name: name.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pick_artist_matches_by_id_not_name() {
+        // 同名不同 id（feat. / 群星）在真实库里很常见：定位必须按 id。
+        let items = vec![artist("a1", "群星"), artist("a2", "群星"), artist("a3", "别的")];
+        assert_eq!(pick_artist(items.clone(), "a2").map(|a| a.id), Some("a2".into()));
+        assert!(pick_artist(items, "a9").is_none());
+    }
+}

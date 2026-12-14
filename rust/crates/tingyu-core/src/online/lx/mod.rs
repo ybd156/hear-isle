@@ -7,6 +7,7 @@
 //! store.rs     脚本库（index.json + scripts/<id>.js）
 //! fetch.rs     抓脚本（地址校验 / GitHub 镜像 / HTML 误判 / 体积上限）
 //! host_api.rs  JS prelude 与宿主请求协议（embedded 与 node 共用）
+//! host_script.rs 宿主脚本定位（env / data / exe / 内嵌四级）
 //! embedded.rs  进程内引擎（引擎抽象 + 可用性探测）
 //! node.rs      node 后端（host.mjs，端口自协商 + 进程托管）
 //! resolve.rs   取链链式调度（记忆 / 单飞 / 波浪 / 降级 / 统计）
@@ -19,9 +20,14 @@
 //! 降级只记一次（[`LxEngine::backend_note`]），不会每次都刷日志。
 
 pub mod embedded;
+#[cfg(feature = "lx-rquickjs")]
+pub mod embedded_quickjs;
+#[cfg(feature = "lx-rquickjs")]
+pub mod embedded_probe;
 pub mod fetch;
 pub mod host;
 pub mod host_api;
+pub mod host_script;
 pub mod node;
 pub mod resolve;
 pub mod store;
@@ -38,11 +44,12 @@ use crate::online::memo::{Flight, Link, LinkMemo};
 use crate::online::link::DirectPolicy;
 use crate::online::stream::StreamClient;
 
+pub use host_script::{HostScript, HostSource};
 pub use resolve::{link_for, LinkQuery, LxHost};
 pub use store::{EnabledScript, LxStat, LxStore, ScriptEntry};
 pub use types::{
-    join_singer, normalize_quality, pick_quality, source_key, LxAction, LxItem, MusicInfo,
-    ScriptDecl, ScriptMeta, ScriptSource,
+    join_singer, music_aliases, normalize_quality, pick_quality, source_key, LxAction, LxItem,
+    MusicAliases, MusicInfo, ScriptDecl, ScriptMeta, ScriptSource,
 };
 
 /// 宿主默认单脚本超时。
@@ -70,7 +77,9 @@ pub enum LxBackend {
 impl LxBackend {
     pub fn parse(raw: &str) -> Option<LxBackend> {
         Some(match raw.trim().to_lowercase().as_str() {
-            "embedded" | "inline" | "inproc" => LxBackend::Embedded,
+            // `rquickjs` 是进程内后端的具体实现名：写它等价于 `embedded`，
+            // 省得运维再记一层映射（README/环境变量里两种写法都能用）。
+            "embedded" | "inline" | "inproc" | "rquickjs" | "qjs" | "quickjs" => LxBackend::Embedded,
             "node" | "process" | "host" => LxBackend::Node,
             "auto" | "" => LxBackend::Auto,
             _ => return None,
@@ -84,6 +93,22 @@ impl LxBackend {
             LxBackend::Auto => "auto",
         }
     }
+}
+
+/// 装配期检查：**解析成功 ≠ 能跑**。
+///
+/// `LxBackend::Embedded` 只有在 `lx-rquickjs` feature 编进来之后才真的有引擎。
+/// 没编进来时必须在这里就给出可执行的动作（换 node / 重编），而不是静默回退到
+/// node（那样用户以为用的是进程内引擎，实际是两个进程），也不是拖到首个脚本
+/// invoke 才报一个看起来无关的解析错误。
+pub fn check_backend_available(backend: LxBackend) -> Result<(), String> {
+    if backend != LxBackend::Embedded {
+        return Ok(());
+    }
+    if cfg!(feature = "lx-rquickjs") {
+        return Ok(());
+    }
+    Err("内嵌 JS 引擎未编入本二进制（缺少 lx-rquickjs feature）：请设 TINGYU_LX_BACKEND=node，或重新以 --features lx-rquickjs 构建".to_string())
 }
 
 /// LX 运行配置。
@@ -107,7 +132,7 @@ impl Default for LxConfig {
         LxConfig {
             backend: LxBackend::Auto,
             node_path: "node".to_string(),
-            host_script: "lxhost/host.mjs".to_string(),
+            host_script: host_script::DEFAULT_HOST_SCRIPT.to_string(),
             port: 0,
             attempt_timeout: DEFAULT_ATTEMPT_TIMEOUT,
             link_budget: DEFAULT_LINK_BUDGET,
@@ -154,6 +179,8 @@ pub struct LxEngine {
     pub cfg: LxConfig,
     pub http: Client,
     pub stream: StreamClient,
+    /// 宿主脚本解析结果（路径 + 来源），解析在 [`LxEngine::new`] 里做一次。
+    host_script: HostScript,
     node: Option<node::NodeBackend>,
     embedded: Option<Arc<dyn embedded::JsRuntime>>,
     memo: Mutex<LinkMemo>,
@@ -165,6 +192,42 @@ pub struct LxEngine {
 
 impl LxEngine {
     pub fn new(store: Arc<LxStore>, cfg: LxConfig) -> OnlineResult<LxEngine> {
+        // 运行期开关：服务端装配用的是 `LxConfig::default()`，构造点不会去读环境变量；
+        // 所以这里再叠一次 `TINGYU_LX_BACKEND`（`node` / `rquickjs`），
+        // 让「同一份二进制切后端」可用（node → 进程内引擎的对照就靠它）。
+        let mut cfg = cfg;
+        if let Ok(v) = std::env::var("TINGYU_LX_BACKEND") {
+            if let Some(b) = LxBackend::parse(&v) {
+                cfg.backend = b;
+            }
+        }
+        // 装配期就拒绝「要进程内引擎但没编进来」，绝不静默降级到 node。
+        check_backend_available(cfg.backend).map_err(OnlineError::internal)?;
+        // 宿主脚本先定位：四级的顺序与理由见 `host_script` 模块文档。
+        // 数据根目录的约定：`LxStore` 的目录就是 `<data_dir>/lx`（见
+        // `OnlineConfig::lx_dir`），所以父目录即 data_dir；拿不到父目录时
+        // 退化成把库目录当数据目录（脚本仍可用，只是落地位置略深一层）。
+        let data_dir = store
+            .dir()
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| store.dir().to_path_buf());
+        let explicit = host_script::env_host_script().or_else(|| {
+            (cfg.host_script != host_script::DEFAULT_HOST_SCRIPT)
+                .then(|| std::path::PathBuf::from(&cfg.host_script))
+        });
+        let resolved = host_script::resolve_host_script(
+            explicit.as_deref(),
+            Some(&data_dir),
+            host_script::exe_dir().as_deref(),
+        );
+        // 解析出来的绝对路径回写给 cfg：下游（NodeBackend、诊断接口）只认一处真值。
+        let mut cfg = cfg;
+        cfg.host_script = resolved.path.to_string_lossy().to_string();
+        if let Some(note) = &resolved.note {
+            tracing::warn!(note = %note, "LX 宿主脚本解析有回退");
+        }
+
         let http = Client::builder()
             .user_agent(fetch::LX_UA)
             .timeout(Duration::from_secs(30))
@@ -178,13 +241,24 @@ impl LxEngine {
                 node::NodeBackend::new(cfg.node_path.clone(), cfg.host_script.clone(), cfg.port),
             ),
         };
+        // 进程内后端：特性编进来、且配置要它（embedded/auto）时才装。
+        // `auto` 的语义是「先试内嵌，装载失败或能力不够再降级到 node」（见 host.rs）。
+        // 这里只装不跑：工作线程在第一次 load 时才起，`new()` 保持零副作用。
+        #[cfg(feature = "lx-rquickjs")]
+        let embedded: Option<Arc<dyn embedded::JsRuntime>> = match cfg.backend {
+            LxBackend::Embedded | LxBackend::Auto => embedded::backend(),
+            LxBackend::Node => None,
+        };
+        #[cfg(not(feature = "lx-rquickjs"))]
+        let embedded: Option<Arc<dyn embedded::JsRuntime>> = None;
         Ok(LxEngine {
             store,
             cfg,
             http,
             stream,
+            host_script: resolved,
             node,
-            embedded: None,
+            embedded,
             memo: Mutex::new(LinkMemo::default_sized()),
             flights: Flight::new(),
             degrade: Mutex::new(None),
@@ -208,9 +282,28 @@ impl LxEngine {
         }
     }
 
+    /// 宿主脚本解析结果（路径 / 来源 / note）。
+    ///
+    /// `/api/online/setup` 的 `host` 段就靠它：`installed`、`path`、`source`
+    /// 都必须是解析后的真值，不能再用「相对 CWD 的默认值」猜。
+    pub fn host_script(&self) -> &HostScript {
+        &self.host_script
+    }
+
     /// 是否发生过降级，原因是什么。
     pub fn backend_note(&self) -> Option<String> {
         self.degrade.lock().ok().and_then(|d| d.clone())
+    }
+
+    /// 宿主状态，给 `/api/lx/scripts` 的 `host` 段。
+    ///
+    /// 宿主是懒启动的：`running=false` 只意味着「还没取过链」，不是坏了。
+    /// `can_start` 区分「能起但没起」和「这个后端就不需要宿主」。
+    pub fn host_status(&self) -> (bool, Option<String>, bool) {
+        match self.node.as_ref() {
+            Some(n) => (n.is_running(), n.base_url(), true),
+            None => (true, None, false),
+        }
     }
 
     fn note_degrade(&self, reason: impl Into<String>) {
@@ -255,10 +348,21 @@ impl LxEngine {
                 };
                 rt.load(&name, &body)
                     .map_err(|e| OnlineError::unsupported(format!("内嵌引擎装载失败：{e}")))?;
-                // 声明由宿主在装载后通过 send('inited', …) 提供；此处取引擎记录
-                return Err(OnlineError::unsupported(
-                    "内嵌引擎的 inited 声明通道尚未接上（见 host_api 的 send 原语）",
-                ));
+                // 声明由脚本在装载后通过 send('inited', {sources}) 提供；
+                // 内嵌引擎把它记下来（[`embedded::JsRuntime::inited`]），这里回读。
+                let inited = rt.inited().ok_or_else(|| {
+                    OnlineError::unsupported(format!(
+                        "内嵌引擎装载了 {name}，但脚本没有发出 inited（拿不到源声明）"
+                    ))
+                })?;
+                let sources = inited
+                    .get("sources")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                return Ok(ScriptDecl {
+                    sources,
+                    meta: None,
+                });
             }
         }
         let node = self
@@ -328,6 +432,17 @@ impl LxEngine {
         }
     }
 
+    /// 立刻把宿主拉起来，返回 base URL（等价 Go `sidecar.go autoStartSidecar` 的「起」那一步）。
+    ///
+    /// 宿主本来就是懒启动的：这里只是把首次 `ensure` 提前到开机。
+    /// 内嵌后端（`node == None`）不需要独立宿主，直接回空串。
+    pub async fn start_host(&self) -> OnlineResult<String> {
+        match self.node.as_ref() {
+            Some(n) => n.ensure().await,
+            None => Ok(String::new()),
+        }
+    }
+
     /// 取链记忆（读）。
     pub fn memo_get(&self, source: &str, id: &str) -> Option<crate::online::memo::Link> {
         self.memo.lock().ok()?.get(source, id)
@@ -365,11 +480,48 @@ mod tests {
 
     #[test]
     fn backend_parse_and_names() {
-        assert_eq!(LxBackend::parse("embedded"), Some(LxBackend::Embedded));
-        assert_eq!(LxBackend::parse(" NODE "), Some(LxBackend::Node));
-        assert_eq!(LxBackend::parse(""), Some(LxBackend::Auto));
-        assert_eq!(LxBackend::parse("quickjs"), None);
+        // 表驱动：别名是给人用的，解析层只负责「尽量认」，不负责「能不能跑」
+        // （能不能跑由 `check_backend_available` 在装配期回答）。
+        let table: &[(&str, Option<LxBackend>)] = &[
+            ("node", Some(LxBackend::Node)),
+            (" NODE ", Some(LxBackend::Node)),
+            ("process", Some(LxBackend::Node)),
+            ("embedded", Some(LxBackend::Embedded)),
+            ("inline", Some(LxBackend::Embedded)),
+            ("inproc", Some(LxBackend::Embedded)),
+            ("rquickjs", Some(LxBackend::Embedded)),
+            ("rquickjs ", Some(LxBackend::Embedded)),
+            (" QuickJS ", Some(LxBackend::Embedded)),
+            ("qjs", Some(LxBackend::Embedded)),
+            ("quickjs", Some(LxBackend::Embedded)),
+            ("auto", Some(LxBackend::Auto)),
+            // 空串 = 不覆盖，落到默认 auto（既有语义，改它会动 env 默认路径）。
+            ("", Some(LxBackend::Auto)),
+            ("nonsense", None),
+        ];
+        for (raw, want) in table {
+            assert_eq!(LxBackend::parse(raw), *want, "raw={raw:?}");
+        }
         assert_eq!(LxBackend::Auto.as_str(), "auto");
+        assert_eq!(LxBackend::Embedded.as_str(), "embedded");
+        assert_eq!(LxBackend::Node.as_str(), "node");
+    }
+
+    #[test]
+    fn embedded_backend_without_feature_is_rejected_at_assembly() {
+        // feature 关 → 明确报错（文案给出下一步动作），不是静默回退 node；
+        // feature 开 → 直接放行。
+        let got = check_backend_available(LxBackend::Embedded);
+        if cfg!(feature = "lx-rquickjs") {
+            assert!(got.is_ok(), "feature 打开时应可用：{got:?}");
+        } else {
+            let err = got.expect_err("feature 关闭时 Embedded 必须在装配期被拒绝");
+            assert!(err.contains("lx-rquickjs"), "{err}");
+            assert!(err.contains("TINGYU_LX_BACKEND=node"), "应给出动作：{err}");
+        }
+        // node / auto 永远放行（auto 会在运行时按可用性选路）。
+        assert!(check_backend_available(LxBackend::Node).is_ok());
+        assert!(check_backend_available(LxBackend::Auto).is_ok());
     }
 
     #[test]

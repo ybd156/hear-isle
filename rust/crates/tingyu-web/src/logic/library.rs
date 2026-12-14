@@ -84,7 +84,7 @@ pub fn play_playlist(s: Store, id: String) {
 /// 随机漫游：随机取 20 首
 pub fn shuffle_library(s: Store) {
     leptos::task::spawn_local(async move {
-        match tracks("limit=500").await {
+        match tracks("?limit=500").await {
             Ok(mut list) => {
                 if list.len() < 2 {
                     s.toast("曲库歌太少，没法漫游");

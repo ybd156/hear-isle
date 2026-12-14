@@ -17,6 +17,14 @@ use super::matching::{self, Candidate, MatchMode, Ranked};
 
 /// 一次搜索的入参。
 #[derive(Debug, Clone)]
+/// 搜索请求。
+///
+/// 这里**没有** `lx_only`：LX 自定义源脚本的协议只有
+/// `musicUrl` / `lyric` / `pic` 三个 action（见 `tingyu-core` 内嵌宿主脚本的
+/// `const ACTIONS`，Go 树的 `tingyu/lxhost/host.mjs:34` 同样只有这三个），
+/// 脚本侧根本没有「按关键词搜」的能力 —— 所以「只走脚本搜」这件事不存在。
+/// `/api/lx/search` 的语义因此是「只搜有启用脚本的源」（源级原生搜索），
+/// 由调用方用 `with_sources()` 收窄源集合即可，不需要一个永远为 false 的开关。
 pub struct SearchRequest {
     pub keyword: String,
     /// 源 key（可空 → 用默认源）。
@@ -28,8 +36,6 @@ pub struct SearchRequest {
     pub mode: MatchMode,
     /// 优先源 key（空 = 不干预）。
     pub prefer_source: String,
-    /// 只走 LX 自定义源（此时不走内置源）。
-    pub lx_only: bool,
 }
 
 impl Default for SearchRequest {
@@ -41,7 +47,6 @@ impl Default for SearchRequest {
             quality: "auto".to_string(),
             mode: MatchMode::Smart,
             prefer_source: String::new(),
-            lx_only: false,
         }
     }
 }

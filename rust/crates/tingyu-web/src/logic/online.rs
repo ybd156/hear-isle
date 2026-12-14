@@ -19,6 +19,96 @@ pub async fn playlist(source: &str, id: &str) -> Result<api::OnlinePlaylist, Str
     api::online_playlist(source, id).await
 }
 
+/// 把用户粘贴的歌单链接解成 `(source, id)`。
+///
+/// 服务端 `/api/online/playlist` 的 `source` 是必需的：`CoreBackend::playlist_body`
+/// 用 `registry.get(source)` 取音源，空串会直接 `Err("未知音源：")`，它不会按链接
+/// 自动认站点。所以站点识别放在前端做，认出来再带 `source` 请求。
+pub fn parse_playlist_link(raw: &str) -> Option<(String, String)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // 形如 "netease:123" / "kugou:abc" 的显式写法
+    if let Some((k, v)) = s.split_once(':') {
+        let k = k.trim().to_ascii_lowercase();
+        let v = v.trim();
+        if !v.is_empty()
+            && !v.contains('/')
+            && !k.contains('/')
+            && !k.contains('.')
+            && matches!(
+                k.as_str(),
+                "netease" | "kugou" | "kuwo" | "migu" | "qq" | "bilibili"
+            )
+        {
+            return Some((k, v.to_string()));
+        }
+    }
+    let lower = s.to_ascii_lowercase();
+    let source = if lower.contains("163.com") {
+        "netease"
+    } else if lower.contains("qq.com") {
+        "qq"
+    } else if lower.contains("kugou.com") {
+        "kugou"
+    } else if lower.contains("kuwo.cn") {
+        "kuwo"
+    } else if lower.contains("migu") {
+        "migu"
+    } else if lower.contains("bilibili.com") || lower.contains("b23.tv") {
+        "bilibili"
+    } else {
+        return None;
+    };
+    // 1) 优先 `?id=xxx` / `#/playlist?id=xxx`
+    if let Some(p) = lower.find("id=") {
+        let id: String = lower[p + 3..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if !id.is_empty() {
+            return Some((source.to_string(), id));
+        }
+    }
+    // 2) 否则取最靠后的、以数字开头的路径段（`/playlist/123`、`/single/123.html`…）
+    for seg in lower
+        .split(|c: char| c == '/' || c == '?' || c == '#' || c == '&' || c == '=')
+        .rev()
+    {
+        let seg = seg.trim_end_matches(".html");
+        let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.len() >= 4 {
+            return Some((source.to_string(), digits));
+        }
+    }
+    None
+}
+
+/// 歌单链接/裸 ID → 歌单内容。裸 ID 用界面上选中的 `fallback_source` 兜底。
+pub async fn playlist_link(
+    input: &str,
+    fallback_source: &str,
+) -> Result<api::OnlinePlaylist, String> {
+    let (source, id) = match parse_playlist_link(input) {
+        Some(v) => v,
+        None => {
+            let id = input.trim();
+            if !id.is_empty()
+                && id.chars().all(|c| c.is_ascii_alphanumeric())
+                && !fallback_source.is_empty()
+            {
+                (fallback_source.to_string(), id.to_string())
+            } else {
+                return Err(
+                    "认不出这个歌单链接：请粘贴完整链接，或先在左侧选中一个音源再填歌单 ID".to_string(),
+                );
+            }
+        }
+    };
+    api::online_playlist(&source, &id).await
+}
+
 /// 下载一首在线曲目；`format` 是首选格式（flac/mp3/320/128 …）
 pub fn download(s: Store, it: &OnlineItem, format: &str) {
     let it = it.clone();

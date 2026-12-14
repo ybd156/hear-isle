@@ -15,7 +15,10 @@ use crate::envelope::{ok, ApiError};
 
 #[derive(Deserialize, Default)]
 struct FavBody {
-    #[serde(default, alias = "trackGUID")]
+    // 三种写法都要吃得下：`track_id`（Rust 原生）/ `trackGUID`（早期别名）/
+    // `trackId`（**Go 原生名**，`tingyu/api.go:1571`）。老前端与第三方脚本按
+    // Go 字段名发，收不到就会退化成 400「缺少 trackGUID」。
+    #[serde(default, alias = "trackGUID", alias = "trackId")]
     track_id: String,
     #[serde(default)]
     on: Option<bool>,
@@ -58,7 +61,13 @@ pub async fn set_favorite(
         !st.coll.is_favorite(&ctx.user, &id)
     });
     st.coll.set_favorite(&ctx.user, &id, on);
-    Ok(ok(json!({"ok": true, "isFavorite": on, "trackGUID": id})))
+    Ok(ok(favorite_json(on, &id)))
+}
+
+/// 收藏回包。`trackId` 是 Go 的字段名（`tingyu/api.go:1587` 回的就是 `{"trackId":…}`），
+/// 老前端按它取值；`trackGUID` 是本项目前端的既有名，两个都给，谁也不破坏。
+fn favorite_json(on: bool, id: &str) -> serde_json::Value {
+    json!({"ok": true, "isFavorite": on, "trackId": id, "trackGUID": id})
 }
 
 // ── 歌单 ─────────────────────────────────────────────────────────────────
@@ -69,7 +78,8 @@ struct PlaylistBody {
     name: String,
     #[serde(default)]
     comment: String,
-    #[serde(default, alias = "trackGUIDs", alias = "ids")]
+    // `trackIds` 是 Go 建歌单/加曲的原生名（`tingyu/api.go:1636`、`:1715`）。
+    #[serde(default, alias = "trackGUIDs", alias = "ids", alias = "trackIds")]
     track_ids: Vec<String>,
     #[serde(default)]
     cover: Option<String>,
@@ -168,10 +178,31 @@ pub async fn delete_playlist(
 
 #[derive(Deserialize, Default)]
 struct TracksBody {
-    #[serde(default, alias = "ids", alias = "trackGUIDs")]
+    #[serde(default, alias = "ids", alias = "trackGUIDs", alias = "trackIds")]
     track_ids: Vec<String>,
+    /// 单条写法：Go `handlePlaylistAdd`（`tingyu/api.go:1716`）同时接受 `trackId`，
+    /// 另有 `track`（`:1720`）这一别名。只发一条时客户端通常不带数组。
+    #[serde(default, alias = "trackId", alias = "track")]
+    single_track_id: String,
     #[serde(default)]
     index: Option<i64>,
+}
+
+impl TracksBody {
+    /// 合并数组写法与单条写法；数组在前，保持客户端给的顺序。
+    fn merged_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .track_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let single = self.single_track_id.trim();
+        if !single.is_empty() {
+            ids.push(single.to_string());
+        }
+        ids
+    }
 }
 
 pub async fn add_playlist_tracks(
@@ -190,10 +221,11 @@ pub async fn add_playlist_tracks(
         Err(ViewError::Forbidden) => return Err(ApiError::forbidden("无权修改该歌单")),
     }
     let b: TracksBody = json_body(&body, 1 << 20, "参数错误")?;
-    if b.track_ids.is_empty() {
+    let ids = b.merged_ids();
+    if ids.is_empty() {
         return Err(ApiError::bad_request("没有要添加的曲目"));
     }
-    match st.coll.add_tracks(&id, &b.track_ids) {
+    match st.coll.add_tracks(&id, &ids) {
         Some(added) => Ok(ok(json!({"ok": true, "added": added}))),
         None => Err(ApiError::not_found("歌单不存在")),
     }
@@ -223,7 +255,8 @@ pub async fn remove_playlist_track(
 
 #[derive(Deserialize, Default)]
 struct HistoryBody {
-    #[serde(default, alias = "trackGUID")]
+    // Go `handleHistory`（`tingyu/api.go:1811`）发的字段名是 `trackId`。
+    #[serde(default, alias = "trackGUID", alias = "trackId")]
     track_id: String,
     #[serde(default)]
     position: Option<f64>,
@@ -302,6 +335,17 @@ struct ShareBody {
     title: Option<String>,
     #[serde(default, alias = "ttlDays")]
     ttl_days: Option<i64>,
+    /// Go `handleShareCreate`（`tingyu/share.go:245-251`）发的是
+    /// `{kind, id, ttlHours, permanent}`：kind ∈ track/album/playlist，id 是对象 id。
+    /// 这里只做「收得到 + 落到上面那几个字段」，语义见 `create_share` 里的注释。
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default, alias = "ttlHours")]
+    ttl_hours: Option<i64>,
+    #[serde(default)]
+    permanent: bool,
 }
 
 pub async fn list_shares(
@@ -325,9 +369,40 @@ pub async fn create_share(
     auth(&st, &headers, &method, &q)?;
     let b: ShareBody = json_body(&body, 1 << 20, "参数错误")?;
     let mut ids = b.track_ids.clone();
+    let mut playlist_id = b.playlist_id.clone().unwrap_or_default();
+    // Go 的 {kind,id} 写法：track → 一首；playlist → 整个歌单；album → 整张专辑展开。
+    if let Some(obj_id) = b.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        match b.kind.as_deref().unwrap_or("track").trim().to_ascii_lowercase().as_str() {
+            "track" => {
+                if ids.is_empty() {
+                    ids.push(obj_id.to_string());
+                }
+            }
+            "playlist" => {
+                if playlist_id.is_empty() {
+                    playlist_id = obj_id.to_string();
+                }
+            }
+            "album" => {
+                if ids.is_empty() {
+                    ids = st
+                        .lib
+                        .album_tracks(obj_id)
+                        .into_iter()
+                        .map(|t| t.id)
+                        .collect();
+                }
+            }
+            other => {
+                return Err(ApiError::bad_request(format!(
+                    "kind 只能是 track / album / playlist（收到 {other}）"
+                )))
+            }
+        }
+    }
     if ids.is_empty() {
-        if let Some(pid) = b.playlist_id.as_deref() {
-            if let Some(p) = st.db.playlist(pid.trim()) {
+        if !playlist_id.is_empty() {
+            if let Some(p) = st.db.playlist(playlist_id.trim()) {
                 ids = p.track_ids.clone();
             }
         }
@@ -335,11 +410,18 @@ pub async fn create_share(
     if ids.is_empty() {
         return Err(ApiError::bad_request("没有要分享的曲目"));
     }
+    // Go 的 ttlHours 是小时，Store 里只有天：向上取整到至少 1 天；permanent 或都不给 = 不过期。
+    let ttl_days = match (b.permanent, b.ttl_hours, b.ttl_days) {
+        (true, _, _) => 0,
+        (false, Some(h), _) if h > 0 => (h + 23) / 24,
+        (false, _, Some(d)) => d,
+        _ => 0,
+    };
     let s = st.shares.create(
         ids,
-        b.playlist_id.clone().unwrap_or_default(),
+        playlist_id,
         b.title.clone().unwrap_or_default(),
-        b.ttl_days.unwrap_or(0),
+        ttl_days,
     );
     Ok(ok(s))
 }
@@ -373,52 +455,6 @@ pub async fn delete_share(
     Ok(ok(json!({"ok": true, "removed": true})))
 }
 
-pub async fn share_page(
-    State(st): State<St>,
-    Path(token): Path<String>,
-) -> Response {
-    let Some(s) = st.shares.get(token.trim()) else {
-        return (
-            StatusCode::NOT_FOUND,
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            "<!doctype html><meta charset=\"utf-8\"><title>分享不存在</title><p>分享不存在或已过期。</p>"
-                .to_string(),
-        )
-            .into_response();
-    };
-    let tracks = st.coll.tracks_by_ids(&s.track_ids);
-    let mut rows = String::new();
-    for t in &tracks {
-        rows.push_str(&format!(
-            "<li><b>{}</b> — {}{}</li>",
-            crate::util::html_escape(&t.title),
-            crate::util::html_escape(&t.artist),
-            if t.album.is_empty() {
-                String::new()
-            } else {
-                format!("（{}）", crate::util::html_escape(&t.album))
-            }
-        ));
-    }
-    let title = if s.title.is_empty() {
-        "分享歌单".to_string()
-    } else {
-        crate::util::html_escape(&s.title)
-    };
-    let html = format!(
-        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
-<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-<title>{title}</title>\
-<style>body{{font-family:system-ui,sans-serif;max-width:720px;margin:2rem auto;padding:0 1rem;color:#222}}\
-h1{{font-size:1.3rem}}li{{margin:.4rem 0;line-height:1.5}}small{{color:#666}}</style></head>\
-<body><h1>{title}</h1><p><small>共 {n} 首</small></p><ol>{rows}</ol></body></html>",
-        title = title,
-        n = tracks.len(),
-        rows = rows
-    );
-    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
-}
-
 // ── 回收站 ───────────────────────────────────────────────────────────────
 
 pub async fn trash_list(
@@ -438,6 +474,10 @@ struct TrashRestoreBody {
     paths: Vec<String>,
     #[serde(default)]
     path: String,
+    /// Go `handleTrashRestore`（`tingyu/admin_handlers.go:148`）只发 `{id}`，
+    /// 值是回收站条目的标识（这里是绝对路径或文件名，见 `TrashItem`）。
+    #[serde(default, alias = "ID")]
+    id: String,
     #[serde(default)]
     all: bool,
 }
@@ -458,6 +498,20 @@ pub async fn trash_restore(
     let mut targets = b.paths.clone();
     if !b.path.is_empty() {
         targets.push(b.path.clone());
+    }
+    // Go 客户端只发 `{"id": ...}`（`tingyu/admin_handlers.go:148`）：id 就是回收站里
+    // 那条记录的标识（绝对路径，兼容只给文件名）。命中不了就明确报错，不静默全恢复。
+    let wanted_id = b.id.trim();
+    if targets.is_empty() && !wanted_id.is_empty() {
+        let hit = st
+            .trash
+            .list()
+            .into_iter()
+            .find(|it| it.path == wanted_id || it.name == wanted_id);
+        match hit {
+            Some(it) => targets.push(it.path),
+            None => return Err(ApiError::not_found("回收站里没有这条记录")),
+        }
     }
     if targets.is_empty() && !b.all {
         return Err(ApiError::bad_request("没有指定要恢复的文件"));
@@ -593,6 +647,10 @@ pub async fn list_downloads(
                 "size": size,
                 "sizeText": crate::util::human_bytes(size),
                 "downloadTotal": size,
+                // 下载页进度条直接读这个整数（0-100）。之前只有 sizeText，
+                // 前端得自己拿不到已传输量就没法画百分比；percent 把「已完成恒 100、
+                // 总量未知给 0」两条边界收在 `TaskSnapshot::percent` 里。
+                "percent": t.percent(),
                 "error": t.error,
                 "msg": t.error,
                 "path": t.path,
@@ -940,4 +998,132 @@ fn reload_library(st: &crate::state::AppState) -> Result<(), String> {
     }
     st.db.reindex();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fav(raw: &str) -> FavBody {
+        serde_json::from_str(raw).expect("收藏 body 应当能反序列化")
+    }
+
+    /// 客户端历史上有三种写法，服务端必须**全部**吃得下：
+    /// - `track_id`：Rust 原生名（本项目前端在用）
+    /// - `trackGUID`：早期别名（FNOS 侧习惯，已有 alias）
+    /// - `trackId`：**Go 原生名**（`tingyu/api.go:1571` `TrackID string `json:"trackId"``）——
+    ///   老前端与第三方脚本都按这个写，收不到就是 400「缺少 trackGUID」。
+    #[test]
+    fn fav_body_accepts_all_three_track_id_spellings() {
+        assert_eq!(fav(r#"{"track_id":"a"}"#).track_id, "a", "Rust 原生名");
+        assert_eq!(fav(r#"{"trackGUID":"b"}"#).track_id, "b", "FNOS 别名");
+        assert_eq!(
+            fav(r#"{"trackId":"c"}"#).track_id,
+            "c",
+            "Go 原生名（api.go:1571）"
+        );
+    }
+
+    fn pl(raw: &str) -> PlaylistBody {
+        serde_json::from_str(raw).expect("歌单 body 应当能反序列化")
+    }
+
+    /// `trackIds` 是 Go 建歌单/加曲的原生名（`tingyu/api.go:1636`、`:1715`）。
+    #[test]
+    fn playlist_body_accepts_go_track_ids_spelling() {
+        assert_eq!(pl(r#"{"track_ids":["a"]}"#).track_ids, vec!["a".to_string()]);
+        assert_eq!(pl(r#"{"trackGUIDs":["b"]}"#).track_ids, vec!["b".to_string()]);
+        assert_eq!(pl(r#"{"ids":["c"]}"#).track_ids, vec!["c".to_string()]);
+        assert_eq!(
+            pl(r#"{"trackIds":["d"]}"#).track_ids,
+            vec!["d".to_string()],
+            "Go 原生名（api.go:1636）"
+        );
+    }
+
+    /// 回包必须同时带 `trackId`（Go，`api.go:1587`）与 `trackGUID`（本项目前端）。
+    #[test]
+    fn favorite_response_keeps_go_field_name() {
+        let v = favorite_json(true, "f01a");
+        assert_eq!(v["trackId"], "f01a", "Go 客户端按 trackId 取值");
+        assert_eq!(v["trackGUID"], "f01a", "本项目前端按 trackGUID 取值");
+        assert_eq!(v["isFavorite"], true);
+        assert_eq!(v["ok"], true);
+    }
+
+    fn tracks(raw: &str) -> TracksBody {
+        serde_json::from_str(raw).expect("加曲 body 应当能反序列化")
+    }
+
+    /// Go `handlePlaylistAdd`（`tingyu/api.go:1715-1720`）发的是 `trackIds` 数组，
+    /// 单条时用 `trackId`/`track`；三种都要能落到同一份 ids 上，顺序按客户端给的。
+    #[test]
+    fn tracks_body_accepts_go_array_and_single_forms() {
+        assert_eq!(
+            tracks(r#"{"trackIds":["a","b"]}"#).merged_ids(),
+            vec!["a".to_string(), "b".to_string()],
+            "Go 数组写法（api.go:1715）"
+        );
+        assert_eq!(
+            tracks(r#"{"trackId":"c"}"#).merged_ids(),
+            vec!["c".to_string()],
+            "Go 单条写法（api.go:1716）"
+        );
+        assert_eq!(
+            tracks(r#"{"track":"d"}"#).merged_ids(),
+            vec!["d".to_string()],
+            "Go 别名 track（api.go:1720）"
+        );
+        assert_eq!(
+            tracks(r#"{"track_ids":["e"],"trackId":"f"}"#).merged_ids(),
+            vec!["e".to_string(), "f".to_string()],
+            "两种写法混用时不丢任何一条"
+        );
+        assert!(tracks(r#"{"trackIds":["  "]}"#).merged_ids().is_empty(), "空白 id 丢掉");
+    }
+
+    /// Go `handleHistory`（`tingyu/api.go:1811`）字段名是 `trackId`。
+    #[test]
+    fn history_body_accepts_go_track_id_spelling() {
+        let go: HistoryBody = serde_json::from_str(r#"{"trackId":"h1","position":12.5}"#)
+            .expect("历史 body 应当能反序列化");
+        assert_eq!(go.track_id, "h1", "Go 原生名（api.go:1811）");
+        assert_eq!(go.position, Some(12.5));
+        let rust: HistoryBody =
+            serde_json::from_str(r#"{"track_id":"h2"}"#).expect("Rust 原生名仍可用");
+        assert_eq!(rust.track_id, "h2");
+    }
+
+    /// Go `handleTrashRestore`（`tingyu/admin_handlers.go:148`）只发 `{"id": ...}`。
+    #[test]
+    fn trash_restore_accepts_go_id_form() {
+        let go: TrashRestoreBody =
+            serde_json::from_str(r#"{"id":"C:/music/a.mp3"}"#).expect("回收站 body 应当能反序列化");
+        assert_eq!(go.id, "C:/music/a.mp3", "Go 原生名（admin_handlers.go:148）");
+        assert!(go.paths.is_empty() && go.path.is_empty() && !go.all);
+        let old: TrashRestoreBody =
+            serde_json::from_str(r#"{"paths":["a"],"all":true}"#).expect("旧写法仍可用");
+        assert_eq!(old.paths, vec!["a".to_string()]);
+        assert!(old.all);
+        assert_eq!(old.id, "");
+    }
+
+    /// Go `handleShareCreate`（`tingyu/share.go:246-251`）发 `{kind,id,ttlHours,permanent}`。
+    #[test]
+    fn share_body_accepts_go_kind_id_form() {
+        let go: ShareBody = serde_json::from_str(
+            r#"{"kind":"track","id":"t1","ttlHours":48,"permanent":false}"#,
+        )
+        .expect("分享 body 应当能反序列化");
+        assert_eq!(go.kind.as_deref(), Some("track"));
+        assert_eq!(go.id.as_deref(), Some("t1"));
+        assert_eq!(go.ttl_hours, Some(48), "驼峰 ttlHours 必须收得到");
+        assert!(!go.permanent);
+        assert!(go.track_ids.is_empty(), "kind/id 写法不带数组");
+        let old: ShareBody =
+            serde_json::from_str(r#"{"track_ids":["a"],"ttlDays":7}"#).expect("旧写法仍可用");
+        assert_eq!(old.track_ids, vec!["a".to_string()]);
+        assert_eq!(old.ttl_days, Some(7));
+        assert_eq!(old.kind, None);
+    }
 }

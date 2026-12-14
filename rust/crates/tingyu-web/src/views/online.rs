@@ -105,6 +105,14 @@ pub fn Online() -> impl IntoView {
     let tab = RwSignal::new("search");
     let format = RwSignal::new("mp3".to_string());
     let quality = RwSignal::new("320k".to_string());
+    // 流式搜索：逐源结果块 / 单源报错 / 收尾信息 / 还没回来的源数
+    let blocks = RwSignal::new(Vec::<api::SourceBlock>::new());
+    let stream_errs = RwSignal::new(Vec::<(String, String, String)>::new());
+    let done = RwSignal::new(Option::<(usize, i64, bool)>::None);
+    let pending = RwSignal::new(0usize);
+    let live = RwSignal::new(false);
+    let generation = RwSignal::new(0u32);
+    let stream = std::rc::Rc::new(std::cell::RefCell::new(None::<api::SearchStream>));
 
     Effect::new(move |_| {
         let _ = s.reload.get();
@@ -120,31 +128,121 @@ pub fn Online() -> impl IntoView {
         });
     });
 
-    let do_search = move || {
-        let term = kw.get().trim().to_string();
-        if term.is_empty() {
-            return;
-        }
-        let src: Vec<String> = picked.get().into_iter().collect();
-        let src = src.join(",");
-        loading.set(true);
-        err.set(String::new());
-        spawn_local(async move {
-            match online::search(&term, &src, 30).await {
-                Ok(v) => {
-            errors.set(
-                v.errors
-                    .iter()
-                    .map(|e| format!("{}：{}", crate::source::label(&e.source), e.error))
-                    .collect(),
-            );
-                    items.set(v.items);
-                }
-                Err(e) => err.set(e),
+    // 搜索改走 NDJSON 流：哪个源先回就先渲染哪个源，首行到达即撤骨架屏。
+    // 换关键词/再次回车会 abort 掉上一条流；流式不可用时回退到非流式接口。
+    let do_search = {
+        let stream = stream.clone();
+        std::rc::Rc::new(move || {
+            let term = kw.get_untracked().trim().to_string();
+            if term.is_empty() {
+                return;
             }
-            loading.set(false);
-        });
+            // 旧流先掐掉：迟到的行不能覆盖新搜索的结果
+            if let Some(h) = stream.borrow_mut().take() {
+                h.abort();
+            }
+            let my = generation.get_untracked().wrapping_add(1);
+            generation.set(my);
+            let picked_now: Vec<String> = picked.get_untracked().into_iter().collect();
+            let expect_n = picked_now.len();
+            let src = picked_now.join(",");
+            loading.set(true);
+            live.set(false);
+            err.set(String::new());
+            errors.set(Vec::new());
+            stream_errs.set(Vec::new());
+            blocks.set(Vec::new());
+            done.set(None);
+            pending.set(expect_n);
+            items.set(Vec::new());
+
+            let slot = stream.clone();
+            // 回调是 Fn，闭包内只能借用：先把要用的字符串另存一份
+            let term_ev = term.clone();
+            let src_ev = src.clone();
+            let on_event = move |ev: api::SearchEvent| {
+                // 只认当前这一代：旧流的迟到事件直接丢弃
+                if generation.get_untracked() != my {
+                    return;
+                }
+                match ev {
+                    api::SearchEvent::Source(b) => {
+                        pending.update(|n| *n = n.saturating_sub(1));
+                        // 首批结果落地 —— 这正是流式的意义：立刻撤骨架屏
+                        loading.set(false);
+                        live.set(true);
+                        let name = b.source.clone();
+                        blocks.update(|bs| match bs.iter_mut().find(|x| x.source == name) {
+                            Some(old) => *old = b,
+                            None => bs.push(b),
+                        });
+                        items.set(
+                            blocks
+                                .get_untracked()
+                                .iter()
+                                .flat_map(|x| x.items.clone())
+                                .collect(),
+                        );
+                    }
+                    api::SearchEvent::Error {
+                        source,
+                        error,
+                        kind,
+                    } => {
+                        pending.update(|n| *n = n.saturating_sub(1));
+                        loading.set(false);
+                        stream_errs.update(|v| v.push((source, error, kind)));
+                    }
+                    api::SearchEvent::Done { ms, cancelled, .. } => {
+                        done.set(Some((items.get_untracked().len(), ms, cancelled)));
+                        loading.set(false);
+                        live.set(false);
+                        pending.set(0);
+                    }
+                    api::SearchEvent::Fallback => {
+                        // 流式不可用：回退到非流式接口，行为与改造前一致
+                        live.set(false);
+                        let t = term_ev.clone();
+                        let s = src_ev.clone();
+                        spawn_local(async move {
+                            match api::online_search(&t, &s, 30).await {
+                                Ok(v) => {
+                                    if generation.get_untracked() != my {
+                                        return;
+                                    }
+                                    errors.set(
+                                        v.errors
+                                            .iter()
+                                            .map(|e| {
+                                                format!(
+                                                    "{}：{}",
+                                                    crate::source::label(&e.source),
+                                                    e.error
+                                                )
+                                            })
+                                            .collect(),
+                                    );
+                                    items.set(v.items);
+                                }
+                                Err(e) => {
+                                    if generation.get_untracked() == my {
+                                        err.set(e);
+                                    }
+                                }
+                            }
+                            if generation.get_untracked() == my {
+                                loading.set(false);
+                            }
+                        });
+                    }
+                }
+            };
+            let handle = api::search_stream(&term, &src, 30, on_event);
+            *slot.borrow_mut() = Some(handle);
+        })
     };
+    // 离开页面无需手动清理：视图卸载 → 事件处理闭包（持有 Rc）释放 →
+    // `SearchStream` 的 Drop 自动 abort，仍在读的流会立刻断掉。
 
     let source_chips = move || {
         sources
@@ -172,7 +270,12 @@ pub fn Online() -> impl IntoView {
             .collect_view()
     };
 
-    let rows = move || {
+    // `do_search` 现在带 Rc（取消句柄），不是 Copy：每个用点各留一份
+    let ds_enter = do_search.clone();
+    let ds_btn = do_search.clone();
+
+    // 非流式路径（回退时）用平铺列表
+    let flat_rows = move || {
         let f = format.get();
         let q = quality.get();
         items
@@ -180,6 +283,68 @@ pub fn Online() -> impl IntoView {
             .into_iter()
             .map(|it| view! { <OnlineRow item=it format=f.clone() quality=q.clone() /> })
             .collect_view()
+    };
+
+    // 流式路径：按源分组，看得出是哪个源、多少条、用时多久
+    let grouped_rows = move || {
+        let f = format.get();
+        let q = quality.get();
+        blocks
+            .get()
+            .into_iter()
+            .map(|b| {
+                let meta = format!("{} 条 · {}ms", b.count, b.ms);
+                view! {
+                    <div class="src-block">
+                        <div class="src-head">
+                            <span class="tag src" title=b.source.clone()>
+                                {crate::source::label(&b.source)}
+                            </span>
+                            <span class="dim">{meta}</span>
+                        </div>
+                        <div class="q-list">
+                            {b
+                                .items
+                                .into_iter()
+                                .map(|it| {
+                                    view! { <OnlineRow item=it format=f.clone() quality=q.clone() /> }
+                                })
+                                .collect_view()}
+                        </div>
+                    </div>
+                }
+            })
+            .collect_view()
+    };
+
+    // 单源失败只占一行小字，不打断整条流
+    let stream_err_rows = move || {
+        stream_errs
+            .get()
+            .into_iter()
+            .map(|(src, msg, kind)| {
+                let label = crate::source::label(&src);
+                let tail = if kind.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{kind}）")
+                };
+                view! { <p class="src-err">{format!("{label}：{msg}{tail}")}</p> }
+            })
+            .collect_view()
+    };
+
+    // done 之前的轻提示：「仍在搜索 n 个源…」
+    let still = move || -> String {
+        if done.get().is_some() || !live.get() {
+            return String::new();
+        }
+        let n = pending.get();
+        if n > 0 {
+            format!("仍在搜索 {n} 个源…")
+        } else {
+            "仍在搜索…".to_string()
+        }
     };
 
     let chart_cards = move || {
@@ -230,7 +395,7 @@ pub fn Online() -> impl IntoView {
                         on:input=move |ev| kw.set(event_target_value(&ev))
                         on:keydown=move |ev| {
                             if ev.key() == "Enter" {
-                                do_search();
+                                ds_enter();
                             }
                         }
                     />
@@ -254,7 +419,7 @@ pub fn Online() -> impl IntoView {
                     <option value="320k">"320k"</option>
                     <option value="flac">"无损"</option>
                 </select>
-                <button class="ty-btn" on:click=move |_| do_search()>
+                <button class="ty-btn" on:click=move |_| ds_btn()>
                     <Icon name="i-search" />
                     "搜索"
                 </button>
@@ -284,6 +449,12 @@ pub fn Online() -> impl IntoView {
                 <Show when=move || loading.get() fallback=|| ()>
                     <Spinner text="搜索中…" />
                 </Show>
+                <Show when=move || !still().is_empty() fallback=|| ()>
+                    <p class="ty-dim-sm">{still}</p>
+                </Show>
+                <Show when=move || !stream_errs.get().is_empty() fallback=|| ()>
+                    <div class="src-errs">{stream_err_rows}</div>
+                </Show>
                 <Show
                     when=move || !items.get().is_empty()
                     fallback=|| view! { <Empty text="输入关键词后回车搜索" /> }
@@ -300,8 +471,30 @@ pub fn Online() -> impl IntoView {
                             "全部下载"
                         </button>
                         <span class="dim">{move || format!("{} 条结果", items.get().len())}</span>
+                        <Show when=move || done.get().is_some() fallback=|| ()>
+                            <span class="dim">
+                                {move || {
+                                    done
+                                        .get()
+                                        .map(|(_, ms, cancelled)| {
+                                            if cancelled {
+                                                format!("提前结束 · {ms}ms")
+                                            } else {
+                                                format!("全部源完成 · {ms}ms")
+                                            }
+                                        })
+                                        .unwrap_or_default()
+                                }}
+                            </span>
+                        </Show>
                     </div>
-                    <div class="q-list">{rows}</div>
+                    // 流式：按源分块；回退（非流式）时退回平铺列表
+                    <Show
+                        when=move || !blocks.get().is_empty()
+                        fallback=move || view! { <div class="q-list">{flat_rows}</div> }
+                    >
+                        <div class="q-groups">{grouped_rows}</div>
+                    </Show>
                 </Show>
             </Show>
 
@@ -333,8 +526,15 @@ pub fn Online() -> impl IntoView {
                                 return;
                             }
                             loading.set(true);
+                            // 只选了一个源时，裸 ID 就用它兜底；粘贴链接则按站点自动认源。
+                            let pick: Vec<String> = picked.get().into_iter().collect();
+                            let fallback = if pick.len() == 1 {
+                                pick[0].clone()
+                            } else {
+                                String::new()
+                            };
                             spawn_local(async move {
-                                match online::playlist("", &v).await {
+                                match online::playlist_link(&v, &fallback).await {
                                     Ok(p) => pl.set(Some(p)),
                                     Err(e) => err.set(e),
                                 }

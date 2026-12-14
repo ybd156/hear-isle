@@ -9,6 +9,7 @@ pub mod meta;
 pub mod model;
 pub mod online;
 pub mod scan;
+pub mod share;
 pub mod store;
 
 pub use model::*;

@@ -1,0 +1,2903 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""听屿 Rust 版端到端验收（原生 API / Subsonic / FNOS / 在线链路）。
+
+设计原则
+--------
+* 只用标准库（urllib / json / hashlib / wave），不依赖 pip 包；
+* 只做“读”操作，不改服务端任何状态（唯一写操作是 login 与 FNOS 登录）；
+* 外部网络不通时，依赖外网的项记为 SKIP 并写明原因，不算 FAIL；
+* 每条结果都带 HTTP 码 + 关键字段证据，最终输出 PASS/FAIL/SKIP 汇总。
+
+维护归属（2026-12-14 起）
+------------------------
+* 本文件与 `run-e2e.ps1` **只由 verify 改**；其他成员要加断言请把 diff 片段交给 verify 合并，
+  避免并发编辑撞出「调用点已写、def 还没落盘」的中间态（`NameError: _stream_probe` 真实发生过）。
+* verify 自己改的顺序固定为：先落 `def`/常量 → 再改调用点 → 最后删旧代码，保证任意中间态都能跑。
+* 长任务期间在文件头留一行 `# WIP by verify: <一句话>`，收尾时删掉。
+
+用法
+----
+  # 1) 只造音频 fixture（供 run-e2e.ps1 在启动服务前调用）
+  python e2e_acceptance.py prepare --music-dir <临时 music 根>
+
+  # 2) 跑断言矩阵
+  python e2e_acceptance.py run --base-url http://127.0.0.1:PORT \
+      --log <stderr.log> --log <stdout.log> --json-out <result.json>
+
+退出码：0 = 没有 FAIL；1 = 存在 FAIL；2 = 脚本自身异常。
+"""
+
+import argparse
+import concurrent.futures
+import hashlib
+import http.server
+import json
+import math
+import os
+import re
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import wave
+
+PASS = "PASS"
+FAIL = "FAIL"
+SKIP = "SKIP"
+
+ADMIN = "admin"
+ADMIN_PW = "admin"
+
+# ---------------------------------------------------------------------------
+# 有界重试（只给网络类断言）
+# ---------------------------------------------------------------------------
+# 设计口径：
+#   * 依赖外网/上游音源的断言用 net_assert()，失败最多再试 2 次，退避 1s / 3s；
+#   * 纯本地断言（healthz / 鉴权 / static / subsonic / fnos / 日志扫描）一律走
+#     rep.add()，**不重试**——把它们也重试等于拿重试掩盖真 bug；
+#   * 重试只改变「同一条断言重新探一次」，不动断言里的任何阈值或判定式。
+RETRY_MAX = 2                 # 最多重试次数（首次 + 2 次 = 共 3 次判定）
+RETRY_BACKOFF = (1.0, 3.0)    # 第 1 次 / 第 2 次重试前的等待秒数
+
+# 故障注入（默认关闭，只用于验证「重试与 FLAKY_FAIL 真的会红」）：
+#   E2E_FAULT=net:封面     → 名字含「封面」的网络类断言强制失败（会走完 2 次重试）
+#   E2E_FAULT=local:healthz → 名字含 healthz 的本地断言强制失败（只判一次，不许重试）
+FAULT_ENV = "E2E_FAULT"
+_FAULT_RAW = os.environ.get(FAULT_ENV, "").strip()
+
+
+def fault_target():
+    """把 E2E_FAULT 拆成 (kind, pattern)；空/非法返回 ("", "")。"""
+    if not _FAULT_RAW or ":" not in _FAULT_RAW:
+        return "", ""
+    kind, pat = _FAULT_RAW.split(":", 1)
+    return kind.strip().lower(), pat.strip()
+
+
+def fault_forced(kind, name):
+    """当前这条断言是否被指定故障注入。kind ∈ {net, local}。"""
+    k, pat = fault_target()
+    return bool(k) and k == kind and bool(pat) and (pat in name)
+
+
+# ---------------------------------------------------------------------------
+# HTTP 客户端（绕过系统代理，超时可控，永不抛异常）
+# ---------------------------------------------------------------------------
+class Resp(object):
+    def __init__(self, status, headers, raw, err=""):
+        self.status = status
+        self.headers = headers  # 全小写 key
+        self.raw = raw
+        self.err = err
+
+    @property
+    def text(self):
+        try:
+            return self.raw.decode("utf-8", "replace")
+        except Exception:
+            return ""
+
+    def json(self):
+        try:
+            return json.loads(self.text)
+        except Exception:
+            return None
+
+    @property
+    def ctype(self):
+        return self.headers.get("content-type", "")
+
+    def header(self, name):
+        return self.headers.get(name.lower(), "")
+
+
+# ---------------------------------------------------------------------------
+# 本机慢源 stub（t66）：给「慢速/半开上游 → 504」造一个可控上游
+# ---------------------------------------------------------------------------
+class SlowUpstream(object):
+    """线程版慢源，当 `?url=` 直链通道的上游用（`127.0.0.1` 已进白名单）。
+
+    * `/silent`：**连上但一个字都不回**（不响应头、不响应体，静默 120s）——
+      这才是 t54 那条 `read_timeout(30s)`/外层 timeout 真正能打断的「半开连接」，
+      断言期望 504；
+    * `/drip`：立刻回 200 + `Content-Length: 10MB`，此后**每 2s 吐 1KB**、永不结束。
+      它是「慢而不死」的合法长曲：只压单次读间隔（2s < 30s），**不该**被 30s 判死；
+    * `/fast`：立刻吐完 4096 B，作反向对照（证明不是把正常请求也判 504）。
+
+    端口用 `0` 让系统分配，避免与被测服务/并行会话撞端口。
+    """
+
+    DRIP_LENGTH = 10 * 1024 * 1024
+    DRIP_CHUNK = 1024
+    DRIP_INTERVAL = 2.0
+    SILENT_HOLD = 120.0
+    FAST_BYTES = 4096
+
+    def __init__(self):
+        self._httpd = None
+        self._thread = None
+        self.port = 0
+
+    @property
+    def base(self):
+        return "http://127.0.0.1:%d" % self.port
+
+    def start(self):
+        up = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                # 静音：否则每吐一块就往测试输出里打一行
+                pass
+
+            def do_GET(self):
+                if self.path.startswith("/fast"):
+                    body = b"\x00" * up.FAST_BYTES
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/mpeg")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path.startswith("/silent"):
+                    # 半开连接：应了 TCP，但既不回头也不吐字节。
+                    time.sleep(up.SILENT_HOLD)
+                    return
+                # /drip：故意「慢但活着」——1KB/2s 不会触发 idle 读超时，
+                # 只有「总时长上限」能中断它，正是 t54 那条 read_timeout(30s)。
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/mpeg")
+                self.send_header("Content-Length", str(up.DRIP_LENGTH))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+                chunk = b"\x00" * up.DRIP_CHUNK
+                sent = 0
+                try:
+                    while sent < up.DRIP_LENGTH:
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                        sent += len(chunk)
+                        time.sleep(up.DRIP_INTERVAL)
+                except Exception:
+                    return
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        httpd.daemon_threads = True
+        self._httpd = httpd
+        self.port = httpd.server_address[1]
+        self._thread = threading.Thread(
+            target=httpd.serve_forever, name="slow-upstream", daemon=True
+        )
+        self._thread.start()
+        return self
+
+    def stop(self):
+        for step in ("shutdown", "server_close"):
+            if self._httpd is None:
+                break
+            try:
+                getattr(self._httpd, step)()
+            except Exception:
+                pass
+        self._httpd = None
+
+
+class Http(object):
+    def __init__(self, base_url, timeout=20.0):
+        self.base = base_url.rstrip("/")
+        self.timeout = timeout
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def req(self, method, path, headers=None, body=None, timeout=None, read=0):
+        url = path if path.startswith("http") else self.base + path
+        hdrs = dict(headers or {})
+        data = None
+        if body is not None:
+            if isinstance(body, (bytes, bytearray)):
+                data = bytes(body)
+            else:
+                data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                hdrs.setdefault("Content-Type", "application/json")
+        r = urllib.request.Request(url, data=data, method=method)
+        for k, v in hdrs.items():
+            r.add_header(k, v)
+        try:
+            with self.opener.open(r, timeout=timeout or self.timeout) as resp:
+                raw = resp.read(read) if read else resp.read()
+                hd = dict((k.lower(), v) for k, v in resp.headers.items())
+                return Resp(resp.status, hd, raw)
+        except urllib.error.HTTPError as e:
+            try:
+                raw = e.read()
+            except Exception:
+                raw = b""
+            hd = dict((k.lower(), v) for k, v in (e.headers.items() if e.headers else []))
+            return Resp(e.code, hd, raw)
+        except Exception as e:  # URLError / socket timeout / 连接重置
+            return Resp(0, {}, b"", "%s: %s" % (type(e).__name__, e))
+
+    def get(self, path, headers=None, **kw):
+        return self.req("GET", path, headers=headers, **kw)
+
+    def post(self, path, body=None, headers=None, **kw):
+        return self.req("POST", path, headers=headers, body=body, **kw)
+
+
+# ---------------------------------------------------------------------------
+# 结果表
+# ---------------------------------------------------------------------------
+class Report(object):
+    def __init__(self):
+        self.rows = []
+        self.started = time.time()
+        self.retried = 0      # 打印过的 RETRY(...) 行数（每次重试 +1）
+        self.flaky = []       # 重试后仍 FAIL 的断言名 → 汇总里标 FLAKY_FAIL
+
+    def add(self, area, name, status, http, detail, retried=0):
+        # 本地类故障注入：命中则把 PASS 强制变 FAIL（证明「本地断言不许重试」也照样红）
+        if status == PASS and fault_forced("local", name):
+            status = FAIL
+            detail = "【故障注入 %s=local:%s】强制失败 | %s" % (
+                FAULT_ENV,
+                fault_target()[1],
+                detail,
+            )
+        flaky = bool(retried) and status == FAIL
+        if flaky:
+            self.flaky.append(name)
+        self.rows.append(
+            {
+                "area": area,
+                "name": name,
+                "status": status,
+                "http": http,
+                "detail": str(detail)[:600],
+                "retried": int(retried),
+                "flaky": flaky,
+            }
+        )
+        mark = {PASS: "PASS", FAIL: "FAIL", SKIP: "SKIP"}[status]
+        if flaky:
+            mark = "FLAKY_FAIL"
+        print("[%s] %-8s %-46s http=%s  %s" % (mark, area, name, http, str(detail)[:220]))
+
+    def counts(self):
+        c = {PASS: 0, FAIL: 0, SKIP: 0}
+        for r in self.rows:
+            c[r["status"]] = c.get(r["status"], 0) + 1
+        return c
+
+    def failed(self):
+        return [r for r in self.rows if r["status"] == FAIL]
+
+    def flaky_failed(self):
+        return [r for r in self.rows if r.get("flaky")]
+
+    def summary_lines(self):
+        c = self.counts()
+        return [
+            "TOTAL=%d  PASS=%d  FAIL=%d  SKIP=%d  RETRIED=%d  FLAKY_FAIL=%d  (%.1fs)"
+            % (
+                len(self.rows),
+                c[PASS],
+                c[FAIL],
+                c[SKIP],
+                self.retried,
+                len(self.flaky),
+                time.time() - self.started,
+            )
+        ]
+
+
+def brief(v, n=160):
+    if isinstance(v, (bytes, bytearray)):
+        s = bytes(v[:n]).decode("utf-8", "replace")
+    elif isinstance(v, str):
+        s = v
+    else:
+        s = json.dumps(v, ensure_ascii=False)
+    s = s.replace("\n", " ").replace("\r", " ")
+    return s[:n]
+
+
+def net_assert(rep, area, name, fn):
+    """网络类断言：fn() -> (status, http, detail)，失败最多重试 RETRY_MAX 次。
+
+    - 只有 FAIL 才会重试；PASS / SKIP 立即返回（SKIP 的语义不放宽、不降级）；
+    - 每次重试打印 ``RETRY(i/N) <断言名> 原因=<首败摘要> (等 Xs)``；
+    - 重试后通过 → 该条 PASS，detail 里带 retry 次数与首败摘要；
+    - 重试后仍失败 → 该条仍计 FAIL，并在汇总里进 FLAKY_FAIL（与一次就过可区分）。
+    """
+    def _once():
+        st, code, detail = fn()
+        if fault_forced("net", name):
+            return FAIL, code, "【故障注入 %s=net:%s】强制失败 | %s" % (
+                FAULT_ENV,
+                fault_target()[1],
+                detail,
+            )
+        return st, code, detail
+
+    first_fail = ""
+    tries = 0
+    status, code, detail = _once()
+    while status == FAIL and tries < RETRY_MAX:
+        if not first_fail:
+            first_fail = str(detail)
+        wait = RETRY_BACKOFF[min(tries, len(RETRY_BACKOFF) - 1)]
+        tries += 1
+        rep.retried += 1
+        print(
+            "RETRY(%d/%d) %s 原因=%s (等 %.0fs)"
+            % (tries, RETRY_MAX, name, brief(first_fail, 110), wait)
+        )
+        time.sleep(wait)
+        status, code, detail = _once()
+
+    if tries and status == PASS:
+        detail = "retry=%d 首败原因=%s | %s" % (tries, brief(first_fail, 90), detail)
+    elif tries:
+        detail = "retry=%d 仍失败 首败原因=%s | %s" % (tries, brief(first_fail, 90), detail)
+    rep.add(area, name, status, code, detail, retried=tries)
+
+
+# ---------------------------------------------------------------------------
+# fixture：造一个能被扫描器索引的最小 WAV（1 秒静音，8kHz/16bit 单声道）
+# ---------------------------------------------------------------------------
+def write_wav(path):
+    d = os.path.dirname(path)
+    if d and not os.path.isdir(d):
+        os.makedirs(d)
+    w = wave.open(path, "wb")
+    try:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(8000)
+        w.writeframes(b"\x00\x00" * 8000)
+    finally:
+        w.close()
+
+
+def mode_prepare(args):
+    root = args.music_dir
+    if not os.path.isdir(root):
+        os.makedirs(root)
+    files = [
+        os.path.join(root, "01 - 验收歌手 - 验收曲目.wav"),
+        os.path.join(root, "验收专辑A", "02 - 验收歌手 - 第二首验收曲目.wav"),
+        os.path.join(root, "验收专辑B", "03 - 另一位歌手 - 第三首验收曲目.wav"),
+    ]
+    for f in files:
+        if not os.path.exists(f):
+            write_wav(f)
+    print("fixture: %d 个音频文件已生成于 %s" % (len(files), root))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# 探测：外部网络是否可用（决定在线项 PASS/FAIL 还是 SKIP）
+# ---------------------------------------------------------------------------
+def probe_network(timeout=6.0):
+    probes = ["https://music.163.com/", "https://www.baidu.com/"]
+    for url in probes:
+        try:
+            r = urllib.request.Request(url, method="HEAD")
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+                r, timeout=timeout
+            ) as resp:
+                if resp.status < 500:
+                    return True, "%s -> %s" % (url, resp.status)
+        except urllib.error.HTTPError as e:
+            # 4xx 也说明网络是通的
+            return True, "%s -> %s" % (url, e.code)
+        except Exception as e:
+            last = "%s: %s" % (type(e).__name__, e)
+            continue
+    return False, "两次外网探测均失败（%s）" % last if "last" in dir() else "外网不可达"
+
+
+# ---------------------------------------------------------------------------
+# 原生 API
+# ---------------------------------------------------------------------------
+def check_native(ctx):
+    http, rep = ctx["http"], ctx["rep"]
+    auth = {"Authorization": "Bearer " + ctx["token"]} if ctx.get("token") else {}
+
+    def _magic(buf):
+        """按文件头嗅探真实图片类型（用于 MIME 一致性断言）。"""
+        if buf.startswith(b"\x89PNG"):
+            return "image/png"
+        if buf[:3] == b"\xff\xd8\xff":
+            return "image/jpeg"
+        if buf[:6] in (b"GIF87a", b"GIF89a"):
+            return "image/gif"
+        if buf[:4] == b"RIFF" and buf[8:12] == b"WEBP":
+            return "image/webp"
+        return "?"
+
+    r = http.get("/healthz")
+    ok = r.status == 200
+    rep.add("native", "GET /healthz", PASS if ok else FAIL, r.status, brief(r.text))
+
+    r = http.get("/api/online/status", headers=auth)
+    d = (r.json() or {}).get("data") or {}
+    backend = str(d.get("backend", ""))
+    ok = r.status == 200 and d.get("configured") is True and backend and backend != "unconfigured"
+    rep.add(
+        "native",
+        "GET /api/online/status",
+        PASS if ok else FAIL,
+        r.status,
+        "backend=%s configured=%s healthy=%s lxEnabled=%s"
+        % (backend, d.get("configured"), d.get("healthy"), d.get("lxEnabled")),
+    )
+    ctx["online_configured"] = ok
+
+    r = http.get("/api/online/health", headers=auth)
+    d = (r.json() or {}).get("data") or {}
+    ok = r.status == 200 and d.get("configured") is True
+    rep.add(
+        "native",
+        "GET /api/online/health",
+        PASS if ok else FAIL,
+        r.status,
+        "backend=%s sources=%d" % (d.get("backend"), len(d.get("sources") or [])),
+    )
+
+    # 未带凭证必须 401
+    r = http.get("/api/online/status")
+    rep.add(
+        "native",
+        "GET /api/online/status (无凭证应 401)",
+        PASS if r.status == 401 else FAIL,
+        r.status,
+        brief(r.text),
+    )
+
+    # /api/lx/status 必须是真实宿主/脚本状态，不再是恒定假桩。
+    # 形状对齐前端 `tingyu-web/src/api.rs` 的 `LxStatus`；这里只查
+    # 「字段齐 + 类型对 + enabled 与 enabledScripts 自洽」，值随环境变属正常。
+    r = http.get("/api/lx/status", headers=auth)
+    d = (r.json() or {}).get("data") or {}
+    keys_ok = all(
+        k in d
+        for k in (
+            "enabled",
+            "hostRunning",
+            "hostBase",
+            "scripts",
+            "enabledScripts",
+            "sources",
+            "note",
+        )
+    )
+    types_ok = (
+        isinstance(d.get("enabled"), bool)
+        and isinstance(d.get("hostRunning"), bool)
+        and isinstance(d.get("hostBase"), str)
+        and isinstance(d.get("scripts"), int)
+        and isinstance(d.get("enabledScripts"), int)
+        and isinstance(d.get("sources"), list)
+        and isinstance(d.get("note"), str)
+    )
+    # 两个字段必须自洽：有启用脚本 ⇔ enabled=true；sources 非空 ⇔ 有启用脚本
+    coherent = (
+        types_ok
+        and d.get("enabled") == (d.get("enabledScripts", 0) > 0)
+        and (bool(d.get("sources")) == bool(d.get("enabledScripts", 0)))
+        and (d.get("enabledScripts", 0) <= d.get("scripts", 0))
+    )
+    ok = r.status == 200 and keys_ok and coherent and bool(d.get("note"))
+    rep.add(
+        "native",
+        "GET /api/lx/status (真实宿主/脚本状态, 非假桩)",
+        PASS if ok else FAIL,
+        r.status,
+        "enabled=%s hostRunning=%s hostBase=%s scripts=%s enabledScripts=%s sources=%s note=%s"
+        % (
+            d.get("enabled"),
+            d.get("hostRunning"),
+            brief(d.get("hostBase"), 24),
+            d.get("scripts"),
+            d.get("enabledScripts"),
+            d.get("sources"),
+            brief(d.get("note"), 40),
+        ),
+    )
+
+    # 在线搜索：形状契约（items 是数组）——依赖上游音源 → 可重试
+    def _p_search():
+        r = http.get(
+            "/api/online/search?"
+            + urllib.parse.urlencode({"q": "周杰伦 晴天", "limit": 8}),
+            headers=auth,
+            timeout=60,
+        )
+        d = (r.json() or {}).get("data") or {}
+        items = d.get("items")
+        if items is None:
+            items = d.get("tracks")
+        ok = r.status == 200 and isinstance(items, list)
+        ctx["online_items"] = items or []
+        ctx["online_search_status"] = r.status
+        return (
+            PASS if ok else FAIL,
+            r.status,
+            "items=%d total=%s partial=%s errors=%d"
+            % (
+                len(items or []),
+                d.get("total"),
+                d.get("partial"),
+                len(d.get("errors") or []),
+            ),
+        )
+
+    net_assert(rep, "native", "GET /api/online/search?q=周杰伦 晴天", _p_search)
+    items = ctx["online_items"]
+    ok = ctx.get("online_search_status") == 200 and isinstance(items, list)
+    if ok and items:
+        it = items[0]
+        keys = ["source", "id", "name", "singer", "duration", "cover"]
+        missing = [k for k in keys if k not in it]
+        rep.add(
+            "native",
+            "在线搜索结果字段与前端对齐",
+            PASS if not missing else FAIL,
+            r.status,
+            "首条 keys=%s missing=%s" % (",".join(sorted(it.keys())[:12]), missing),
+        )
+
+    # url：参数校验（无需外网）
+    r = http.get("/api/online/url?id=whatever", headers=auth)
+    rep.add(
+        "native",
+        "GET /api/online/url (缺 source 应 400)",
+        PASS if r.status == 400 else FAIL,
+        r.status,
+        brief(r.text),
+    )
+
+    # url / lyric / cover：依赖外网
+    items = [it for it in (ctx["online_items"] or []) if it.get("source") and it.get("id")]
+    net_ok, net_note = ctx["net_ok"], ctx["net_note"]
+
+    if not net_ok:
+        for name in [
+            "GET /api/online/url (取直链)",
+            "GET /api/online/lyric (取歌词)",
+            "GET /api/online/cover (取封面)",
+        ]:
+            rep.add("native", name, SKIP, "-", "外网不可达：" + net_note)
+    else:
+        # ---- 直链：逐个候选源试，任一成功即 PASS（单源失效属正常抖动）
+        if not items:
+            rep.add(
+                "native",
+                "GET /api/online/url (取直链)",
+                SKIP,
+                "-",
+                "在线搜索无结果，拿不到 source:id（外网不可用或源站限流）",
+            )
+        else:
+            def _p_url():
+                hit, last, tried = None, "", []
+                for it in items[:6]:
+                    qs = urllib.parse.urlencode(
+                        {
+                            "source": it["source"],
+                            "id": it["id"],
+                            "name": it.get("name", ""),
+                            "singer": it.get("singer", ""),
+                            "album": it.get("album", ""),
+                            "duration": it.get("duration") or 0,
+                        }
+                    )
+                    r = http.get("/api/online/url?" + qs, headers=auth, timeout=60)
+                    d = (r.json() or {}).get("data") or {}
+                    url = ((d.get("item") or {}).get("url") or d.get("url") or "").strip()
+                    tried.append(it["source"])
+                    if r.status == 200 and url:
+                        hit = (r.status, it, url)
+                        break
+                    last = "http=%s %s" % (r.status, brief(r.text, 160))
+                if hit:
+                    st, it, url = hit
+                    return (
+                        PASS,
+                        st,
+                        "source=%s url=%s" % (it["source"], brief(url, 110)),
+                    )
+                return (
+                    SKIP,
+                    "-",
+                    "候选中无源给出可播放直链（试过 %s）：%s" % (",".join(tried), last),
+                )
+
+            net_assert(rep, "native", "GET /api/online/url (取直链)", _p_url)
+
+        # ---- 歌词：缺参校验（不需外网）→ 逐个候选试取
+        r = http.get("/api/online/lyric?source=wy", headers=auth)
+        rep.add(
+            "native",
+            "GET /api/online/lyric (缺 name 应 400)",
+            PASS if r.status == 400 else FAIL,
+            r.status,
+            brief(r.text),
+        )
+
+        def _p_lyric():
+            hit, last = None, ""
+            for it in items[:5]:
+                qs = urllib.parse.urlencode(
+                    {
+                        "source": it["source"],
+                        "name": it.get("name") or "晴天",
+                        "singer": it.get("singer") or "周杰伦",
+                    }
+                )
+                r = http.get("/api/online/lyric?" + qs, headers=auth, timeout=45)
+                d = (r.json() or {}).get("data") or {}
+                text = d.get("lyric")
+                if r.status == 200 and isinstance(text, str):
+                    hit = (r.status, it, text)
+                    break
+                last = "http=%s %s" % (r.status, brief(r.text, 120))
+            if hit:
+                st, it, text = hit
+                return (
+                    PASS,
+                    st,
+                    "source=%s has_lyric=%s len=%d"
+                    % (it["source"], bool(text.strip()), len(text)),
+                )
+            return SKIP, "-", "候选源均未给出歌词：%s" % last
+
+        net_assert(rep, "native", "GET /api/online/lyric (取歌词)", _p_lyric)
+
+        # ---- 封面 1/3：源站给的封面地址（很多源本来就不给 → SKIP）
+        if items:
+            sid = "%s:%s" % (items[0]["source"], items[0]["id"])
+
+            def _p_cover_src():
+                r = http.get(
+                    "/api/online/cover?id=" + urllib.parse.quote(sid),
+                    headers=auth,
+                    timeout=45,
+                )
+                if r.status == 200 and r.ctype.startswith("image/"):
+                    return (
+                        PASS,
+                        r.status,
+                        "content-type=%s bytes=%d" % (r.ctype, len(r.raw)),
+                    )
+                return SKIP, r.status, "该源未返回封面地址：" + brief(r.text, 140)
+
+            net_assert(rep, "native", "GET /api/online/cover (源站封面地址)", _p_cover_src)
+
+        # ---- 封面 2/3：直链通道（`id=http(s)://…`，不需要音源）
+        img = "https://www.baidu.com/img/flexible/logo/pc/result.png"
+        qimg = urllib.parse.quote(img, safe="")
+        box = {}
+
+        def _p_cover_direct():
+            r = http.get("/api/online/cover?id=" + qimg, headers=auth, timeout=45)
+            box["r"] = r
+            if r.status == 200 and r.ctype.startswith("image/") and r.raw:
+                return (
+                    PASS,
+                    r.status,
+                    "content-type=%s bytes=%d" % (r.ctype, len(r.raw)),
+                )
+            return SKIP, r.status, "直链图床不可达：" + brief(r.text, 140)
+
+        net_assert(rep, "native", "GET /api/online/cover (直链通道)", _p_cover_direct)
+        r = box.get("r")
+        if r is not None and r.status == 200 and r.ctype.startswith("image/") and r.raw:
+            real = _magic(r.raw)
+            rep.add(
+                "native",
+                "封面 MIME 与实际字节一致",
+                PASS if r.ctype == real else FAIL,
+                r.status,
+                "字节嗅探=%s 响应头=%s" % (real, r.ctype),
+            )
+
+        # ---- 封面 3/3：size 参数契约（前端按像素传 300/800）
+        def _p_cover_size():
+            r = http.get(
+                "/api/online/cover?id=" + qimg + "&size=300",
+                headers=auth,
+                timeout=45,
+            )
+            ok2 = r.status == 200 and r.ctype.startswith("image/")
+            return (
+                PASS if ok2 else FAIL,
+                r.status,
+                ("content-type=%s bytes=%d" % (r.ctype, len(r.raw)))
+                if ok2
+                else brief(r.text, 200),
+            )
+
+        net_assert(
+            rep, "native", "GET /api/online/cover?size=300 (尺寸参数契约)", _p_cover_size
+        )
+
+        # ---- 封面 4/5（t56 改：选材确定化 + 三档判读）
+        # 通过条件（同步写进 docs/rust-e2e-acceptance.md 的断言说明）：
+        #   只用「搜索结果里 cover 字段非空」的条目构造 `source:id`——搜索结果排序本身不稳定，
+        #   拿一条压根没有封面的条目（如 netease）去断言必然 404，那是选材问题不是回归。
+        #   200 + image/* + 魔数一致 → PASS；404 且命中文案②③（该源没有可用封面地址 /
+        #   该源不支持按 id 取封面）→ SKIP；命中文案①（源里查不到这首歌）或 5xx/超时 → FAIL。
+        def _p_cover_search():
+            cands = [it for it in items[:10] if (it.get("cover") or "").strip()]
+            if not cands:
+                return (
+                    SKIP,
+                    "-",
+                    "本次搜索无带封面的条目（%d 条候选 cover 全空），跳过选材型断言"
+                    % len(items),
+                )
+            tried = []
+            for it in cands[:3]:
+                cid = "%s:%s" % (it["source"], it["id"])
+                r2 = http.get(
+                    "/api/online/cover?"
+                    + urllib.parse.urlencode({"id": cid, "size": 300}),
+                    headers=auth,
+                    timeout=45,
+                )
+                real = _magic(r2.raw)
+                tried.append("%s:%s→%s" % (it["source"], it["id"], r2.status))
+                if r2.status == 200 and r2.ctype.startswith("image/") and real != "?":
+                    return (
+                        PASS if r2.ctype == real else FAIL,
+                        r2.status,
+                        "source=%s content-type=%s 字节嗅探=%s bytes=%d"
+                        " x-cover-size-applied=%s"
+                        % (
+                            it["source"],
+                            r2.ctype,
+                            real,
+                            len(r2.raw),
+                            r2.header("x-cover-size-applied"),
+                        ),
+                    )
+                txt = r2.text or ""
+                if r2.status == 404 and (
+                    "该源没有可用的封面地址" in txt or "该源不支持按 id 取封面" in txt
+                ):
+                    continue  # 源能力缺口：换下一个「本来有封面」的候选
+                if r2.status == 404 and "源里查不到这首歌" in txt:
+                    return FAIL, r2.status, "源里查不到这首歌（选材已带 cover）：%s" % brief(txt, 160)
+                if r2.status is None or r2.status >= 500:
+                    return FAIL, r2.status, "5xx/超时：%s" % brief(txt or str(r2.err), 160)
+            return SKIP, "-", "候选源均报「无可用封面」：%s" % "; ".join(tried)
+
+        net_assert(
+            rep,
+            "native",
+            "GET /api/online/cover?id=搜索结果&size=300 (像素语义+MIME)",
+            _p_cover_search,
+        )
+
+        # ---- 封面 5/5（t56 新增）：不吃搜索结果排序的确定性硬断言
+        # `source:name|singer` 对 kugou 稳定可取图（t15 基线 16,840 B，bridge 本轮复测逐字节一致）。
+        # 这条任何情况下都不许 SKIP——否则「封面链路整体坏掉」会被 SKIP 掩盖。
+        def _p_cover_hard():
+            cid = "kugou:最佳损友|陈奕迅"
+            r2 = http.get(
+                "/api/online/cover?" + urllib.parse.urlencode({"id": cid}),
+                headers=auth,
+                timeout=45,
+            )
+            real = _magic(r2.raw)
+            if r2.status == 200 and r2.ctype.startswith("image/") and real == r2.ctype:
+                return (
+                    PASS,
+                    r2.status,
+                    "content-type=%s 字节嗅探=%s bytes=%d"
+                    % (r2.ctype, real, len(r2.raw)),
+                )
+            return (
+                FAIL,
+                r2.status,
+                "确定性选材取图失败（此条不许 SKIP）：%s" % brief(r2.text, 180),
+            )
+
+        net_assert(
+            rep,
+            "native",
+            "GET /api/online/cover?id=kugou:最佳损友|陈奕迅 (确定性硬断言)",
+            _p_cover_hard,
+        )
+
+    # ---- 榜单：本地榜单目录（不依赖外网）
+    r = http.get("/api/online/charts?type=hot&limit=10", headers=auth, timeout=45)
+    d = (r.json() or {}).get("data")
+    n = -1
+    if isinstance(d, dict):
+        n = len(d.get("items") or [])
+    elif isinstance(d, list):
+        n = len(d)
+    rep.add(
+        "native",
+        "GET /api/online/charts (榜单)",
+        PASS if r.status == 200 and n > 0 else FAIL,
+        r.status,
+        "items=%s count=%s"
+        % (n, d.get("count") if isinstance(d, dict) else "-"),
+    )
+
+    # ---- 前端实际调用的在线链路（tingyu-web/src/api.rs）
+    def _data(resp):
+        d = (resp.json() or {}).get("data")
+        return d if isinstance(d, dict) else {}
+
+    def _p_artists():
+        ra = http.get(
+            "/api/online/artists?" + urllib.parse.urlencode({"q": "周杰伦"}),
+            headers=auth,
+            timeout=45,
+        )
+        got = _data(ra).get("items")
+        return (
+            PASS if ra.status == 200 and isinstance(got, list) and got else FAIL,
+            ra.status,
+            "artists=%s"
+            % (len(got) if isinstance(got, list) else brief(ra.text, 140)),
+        )
+
+    net_assert(rep, "native", "GET /api/online/artists (歌手检索)", _p_artists)
+
+    def _p_playlist():
+        rp = http.get(
+            "/api/online/playlist/search?"
+            + urllib.parse.urlencode({"q": "周杰伦", "limit": 6, "source": "wy"}),
+            headers=auth,
+            timeout=45,
+        )
+        got = _data(rp).get("items")
+        return (
+            PASS if rp.status == 200 and isinstance(got, list) else FAIL,
+            rp.status,
+            "items=%s" % (len(got) if isinstance(got, list) else brief(rp.text, 140)),
+        )
+
+    net_assert(rep, "native", "GET /api/online/playlist/search (歌单检索)", _p_playlist)
+
+    first = items[0] if items else None
+    if not first:
+        for nm in [
+            "GET /api/online/chart (榜单详情)",
+            "GET /api/online/resolve (取链+标签)",
+        ]:
+            rep.add("native", nm, SKIP, "-", "在线搜索无结果，缺少 source:id")
+    else:
+        def _p_chart():
+            qs = urllib.parse.urlencode(
+                {"source": first["source"], "id": first["id"], "fresh": 1}
+            )
+            rc = http.get("/api/online/chart?" + qs, headers=auth, timeout=60)
+            got = _data(rc).get("items")
+            return (
+                PASS if rc.status == 200 and isinstance(got, list) and got else FAIL,
+                rc.status,
+                "items=%s" % (len(got) if isinstance(got, list) else brief(rc.text, 160)),
+            )
+
+        net_assert(rep, "native", "GET /api/online/chart (榜单详情)", _p_chart)
+
+        def _p_resolve():
+            qs = urllib.parse.urlencode(
+                {
+                    "source": first["source"],
+                    "id": first["id"],
+                    "name": first.get("name", ""),
+                    "singer": first.get("singer", ""),
+                    "album": first.get("album", ""),
+                    "quality": "320k",
+                }
+            )
+            rr = http.get("/api/online/resolve?" + qs, headers=auth, timeout=60)
+            item = _data(rr).get("item") or {}
+            url = (item.get("url") or "").strip()
+            ok2 = rr.status == 200 and bool(url)
+            return (
+                PASS if ok2 else (SKIP if not net_ok else FAIL),
+                rr.status,
+                "ext=%s quality=%s url=%s"
+                % (
+                    item.get("ext"),
+                    item.get("quality"),
+                    brief(url, 80) if ok2 else brief(rr.text, 160),
+                ),
+            )
+
+        net_assert(rep, "native", "GET /api/online/resolve (取链+标签)", _p_resolve)
+
+    meta_src = (first or {}).get("source") or "netease"
+    meta_id = (first or {}).get("id") or "2668397359"
+
+    def _p_meta():
+        rm = http.post(
+            "/api/online/meta",
+            body={
+                "items": [
+                    {
+                        "source": meta_src,
+                        "id": meta_id,
+                        "name": (first or {}).get("name") or "晴天",
+                        "singer": (first or {}).get("singer") or "周杰伦",
+                    }
+                ]
+            },
+            headers=auth,
+        )
+        metas = _data(rm).get("items") or []
+        m0 = metas[0] if metas and isinstance(metas[0], dict) else {}
+        dur = m0.get("duration") or 0
+        return (
+            PASS if rm.status == 200 and dur else (SKIP if rm.status == 0 else FAIL),
+            rm.status,
+            "duration=%s size=%s" % (dur, m0.get("size", "-")),
+        )
+
+    net_assert(rep, "native", "POST /api/online/meta (补时长/大小)", _p_meta)
+
+    # 前端设置页会请求 /api/online/setup（tingyu-web/src/api.rs）
+    r = http.get("/api/online/setup", headers=auth, timeout=30)
+    rep.add(
+        "native",
+        "GET /api/online/setup (前端设置页)",
+        PASS if r.status == 200 else FAIL,
+        r.status,
+        brief(r.text, 160),
+    )
+
+    # t11 新增：setup 自检形状（t10 的 "setup" 分派臂）
+    d = _data(r)
+    shape_ok = (
+        isinstance(d.get("ready"), bool)
+        and isinstance(d.get("missing"), list)
+        and isinstance(d.get("hints"), list)
+    )
+    rep.add(
+        "native",
+        "GET /api/online/setup (自检形状 ready/missing/hints)",
+        PASS if r.status == 200 and shape_ok else FAIL,
+        r.status,
+        "ready=%s sources=%s scripts=%s missing=%d hints=%d"
+        % (
+            d.get("ready"),
+            d.get("sources"),
+            d.get("scripts"),
+            len(d.get("missing") or []),
+            len(d.get("hints") or []),
+        ),
+    )
+
+    # t24 新增：host.canStart 必须是「装了且没在跑」。
+    # 后端原本直通 host_status() 的 canStart（只表示"允许拉起子进程"），宿主在跑时
+    # 仍回 true，前端就把"启动"按钮显示成可点。这里锁住对外语义。
+    host = d.get("host") or {}
+    expect_start = bool(host.get("installed")) and not bool(host.get("running"))
+    rep.add(
+        "native",
+        "GET /api/online/setup (host.canStart = installed && !running)",
+        PASS if r.status == 200 and host.get("canStart") == expect_start else FAIL,
+        r.status,
+        "installed=%s running=%s canStart=%s startable=%s 期望=%s"
+        % (
+            host.get("installed"),
+            host.get("running"),
+            host.get("canStart"),
+            host.get("startable"),
+            expect_start,
+        ),
+    )
+
+    # t24 新增：前端资产必须是 Leptos（trunk dist），不能是 Go 树里的旧前端。
+    # 判据取「只有 Leptos 产物才有」的三样：/tingyu-web.js、modulepreload、
+    # wasm 的 type 标注；同时断言 Go 旧前端的招牌 `style.css?v=__ASSET_V__` 不在。
+    r = http.get("/", timeout=30)
+    body = r.text or ""
+    leptos_ok = (
+        r.status == 200
+        and "/tingyu-web.js" in body
+        and "modulepreload" in body
+        and 'type="application/wasm"' in body
+        and "__ASSET_V__" not in body
+    )
+    rep.add(
+        "native",
+        "GET / (Leptos dist，非 Go 旧前端)",
+        PASS if leptos_ok else FAIL,
+        r.status,
+        "bytes=%d /tingyu-web.js=%s modulepreload=%s wasm_type=%s go_marker=%s"
+        % (
+            len(body),
+            "/tingyu-web.js" in body,
+            "modulepreload" in body,
+            'type="application/wasm"' in body,
+            "__ASSET_V__" in body,
+        ),
+    )
+
+    r = http.get("/tingyu-web_bg.wasm", timeout=60)
+    rep.add(
+        "native",
+        "GET /tingyu-web_bg.wasm (Content-Type: application/wasm)",
+        PASS if r.status == 200 and r.ctype.split(";")[0].strip() == "application/wasm" else FAIL,
+        r.status,
+        "content-type=%s bytes=%d" % (r.ctype, len(r.raw)),
+    )
+
+    r = http.get("/tingyu-web.js", timeout=30)
+    rep.add(
+        "native",
+        "GET /tingyu-web.js (200 + JS MIME)",
+        PASS
+        if r.status == 200 and r.ctype.split(";")[0].strip() in ("text/javascript", "application/javascript")
+        else FAIL,
+        r.status,
+        "content-type=%s bytes=%d" % (r.ctype, len(r.raw)),
+    )
+
+    # t11 新增：setup/install 必须 200（t10 的 "setup.install" 分派臂），不是 400/500
+    r = http.post("/api/online/setup/install", body={}, headers=auth, timeout=90)
+    d = _data(r)
+    inst, skip = d.get("installed"), d.get("skipped")
+    ok = r.status == 200 and (isinstance(inst, list) or isinstance(skip, list))
+    rep.add(
+        "native",
+        "POST /api/online/setup/install (永远 200)",
+        PASS if ok else FAIL,
+        r.status,
+        "installed=%s skipped=%s reason=%s"
+        % (
+            len(inst) if isinstance(inst, list) else inst,
+            len(skip) if isinstance(skip, list) else skip,
+            brief(d.get("reason"), 60),
+        ),
+    )
+
+    # 洛雪
+    r = http.get("/api/lx/scripts", headers=auth)
+    d = (r.json() or {}).get("data") or {}
+    scripts = d.get("scripts")
+    if scripts is None and isinstance(d, list):
+        scripts = d
+    ok = r.status == 200 and isinstance(scripts, list)
+    rep.add(
+        "native",
+        "GET /api/lx/scripts",
+        PASS if ok else FAIL,
+        r.status,
+        "scripts=%d host=%s backend=%s"
+        % (len(scripts or []), brief(d.get("host"), 80), d.get("backend")),
+    )
+
+    r = http.get("/api/lx/status", headers=auth)
+    d = (r.json() or {}).get("data") or {}
+    ok = r.status == 200 and "enabled" in d
+    rep.add(
+        "native",
+        "GET /api/lx/status",
+        PASS if ok else FAIL,
+        r.status,
+        "enabled=%s note=%s" % (d.get("enabled"), brief(d.get("note"), 60)),
+    )
+
+    # 曲库
+    r = http.get("/api/track/list?limit=10", headers=auth)
+    d = (r.json() or {}).get("data") or {}
+    items = d.get("items") or d.get("tracks") or []
+    rep.add(
+        "native",
+        "GET /api/track/list (扫描结果非空)",
+        PASS if r.status == 200 and len(items) >= 1 else FAIL,
+        r.status,
+        "items=%d total=%s" % (len(items), d.get("total")),
+    )
+    if items:
+        ctx["track"] = items[0]
+        rep.add(
+            "native",
+            "扫描后曲目字段自洽",
+            PASS if items[0].get("title") and items[0].get("id") else FAIL,
+            200,
+            "title=%s format=%s duration=%s"
+            % (items[0].get("title"), items[0].get("format"), items[0].get("duration")),
+        )
+
+    r = http.get("/api/album/list?limit=10", headers=auth)
+    rep.add(
+        "native",
+        "GET /api/album/list",
+        PASS if r.status == 200 else FAIL,
+        r.status,
+        brief((r.json() or {}).get("data"), 120),
+    )
+
+    # ---- 本地封面（回归 t35）
+    # 落盘口径：`CoverStore::put()` / `upload_cover` 写的是 `key + sniff_ext`，
+    # 而库里/接口给的 key 只有 `v3<hex>` 这一截 —— 读侧必须能补全后缀。
+    # 旧实现直接 join(key) 读，无扩展名的 key 全 404，前端本地封面全挂。
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 240   # 只需魔数 + ≥128B（服务端按字节判 MIME）
+    bnd = "----tingyue2ecover"
+    mp_body = (
+        (
+            '--%s\r\nContent-Disposition: form-data; name="file"; filename="c.png"\r\n'
+            "Content-Type: image/png\r\n\r\n" % bnd
+        ).encode()
+        + png
+        + ("\r\n--%s--\r\n" % bnd).encode()
+    )
+    up_hdrs = dict(auth)
+    up_hdrs["Content-Type"] = "multipart/form-data; boundary=" + bnd
+    ru = http.post("/api/covers/upload", body=mp_body, headers=up_hdrs)
+    du = (ru.json() or {}).get("data") or {}
+    ckey = (du.get("coverKey") or "").strip()
+    rep.add(
+        "native",
+        "POST /api/covers/upload (返回 coverKey)",
+        PASS if ru.status == 200 and ckey else FAIL,
+        ru.status,
+        "coverKey=%s coverId=%s" % (ckey, du.get("coverId")),
+    )
+    if ckey:
+        r1 = http.get("/api/cover/" + urllib.parse.quote(ckey), headers=auth)
+        ct = r1.header("content-type")
+        rep.add(
+            "native",
+            "GET /api/cover/<无扩展名 key> (本地封面 200)",
+            PASS if r1.status == 200 and ct.startswith("image/") else FAIL,
+            r1.status,
+            "key=%s content-type=%s bytes=%d" % (ckey, ct, len(r1.raw)),
+        )
+        r2 = http.get("/api/cover/" + urllib.parse.quote(ckey) + ".png", headers=auth)
+        rep.add(
+            "native",
+            "GET /api/cover/<key>.png (带扩展名旧链接仍 200)",
+            PASS if r2.status == 200 and r2.header("content-type").startswith("image/")
+            else FAIL,
+            r2.status,
+            "content-type=%s bytes=%d" % (r2.header("content-type"), len(r2.raw)),
+        )
+        r3 = http.get("/api/cover/" + urllib.parse.quote("v3" + "0" * 20), headers=auth)
+        rep.add(
+            "native",
+            "GET /api/cover/<不存在的 key> (404)",
+            PASS if r3.status == 404 else FAIL,
+            r3.status,
+            brief(r3.text, 60),
+        )
+        r4 = http.get("/api/cover/..%2F..%2Fetc%2Fpasswd", headers=auth)
+        rep.add(
+            "native",
+            "GET /api/cover/../.. (路径穿越 → 404，补全逻辑不得绕过拦截)",
+            PASS if r4.status == 404 else FAIL,
+            r4.status,
+            brief(r4.text, 60),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Subsonic
+# ---------------------------------------------------------------------------
+def check_subsonic(ctx):
+    http, rep = ctx["http"], ctx["rep"]
+    qs = "u=%s&p=%s&v=1.16.1&c=e2e&f=json" % (ADMIN, ADMIN_PW)
+
+    r = http.get("/rest/ping.view?" + qs)
+    body = r.json() or {}
+    sr = body.get("subsonic-response") or {}
+    ok = r.status == 200 and sr.get("status") == "ok"
+    rep.add(
+        "subsonic",
+        "GET /rest/ping.view (f=json)",
+        PASS if ok else FAIL,
+        r.status,
+        "status=%s version=%s type=%s"
+        % (sr.get("status"), sr.get("version"), sr.get("type")),
+    )
+
+    r = http.get("/rest/getAlbumList2.view?" + qs + "&type=newest&size=10")
+    body = r.json() or {}
+    sr = body.get("subsonic-response") or {}
+    ok = r.status == 200 and sr.get("status") == "ok" and "albumList2" in sr
+    albums = ((sr.get("albumList2") or {}).get("album") or [])
+    rep.add(
+        "subsonic",
+        "GET /rest/getAlbumList2.view",
+        PASS if ok else FAIL,
+        r.status,
+        "status=%s albums=%d" % (sr.get("status"), len(albums)),
+    )
+
+    # XML 通道（官方客户端默认走 XML）
+    r = http.get("/rest/getAlbumList2.view?u=%s&p=%s&v=1.16.1&c=e2e&type=newest" % (ADMIN, ADMIN_PW))
+    ok = r.status == 200 and "<albumList2" in r.text and 'status="ok"' in r.text
+    rep.add(
+        "subsonic",
+        "GET /rest/getAlbumList2.view (XML)",
+        PASS if ok else FAIL,
+        r.status,
+        brief(r.text, 140),
+    )
+
+    r = http.get("/rest/getScanStatus.view?" + qs)
+    sr = (r.json() or {}).get("subsonic-response") or {}
+    rep.add(
+        "subsonic",
+        "GET /rest/getScanStatus.view",
+        PASS if r.status == 200 and sr.get("status") == "ok" else FAIL,
+        r.status,
+        "status=%s scanning=%s" % (sr.get("status"), (sr.get("scanStatus") or {}).get("scanning")),
+    )
+
+
+# ---------------------------------------------------------------------------
+# FNOS 兼容层
+# ---------------------------------------------------------------------------
+def check_fnos(ctx):
+    http, rep = ctx["http"], ctx["rep"]
+    pwd_hex = hashlib.sha256(ADMIN_PW.encode("utf-8")).hexdigest()
+    body = {
+        "username": ADMIN,
+        "password": pwd_hex,
+        "deviceId": "a" * 32,
+    }
+    r = http.post("/music/api/v1/user/password-login", body=body)
+    d = r.json() or {}
+    data = d.get("data") or {}
+    token = data.get("userToken") or ""
+    ok = r.status == 200 and d.get("code") == 0 and len(token) >= 16
+    rep.add(
+        "fnos",
+        "POST /music/api/v1/user/password-login (sha256)",
+        PASS if ok else FAIL,
+        r.status,
+        "code=%s token_len=%d set-cookie=%s"
+        % (d.get("code"), len(token), "music-token" in r.header("set-cookie")),
+    )
+    if not ok:
+        return
+    ctx["fnos_token"] = token
+    ck = {"Cookie": "music-token=" + token}
+
+    r = http.get("/music/api/v1/track/list?page=1&size=10", headers=ck)
+    d = r.json() or {}
+    lst = (d.get("data") or {}).get("list") or []
+    ok = r.status == 200 and d.get("code") == 0 and isinstance(lst, list) and len(lst) >= 1
+    rep.add(
+        "fnos",
+        "GET /music/api/v1/track/list",
+        PASS if ok else FAIL,
+        r.status,
+        "code=%s list=%d" % (d.get("code"), len(lst)),
+    )
+    guid = ""
+    if lst:
+        guid = lst[0].get("guid") or ""
+        rep.add(
+            "fnos",
+            "track/list 字段与飞牛客户端对齐",
+            PASS if lst[0].get("title") and guid else FAIL,
+            200,
+            "guid=%s title=%s duration=%s" % (guid, lst[0].get("title"), lst[0].get("duration")),
+        )
+
+    # 详情
+    if guid:
+        r = http.get("/music/api/v1/track/metadata?guid=" + urllib.parse.quote(guid), headers=ck)
+        d = r.json() or {}
+        tr = (d.get("data") or {}).get("track") or {}
+        ok = r.status == 200 and d.get("code") == 0 and tr.get("guid") == guid
+        rep.add(
+            "fnos",
+            "GET /music/api/v1/track/metadata (详情)",
+            PASS if ok else FAIL,
+            r.status,
+            "code=%s guid=%s" % (d.get("code"), tr.get("guid")),
+        )
+
+        # 播放流：Range
+        r = http.get(
+            "/music/api/v1/track/stream?guid=" + urllib.parse.quote(guid),
+            headers=dict(ck, **{"Range": "bytes=0-1023"}),
+            read=1024,
+        )
+        cr = r.header("content-range")
+        ok = r.status == 206 and cr.startswith("bytes 0-1023/")
+        rep.add(
+            "fnos",
+            "GET /music/api/v1/track/stream (Range 206)",
+            PASS if ok else FAIL,
+            r.status,
+            "content-range=%s content-type=%s bytes=%d" % (cr, r.ctype, len(r.raw)),
+        )
+
+        # 封面（fixture WAV 无内嵌封面 → 无图时记 SKIP）
+        r = http.get(
+            "/music/api/v1/static/cover?coverId=track_" + urllib.parse.quote(guid) + "&size=800",
+            headers=ck,
+        )
+        if r.status == 200 and r.ctype.startswith("image/"):
+            rep.add(
+                "fnos",
+                "GET /music/api/v1/static/cover",
+                PASS,
+                r.status,
+                "content-type=%s bytes=%d" % (r.ctype, len(r.raw)),
+            )
+        else:
+            rep.add(
+                "fnos",
+                "GET /music/api/v1/static/cover",
+                SKIP,
+                r.status,
+                "验收素材是无内嵌封面的合成 WAV，故无图可取：" + brief(r.text, 120),
+            )
+
+    # 专辑列表
+    r = http.get("/music/api/v1/album/list?page=1&size=10", headers=ck)
+    d = r.json() or {}
+    rep.add(
+        "fnos",
+        "GET /music/api/v1/album/list",
+        PASS if r.status == 200 and d.get("code") == 0 else FAIL,
+        r.status,
+        "code=%s list=%d"
+        % (d.get("code"), len((d.get("data") or {}).get("list") or [])),
+    )
+
+    # 歌词列表（无歌词也应 code 0）
+    r = http.get("/music/api/v1/lyric/list?guid=" + urllib.parse.quote(guid or ""), headers=ck)
+    d = r.json() or {}
+    rep.add(
+        "fnos",
+        "GET /music/api/v1/lyric/list",
+        PASS if r.status == 200 and d.get("code") == 0 else FAIL,
+        r.status,
+        "code=%s list=%d"
+        % (d.get("code"), len((d.get("data") or {}).get("list") or [])),
+    )
+
+    # 未登录必须**真 HTTP 401** + Go 原文案（`compat.go:203`；t58 前是 200+code 401）
+    r = http.get("/music/api/v1/track/list?page=1&size=10")
+    d = r.json() or {}
+    rep.add(
+        "fnos",
+        "GET /music/api/v1/track/list (无 Cookie 应 401)",
+        PASS if r.status == 401 and d.get("code") == 401 else FAIL,
+        r.status,
+        "code=%s msg=%s" % (d.get("code"), brief(d.get("msg"), 60)),
+    )
+
+    # ---- 系统 / 会话端点（t16 §13 P0-2：官方 App 登录后立刻读的那批）---------
+    # 缺一条客户端就落到兜底 HTML，把服务端判「音乐应用版本过低」。
+    # 公开三条：initialization/state、sys/config、sys/info（不带 Cookie 也要通）。
+    r = http.get("/music/api/v1/initialization/state")
+    d = r.json() or {}
+    ds = d.get("data") or {}
+    ok = r.status == 200 and d.get("code") == 0 and ds.get("initialized") is True
+    rep.add(
+        "fnos",
+        "GET /music/api/v1/initialization/state (公开)",
+        PASS if ok else FAIL,
+        r.status,
+        "code=%s initialized=%s state=%s serverVersion=%s"
+        % (d.get("code"), ds.get("initialized"), ds.get("state"), ds.get("serverVersion")),
+    )
+
+    r = http.get("/music/api/v1/sys/config")
+    d = r.json() or {}
+    ds = d.get("data") or {}
+    caps = ds.get("capabilities")
+    cfg = ds.get("config") or {}
+    ok = (
+        r.status == 200
+        and d.get("code") == 0
+        and isinstance(caps, dict)
+        and caps.get("folderView") is True
+        and isinstance(cfg, dict)
+        and bool(cfg.get("serverVersion"))
+    )
+    rep.add(
+        "fnos",
+        "GET /music/api/v1/sys/config (公开, 能力表+版本块)",
+        PASS if ok else FAIL,
+        r.status,
+        "code=%s capabilities=%s config.serverVersion=%s"
+        % (
+            d.get("code"),
+            type(caps).__name__,
+            (cfg or {}).get("serverVersion"),
+        ),
+    )
+
+    r = http.get("/music/api/v1/sys/info")
+    d = r.json() or {}
+    ds = d.get("data") or {}
+    srv = ds.get("server") or {}
+    ok = (
+        r.status == 200
+        and d.get("code") == 0
+        and bool(srv.get("serverVersion"))
+        and bool(srv.get("server_version"))
+        and isinstance(ds.get("system"), dict)
+    )
+    rep.add(
+        "fnos",
+        "GET /music/api/v1/sys/info (公开, 关于页版本)",
+        PASS if ok else FAIL,
+        r.status,
+        "code=%s serverVersion=%s server_version=%s system.name=%s"
+        % (
+            d.get("code"),
+            srv.get("serverVersion"),
+            srv.get("server_version"),
+            (ds.get("system") or {}).get("name"),
+        ),
+    )
+
+    # check-update：客户端请求的是**顶层** /api/v1/check-update（不带 /music），
+    # 落在 SPA 兜底上会拿到 HTML → 解析失败 → 判「版本过低」。
+    r = http.get("/api/v1/check-update")
+    d = r.json() or {}
+    ds = d.get("data") or {}
+    ok = (
+        r.status == 200
+        and d.get("code") == 0
+        and ds.get("hasUpdate") is False
+        and bool(ds.get("latestVersion"))
+    )
+    rep.add(
+        "fnos",
+        "GET /api/v1/check-update (顶层, 无 /music)",
+        PASS if ok else FAIL,
+        r.status,
+        "code=%s hasUpdate=%s latestVersion=%s"
+        % (d.get("code"), ds.get("hasUpdate"), ds.get("latestVersion")),
+    )
+
+    r = http.get("/music/api/v1/check-update")
+    d = r.json() or {}
+    ds = d.get("data") or {}
+    ok = r.status == 200 and d.get("code") == 0 and ds.get("needUpdate") is False
+    rep.add(
+        "fnos",
+        "GET /music/api/v1/check-update (带 /music)",
+        PASS if ok else FAIL,
+        r.status,
+        "code=%s needUpdate=%s updateType=%s"
+        % (d.get("code"), ds.get("needUpdate"), ds.get("updateType")),
+    )
+
+    # 信封 msg 必须逐字等于 Go `compat.go:182` 的 "ok"（不是空串）。
+    # 三个不同族群的端点各抽一条，避免只有一条路径被覆盖。
+    msgs = []
+    for path in (
+        "/music/api/v1/track/list?page=1&size=5",
+        "/music/api/v1/sys/config",
+        "/api/v1/check-update",
+    ):
+        rr = http.get(path, headers=ck)
+        dd = rr.json() or {}
+        msgs.append((path, rr.status, dd.get("code"), dd.get("msg")))
+    ok = all(m[1] == 200 and m[2] == 0 and m[3] == "ok" for m in msgs)
+    rep.add(
+        "fnos",
+        '信封 msg 逐字对齐 Go compat.go:182 ("ok")',
+        PASS if ok else FAIL,
+        msgs[0][1] if msgs else 0,
+        " | ".join(
+            "%s -> code=%s msg=%r" % (m[0].replace("/music/api/v1", ""), m[2], m[3])
+            for m in msgs
+        ),
+    )
+
+    # 需登录三条：user/me、settings/server、user/check-password
+    r = http.get("/music/api/v1/user/me", headers=ck)
+    d = r.json() or {}
+    ds = d.get("data") or {}
+    ok = (
+        r.status == 200
+        and d.get("code") == 0
+        and ds.get("name") == ADMIN
+        and bool(ds.get("guid"))
+        and bool(ds.get("serverVersion"))
+    )
+    rep.add(
+        "fnos",
+        "GET /music/api/v1/user/me (带 token)",
+        PASS if ok else FAIL,
+        r.status,
+        "code=%s name=%s guid=%s serverVersion=%s"
+        % (d.get("code"), ds.get("name"), (ds.get("guid") or "")[:8], ds.get("serverVersion")),
+    )
+
+    r = http.get("/music/api/v1/settings/server", headers=ck)
+    d = r.json() or {}
+    ds = d.get("data") or {}
+    ok = (
+        r.status == 200
+        and d.get("code") == 0
+        and bool(ds.get("name"))
+        and isinstance(ds.get("capabilities"), dict)
+        and bool((ds.get("server") or {}).get("serverVersion"))
+    )
+    rep.add(
+        "fnos",
+        "GET /music/api/v1/settings/server (带 token)",
+        PASS if ok else FAIL,
+        r.status,
+        "code=%s name=%s timezone=%s capabilities=%s"
+        % (d.get("code"), ds.get("name"), ds.get("timezone"), type(ds.get("capabilities")).__name__),
+    )
+
+    r = http.post(
+        "/music/api/v1/user/check-password",
+        body={"password": pwd_hex},
+        headers=ck,
+    )
+    d = r.json() or {}
+    ok = r.status == 200 and d.get("code") == 0 and (d.get("data") or {}).get("ok") is True
+    rep.add(
+        "fnos",
+        "POST /music/api/v1/user/check-password (正确口令)",
+        PASS if ok else FAIL,
+        r.status,
+        "code=%s data.ok=%s" % (d.get("code"), (d.get("data") or {}).get("ok")),
+    )
+
+    r = http.post(
+        "/music/api/v1/user/check-password",
+        body={"password": hashlib.sha256(b"definitely-wrong").hexdigest()},
+        headers=ck,
+    )
+    d = r.json() or {}
+    ok = r.status == 200 and d.get("code") == 120001
+    rep.add(
+        "fnos",
+        "POST /music/api/v1/user/check-password (错误口令→120001)",
+        PASS if ok else FAIL,
+        r.status,
+        "code=%s msg=%s" % (d.get("code"), brief(d.get("msg"), 40)),
+    )
+
+    # 两条凭据通道（t58）：Bearer 与 ?token= 都要能登录，否则 App 的
+    # `<audio src="…?token=">`、ffmpeg 拉 hls/stream 全挂（Go `compat.go:229-247`）。
+    r = http.get("/music/api/v1/user/me", headers={"Authorization": "Bearer " + token})
+    d = r.json() or {}
+    rep.add(
+        "fnos",
+        "GET /music/api/v1/user/me (Authorization: Bearer)",
+        PASS if r.status == 200 and d.get("code") == 0 else FAIL,
+        r.status,
+        "code=%s user=%s" % (d.get("code"), (d.get("data") or {}).get("name")),
+    )
+    r = http.get("/music/api/v1/user/me?token=" + urllib.parse.quote(token))
+    d = r.json() or {}
+    rep.add(
+        "fnos",
+        "GET /music/api/v1/user/me (?token=)",
+        PASS if r.status == 200 and d.get("code") == 0 else FAIL,
+        r.status,
+        "code=%s user=%s" % (d.get("code"), (d.get("data") or {}).get("name")),
+    )
+
+    # 未带 token 的两条：必须**真 HTTP 401**（Go `compat.go:203`）
+    for path in ("/music/api/v1/user/me", "/music/api/v1/settings/server"):
+        r = http.get(path)
+        d = r.json() or {}
+        rep.add(
+            "fnos",
+            "GET %s (无 Cookie 应 401)" % path.replace("/music/api/v1", ""),
+            PASS if r.status == 401 and d.get("code") == 401 else FAIL,
+            r.status,
+            "code=%s msg=%s" % (d.get("code"), brief(d.get("msg"), 40)),
+        )
+
+    # 登出：只清 Cookie（服务端不吊销 token，与 Go `compat.go:565-568` 一致）
+    r = http.post("/music/api/v1/user/logout", body={})
+    d = r.json() or {}
+    sc = r.header("set-cookie")
+    ok = r.status == 200 and d.get("code") == 0 and "music-token=" in sc and "Max-Age=0" in sc
+    rep.add(
+        "fnos",
+        "POST /music/api/v1/user/logout (清 Cookie)",
+        PASS if ok else FAIL,
+        r.status,
+        "code=%s set-cookie=%s" % (d.get("code"), brief(sc, 60)),
+    )
+
+    # ── t28：补齐 Go 有、Rust 刚接上的 27 条 ────────────────────────────
+    # 只读断言一律带 ck；写类端点只打「参数非法 / 目标不存在」这类**不改状态**的分支，
+    # 扫库/重建/删除这类真正动数据的只验「无 Cookie → 401」，保证整套 e2e 的
+    # “只做读操作” 承诺不破。
+    def fnos_get(name, path, want_code=0, check=None):
+        r = http.get(path, headers=ck)
+        d = r.json() or {}
+        ds = d.get("data")
+        ok = r.status == 200 and d.get("code") == want_code
+        if ok and check is not None:
+            try:
+                ok = bool(check(ds))
+            except Exception as exc:  # 断言里任何异常都算失败，不吞掉
+                ok = False
+                rep.add("fnos", name + " [断言异常]", FAIL, r.status, brief(str(exc), 160))
+                return
+        rep.add(
+            "fnos",
+            name,
+            PASS if ok else FAIL,
+            r.status,
+            "code=%s data=%s" % (d.get("code"), brief(ds, 120)),
+        )
+
+    fnos_get(
+        "GET /music/api/v1/track/audio-info (audioSpec 详细版)",
+        "/music/api/v1/track/audio-info?guid=" + urllib.parse.quote(guid),
+        check=lambda ds: isinstance(ds, dict)
+        and (ds.get("audioSpec") or {}).get("duration", 0) > 0
+        and isinstance(ds.get("lossless"), bool)
+        and ds.get("guid") == guid
+        and "channels" in (ds.get("audioSpec") or {})
+        and "bitrateKbps" in (ds.get("audioSpec") or {})
+        # Go compat.go:845 明确 audioSpec 三处复用：内嵌 track 的那份必须与
+        # 顶层逐字一致，否则客户端会看到两套口径（秒 / 毫秒混用）。
+        and (ds.get("track") or {}).get("audioSpec") == ds.get("audioSpec"),
+    )
+    fnos_get(
+        "GET /music/api/v1/track/audio-info (未知 guid → 404)",
+        "/music/api/v1/track/audio-info?guid=no-such-guid",
+        want_code=404,
+    )
+    fnos_get(
+        "GET /music/api/v1/track/roam-previous (三窗口 + 顶层镜像)",
+        "/music/api/v1/track/roam-previous?deviceId=e2e&relativeRoamId="
+        + urllib.parse.quote((guid or "") + "@1"),
+        check=lambda ds: isinstance(ds, dict)
+        and set(["previous", "current", "next"]).issubset(ds.keys())
+        and "roamId" in ds
+        and "track" in ds,
+    )
+
+    # 专辑 / 歌手详情：先各取一个 guid（列表断言上面已经验过形状）
+    al = (http.get("/music/api/v1/album/list?page=1&size=1", headers=ck).json() or {}).get("data") or {}
+    album_guid = ((al.get("list") or [{}])[0] or {}).get("guid") or ""
+    ar = (http.get("/music/api/v1/artist/list?page=1&size=1", headers=ck).json() or {}).get("data") or {}
+    artist_guid = ((ar.get("list") or [{}])[0] or {}).get("guid") or ""
+    pl = (http.get("/music/api/v1/playlist/list?page=1&size=20", headers=ck).json() or {}).get("data") or {}
+    playlist_guids = [p.get("guid") for p in (pl.get("list") or []) if p.get("guid")]
+
+    if album_guid:
+        fnos_get(
+            "GET /music/api/v1/album/detail (data=专辑对象)",
+            "/music/api/v1/album/detail?guid=" + urllib.parse.quote(album_guid),
+            check=lambda ds: isinstance(ds, dict)
+            and ds.get("guid") == album_guid
+            and bool(ds.get("name")),
+        )
+    else:
+        rep.add("fnos", "GET /music/api/v1/album/detail", SKIP, 0, "曲库没有专辑")
+    fnos_get(
+        "GET /music/api/v1/album/detail (未知 guid → 404)",
+        "/music/api/v1/album/detail?guid=no-such-album",
+        want_code=404,
+    )
+    fnos_get(
+        "GET /music/api/v1/album/artist-detail/list (按年份倒序)",
+        "/music/api/v1/album/artist-detail/list?page=1&size=5&artistGUID="
+        + urllib.parse.quote(artist_guid),
+        check=lambda ds: ds is not None and "list" in ds and "sort" in ds,
+    )
+    if artist_guid:
+        fnos_get(
+            "GET /music/api/v1/artist/detail (data=歌手对象)",
+            "/music/api/v1/artist/detail?guid=" + urllib.parse.quote(artist_guid),
+            check=lambda ds: isinstance(ds, dict)
+            and ds.get("guid") == artist_guid
+            and bool(ds.get("name")),
+        )
+    else:
+        rep.add("fnos", "GET /music/api/v1/artist/detail", SKIP, 0, "曲库没有歌手")
+    fnos_get(
+        "GET /music/api/v1/artist/detail (未知 guid → 404)",
+        "/music/api/v1/artist/detail?guid=no-such-artist",
+        want_code=404,
+    )
+
+    if playlist_guids:
+        pg = playlist_guids[0]
+        fnos_get(
+            "GET /music/api/v1/playlist/detail (data=歌单对象)",
+            "/music/api/v1/playlist/detail?guid=" + urllib.parse.quote(pg),
+            check=lambda ds: isinstance(ds, dict) and ds.get("guid") == pg,
+        )
+        fnos_get(
+            "GET /music/api/v1/playlist/batch-detail (只回 list，无 total)",
+            "/music/api/v1/playlist/batch-detail?guids="
+            + urllib.parse.quote(pg + ",no-such-playlist"),
+            check=lambda ds: isinstance(ds, dict)
+            and len(ds.get("list") or []) == 1
+            and "total" not in ds,
+        )
+    else:
+        rep.add("fnos", "GET /music/api/v1/playlist/detail", SKIP, 0, "没有歌单")
+        rep.add("fnos", "GET /music/api/v1/playlist/batch-detail", SKIP, 0, "没有歌单")
+    fnos_get(
+        "GET /music/api/v1/playlist/detail (未知 guid → 404)",
+        "/music/api/v1/playlist/detail?guid=no-such-playlist",
+        want_code=404,
+    )
+
+    q0 = urllib.parse.quote((guid or "a")[:1] or "a")
+    fnos_get(
+        "GET /music/api/v1/search/suggest (单数键名四组数组)",
+        "/music/api/v1/search/suggest?q=" + q0,
+        check=lambda ds: isinstance(ds, dict)
+        and all(isinstance(ds.get(k), list) for k in ("track", "album", "artist", "playlist")),
+    )
+    fnos_get(
+        "GET /music/api/v1/search/playlist (list+total)",
+        "/music/api/v1/search/playlist?q=" + q0 + "&page=1&size=5",
+        check=lambda ds: isinstance(ds, dict)
+        and isinstance(ds.get("list"), list)
+        and isinstance(ds.get("total"), int),
+    )
+
+    fnos_get(
+        "GET /music/api/v1/task/list (data.list)",
+        "/music/api/v1/task/list",
+        check=lambda ds: isinstance(ds, dict) and isinstance(ds.get("list"), list),
+    )
+    r = http.post("/music/api/v1/task/ack", body={"taskId": "e2e-noop"}, headers=ck)
+    d = r.json() or {}
+    ok = r.status == 200 and d.get("code") == 0 and (d.get("data") or {}).get("ok") is True
+    rep.add(
+        "fnos",
+        "POST /music/api/v1/task/ack (打卡幂等)",
+        PASS if ok else FAIL,
+        r.status,
+        "code=%s data.ok=%s" % (d.get("code"), (d.get("data") or {}).get("ok")),
+    )
+
+    # 共享库：列表 → 详情；参数非法 / 未知 guid 只碰校验分支，不落盘
+    libs = (http.get("/music/api/v1/shared-library/list", headers=ck).json() or {}).get("data") or {}
+    lib_list = libs.get("list") or []
+    lib_guid = (lib_list[0] or {}).get("guid") if lib_list else ""
+    lib_path = (lib_list[0] or {}).get("path") if lib_list else ""
+    if lib_guid:
+        fnos_get(
+            "GET /music/api/v1/shared-library/detail (data=库对象)",
+            "/music/api/v1/shared-library/detail?guid=" + urllib.parse.quote(lib_guid),
+            check=lambda ds: isinstance(ds, dict)
+            and ds.get("guid") == lib_guid
+            and ds.get("metadataPreference") == "local_only"
+            and ds.get("accessStatus") in (0, 1),
+        )
+    else:
+        rep.add("fnos", "GET /music/api/v1/shared-library/detail", SKIP, 0, "没有共享库")
+    fnos_get(
+        "GET /music/api/v1/shared-library/detail (未知 guid → 404)",
+        "/music/api/v1/shared-library/detail?guid=no-such-lib",
+        want_code=404,
+    )
+    r = http.post("/music/api/v1/shared-library/create", body={"path": ""}, headers=ck)
+    d = r.json() or {}
+    # FNOS 契约：业务失败也是 HTTP 200 + 错误码（Go 同样如此），不能按 HTTP 4xx 断言。
+    ok = r.status == 200 and d.get("code") == 100001
+    rep.add(
+        "fnos",
+        "POST /music/api/v1/shared-library/create (空路径 → 400)",
+        PASS if ok else FAIL,
+        r.status,
+        "code=%s msg=%s" % (d.get("code"), brief(d.get("msg"), 40)),
+    )
+    r = http.post(
+        "/music/api/v1/shared-library/edit",
+        body={"guid": "no-such-lib", "path": lib_path or "/nonexistent"},
+        headers=ck,
+    )
+    d = r.json() or {}
+    ok = r.status == 200 and d.get("code") == 404
+    rep.add(
+        "fnos",
+        "POST /music/api/v1/shared-library/edit (未知 guid → 404)",
+        PASS if ok else FAIL,
+        r.status,
+        "code=%s" % d.get("code"),
+    )
+    r = http.post(
+        "/music/api/v1/shared-library/delete", body={"guid": "no-such-lib"}, headers=ck
+    )
+    d = r.json() or {}
+    ok = r.status == 200 and d.get("code") == 404
+    rep.add(
+        "fnos",
+        "POST /music/api/v1/shared-library/delete (未知 guid → 404)",
+        PASS if ok else FAIL,
+        r.status,
+        "code=%s" % d.get("code"),
+    )
+
+    # folder-view 批量选曲：显式 guid 形式 + 歌单不存在
+    r = http.post(
+        "/music/api/v1/folder-view/playable-tracks",
+        body={"trackGUIDs": [guid] if guid else []},
+        headers=ck,
+    )
+    d = r.json() or {}
+    ds = d.get("data") or {}
+    ok = (
+        r.status == 200
+        and d.get("code") == 0
+        and isinstance(ds.get("tracks"), list)
+        and (not guid or (ds.get("tracks") or [{}])[0].get("guid") == guid)
+    )
+    rep.add(
+        "fnos",
+        "POST /music/api/v1/folder-view/playable-tracks",
+        PASS if ok else FAIL,
+        r.status,
+        "code=%s total=%s" % (d.get("code"), ds.get("total")),
+    )
+    r = http.post(
+        "/music/api/v1/folder-view/add-to-playlist",
+        body={"playlistGUID": "no-such-playlist", "trackGUIDs": [guid] if guid else []},
+        headers=ck,
+    )
+    d = r.json() or {}
+    ok = r.status == 200 and d.get("code") == 404
+    rep.add(
+        "fnos",
+        "POST /music/api/v1/folder-view/add-to-playlist (未知歌单 → 404)",
+        PASS if ok else FAIL,
+        r.status,
+        "code=%s" % d.get("code"),
+    )
+    no_such = (lib_path or "/nonexistent") + "/__e2e_no_such_dir__"
+    r = http.post(
+        "/music/api/v1/folder-view/recover",
+        body={"folderPaths": [no_such]},
+        headers=ck,
+    )
+    d = r.json() or {}
+    ds = d.get("data") or {}
+    ok = r.status == 200 and d.get("code") == 0 and ds.get("restored") == 0
+    rep.add(
+        "fnos",
+        "POST /music/api/v1/folder-view/recover (不存在的目录 → restored=0)",
+        PASS if ok else FAIL,
+        r.status,
+        "code=%s restored=%s scanning=%s"
+        % (d.get("code"), ds.get("restored"), ds.get("scanning")),
+    )
+
+    # app-center 目录浏览器：storageType 必须是数字、permission 必须是字符串
+    r = http.get("/music/api/v1/app-center/authed-dir/list", headers=ck)
+    d = r.json() or {}
+    ds = d.get("data") or {}
+    items = ds.get("list") or []
+    ok = (
+        r.status == 200
+        and d.get("code") == 0
+        and isinstance(items, list)
+        and all(
+            isinstance(it.get("storageType"), int) and it.get("permission") == "1"
+            for it in items
+        )
+    )
+    rep.add(
+        "fnos",
+        "GET /music/api/v1/app-center/authed-dir/list (类型硬约束)",
+        PASS if ok else FAIL,
+        r.status,
+        "code=%s n=%s first=%s" % (d.get("code"), len(items), brief(items[:1], 90)),
+    )
+    r = http.get(
+        "/music/api/v1/app-center/authed-dir/sub/list?parent="
+        + urllib.parse.quote(lib_path or "/nonexistent"),
+        headers=ck,
+    )
+    d = r.json() or {}
+    ds = d.get("data") or {}
+    ok = r.status == 200 and d.get("code") in (0, 403, 404)
+    ok = ok and (d.get("code") != 0 or isinstance((ds or {}).get("list"), list))
+    rep.add(
+        "fnos",
+        "GET /music/api/v1/app-center/authed-dir/sub/list",
+        PASS if ok else FAIL,
+        r.status,
+        "code=%s n=%s" % (d.get("code"), len((ds or {}).get("list") or [])),
+    )
+
+    # 会动数据的端点：只验「无 Cookie → 401」，不真跑
+    for path, method in (
+        ("/music/api/v1/track/delete", "POST"),
+        ("/music/api/v1/task/retry", "POST"),
+        ("/music/api/v1/search/index/rebuild", "POST"),
+        ("/music/api/v1/shared-library/scan", "POST"),
+        ("/music/api/v1/shared-library/scan-all", "POST"),
+        ("/music/api/v1/track/hls/" + (guid or "x") + "/preset.m3u8", "GET"),
+    ):
+        r = http.post(path, body={}) if method == "POST" else http.get(path)
+        d = r.json() or {}
+        ok = r.status == 401 and d.get("code") == 401
+        rep.add(
+            "fnos",
+            "%s %s (无 Cookie 应 401)" % (method, path.replace("/music/api/v1", "")),
+            PASS if ok else FAIL,
+            r.status,
+            "code=%s" % d.get("code"),
+        )
+
+    r = http.get("/music/api/v1/track/audio-info?guid=" + urllib.parse.quote(guid or ""))
+    d = r.json() or {}
+    ok = r.status == 401 and d.get("code") == 401
+    rep.add(
+        "fnos",
+        "GET /music/api/v1/track/audio-info (无 Cookie 应 401)",
+        PASS if ok else FAIL,
+        r.status,
+        "code=%s" % d.get("code"),
+    )
+
+    # ── 权限门禁：Go `compatAdmin`（`compat.go:218-227`） ─────────────────
+    # 普通账号打管理端点必须拿到**真 HTTP 403** + `{code:403,msg:"需要管理员权限"}`。
+    # 这条以前整层漏了：任何能登录的账号都能删曲目、重建索引、触发全盘扫描
+    # （Go 在 `compat.go:212-217` 的注释里专门反思过同一个坑）。
+    # 现造一个临时普通账号来验，验完删掉，不给后面的用例留脏数据。
+    plain_user = "e2e_plain_user"
+    plain_pw = "e2epw12345"
+    admin_auth = {"Authorization": "Bearer " + (ctx.get("token") or "")}
+    http.post(
+        "/api/users",
+        body={"name": plain_user, "pw": plain_pw, "admin": False},
+        headers=admin_auth,
+    )
+    # 用**原生** `/api/auth/login` 拿会话，而不是 FNOS 的 `password-login`：
+    # 后者走 `credentials::verify`（飞牛侧的凭据文件），`/api/users` 现造的用户
+    # 不在那份文件里，会拿到 120001。两边共用 `db.tokens` 这张表，所以原生 token
+    # 直接当 `music-token` cookie 用，FNOS 层认的就是它（`fnos/auth.rs:57` 的
+    # `st.token_user`）。
+    r = http.post("/api/auth/login", body={"username": plain_user, "pw": plain_pw})
+    d = r.json() or {}
+    plain_token = (d.get("data") or {}).get("token") or ""
+    ck_plain = {"Cookie": "music-token=" + plain_token}
+    if not plain_token:
+        rep.add(
+            "fnos",
+            "普通账号会话（403 门禁用例的前置）",
+            SKIP,
+            r.status,
+            "code=%s msg=%s" % (d.get("code"), d.get("msg")),
+        )
+    else:
+        for path in (
+            "/music/api/v1/track/delete",
+            "/music/api/v1/search/index/rebuild",
+            "/music/api/v1/shared-library/scan",
+        ):
+            r = http.post(path, body={}, headers=ck_plain)
+            d = r.json() or {}
+            ok = (
+                r.status == 403
+                and d.get("code") == 403
+                and "管理员" in (d.get("msg") or "")
+            )
+            rep.add(
+                "fnos",
+                "POST %s (普通账号应 403)" % path.replace("/music/api/v1", ""),
+                PASS if ok else FAIL,
+                r.status,
+                "code=%s msg=%s" % (d.get("code"), brief(d.get("msg") or "", 40)),
+            )
+        # `task/cancel`（Rust 的 `task/ack` 同一 handler）在 Go 里只过
+        # `compatAuth`（`compat.go:153`）：普通账号取消自己的任务**必须放行**，
+        # 被 403 拦掉就是回归。
+        r = http.post("/music/api/v1/task/cancel", body={}, headers=ck_plain)
+        d = r.json() or {}
+        ok = r.status == 200 and d.get("code") == 0
+        rep.add(
+            "fnos",
+            "POST /music/api/v1/task/cancel (普通账号应放行)",
+            PASS if ok else FAIL,
+            r.status,
+            "code=%s" % d.get("code"),
+        )
+        # 同一个管理端点在 admin 手里必须放行（空路径给 100001，只要不是 403）。
+        r = http.post("/music/api/v1/shared-library/create", body={}, headers=ck)
+        d = r.json() or {}
+        ok = r.status == 200 and d.get("code") != 403
+        rep.add(
+            "fnos",
+            "POST /music/api/v1/shared-library/create (admin 应放行)",
+            PASS if ok else FAIL,
+            r.status,
+            "code=%s" % d.get("code"),
+        )
+    http.req("DELETE", "/api/users/" + urllib.parse.quote(plain_user), headers=admin_auth)
+
+
+# ---------------------------------------------------------------------------
+# 启动日志：panic / ERROR
+# ---------------------------------------------------------------------------
+def check_authz(ctx):
+    """全量越权矩阵（`--authz` 才跑，默认关）。
+
+    单点用例只能证明「被抽查的 3 个端点没漏」，这张表穷举 `require_admin()`
+    的 12 处落地 + 非管理写端点，admin 侧与普通账号侧并排比。判定逻辑在
+    `authz_matrix.judge()` 里，这里只负责造会话、落断言、收拾临时账号。
+    """
+    rep = ctx["rep"]
+    http = ctx["http"]
+    try:
+        import authz_matrix
+    except Exception as e:  # 脚本被单独拷走也不会炸整轮
+        rep.add("authz", "导入 authz_matrix", SKIP, "-", "模块缺失：%s" % e)
+        return
+
+    plain_user = "e2e_authz_user"
+    plain_pw = "e2epw12345"
+    # `/music/api/v1/*` 的门禁读 Cookie `music-token`，原生端点读 `Authorization`；
+    # 只带 Bearer 会让整张矩阵退化成 401（不是 403）→ 全判「越权缺口」的假失败。
+    admin_auth = authz_matrix.auth_headers(ctx.get("token") or "")
+    http.post(
+        "/api/users",
+        body={"name": plain_user, "pw": plain_pw, "admin": False},
+        headers=admin_auth,
+    )
+    # 同 `check_fnos` 的注释：必须走原生登录，FNOS 的 password-login 不认这张表里现造的用户。
+    r = http.post("/api/auth/login", body={"username": plain_user, "pw": plain_pw})
+    d = r.json() or {}
+    plain_token = (d.get("data") or {}).get("token") or ""
+    if not plain_token:
+        rep.add(
+            "authz",
+            "普通账号会话（越权矩阵前置）",
+            SKIP,
+            r.status,
+            "code=%s msg=%s" % (d.get("code"), brief(d.get("msg") or "", 40)),
+        )
+        return
+
+    rows = authz_matrix.collect(
+        http, admin_auth, authz_matrix.auth_headers(plain_token)
+    )
+    for row in rows:
+        rep.add(
+            "authz",
+            "%s %s" % (row["method"], row["path"].replace("/music/api/v1", "")),
+            row["verdict"],
+            row["admin"][0],
+            row["detail"],
+        )
+    # t64：再加一档 owner。上面两档只比「admin vs 普通账号」，测不出
+    # 「非 owner 打他人歌单」——那需要两个**普通账号**（t62 审计里 bob 能读
+    # alice 的歌单，就是这一档漏的）。owner_rows 内部会自己建歌单、跑 8 条。
+    owner_user = "e2e_authz_owner"
+    owner_pw = "e2epw12345"
+    http.post(
+        "/api/users",
+        body={"name": owner_user, "pw": owner_pw, "admin": False},
+        headers=admin_auth,
+    )
+    ro = http.post("/api/auth/login", body={"username": owner_user, "pw": owner_pw})
+    owner_token = ((ro.json() or {}).get("data") or {}).get("token") or ""
+    if owner_token:
+        orows = authz_matrix.owner_rows(
+            http,
+            authz_matrix.auth_headers(owner_token),
+            authz_matrix.auth_headers(plain_token),
+        )
+        rows += orows
+        for row in orows:
+            rep.add(
+                "authz",
+                "owner %s %s" % (
+                    row["method"],
+                    row["path"].split("?")[0].replace("/music/api/v1", ""),
+                ),
+                row["verdict"],
+                row["user"][0],
+                row["detail"],
+            )
+    else:
+        rep.add(
+            "authz",
+            "owner 维度前置（造第二个普通账号）",
+            SKIP,
+            ro.status,
+            "code=%s" % ((ro.json() or {}).get("code")),
+        )
+    gaps = authz_matrix.gap_rows(rows)
+    rep.add(
+        "authz",
+        "越权矩阵汇总（缺口应为 0）",
+        PASS if not gaps else FAIL,
+        "-",
+        "%s；缺口 %d 条" % (authz_matrix.summary_line(rows), len(gaps)),
+    )
+    http.req(
+        "DELETE",
+        "/api/users/" + urllib.parse.quote(plain_user),
+        headers=admin_auth,
+    )
+    if owner_token:
+        http.req(
+            "DELETE",
+            "/api/users/" + urllib.parse.quote(owner_user),
+            headers=admin_auth,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 上游错误码语义（t56：t52 审计 7 处缺陷修复后的固化断言）
+#
+# 断言同时校验 **状态码 + 头 + body**：S2 那种「码对了但 body 是假图」只有同时看
+# body/头才拦得住。全部走 net_assert（上游抖动允许重试），但判据不放宽。
+# ---------------------------------------------------------------------------
+HB = "https://httpbin.org"
+
+
+def check_err_semantics(ctx):
+    http, rep = ctx["http"], ctx["rep"]
+    auth = {"Authorization": "Bearer " + ctx["token"]} if ctx.get("token") else {}
+    tag = "errcode"
+
+    def _skip_all(why):
+        for nm in (
+            "preview 上游 416 → 416 + content-range",
+            "preview 上游 404 → 404（不是 502）",
+            "preview 上游 429 → 429（+retry-after）",
+            "proxy/image 上游 404 → 404 且不是 image/*",
+            "online/cover 上游 404 → 404（不是 400）",
+        ):
+            rep.add(tag, nm, SKIP, "-", why)
+
+    if not ctx.get("net_ok"):
+        _skip_all("外网不可达：%s" % ctx.get("net_note"))
+        return
+
+    # 1) 上游 416：本机必须原码 + 保留 content-range: bytes */N
+    def _p_416():
+        r = http.get(
+            "/api/online/preview?url="
+            + urllib.parse.quote(HB + "/range/1024", safe=""),
+            headers={**auth, "Range": "bytes=5000-"},
+            timeout=30,
+        )
+        cr = r.header("content-range") or ""
+        ok = r.status == 416 and cr.startswith("bytes */")
+        return (
+            PASS if ok else FAIL,
+            r.status,
+            "content-range=%s accept-ranges=%s body=%s"
+            % (cr, r.header("accept-ranges") or "-", brief(r.text, 120)),
+        )
+
+    net_assert(rep, tag, "preview 上游 416 → 416 + content-range", _p_416)
+
+    # 2) 上游 404：不许折 502
+    def _p_404():
+        r = http.get(
+            "/api/online/preview?url=" + urllib.parse.quote(HB + "/status/404", safe=""),
+            headers=auth,
+            timeout=30,
+        )
+        ok = r.status == 404 and "源站返回 404" in (r.text or "")
+        return (
+            PASS if ok else FAIL,
+            r.status,
+            "body=%s" % brief(r.text, 160),
+        )
+
+    net_assert(rep, tag, "preview 上游 404 → 404（不是 502）", _p_404)
+
+    # 3) 上游 429：原码 + 有 retry-after 就断言存在
+    def _p_429():
+        r = http.get(
+            "/api/online/preview?url=" + urllib.parse.quote(HB + "/status/429", safe=""),
+            headers=auth,
+            timeout=30,
+        )
+        ra = r.header("retry-after")
+        ok = r.status == 429
+        return (
+            PASS if ok else FAIL,
+            r.status,
+            "retry-after=%s body=%s" % (ra or "(上游未带)", brief(r.text, 120)),
+        )
+
+    net_assert(rep, tag, "preview 上游 429 → 429（+retry-after）", _p_429)
+
+    # 4) proxy/image 上游 404：本机 404、Content-Type 不许是 image/*、body 必须非空
+    # 选材：httpbin 的「路径不存在」回 404 + 233 B HTML（/status/404 的 body 是 0 字节，
+    # 用它测不出「错误体被投毒成图片」这一条）。
+    def _p_proxy():
+        r = http.get(
+            "/api/proxy/image?url="
+            + urllib.parse.quote(HB + "/nonexistent-path-xyz", safe=""),
+            headers=auth,
+            timeout=30,
+        )
+        ok = (
+            r.status == 404
+            and not r.ctype.startswith("image/")
+            and len(r.raw) > 0
+        )
+        return (
+            PASS if ok else FAIL,
+            r.status,
+            "content-type=%s bytes=%d body=%s"
+            % (r.ctype or "-", len(r.raw), brief(r.raw, 120)),
+        )
+
+    net_assert(rep, tag, "proxy/image 上游 404 → 404 且不是 image/*", _p_proxy)
+
+    # 5) /api/online/cover 上游 404：不许被 map_err 折成 400（本机参数错）
+    def _p_cover404():
+        r = http.get(
+            "/api/online/cover?id="
+            + urllib.parse.quote(HB + "/nonexistent-path-xyz", safe=""),
+            headers=auth,
+            timeout=30,
+        )
+        ok = r.status == 404
+        return (
+            PASS if ok else FAIL,
+            r.status,
+            "body=%s" % brief(r.text, 160),
+        )
+
+    net_assert(rep, tag, "online/cover 上游 404 → 404（不是 400）", _p_cover404)
+
+
+# ── t75：「日志游标」工具（把某组用例造成的日志段切出来）───────────────────
+# 断言「上游故障不得产生 ERROR 日志」时只能看**这一段**：本轮别的用例会故意制造
+# 上游故障（`check_err_semantics` 的 httpbin 组 404/416/429、proxy 404…），那些
+# 行不属于慢源这组。服务端日志是 run-e2e.ps1 重定向出来的 append-only 文件，
+# 所以用 `getsize` 当游标（等价于 `/api/logs?lines=` 的窗口，但不需要改服务端）。
+# 级别是**整词**：`ERROR` 前后必须是空白/行首行尾，否则 `NO_ERRORS_HERE`、
+# `ERROR_CODE`、URL 里的 `?q=ERROR` 都会被误计（自测 C 专门钉这一条）。
+_ERROR_RE = re.compile(r"(?:^|\s)ERROR(?=\s|$)")
+
+
+def _log_sizes(paths):
+    """取一组日志文件当前大小当游标。文件不在/读不到记 0（后续读时跳过）。"""
+    out = []
+    for p in paths:
+        try:
+            out.append((p, os.path.getsize(p)))
+        except OSError:
+            out.append((p, 0))
+    return out
+
+
+def _log_delta(cursors):
+    """返回 `(增量文本, 备注列表)`。文件被截断（重启/重建）时按整文件计入并留备注。"""
+    chunks, notes = [], []
+    for p, off in cursors:
+        if not os.path.isfile(p):
+            continue
+        try:
+            size = os.path.getsize(p)
+        except OSError:
+            continue
+        if size < off:
+            notes.append("%s 缩短 %d→%d，按整文件统计" % (os.path.basename(p), off, size))
+            off = 0
+        try:
+            with open(p, "rb") as f:
+                f.seek(off)
+                chunks.append(f.read().decode("utf-8", "replace"))
+        except OSError as e:
+            notes.append("读 %s 失败：%s" % (os.path.basename(p), e))
+    return "\n".join(chunks), notes
+
+
+def _error_lines(text):
+    """按「整词 ERROR」判级别（避免 body/路径里含 ERROR 字样被误计）。"""
+    return [ln for ln in text.splitlines() if _ERROR_RE.search(ln)]
+
+
+def _window_verdict(err_hits):
+    """把 `[(用例名, [ERROR 行], [备注])]` 判成 `(状态, detail)`——断言与自测**共用**
+    这一份判据，否则自测证明不了「断言会红」。"""
+    total_err = sum(len(h) for _, h, _ in err_hits)
+    notes_all = [n for _, _, ns in err_hits for n in ns]
+    if total_err == 0:
+        detail = "checked ERROR=0 行（窗口=慢源 6a/6b/6c 三条用例各自游标之间的增量）"
+        if notes_all:
+            detail += "；备注：" + brief(" | ".join(notes_all), 160)
+        return PASS, detail
+    by = "、".join("%s×%d" % (lb, len(h)) for lb, h, _ in err_hits if h)
+    flat = []
+    for lb, hits, _ in err_hits:
+        for ln in hits:
+            flat.append("[%s] %s" % (lb, ln.strip()))
+    return FAIL, (
+        "checked ERROR=%d 行（窗口=慢源 6a/6b/6c）；来源：%s；原文(≤5)：%s"
+        % (total_err, by, brief(" | ".join(flat[:5]), 480))
+    )
+
+
+def check_preview_slow(ctx):
+    """preview 的超时语义三条（t66）：本机 SlowUpstream 当上游，不依赖外网、不重试。
+
+    与 `check_err_semantics` 分开的原因：那 5 条要 httpbin、外网不可达时整段 SKIP；
+    这三条只依赖本机 stub，**外网好坏都必须跑**。
+    """
+    http, rep = ctx["http"], ctx["rep"]
+    auth = {"Authorization": "Bearer " + ctx["token"]} if ctx.get("token") else {}
+    tag = "errcode"
+    # 6) 慢速/半开上游 → 504（t66）：不再依赖外网，改用本机 SlowUpstream
+    #    （`127.0.0.1` 由 run-e2e.ps1 追加进 SY_ONLINE_DIRECT_HOSTS）。
+    #    这几条是本地可控断言：单次判定、不重试（1KB/2s 的 drip 重试只会白等 30s）。
+    slow_base = ctx.get("slow_base") or ""
+    names = (
+        "preview 半开连接(/silent 连上不回头) → 504 且 ~30s",
+        "preview 慢流对照(/drip 1KB/2s) → 不误杀（非 504）",
+        "preview 快源对照(/fast 4KB) → 200 且字节一致",
+        "上游故障不产生 ERROR 日志（慢源 3 用例窗口）",
+    )
+    if not slow_base:
+        for nm in names:
+            rep.add(tag, nm, SKIP, "-", "本机慢源 stub 未启动（检查 run-e2e.ps1 是否把 127.0.0.1 写进 SY_ONLINE_DIRECT_HOSTS）")
+        return
+
+    READ_BUDGET = 30.0   # t54：read_timeout(30s) + 外层 timeout(30s)
+    TOL = 5.0            # 允许 ±5s（调度/慢机抖动）
+    CLIENT_CAP = 40.0    # 客户端上限：比服务端超时晚，才能读到服务端的 504
+
+    def _slow_probe(suffix, headers=None):
+        url = "/api/online/preview?url=" + urllib.parse.quote(slow_base + suffix, safe="")
+        t0 = time.time()
+        r = http.get(url, headers={**auth, **(headers or {})}, timeout=CLIENT_CAP)
+        return r, time.time() - t0
+
+    def _verdict(r, dt):
+        """504 + 耗时落在 30±5s。如实记录 502/499/客户端超时等异常表现。"""
+        if r.status == 504 and abs(dt - READ_BUDGET) <= TOL:
+            return PASS
+        return FAIL
+
+    def _stream_probe(suffix, read_seconds=8.0):
+        """只读到 `read_seconds` 就主动断开，用来验「慢而不死的流不该被误杀」。
+
+        返回 `(状态, code, 收到字节数, 耗时, err)`，状态 ∈ {"ok","http_error","conn_err"}。
+        **不能**用 `http.get()`：它会读满整个 body，而 `/drip` 是 512 B/s 的
+        10 MB，读满要 ~5.7 小时（早期版本就是对 `http.get` 调 `/drip` 挂死的）。
+        走 `http.opener` 复用同一个绕代理的 opener，语义与其它断言一致。
+        """
+        url = (
+            http.base
+            + "/api/online/preview?url="
+            + urllib.parse.quote(slow_base + suffix, safe="")
+        )
+        req = urllib.request.Request(url, headers={**auth})
+        t0 = time.time()
+        try:
+            resp = http.opener.open(req, timeout=CLIENT_CAP)
+        except urllib.error.HTTPError as e:
+            return "http_error", e.code, 0, time.time() - t0, ""
+        except Exception as e:  # noqa: BLE001 连接失败/超时都要如实记录
+            return "conn_err", 0, 0, time.time() - t0, "%s: %s" % (type(e).__name__, e)
+        got = 0
+        err = ""
+        code = getattr(resp, "status", 0) or 0
+        try:
+            while time.time() - t0 < read_seconds:
+                chunk = resp.read(SlowUpstream.DRIP_CHUNK)
+                if not chunk:
+                    break
+                got += len(chunk)
+        except Exception as e:  # noqa: BLE001
+            err = "%s: %s" % (type(e).__name__, e)
+        finally:
+            try:
+                resp.close()
+            except Exception:  # noqa: BLE001
+                pass
+        return "ok", code, got, time.time() - t0, err
+
+    # t75：每条用例单独取一次日志游标，这样命中 ERROR 时能指出是**哪一条**用例造的
+    # （只做一次全局窗口的话，失败信息只能给「这段里有 ERROR」，无法自证归属）。
+    logs = ctx.get("logs") or []
+    err_hits = []  # [(用例名, [ERROR 行...], [备注...])]
+
+    def _with_cursor(label, fn):
+        before = _log_sizes(logs)
+        val = fn()
+        text, notes = _log_delta(before)
+        hits = _error_lines(text)
+        if hits or notes:
+            err_hits.append((label, hits, notes))
+        return val
+
+    # 6a) 半开连接：TCP 通了但上游不回头（无响应头）→ 30s 内到点 → **必须 504**。
+    #     机制：`read_timeout(30s)` 与外层 `tokio::time::timeout(30s)`（online_api.rs:1177-1189）
+    #     同时到点，谁先返回都会走「超时」分支；语义上这是 GATEWAY_TIMEOUT，不是网关坏。
+    #     实测到 23:18 仍是 502（`e.is_timeout()` 对 read_timeout 的错误不成立 → 落 BAD_GATEWAY），
+    #     由 t69 修；本条按 504 判定、FAIL 如实记录，**不许**改成收 502 凑绿。
+    r, dt = _with_cursor(names[0], lambda: _slow_probe("/silent"))
+    rep.add(
+        tag,
+        names[0],
+        _verdict(r, dt),
+        r.status,
+        "耗时=%.1fs（期望 30±5s）content-type=%s body=%s"
+        % (dt, r.ctype or "-", brief(r.text or r.err or "", 140)),
+    )
+
+    # 6b) 反向对照之一：慢而不死的合法长曲不能被 30s 判死。
+    #     `/drip` 每 2s 吐 1KB（单次读间隔 2s ≪ read_timeout 30s），正确行为是
+    #     **200 且持续有字节**；这里只读前 8s，证明没有假 504、也不是空 body。
+    #     注意：**不要**读满整个 10MB——按 512 B/s 要 5.7 小时（早期版本就是这么挂死的）。
+    st, code, got, dt, err = _with_cursor(names[1], lambda: _stream_probe("/drip", read_seconds=8.0))
+    ok = st == "ok" and code == 200 and got >= 3 * SlowUpstream.DRIP_CHUNK
+    rep.add(
+        tag,
+        names[1],
+        PASS if ok else FAIL,
+        code,
+        "8s 内收到 %d B（1KB/2s ⇒ 约 4KB）耗时=%.1fs %s"
+        % (got, dt, ("err=" + brief(err, 100)) if err else "未误判 504"),
+    )
+
+    # 6c) 反向对照之二：同一 stub 的 /fast 立刻吐完 4KB → 200 且字节数一致
+    r, dt = _with_cursor(names[2], lambda: _slow_probe("/fast"))
+    ok = r.status == 200 and len(r.raw) == SlowUpstream.FAST_BYTES
+    rep.add(
+        tag,
+        names[2],
+        PASS if ok else FAIL,
+        r.status,
+        "bytes=%d（期望 %d）耗时=%.2fs content-type=%s"
+        % (len(r.raw), SlowUpstream.FAST_BYTES, dt, r.ctype or "-"),
+    )
+
+    # 6d) t75：上游故障**不得**产生 ERROR 级日志（t69 在 `main.rs` 的 TraceLayer 落实：
+    #     `on_response(log_response)` 把 502/504 压成 WARN，`on_failure` 也压到 WARN——
+    #     tower-http 的 `DefaultOnFailure` 默认是 ERROR，只改 handler 不够）。
+    #     窗口口径：**只统计上面 6a/6b/6c 三条用例各自游标之间的增量**，
+    #     不含 `check_err_semantics` 的 httpbin 组（那组故意打上游 404/416/429/500，
+    #     服务端如实记日志，与本条无关）。判据：ERROR 行数 == 0。
+    if not logs or not any(os.path.isfile(p) for p in logs):
+        rep.add(tag, names[3], SKIP, "-", "未提供可读日志文件，无法做日志窗口断言")
+    else:
+        st, detail = _window_verdict(err_hits)
+        rep.add(tag, names[3], st, "-", detail)
+
+
+def check_logs(ctx):
+    rep = ctx["rep"]
+    paths = [p for p in ctx["logs"] if p and os.path.isfile(p)]
+    if not paths:
+        rep.add("log", "启动日志扫描 (panic/ERROR)", SKIP, "-", "未提供可读日志文件")
+        return
+    text = []
+    for p in paths:
+        try:
+            with open(p, "rb") as f:
+                text.append(f.read().decode("utf-8", "replace"))
+        except Exception as e:
+            rep.add("log", "读取日志 %s" % os.path.basename(p), FAIL, "-", str(e))
+            return
+    blob = "\n".join(text)
+    ctx["log_blob"] = blob
+    panics = [ln for ln in blob.splitlines() if "panic" in ln.lower()]
+    errors = [ln for ln in blob.splitlines() if "ERROR" in ln]
+    rep.add(
+        "log",
+        "无 panic",
+        PASS if not panics else FAIL,
+        "-",
+        "命中 %d 行：%s" % (len(panics), brief(" | ".join(panics[:2]), 200)),
+    )
+    # t66：本轮 errcode 断言会**主动**制造上游故障（httpbin 不可达 → 504、慢源 → 504、
+    # proxy 上游 404 → 502…），服务端如实把 5xx 记 ERROR 不算验收失败；但除了这些
+    # 「响应失败分类」的行，其余 ERROR（DB/IO/未分类）一律算失败——不借此洗白。
+    provoked = [
+        ln for ln in errors
+        if "classification=Status code: 4" in ln or "classification=Status code: 5" in ln
+    ]
+    unexpected = [ln for ln in errors if ln not in provoked]
+    rep.add(
+        "log",
+        "无 ERROR 级日志（排除本轮主动触发的上游 4xx/5xx）",
+        PASS if not unexpected else FAIL,
+        "-",
+        "ERROR=%d（主动触发上游失败 %d 行，其中 502=%d / 504=%d）unexpected=%d %s"
+        % (
+            len(errors),
+            len(provoked),
+            sum(1 for ln in provoked if "Status code: 502" in ln),
+            sum(1 for ln in provoked if "Status code: 504" in ln),
+            len(unexpected),
+            brief(" | ".join(unexpected[:3]), 220),
+        ),
+    )
+    rep.add(
+        "log",
+        "启动横幅/监听成功",
+        PASS if ("已启动" in blob or "listening" in blob.lower()) else SKIP,
+        "-",
+        brief([ln for ln in blob.splitlines() if "已启动" in ln][:1], 160),
+    )
+    # t56：伪 502 噪音回归（t52 时 14 个探针用例产生 10 条 `ERROR … classification=Status code: 502`）
+    # 阈值 ≤3：只有真正的上游 5xx / 连接失败才该写 ERROR；4xx 透传不该再刷屏。
+    noise = [
+        ln for ln in blob.splitlines()
+        if "classification=Status code: 502" in ln
+    ]
+    rep.add(
+        "log",
+        "伪 502 日志噪音 (≤3 行)",
+        PASS if len(noise) <= 3 else FAIL,
+        "-",
+        "命中 %d 行（改前基线 10 行）：%s"
+        % (len(noise), brief(" | ".join(noise[:3]), 240)),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# 登录性能护栏（异步化回归）
+# ---------------------------------------------------------------------------
+# 口令摘要是纯 CPU 活：与 Go 版同参数 PBKDF2-SHA256，210_000 轮。它若同步跑在
+# async handler 里，会占死一个 tokio worker —— 并发登录时同进程的其它请求被饿死
+# （t63 改前实测 `/api/tracks` 偶发 4443ms）。预算按构建类型分开：
+#   * release：实测 277ms（16 核机），预算 600ms ≈ 2.2 倍余量；
+#   * debug：实测 229ms（此前的 4335ms 是同步阻塞 + 无优化双因），预算 1200ms；
+#   * 未知（--exe 没传/路径不含 target 目录）：按 debug 预算，宁可宽也不误报。
+# 口径：预算是「回归护栏」不是性能指标 —— 它只拦「又变回秒级」这类退化。
+#
+# 标定基准 = 16 核（t63 实测机）。CPU 越少 PBKDF2 越抢不到核，所以预算按
+# `max(1, 16/核数)` 线性放宽（写死的公式，不是「看情况」）：
+#   16 核 → ×1.00（release 600ms / debug 1200ms）
+#    8 核 → ×2.00（release 1200ms / debug 2400ms）
+#    4 核 → ×4.00（release 2400ms / debug 4800ms）
+# 断言失败时的 detail 里带上实测核数、缩放系数与中位数，避免「慢机器红了
+# 没人能判断是回归还是环境」。
+CALIBRATION_CORES = 16
+LOGIN_MEDIAN_BUDGET_MS = {"release": 600.0, "debug": 1200.0, "unknown": 1200.0}
+TRACKS_P95_BUDGET_MS = {"release": 200.0, "debug": 1000.0, "unknown": 1000.0}
+
+
+def build_profile(exe_path):
+    p = (exe_path or "").replace("\\", "/").lower()
+    if "/release/" in p:
+        return "release"
+    if "/debug/" in p:
+        return "debug"
+    return "unknown"
+
+
+def _median(values):
+    s = sorted(values)
+    n = len(s)
+    if not n:
+        return 0.0
+    return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2.0
+
+
+def _p95(values):
+    s = sorted(values)
+    if not s:
+        return 0.0
+    return s[min(len(s) - 1, int(math.ceil(len(s) * 0.95)) - 1)]
+
+
+def core_scale():
+    """按实测核数把预算线性放宽；返回 (缩放系数, 核数)。"""
+    cores = os.cpu_count() or 4
+    return max(1.0, float(CALIBRATION_CORES) / float(cores)), cores
+
+
+def check_login_perf(ctx):
+    http, rep = ctx["http"], ctx["rep"]
+    prof = ctx.get("profile") or "unknown"
+    body = {"username": ADMIN, "pw": ADMIN_PW}
+    auth = {"Authorization": "Bearer " + ctx["token"]} if ctx.get("token") else {}
+    scale, cores = core_scale()
+
+    # 1) 串行 5 次登录的中位数：验「单次口令处理本身有多快」。
+    samples, bad = [], 0
+    for _ in range(5):
+        t0 = time.perf_counter()
+        r = http.post("/api/auth/login", body=body)
+        samples.append((time.perf_counter() - t0) * 1000.0)
+        d = r.json() or {}
+        if r.status != 200 or d.get("code") != 0:
+            bad += 1
+    med = _median(samples)
+    budget = LOGIN_MEDIAN_BUDGET_MS.get(prof, LOGIN_MEDIAN_BUDGET_MS["unknown"]) * scale
+    ok = bad == 0 and med <= budget
+    rep.add(
+        "native",
+        "POST /api/auth/login 串行 5 次中位数 ≤ %dms（%s 构建）" % (round(budget), prof),
+        PASS if ok else FAIL,
+        200,
+        "profile=%s 核数=%d 缩放=×%.2f median=%.0fms budget=%.0fms samples=[%s] 失败=%d"
+        % (prof, cores, scale, med, budget, ", ".join("%.0f" % v for v in samples), bad),
+    )
+
+    # 2) 并发登录期间，其它端点必须照常：worker 被占死时这条会红。
+    conc = max(8, (os.cpu_count() or 4) + 8)
+    tracks_ms = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as pool:
+        futs = [pool.submit(http.post, "/api/auth/login", body=body) for _ in range(conc)]
+        for _ in range(40):
+            t0 = time.perf_counter()
+            r = http.get("/api/track/list?limit=3", headers=auth)
+            cost = (time.perf_counter() - t0) * 1000.0
+            tracks_ms.append(cost if r.status == 200 else max(cost, 5000.0))
+            time.sleep(0.06)
+        login_ok = 0
+        for f in futs:
+            rr = f.result()
+            d = rr.json() or {}
+            if rr.status == 200 and d.get("code") == 0:
+                login_ok += 1
+    p95 = _p95(tracks_ms)
+    budget2 = TRACKS_P95_BUDGET_MS.get(prof, TRACKS_P95_BUDGET_MS["unknown"]) * scale
+    ok2 = login_ok == conc and p95 <= budget2
+    rep.add(
+        "native",
+        "%d 并发登录时 GET /api/track/list p95 ≤ %dms（%s 构建）"
+        % (conc, round(budget2), prof),
+        PASS if ok2 else FAIL,
+        200,
+        "profile=%s 核数=%d 缩放=×%.2f 并发=%d 登录成功=%d/%d tracks_p50=%.0fms p95=%.0fms "
+        "max=%.0fms budget=%.0fms"
+        % (prof, cores, scale, conc, login_ok, conc, _median(tracks_ms), p95,
+           max(tracks_ms), budget2),
+    )
+
+
+def mode_run(args):
+    http = Http(args.base_url, timeout=args.timeout)
+    rep = Report()
+
+    # 服务就绪（ps1 也会等，这里兜底）
+    deadline = time.time() + args.boot_timeout
+    ready = False
+    last = ""
+    while time.time() < deadline:
+        r = http.get("/healthz", timeout=3)
+        if r.status == 200:
+            ready = True
+            break
+        last = r.err or ("http %s" % r.status)
+        time.sleep(0.5)
+    if not ready:
+        rep.add("boot", "服务就绪 /healthz", FAIL, 0, "启动超时：%s" % last)
+        emit(rep, args)
+        return 1
+    rep.add("boot", "服务就绪 /healthz", PASS, 200, "在 %.1fs 内就绪" % (time.time() - (deadline - args.boot_timeout)))
+
+    # 原生登录
+    r = http.post("/api/auth/login", body={"username": ADMIN, "pw": ADMIN_PW})
+    d = r.json() or {}
+    data = d.get("data") or {}
+    token = data.get("token") or ""
+    ok = r.status == 200 and d.get("code") == 0 and token
+    rep.add(
+        "native",
+        "POST /api/auth/login",
+        PASS if ok else FAIL,
+        r.status,
+        "code=%s user=%s admin=%s token_len=%d"
+        % (d.get("code"), data.get("user") or data.get("name"), data.get("admin"), len(token)),
+    )
+
+    net_ok, net_note = probe_network()
+    print("# 外网探测：%s (%s)" % ("可达" if net_ok else "不可达", net_note))
+
+    # 本机慢源 stub（t66）：给 preview 的「慢速上游 → 504」提供可控上游。
+    # 起不来只是那 3 条记 SKIP，不影响其余断言。
+    slow = SlowUpstream()
+    try:
+        slow.start()
+        print("# 慢源 stub：%s（/drip 1KB/2s、/fast 4KB）" % slow.base)
+    except Exception as exc:  # noqa: BLE001 - 端口/权限异常都只降级为 SKIP
+        print("# 慢源 stub 启动失败：%s（对应 3 条断言将记 SKIP）" % exc)
+
+    ctx = {
+        "http": http,
+        "rep": rep,
+        "token": token,
+        "net_ok": net_ok,
+        "net_note": net_note,
+        "logs": args.log or [],
+        "online_items": [],
+        "profile": build_profile(getattr(args, "exe", "")),
+        "slow_base": slow.base if slow.port else "",
+    }
+
+    # 扫描是后台任务：等曲库出现曲目（最多 20s）
+    if token:
+        hdrs = {"Authorization": "Bearer " + token}
+        for _ in range(40):
+            r = http.get("/api/track/list?limit=3", headers=hdrs)
+            d = (r.json() or {}).get("data") or {}
+            if (d.get("total") or 0) >= 1 or (d.get("items") or []):
+                break
+            time.sleep(0.5)
+
+    try:
+        check_native(ctx)
+        check_login_perf(ctx)
+        check_err_semantics(ctx)
+        check_preview_slow(ctx)
+        check_subsonic(ctx)
+        check_fnos(ctx)
+        if getattr(args, "authz", False):
+            check_authz(ctx)
+        check_logs(ctx)
+    finally:
+        slow.stop()
+
+    emit(rep, args)
+    return 0 if not rep.failed() else 1
+
+
+def emit(rep, args):
+    lines = rep.summary_lines()
+    print("")
+    for ln in lines:
+        print(ln)
+    fails = rep.failed()
+    if fails:
+        print("FAIL 明细：")
+        for f in fails:
+            print("  - [%s] %s  http=%s  %s" % (f["area"], f["name"], f["http"], f["detail"]))
+    if args.json_out:
+        payload = {
+            "base_url": args.base_url,
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "counts": rep.counts(),
+            "total": len(rep.rows),
+            "retried": rep.retried,
+            "flaky_fail": len(rep.flaky_failed()),
+            "retry_policy": {
+                "max": RETRY_MAX,
+                "backoff_s": list(RETRY_BACKOFF),
+                "applies_to": "仅网络类断言（net_assert）；本地断言一次判定",
+            },
+            "rows": rep.rows,
+        }
+        try:
+            with open(args.json_out, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+            print("JSON: %s" % args.json_out)
+        except Exception as e:
+            print("写 JSON 失败：%s" % e)
+
+
+def mode_selftest_logcheck():
+    """t75 反向护栏（本地，不用起服务）：证明「ERROR 窗口断言」**不是永远绿的**。
+
+    与真机接线走**同一份**判据（`_log_sizes`/`_log_delta`/`_error_lines`/`_window_verdict`），
+    否则「自测绿」证明不了断言会红。三段：
+      A 干净窗口            → PASS 且 detail 含 `checked ERROR=0`
+      B 窗口内追加 1 条 ERROR → FAIL 且 detail 同时含用例名与 ERROR 原文
+      C 词边界：`NO_ERRORS_HERE`/`ERROR_CODE`/`?q=ERROR` 不算 ERROR
+    """
+    import tempfile
+
+    ok = True
+
+    def say(st, name, detail):
+        nonlocal ok
+        if st != PASS:
+            ok = False
+        print("[%s] selftest %s  %s" % (st, name, detail))
+
+    with tempfile.TemporaryDirectory(prefix="e2e-selftest-") as td:
+        log = os.path.join(td, "stderr.log")
+        with open(log, "w", encoding="utf-8") as f:
+            f.write("2026-01-01T00:00:00Z  INFO tingyu: boot\n")
+            f.write("2026-01-01T00:00:01Z  WARN http_request{uri=/api/online/preview}: response upstream fault\n")
+            f.write("2026-01-01T00:00:02Z  INFO tingyu: NO_ERRORS_HERE ERROR_CODE /x?q=ERROR\n")
+
+        # A：窗口内没有新行 → 0 条
+        cur = _log_sizes([log])
+        text, _ = _log_delta(cur)
+        hits = _error_lines(text)
+        st, detail = _window_verdict([("慢源用例A", hits, [])] if hits else [])
+        say(PASS if (st == PASS and "checked ERROR=0" in detail) else FAIL, "A 干净窗口", detail)
+
+        # B：窗口内追加一条真 ERROR → 必须红，且能自证（含用例名 + 原文）
+        cur = _log_sizes([log])
+        with open(log, "a", encoding="utf-8") as f:
+            f.write("2026-01-01T00:00:03Z ERROR http_request{uri=/api/online/preview}: response failed classification=Status code: 500\n")
+        text, _ = _log_delta(cur)
+        hits = _error_lines(text)
+        st, detail = _window_verdict([("preview 半开连接", hits, [])] if hits else [])
+        good = st == FAIL and "preview 半开连接" in detail and "classification=Status code: 500" in detail
+        say(PASS if good else FAIL, "B 注入一条 ERROR → 必须红", "verdict=%s %s" % (st, brief(detail, 220)))
+
+        # C：词边界
+        bad = _error_lines("x NO_ERRORS_HERE y ERROR_CODE z /x?q=ERROR w")
+        say(PASS if bad == [] else FAIL, "C 词边界", "误计=%d（期望 0）%s" % (len(bad), brief(" | ".join(bad), 120)))
+
+    print("SELFTEST_RESULT: %s" % (PASS if ok else FAIL))
+    return 0 if ok else 1
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="听屿 Rust 版端到端验收")
+    sub = ap.add_subparsers(dest="mode")
+
+    p1 = sub.add_parser("prepare", help="生成音频 fixture")
+    p1.add_argument("--music-dir", required=True)
+
+    p2 = sub.add_parser("run", help="跑断言矩阵")
+    p2.add_argument("--base-url", required=True)
+    p2.add_argument("--log", action="append", default=[])
+    p2.add_argument("--json-out", default="")
+    p2.add_argument(
+        "--exe",
+        default="",
+        help="被测可执行文件路径（用于区分 debug/release 性能预算，可省略）",
+    )
+    p2.add_argument("--timeout", type=float, default=25.0)
+    p2.add_argument("--boot-timeout", type=float, default=45.0)
+    p2.add_argument(
+        "--authz",
+        action="store_true",
+        help="额外跑全量越权矩阵（authz_matrix.py，TOTAL 会 +23 条）",
+    )
+
+    sub.add_parser("selftest-log", help="自测：ERROR 窗口断言能不能变红（本地，不起服务）")
+
+    args = ap.parse_args(argv)
+    if args.mode == "selftest-log":
+        return mode_selftest_logcheck()
+    if args.mode == "prepare":
+        return mode_prepare(args)
+    if args.mode == "run":
+        return mode_run(args)
+    ap.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(2)

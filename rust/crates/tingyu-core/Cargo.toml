@@ -26,9 +26,13 @@ reqwest.workspace = true
 # 内置在线源（网易云/酷我/咪咕/酷狗）的检索与取链实现。
 tingyu-sources = { path = "../tingyu-sources" }
 
+# 内嵌 JS 引擎（实验，feature = "lx-rquickjs" 才编译；见 online/lx/embedded_probe.rs）。
+rquickjs = { version = "0.15", optional = true }
+
 [features]
 default = []
-# 进程内嵌 LX 脚本引擎（rquickjs）。当前离线 registry 里没有 rquickjs，
-# 打开这个 feature 需要在有网环境补依赖；关闭时 `--lx-backend=auto`
-# 会直接降级到 node 后端（见 online::lx::embedded 的说明）。
-lx-embedded = []
+
+# 用 rquickjs 在进程内跑 LX 脚本（**探测/实验**，默认关闭）。
+# 打开它同时需要 reqwest 的阻塞客户端（lx.request 的同步垫片），
+# 生产链路仍走 node 后端，不受影响。
+lx-rquickjs = ["dep:rquickjs", "reqwest/blocking"]

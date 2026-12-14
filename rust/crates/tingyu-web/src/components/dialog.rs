@@ -34,7 +34,7 @@ pub fn DialogHost() -> impl IntoView {
     let add_to = move |pid: String| {
         let Some(ids) = s.pl_pick.get_untracked() else { return };
         s.pl_pick.set(None);
-        let body = serde_json::json!({ "trackIds": ids }).to_string();
+        let body = serde_json::json!({ "track_ids": ids }).to_string();
         let me = s;
         leptos::task::spawn_local(async move {
             let path = format!("/api/playlist/{}/tracks", crate::util::enc(&pid));
@@ -147,7 +147,7 @@ pub fn DialogHost() -> impl IntoView {
                                     if name.is_empty() { return; }
                                     let ids = ids.clone();
                                     leptos::task::spawn_local(async move {
-                                        let body = serde_json::json!({ "name": name, "trackIds": ids }).to_string();
+                                        let body = serde_json::json!({ "name": name, "track_ids": ids }).to_string();
                                         match api::post_json::<api::Playlist>("/api/playlists", &body).await {
                                             Ok(_) => { me.toast("歌单已创建"); me.reload.update(|n| *n += 1); }
                                             Err(e) => me.toast(e),

@@ -131,6 +131,10 @@ pub fn sanitize_filename(s: &str) -> String {
 }
 
 /// Go `mimeForExt`。
+///
+/// 除了音频，还认封面/图片后缀 —— `/api/cover`、fnos 静态封面、Subsonic 的
+/// `contentType` 都从这张表出，缺 `image/*` 时调用方只能硬编码 `image/jpeg`，
+/// 实测就会出现「PNG 字节 + image/jpeg 响应头」把客户端解码搞坏。
 pub fn mime_for_ext(ext: &str) -> &'static str {
     let e = ext.trim().trim_start_matches('.').to_ascii_lowercase();
     match e.as_str() {
@@ -141,7 +145,62 @@ pub fn mime_for_ext(ext: &str) -> &'static str {
         "ogg" => "audio/ogg",
         "opus" => "audio/opus",
         "wav" => "audio/wav",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "avif" => "image/avif",
+        "svg" => "image/svg+xml",
         _ => "application/octet-stream",
+    }
+}
+
+/// 按魔数认图片格式。
+///
+/// 为什么不能只信扩展名：在线源返回的封面常没有后缀，或者后缀与实际字节不符
+/// （网易云 `cover` 实测是 PNG 字节却按 jpeg 回），而 `Content-Type` 又常常是
+/// `application/octet-stream`。这里只手写几条魔数，不引新依赖。
+pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF8") {
+        return Some("image/gif");
+    }
+    // WEBP: "RIFF" + 4 字节长度 + "WEBP"
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    // BMP: "BM"
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    // AVIF: box 版本里第 4..8 字节是 "ftyp"，品牌 avif/avis
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis") {
+        return Some("image/avif");
+    }
+    None
+}
+
+/// 封面响应用的 `Content-Type`：先按魔数认字节，再按扩展名推断，最后兜底
+/// `image/jpeg`（与原行为兼容）。
+///
+/// 上游的 `Content-Type` 在这一层拿不到 —— `OnlineBackend::cover` 只回 `Vec<u8>`
+/// （HTTP 头在 core 里就被丢掉了），所以用魔数替代它作为最可信的信号：网易/QQ
+/// 这些源经常回 `application/octet-stream` 或干脆不给，靠头反而更不可靠。
+pub fn mime_for_cover(bytes: &[u8]) -> &'static str {
+    if let Some(m) = sniff_image_mime(bytes) {
+        return m;
+    }
+    let by_ext = mime_for_ext(tingyu_core::media::cover::sniff_ext(bytes));
+    if by_ext.starts_with("image/") {
+        by_ext
+    } else {
+        "image/jpeg"
     }
 }
 
@@ -374,5 +433,59 @@ pub fn q_opt(q: &HashMap<String, String>, key: &str) -> Option<String> {
         None
     } else {
         Some(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 封面 MIME 表：扩展名大小写、带点、空串都要按同一套映射走。
+    #[test]
+    fn mime_for_ext_covers_images() {
+        assert_eq!(mime_for_ext("png"), "image/png");
+        assert_eq!(mime_for_ext("PNG"), "image/png");
+        assert_eq!(mime_for_ext(".PNG"), "image/png");
+        assert_eq!(mime_for_ext("jpg"), "image/jpeg");
+        assert_eq!(mime_for_ext("JPG"), "image/jpeg");
+        assert_eq!(mime_for_ext("jpeg"), "image/jpeg");
+        assert_eq!(mime_for_ext("webp"), "image/webp");
+        assert_eq!(mime_for_ext("gif"), "image/gif");
+        assert_eq!(mime_for_ext("bmp"), "image/bmp");
+        assert_eq!(mime_for_ext("avif"), "image/avif");
+        assert_eq!(mime_for_ext("svg"), "image/svg+xml");
+        // 音频不许被这轮改动带偏。
+        assert_eq!(mime_for_ext("flac"), "audio/flac");
+        assert_eq!(mime_for_ext("mp3"), "audio/mpeg");
+        assert_eq!(mime_for_ext("unknown-ext"), "application/octet-stream");
+    }
+
+    /// 字节嗅探：PNG/JPEG 是最常见的两种封面，直接看魔数，不看后缀。
+    #[test]
+    fn sniff_image_mime_detects_magic() {
+        let png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+        assert_eq!(sniff_image_mime(&png), Some("image/png"));
+        let jpg = [0xFFu8, 0xD8, 0xFF, 0xE0, 0, 0x10, b'J', b'F'];
+        assert_eq!(sniff_image_mime(&jpg), Some("image/jpeg"));
+        let gif = *b"GIF89a....";
+        assert_eq!(sniff_image_mime(&gif), Some("image/gif"));
+        let webp = *b"RIFF\x24\x00\x00\x00WEBPVP8 ";
+        assert_eq!(sniff_image_mime(&webp), Some("image/webp"));
+        let bmp = *b"BM\x36\x00\x00\x00";
+        assert_eq!(sniff_image_mime(&bmp), Some("image/bmp"));
+        assert_eq!(sniff_image_mime(b""), None);
+        assert_eq!(sniff_image_mime(b"<html>404</html>"), None);
+    }
+
+    /// 端到端解析：魔数优先于扩展名；无法识别时才回到既有兜底。
+    #[test]
+    fn mime_for_cover_prefers_magic_over_jpeg_fallback() {
+        // 网易封面实测：PNG 字节，之前被判成 image/jpeg。
+        let png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+        assert_eq!(mime_for_cover(&png), "image/png");
+        let jpg = [0xFFu8, 0xD8, 0xFF, 0xE0, 0, 0x10, b'J', b'F'];
+        assert_eq!(mime_for_cover(&jpg), "image/jpeg");
+        // 认不出来的字节：保持原兜底，不引入新行为。
+        assert_eq!(mime_for_cover(b"not-an-image"), "image/jpeg");
     }
 }

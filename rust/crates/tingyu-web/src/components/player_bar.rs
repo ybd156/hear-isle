@@ -8,7 +8,11 @@ use crate::util::{fmt_dur, track_cover};
 #[component]
 pub fn PlayerBar() -> impl IntoView {
     let s = store();
-    let cur = move || s.current();
+    // current() 内部是 untracked 快照读取；这里显式读两个底层 signal 建立响应式依赖。
+    let cur = move || {
+        let _ = (s.queue.get(), s.qindex.get());
+        s.current()
+    };
     let cover = move || cur().map(|t| track_cover(&t)).unwrap_or_default();
     let title = move || {
         cur()

@@ -147,8 +147,11 @@ impl Store {
     }
 
     pub fn current(&self) -> Option<Track> {
-        let q = self.queue.get();
-        let i = self.qindex.get();
+        // 快照读取：本方法在事件处理器/异步任务里被调用（非反应式上下文），
+        // 用 get() 会触发 "read outside a reactive context" 警告。需要跟随
+        // 响应式更新的消费方应显式读 queue / qindex（见 player_bar / tracklist）。
+        let q = self.queue.get_untracked();
+        let i = self.qindex.get_untracked();
         if i < 0 {
             return None;
         }
@@ -211,7 +214,7 @@ impl Store {
         let id = id.to_string();
         let me = *self;
         leptos::task::spawn_local(async move {
-            let body = serde_json::json!({ "trackId": id, "on": on }).to_string();
+            let body = serde_json::json!({ "track_id": id, "on": on }).to_string();
             match api::post_json::<serde_json::Value>("/api/favorite", &body).await {
                 Ok(_) => {
                     let mut set = me.favs.get();

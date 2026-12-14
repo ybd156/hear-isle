@@ -118,9 +118,21 @@ impl Playback {
     }
 
     /// 在线曲目的本地副本：同源同 id 且文件仍在时优先本地，避免再走网络。
+    ///
+    /// 两条来源，按可信度排序（与 Go `api.go:1314 localForOnline` 等价）：
+    /// 1. `online_refs` 里下载时记下的正式映射（`Db::local_track_for_online`）；
+    /// 2. 兜底扫描「库里同源同 id 且带本地文件」的曲目（老数据 / 扫库把
+    ///    online 字段写在了本地曲目上时走这条）。
+    /// 命中但文件已被删除/移动时返回 None，让调用方回落到在线取流——
+    /// 否则用户点到的是 404。
     pub fn local_for_online(&self, t: &Track) -> Option<Track> {
         if t.online_source.is_empty() || t.online_id.is_empty() {
             return None;
+        }
+        if let Some(local) = self.db.local_track_for_online(&t.online_source, &t.online_id) {
+            if !local.path.trim().is_empty() && Path::new(&local.path).is_file() {
+                return Some(local);
+            }
         }
         self.db
             .visible_tracks()
@@ -154,6 +166,17 @@ impl Playback {
         track: &Track,
         opts: &StreamOpts,
     ) -> Result<Response, StreamError> {
+        // 在线曲目若已经下载过，直接当本地曲目处理（对应 Go `serveFile` 里的
+        // localForOnline 优先）：走本地才能享受 Range/转码/离线可用，也省掉
+        // 一次回环取链。
+        let resolved;
+        let track = match self.local_for_online(track) {
+            Some(local) => {
+                resolved = local;
+                &resolved
+            }
+            None => track,
+        };
         let local = self.local_path(track);
         let want_format = opts.format.trim().trim_start_matches('.').to_ascii_lowercase();
         let ffmpeg = self.ffmpeg_available();
@@ -173,7 +196,8 @@ impl Playback {
             return self.serve_file(&path, track, opts).await;
         }
 
-        // 没有本地文件：在线曲目交给在线层（t3 提供实现，这里回 404 让上层兜底）。
+        // 没有本地文件：在线曲目交给在线层（取链由 /api/online/url 那条路负责），
+        // 这里回 404 让上层兜底。
         Err(StreamError::NotFound)
     }
 

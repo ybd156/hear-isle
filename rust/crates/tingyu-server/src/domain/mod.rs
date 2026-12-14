@@ -10,6 +10,7 @@
 //! - 分页参数用 `usize::MAX` 表示「不分页」，别用 0 表示。
 
 pub mod collections;
+pub mod core_backend;
 pub mod library;
 pub mod online;
 pub mod ops;

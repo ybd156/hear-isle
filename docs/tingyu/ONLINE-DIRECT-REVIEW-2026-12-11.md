@@ -1,5 +1,8 @@
 # 在线播放直连（OnlineDirect）边界与安全审查
 
+> 历史档案：本文的 Go 行号引用指向已移除的 Go 实现，原文见 3bfb1a0（归档复算命令见 docs/README.md）。
+> 本文审查的是 Go 实现；当前实现在 `rust/`，在线链路对照见 `docs/rust-parity-matrix.md`。
+
 - 审查对象：`HEAD=23219ea` 之上的未提交工作树（`tingyu/{api,model,lx,online,online_stream}.go`、`tingyu/web/js/views-settings.js`、`tingyu/online_direct_test.go`、`docs/tingyu/code-map.md`）
 - 方式：只读。`git diff` 全量 + 相关调用链上下文（`handleOnlinePreview`、`serveOnline`、`lxLinkFor`、`lxLinkReachable`、`handleOnlineProbe`、`compat.go` 虚拟曲目取流、`player.js` 的 `audio.src`）
 - 审查日期：2026-12-11

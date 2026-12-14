@@ -6,10 +6,11 @@
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use axum::http::{HeaderMap, Method};
 use tingyu_core::infra::password;
+use tingyu_core::media::cover::CoverStore;
 use tingyu_core::scan::Scanner;
 use tingyu_core::{Db, Settings, Token, User};
 use tingyu_core::model::Download;
@@ -38,6 +39,10 @@ pub struct AppState {
     pub ops: Ops,
     pub uploads: Uploader,
     pub shares: Arc<ShareStore>,
+    /// 封面目录的**进程内唯一**索引。`/api/cover`、FNOS `static/cover`、
+    /// Subsonic `getCoverArt` 全部走它，不再每次请求各自扫目录。
+    /// `RwLock` 只为「清理缓存/换目录后整体替换实例」这一件事。
+    pub covers: Arc<RwLock<Arc<CoverStore>>>,
     pub trash: Trash,
     pub backup: Backup,
     pub downloads: Downloads,
@@ -96,6 +101,48 @@ impl AppState {
                 default_verify(),
             ),
         };
+        // 在线门面：能力来自 `tingyu_core`，成功就用它的后端，失败就保持
+        // 「未配置」但路由照样在（客户端按接口在不在判断服务端版本）。
+        let mut online = Online::new(
+            std::time::Duration::from_secs(
+                std::env::var("SY_SOURCE_TIMEOUT")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(8),
+            ),
+            std::env::var("SY_SOURCE_LIMIT")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(50),
+        );
+        // 建一次就一直在：目录是唯一真源，索引由 `put()` 增量维护；
+        // 外部删了文件（清理缓存）之后用 `reload_covers()` 重扫。
+        //
+        // 必须在装在线后端**之前**建好：`ScrapeDeps` 要拿同一份句柄。
+        let covers: Arc<RwLock<Arc<CoverStore>>> = Arc::new(RwLock::new(Arc::new(
+            CoverStore::open(cfg.covers_dir()).map_err(|e| {
+                io::Error::new(e.kind(), format!("封面目录不可用：{e}"))
+            })?,
+        )));
+        if let Some(core) = core_online.clone() {
+            // 刮削要真写库、真落封面/歌词。目录必须与 scanner（`Scanner::new(..,
+            // cfg.lyrics_dir())`）、播放端、封面读路径用的是同一套 `Config` 取值，
+            // 否则刮削写下的文件播放端读不到；库用 boot 里已建的同一个 `Arc<Db>`，
+            // 不新开连接。
+            //
+            // 封面库也必须传**同一份**句柄（下面 `Self` 的那个 `covers`）：刮削/回填
+            // 写图走它，`/api/cover` 读索引也走它，各自 `CoverStore::open` 会让写出的
+            // 封面只活在临时实例的索引里 → 新 key 立刻 404。
+            let deps = crate::domain::core_backend::ScrapeDeps::new(
+                db.clone(),
+                covers.clone(),
+                cfg.covers_dir(),
+                cfg.lyrics_dir(),
+            );
+            online.install(std::sync::Arc::new(
+                crate::domain::core_backend::CoreBackend::new(core).with_deps(deps),
+            ));
+        }
         let st = Self {
             lib: Library::new(db.clone()),
             coll: Collections::new(db.clone()),
@@ -103,23 +150,13 @@ impl AppState {
             ops: Ops::new(db.clone(), scanner.clone(), &cfg.data_dir),
             uploads: Uploader::new(db.clone(), cfg.uploads_dir()),
             shares,
+            covers,
             trash: Trash::new(cfg.trash_dir()),
             backup: Backup::new(cfg.data_dir.join("backups")),
             downloads: Downloads::new(db.clone()),
             dl_queue: dl_queue.clone(),
             core_online: core_online.clone(),
-            online: Online::new(
-                std::time::Duration::from_secs(
-                    std::env::var("SY_SOURCE_TIMEOUT")
-                        .ok()
-                        .and_then(|v| v.trim().parse::<u64>().ok())
-                        .unwrap_or(8),
-                ),
-                std::env::var("SY_SOURCE_LIMIT")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .unwrap_or(50),
-            ),
+            online,
             logins: LoginGuard::new(),
             weak_admin: AtomicBool::new(false),
             restart: AtomicBool::new(false),
@@ -152,11 +189,27 @@ impl AppState {
             st.ops.start_scan(false);
         }
         st.ensure_admin()?;
+        // 老数据里「下载过但没记 source/id」的曲目：补建 在线→本地 映射，
+        // 否则每次播放都要先取链（2~3 秒）才回落到本地文件（Go `main.go:237`）。
+        // 大库这一步是 O(曲目数)，不能压在 boot 里阻塞首屏 —— 丢给阻塞线程池。
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let db = st.db.clone();
+            handle.spawn_blocking(move || {
+                let n = db.backfill_online_refs();
+                if n > 0 {
+                    tracing::info!(
+                        "[boot] 已补建 {n} 条「在线曲目 → 本地文件」映射（播放直接走本地）"
+                    );
+                }
+            });
+        }
         // 队列走到终态就落一条下载记录，`/api/downloads` 的历史因此和 Go 版一致：
         // 任务表（实时）与记录表（持久）各管各的，前端两个都读。
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let q = dl_queue;
             let dl = st.downloads.clone();
+            let db = st.db.clone();
+            let ops = st.ops.clone();
             handle.spawn(async move {
                 let mut rx = q.subscribe();
                 while let Ok(ev) = rx.recv().await {
@@ -166,19 +219,88 @@ impl AppState {
                     // DownloadEvent 只带进度，曲目信息要回查快照（终态快照仍在表里）。
                     let Some(t) = q.task(&ev.id) else { continue };
                     dl.record(Download {
-                        id: t.track_id,
+                        id: t.track_id.clone(),
                         name: t.name,
                         singer: t.singer,
                         album: t.album,
-                        source: t.source,
+                        source: t.source.clone(),
                         path: ev.path.clone(),
                         bytes: ev.bytes_done as i64,
                         at: crate::util::now_unix(),
                         ok: ev.state == TaskState::Done,
                         error: ev.error.clone(),
                     });
+                    // 下载成功就把「在线曲目 → 落地文件」记下来（Go `online.go:3718`）：
+                    // 在线歌单里的虚拟曲目播放时据此改放本地，省掉一次取链。
+                    if ev.state == TaskState::Done && !ev.path.trim().is_empty() {
+                        db.set_online_ref(&t.source, &t.track_id, &ev.path);
+                        // Go 版下载收尾也会 `sc.Start()`：不扫库的话本地文件没有
+                        // Track，映射指向的 path 查不到曲目，等于白记。
+                        ops.start_scan(false);
+                    }
+                    // 歌单导入作业的回填（`Pending.token` = 队列 task id）：
+                    // 成功就把 `local_track_id` 升级成扫到的真实曲目，失败记原因。
+                    // 放在 `start_scan` 之后：回填里会等扫库把文件收进库再定 id。
+                    crate::domain::core_backend::backfill_after_download(
+                        db.as_ref(),
+                        &ev.id,
+                        &ev.path,
+                        ev.state == TaskState::Done,
+                        &ev.error,
+                    )
+                    .await;
                 }
             });
+        }
+        // 在线宿主自启（Go `sidecar.go autoStartSidecar`，调用点 `main.go:258`）。
+        //
+        // Rust 侧没有独立的 python sidecar 进程，等价物是 LX 宿主的 `ensure()`
+        // —— 它本来就是懒启动的，这里只是把「第一次取链才起」提前到开机。
+        // 语义严格贴着 Go：**没配在线地址就不起**（`-online` / `SY_ONLINE_URL` 为空），
+        // 地址必须是本机回环（`127.0.0.1` / `localhost` / `::1`），
+        // `SY_ONLINE_AUTOSTART=0|false|off|no` 可整开关掉。
+        // 失败只 warn：在线音源本次不可用，曲库/播放/管理都不受影响，绝不阻塞 boot。
+        let online_url = std::env::var("SY_ONLINE_URL").unwrap_or_default();
+        if let (Some(core), Ok(handle)) = (
+            st.core_online.clone(),
+            tokio::runtime::Handle::try_current(),
+        ) {
+            if tingyu_core::online::autostart::should_start(&online_url) {
+                let port = tingyu_core::online::autostart::port_of(&online_url);
+                handle.spawn(async move {
+                    let (running, base, can_start) = core.lx.host_status();
+                    if running {
+                        tracing::debug!(
+                            base = base.as_deref().unwrap_or(""),
+                            "[boot] 在线宿主已在跑，跳过自启"
+                        );
+                        return;
+                    }
+                    if !can_start {
+                        tracing::debug!(port, "[boot] 当前 LX 后端不需要独立宿主，跳过自启");
+                        return;
+                    }
+                    tracing::info!(url = %online_url, url_port = port, "[boot] 在线宿主自启中…");
+                    match core.lx.start_host().await {
+                        Ok(base) => tracing::info!(
+                            base = %base,
+                            url = %online_url,
+                            "[boot] 在线宿主已自启（对齐 Go autoStartSidecar）"
+                        ),
+                        Err(e) => tracing::warn!(
+                            error = %e,
+                            url = %online_url,
+                            "[boot] 在线宿主自启失败，在线音源本次不可用（不影响本地曲库）"
+                        ),
+                    }
+                });
+            } else {
+                tracing::info!(
+                    url = %online_url,
+                    autostart = tingyu_core::online::autostart::enabled(),
+                    "[boot] 在线宿主不自启：未配置在线地址（SY_ONLINE_URL）或开关关闭（SY_ONLINE_AUTOSTART）"
+                );
+            }
         }
         Ok(st)
     }
@@ -368,6 +490,31 @@ impl AppState {
         self.cfg.covers_dir()
     }
 
+    /// 封面索引（进程内唯一实例）。写侧 `put()` 之后读侧立刻可见，因为
+    /// 两边拿的是同一个 `Arc<CoverStore>`。
+    pub fn covers(&self) -> Arc<CoverStore> {
+        self.covers.read().unwrap().clone()
+    }
+
+    /// 重扫封面目录（「清理缓存」删完文件之后必须调，否则索引里留着死路径）。
+    pub fn reload_covers(&self) {
+        self.reload_covers_at(&self.cfg.covers_dir());
+    }
+
+    /// 换目录 + 重建索引，语义上是「整体替换实例」。
+    ///
+    /// Rust 侧 `covers_dir` 由 `data_dir` 派生、`data_dir` 启动即定，运行时没有
+    /// 「改配置换封面目录」这条路（改 data_dir 要重启）；这个入口留给
+    /// 「清理/迁移后重建」与测试，行为与换目录一致：旧实例被丢弃。
+    pub fn reload_covers_at(&self, dir: &Path) {
+        match CoverStore::open(dir) {
+            Ok(s) => *self.covers.write().unwrap() = Arc::new(s),
+            Err(err) => {
+                tracing::warn!(%err, dir = %dir.display(), "封面目录不可用，沿用旧索引")
+            }
+        }
+    }
+
     pub fn data_dir(&self) -> &Path {
         &self.cfg.data_dir
     }
@@ -416,11 +563,11 @@ mod tests {
     /// 当 `(salt, hash, weak)` 解构，结果是 `salt` 塞了整条 pbkdf2 串、
     /// `hash` 塞了可逆副本、`enc` 留空 —— 所有登录路径都会失败，而当时的
     /// 测试只检查「用户存在」所以测不出来。这里锁死三个槽位的形状。
-    #[test]
-    fn ensure_admin_writes_password_fields_into_right_slots() {
+    #[tokio::test]
+    async fn ensure_admin_writes_password_fields_into_right_slots() {
         let cfg = tmp_cfg("cred");
         let dir = cfg.data_dir.clone();
-        let st = AppState::boot(cfg).expect("boot 应成功");
+        let st = AppState::boot(cfg).await.expect("boot 应成功");
         let u = st.db.user("admin").expect("admin 账号应已创建");
 
         assert!(
@@ -434,6 +581,164 @@ mod tests {
             u.hash
         );
         assert!(!u.enc.is_empty(), "enc 必须保存可逆副本，实际为空");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归：`AppState::boot` 必须把 [`crate::domain::core_backend::ScrapeDeps`]
+    /// 注入 `CoreBackend`。没注入时 `POST /api/scrape` 恒 400「刮削需要曲库句柄」
+    /// （`SCRAPE_NO_DEPS`），整条刮削链路是死的。
+    ///
+    /// 断言方式是「补齐依赖之后错误文案变了」：`scrape_run` 的执行顺序是
+    /// `scrape_parse` → 取 deps → `scrape_one`，所以
+    /// * 空 ids 报到的是 parse 的「没有选中曲目」（跟依赖无关）；
+    /// * 非空 ids 若缺 deps，会在进 `scrape_one` 之前就 `Err(SCRAPE_NO_DEPS)`；
+    ///   这里拿到 `Ok` 回执（空库里曲目不存在 → items 里带错误）就证明 deps 在位。
+    #[tokio::test]
+    async fn boot_injects_scrape_deps() {
+        let cfg = tmp_cfg("scrape-deps");
+        let dir = cfg.data_dir.clone();
+        let st = AppState::boot(cfg).await.expect("boot 应成功");
+
+        let status = st.online.status();
+        assert_eq!(
+            status["backend"],
+            serde_json::json!("tingyu-core"),
+            "boot 之后在线后端必须是 tingyu-core，不能还是 Unconfigured"
+        );
+        assert_eq!(status["configured"], serde_json::json!(true));
+
+        let err = st
+            .online
+            .scrape(&serde_json::json!({
+                "ids": [],
+                "fields": ["cover"],
+                "dryRun": true,
+            }))
+            .await
+            .expect_err("空 ids 应被参数校验拦下");
+        assert_eq!(err, "没有选中曲目", "错误应来自 parse，而不是缺依赖");
+
+        let out = st
+            .online
+            .scrape(&serde_json::json!({
+                "ids": ["no-such-track"],
+                "fields": ["cover"],
+                "dryRun": true,
+            }))
+            .await
+            .expect("deps 注入后不能再报 SCRAPE_NO_DEPS");
+        assert_eq!(out["total"], serde_json::json!(1));
+        assert_eq!(out["changed"], serde_json::json!(0));
+        assert!(
+            !out.to_string().contains("刮削需要曲库句柄"),
+            "回执里不该出现缺依赖文案：{out}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 一张合法的最小 PNG（`sniff_ext` 只认前 8 字节魔数，`put` 还要求 ≥128 字节）。
+    fn png_bytes(fill: u8) -> Vec<u8> {
+        let mut v = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        v.resize(200, fill);
+        v
+    }
+
+    /// 回归：封面索引必须是**进程内唯一实例**。
+    ///
+    /// t39 之前每个请求各自 `CoverStore::open()`（= 扫一遍封面目录），
+    /// FNOS `static/cover` 一次请求就是一次全目录扫描。这里锁死「取出来的是同一份」，
+    /// 谁再把它改成 `open()` 都会红。
+    #[tokio::test]
+    async fn covers_instance_is_shared_across_calls() {
+        let cfg = tmp_cfg("covers-shared");
+        let dir = cfg.data_dir.clone();
+        let st = AppState::boot(cfg).await.expect("boot 应成功");
+
+        let a = st.covers();
+        let b = st.covers();
+        assert!(Arc::ptr_eq(&a, &b), "两次 covers() 必须返回同一个实例");
+        assert!(std::ptr::eq(a.dir(), b.dir()), "实例的目录也应一致");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归：`put()` 写完立刻能在**同一个实例**上读到。
+    ///
+    /// 旧实现（各请求自己 `open`）能过，是因为每次 open 都重扫目录把新文件捡进来；
+    /// 改成共享实例后，这条就变成对「put 必须增量更新索引」的硬约束。
+    #[tokio::test]
+    async fn cover_put_is_immediately_readable_on_shared_instance() {
+        let cfg = tmp_cfg("covers-put-read");
+        let dir = cfg.data_dir.clone();
+        let st = AppState::boot(cfg).await.expect("boot 应成功");
+        let png = png_bytes(0x11);
+
+        let key = st.covers().put(&png).expect("put 应成功");
+        assert_eq!(
+            st.covers().read(&key),
+            Some(png.clone()),
+            "共享实例上刚写的图必须能读到（磁盘名带后缀，key 不带）"
+        );
+        // 带后缀的老链接也要能命中同一个文件。
+        assert_eq!(st.covers().read(&format!("{key}.png")), Some(png));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 热替换：换目录后旧索引必须整体丢弃，只认新目录里的内容。
+    #[tokio::test]
+    async fn reload_covers_at_swaps_the_whole_index() {
+        let cfg = tmp_cfg("covers-reload");
+        let dir = cfg.data_dir.clone();
+        let st = AppState::boot(cfg).await.expect("boot 应成功");
+
+        let old_png = png_bytes(0x22);
+        let old_key = st.covers().put(&old_png).expect("put 应成功");
+
+        let other = std::env::temp_dir().join(format!(
+            "tingyu-state-covers-reload-other-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&other);
+        std::fs::create_dir_all(&other).expect("建新封面目录");
+        let new_png = png_bytes(0x33);
+        let new_key = tingyu_core::media::cover::cover_key(&new_png);
+        assert_ne!(old_key, new_key, "两份不同字节的图应有不同 key");
+        // 磁盘上按 `put()` 的口径命名（key + 后缀），索引由 reload 重建。
+        std::fs::write(other.join(format!("{new_key}.png")), &new_png).expect("写新图");
+
+        st.reload_covers_at(&other);
+        assert_eq!(
+            st.covers().read(&new_key),
+            Some(new_png),
+            "换目录后应重新扫到新目录里的图"
+        );
+        assert_eq!(
+            st.covers().read(&old_key),
+            None,
+            "旧目录的 key 必须随索引一起消失"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    /// `resolve` 的越权形状：`..`、绝对路径片段、空 key 一律不命中。
+    #[tokio::test]
+    async fn cover_resolve_rejects_traversal_shapes() {
+        let cfg = tmp_cfg("covers-traversal");
+        let dir = cfg.data_dir.clone();
+        let st = AppState::boot(cfg).await.expect("boot 应成功");
+        let png = png_bytes(0x44);
+        let key = st.covers().put(&png).expect("put 应成功");
+
+        for bad in ["", "  ", "..", "../etc/passwd", "a/b", "a\\b"] {
+            assert_eq!(st.covers().read(bad), None, "越权形状必须不命中：{bad:?}");
+        }
+        // 正常 key 不受影响。
+        assert!(st.covers().read(&key).is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

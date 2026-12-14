@@ -4,14 +4,27 @@ name: image
 #   1) 推到 ghcr.io（以后 NAS 上可以直接 docker pull 更新）
 #   2) 打成一个 tar.gz 作为 artifact（NAS 不能连 ghcr 时，下载后 docker load 也能用）
 # 本机是 Windows、没有 Linux 容器运行时；NAS 上又不想跑构建，所以构建放在这里。
+#
+# 2026-12 改造（t72）：构建对象从 Go（tingyu/ + deploy-tingyu/）换成 Rust（rust/ + deploy/）。
+# 删掉 tingyu/ 与 deploy-tingyu/ 之后，本 workflow 仍可独立跑通——这正是 t71 §5 待办 1。
+#
+# ⚠ 验证状态：这份配置只在 Windows 本机做语法/顺序复核，**没有在 CI runner 上实跑过**
+#   （本机 docker daemon 未启动，也没有 GitHub Actions 运行权限）。等价的本地验证：
+#     - 前端：cd rust/crates/tingyu-web && trunk build --release
+#     - 后端：cargo build --release -p tingyu-server --locked        # Windows 上产出 tingyu.exe
+#     - 镜像：docker buildx build --platform linux/amd64 --target runtime -t tingyu:local deploy
+#   想在 Windows 上产出 **linux** 二进制（需要一次交叉编译环境）：
+#     cargo install cross --locked && cross build --release -p tingyu-server --target x86_64-unknown-linux-gnu
+#   或者干脆走多阶段镜像（不需要本机有任何 Rust 工具链）：
+#     docker build -f deploy/Dockerfile -t tingyu:local .
 
 on:
   push:
     branches: [main]
     paths:
-      - "tingyu/**"
-      - "online/**"
-      - "deploy-tingyu/**"
+      - "rust/**"
+      - "online/**"          # musicdl sidecar（Python，构建上下文仍是仓库根的 online/）
+      - "deploy/**"          # 主镜像 Dockerfile / compose
       - ".github/workflows/image.yml"
   workflow_dispatch:
 
@@ -27,22 +40,82 @@ jobs:
       packages: write
     env:
       OWNER: ${{ github.repository_owner }}
+      # rust/.cargo/config.toml 把 target-dir 写死成 Windows 路径（D:/AItool/rust/target），
+      # runner 上必须用环境变量盖掉，否则产物会落到工作区里一个叫 "D:" 的目录下。
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
+      # rust/Cargo.toml 声明 rust-version = "1.80"，但 tingyu-web/Cargo.toml 要 1.88
+      # （Leptos 0.7），所以实际下限是 1.88；这里用 stable，自带 wasm32 目标要显式加。
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          go-version-file: tingyu/go.mod
-          cache-dependency-path: tingyu/go.sum
+          targets: wasm32-unknown-unknown
 
-      # 交叉编译静态二进制：deploy-tingyu/Dockerfile 只负责把它装进镜像，不在镜像里编译。
-      - name: build linux binary
-        working-directory: tingyu
+      - name: cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ${{ github.workspace }}/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      # Trunk.toml 里写了 `offline = true`（trunk 会给 cargo 传 --offline），
+      # 所以先按 **两个 target** 把依赖抓全：wasm 的依赖只有构建 tingyu-web 时才需要，
+      # 单跑 `cargo build -p tingyu-server` 抓不到，新 runner 上 trunk 会直接失败。
+      # Cargo.lock 已提交（rust/Cargo.lock），所以这里可以 --locked 保证可复现。
+      - name: fetch dependencies
+        # Cargo 工作区根在 rust/，仓库根没有 Cargo.toml —— 所有 cargo 命令都要在这里切进去，
+        # 否则 `cargo fetch` 直接报 "could not find Cargo.toml"。产物位置不受影响：
+        # CARGO_TARGET_DIR 已指到 workspace/target。
+        working-directory: rust
         run: |
           set -euo pipefail
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-            go build -trimpath -ldflags "-s -w" -o ../deploy-tingyu/tingyu-linux-amd64 .
-          ls -lh ../deploy-tingyu/tingyu-linux-amd64
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+          cargo fetch --locked --target wasm32-unknown-unknown
+
+      - name: install trunk
+        run: |
+          set -euo pipefail
+          if ! command -v trunk >/dev/null; then
+            cargo install --locked trunk
+          fi
+          trunk --version
+
+      # 前端产物 dist/ 被 .gitignore 忽略、不进 git，但 build.rs 会把它**编译期内嵌**进
+      # 二进制（rust/crates/tingyu-server/build.rs:73-103）。不跑这一步，镜像里的二进制
+      # 就只有 API、页面 503。所以这一步失败就让整个构建红掉，不许悄悄产出「没前端」的镜像。
+      - name: build web dist (trunk)
+        working-directory: rust/crates/tingyu-web
+        run: |
+          set -euo pipefail
+          trunk build --release
+          test -f dist/index.html
+
+      - name: build server binary
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p tingyu-server 2>&1 | tee /tmp/cargo-build.log
+          # 二次确认 build.rs 真的把 dist 内嵌了（否则镜像会缺前端，且上面那步可能白跑）
+          grep -q "web dist 命中" /tmp/cargo-build.log || {
+            echo "::error::build.rs 没有内嵌前端 dist（镜像会缺页面），检查 rust/crates/tingyu-web/dist"
+            exit 1
+          }
+
+      # 产物改名 + 放进镜像构建上下文：与 Go 版命令行完全一致（deploy/tingyu-linux-amd64）。
+      - name: stage binary
+        run: |
+          set -euo pipefail
+          cp target/release/tingyu deploy/tingyu-linux-amd64
+          chmod +x deploy/tingyu-linux-amd64
+          ls -lh deploy/tingyu-linux-amd64
+          sha256sum deploy/tingyu-linux-amd64 | tee deploy/tingyu-linux-amd64.sha256
+          # sanity：确认是 linux/amd64 的 ELF，而不是误装成 Windows 产物
+          file deploy/tingyu-linux-amd64 | grep -q "ELF 64-bit.*x86-64"
 
       - uses: docker/setup-buildx-action@v3
 
@@ -52,19 +125,25 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # 二进制已在 runner 上交叉编译好，这里只做 --target runtime（装载），秒级完成。
+      # 想一条命令从源码出镜像（不需要 runner 上的 Rust）时改用默认 target：
+      #   docker buildx build --platform linux/amd64 -t tingyu:local -f deploy/Dockerfile .
       - name: build app image
         run: |
           set -euo pipefail
           docker buildx build --platform linux/amd64 \
             -t "ghcr.io/$OWNER/tingyu:latest" -t "ghcr.io/$OWNER/tingyu:${GITHUB_SHA::12}" \
-            --load deploy-tingyu
+            --target runtime --load deploy
 
+      # sidecar 的构建上下文是仓库根的 online/：它在 deploy-tingyu/ 之外，service.py 只有这一份。
+      # （曾经有一份 deploy-tingyu/online/ 副本，靠 tingyu/tools/gates/check_deploy_sync.mjs
+      #  比对防漂移；删树后副本没了，正好不再需要门禁——别再复制第二份。）
       - name: build sidecar image
         run: |
           set -euo pipefail
           docker buildx build --platform linux/amd64 \
             -t "ghcr.io/$OWNER/tingyu-online:latest" -t "ghcr.io/$OWNER/tingyu-online:${GITHUB_SHA::12}" \
-            --load deploy-tingyu/online
+            --load online
 
       - name: push
         run: |

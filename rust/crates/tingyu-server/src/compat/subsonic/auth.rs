@@ -31,7 +31,8 @@ pub struct Auth {
 }
 
 /// 入口。返回 `None` 表示「没通过」，由调用方回错误码 40。
-pub fn authenticate(st: &AppState, headers: &HeaderMap, p: &Params) -> Option<Auth> {
+/// 明文 / `enc:` 分支要跑一次 PBKDF2，所以整个入口是异步的。
+pub async fn authenticate(st: &AppState, headers: &HeaderMap, p: &Params) -> Option<Auth> {
     // 1) OpenSubsonic apiKey：按长期 token 处理（无用户名）。
     if let Some(a) = via_api_key(st, p) {
         return Some(a);
@@ -40,7 +41,7 @@ pub fn authenticate(st: &AppState, headers: &HeaderMap, p: &Params) -> Option<Au
     let name = p.first_of(&["u", "username"]);
     if !name.is_empty() {
         if let Some(u) = st.db.user(&name) {
-            if password_ok(&u, p) || token_ok(&u, p) {
+            if password_ok(&u, p).await || token_ok(&u, p) {
                 return Some(Auth {
                     user: u.name.clone(),
                     admin: u.admin,
@@ -103,14 +104,14 @@ fn token_candidates(headers: &HeaderMap, p: &Params) -> Vec<String> {
     out
 }
 
-/// 明文 / `enc:<hex>` 口令校验。
-fn password_ok(u: &User, p: &Params) -> bool {
+/// 明文 / `enc:<hex>` 口令校验。PBKDF2 跑在阻塞线程池（见 `password::verify_async`）。
+async fn password_ok(u: &User, p: &Params) -> bool {
     let raw = p.first_of(&["p", "password"]);
     if raw.is_empty() {
         return false;
     }
     let plain = decode_password(&raw);
-    password::verify(&u.salt, &u.hash, &plain)
+    password::verify_async(&u.salt, &u.hash, &plain).await
 }
 
 /// `p=enc:<hex>` → 口令明文。其余形态原样返回。
