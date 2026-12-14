@@ -90,6 +90,28 @@ pub fn bytes_response(bytes: Vec<u8>, content_type: &'static str) -> Response {
     resp
 }
 
+/// 原始字节响应加 `X-Content-Type-Options: nosniff`。
+///
+/// **Rust 扩展：Go 的 Subsonic 实现（`tingyu/subsonic*.go`）不发此头。**
+/// 封面与音频都是「磁盘字节直接吐给浏览器 / 第三方壳子」，不声明 nosniff 时
+/// 浏览器可能把上传的 SVG/HTML 封面嗅探成文档执行（同 t93 / t98）。
+pub fn no_sniff(mut resp: Response) -> Response {
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+/// 声明为 `image/svg+xml` 时叠沙箱 CSP（nosniff 挡不住「声明即 svg」的执行）。
+pub fn svg_sandbox(mut resp: Response) -> Response {
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; sandbox"),
+    );
+    resp
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

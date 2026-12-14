@@ -357,7 +357,9 @@ pub async fn stream(
         head_only: false,
     };
     match st.play.stream(&track, &opts).await {
-        Ok(resp) => resp,
+        // 音频流也是原始字节：兼容层以前没有任何 `X-Content-Type-Options`，
+        // 浏览器/壳子会把「被声明成音频的文件」按内容再嗅一遍（t98）。
+        Ok(resp) => envelope::no_sniff(resp),
         Err(e) => stream_error(e),
     }
 }

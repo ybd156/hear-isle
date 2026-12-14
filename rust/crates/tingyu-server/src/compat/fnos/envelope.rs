@@ -161,3 +161,31 @@ pub fn bytes_response(
     );
     resp
 }
+
+/// 给原始字节响应加 `X-Content-Type-Options: nosniff`。
+///
+/// **Rust 扩展：Go 兼容层不发这个头**（`tingyu/compat.go` 的 `compatCover`、
+/// `compatStream`、`compatHLS` 都只设 Content-Type）。理由与 t93 在原生
+/// `/api/cover` 的处置一致：兼容层把用户上传的封面原字节吐给浏览器，不声明
+/// nosniff 时浏览器可能按内容嗅探成 HTML/SVG 并执行。入档见
+/// `docs/authz-parity.md` §D6 与 `docs/fnos-compat-acceptance.md` §7.2。
+pub fn no_sniff(mut resp: Response) -> Response {
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+/// 声明为 `image/svg+xml` 的响应再叠一道沙箱 CSP。
+///
+/// nosniff 只能让浏览器不信「嗅探结果」，**挡不住服务器声明就是 svg 的文档
+/// 执行脚本**——SVG 是 XML，直接打开时 `<script>` 会跑。同 t93 `/api/cover`：
+/// 禁一切外部资源与脚本，只留内联样式画图。
+pub fn svg_sandbox(mut resp: Response) -> Response {
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; sandbox"),
+    );
+    resp
+}

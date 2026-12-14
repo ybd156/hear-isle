@@ -102,7 +102,34 @@ fn read_cover(st: &AppState, key: &str) -> Option<(Vec<u8>, &'static str)> {
     // `CoverStore::open()`（建索引 = 扫一遍封面目录），万张封面时是纯浪费。
     let data = st.covers().read(key)?;
     let ext = cover::sniff_ext(&data).trim_start_matches('.');
-    Some((data, image_mime(ext)))
+    // `sniff_ext` 不认 svg（末尾回退 `.jpg`），磁盘上也是 `<key>.jpg` 装着
+    // SVG 文本；HTTP 类型不能跟着它走，否则客户端收到 `image/jpeg` 却打不开。
+    let mime = if looks_like_svg(&data) {
+        "image/svg+xml"
+    } else {
+        image_mime(ext)
+    };
+    Some((data, mime))
+}
+
+/// 内容像 SVG 吗？
+///
+/// 为什么不直接改 `cover::sniff_ext`：那个函数决定**磁盘扩展名**，动它会改
+/// 封面落盘命名与索引命中，直接影响 t35/t39 的封面索引断言。这里只解决
+/// 「HTTP 该回什么类型」，两者语义不同（t98 只记录，不重构）。
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(1024)];
+    let text = String::from_utf8_lossy(head);
+    let mut s = text.trim_start_matches('\u{feff}').trim_start();
+    if s.starts_with("<?xml") {
+        match s.find("?>") {
+            Some(i) => s = s[i + 2..].trim_start(),
+            None => return false,
+        }
+    }
+    s.get(..4)
+        .map(|p| p.eq_ignore_ascii_case("<svg"))
+        .unwrap_or(false)
 }
 
 /// 封面是图片，`util::mime_for_ext` 只认音频后缀，这里单独映射。
@@ -113,7 +140,77 @@ fn image_mime(ext: &str) -> &'static str {
         "gif" => "image/gif",
         "webp" => "image/webp",
         "bmp" => "image/bmp",
+        // t98：`sniff_ext` 对 svg 回退 `.jpg`，以前这里跟着报 `image/jpeg`，
+        // 客户端打开却是 SVG 文本（类型与字节不符）。svg 必须自己一档。
+        "svg" => "image/svg+xml",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::header::HeaderName;
+
+    /// t98：`sniff_ext` 对 svg 回退 `.jpg`，但 HTTP 类型必须按真实字节报 svg。
+    #[test]
+    fn image_mime_maps_svg_instead_of_falling_back_to_jpeg() {
+        assert_eq!(image_mime("svg"), "image/svg+xml");
+        assert_eq!(image_mime(".SVG"), "image/svg+xml");
+        assert_eq!(image_mime("jpg"), "image/jpeg");
+        assert_eq!(image_mime("zzz"), "application/octet-stream");
+    }
+
+    /// 封面响应：位图只加 nosniff；svg 再加一道沙箱 CSP。
+    #[test]
+    fn cover_bytes_get_nosniff_and_svg_gets_sandbox_csp() {
+        let png = envelope::no_sniff(envelope::bytes_response(
+            StatusCode::OK,
+            image_mime("png"),
+            b"png".to_vec(),
+            true,
+        ));
+        assert_eq!(
+            png.headers()
+                .get(HeaderName::from_static("x-content-type-options"))
+                .map(|v| v.to_str().unwrap()),
+            Some("nosniff")
+        );
+        assert!(png
+            .headers()
+            .get(HeaderName::from_static("content-security-policy"))
+            .is_none());
+
+        let svg = envelope::svg_sandbox(envelope::no_sniff(envelope::bytes_response(
+            StatusCode::OK,
+            image_mime("svg"),
+            b"<svg/>".to_vec(),
+            true,
+        )));
+        assert_eq!(
+            svg.headers()
+                .get(HeaderName::from_static("x-content-type-options"))
+                .map(|v| v.to_str().unwrap()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            svg.headers()
+                .get(HeaderName::from_static("content-security-policy"))
+                .map(|v| v.to_str().unwrap()),
+            Some("default-src 'none'; style-src 'unsafe-inline'; sandbox")
+        );
+    }
+
+    /// svg 判定：`sniff_ext` 不认它，HTTP 类型靠这一次内容判定。
+    #[test]
+    fn looks_like_svg_handles_bom_xml_decl_and_plain_bitmaps() {
+        assert!(looks_like_svg(
+            b"<?xml version=\"1.0\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\"/>"
+        ));
+        assert!(looks_like_svg(b"  \n<SVG viewBox=\"0 0 1 1\"></SVG>"));
+        assert!(looks_like_svg("\u{feff}<svg/>".as_bytes()));
+        assert!(!looks_like_svg(b"\x89PNG\r\n\x1a\n...."));
+        assert!(!looks_like_svg(b"not an image at all"));
     }
 }
 
@@ -133,7 +230,19 @@ pub async fn static_cover(
         return envelope::fail(envelope::CODE_NOT_FOUND, "cover not found");
     };
     match read_cover(&st, &key) {
-        Some((data, mime)) => envelope::bytes_response(StatusCode::OK, mime, data, true),
+        Some((data, mime)) => {
+            let resp = envelope::no_sniff(envelope::bytes_response(
+                StatusCode::OK,
+                mime,
+                data,
+                true,
+            ));
+            if mime == "image/svg+xml" {
+                envelope::svg_sandbox(resp)
+            } else {
+                resp
+            }
+        }
         None => envelope::fail(envelope::CODE_NOT_FOUND, "cover not found"),
     }
 }

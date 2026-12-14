@@ -290,7 +290,12 @@ pub async fn hls(
     let Ok(data) = std::fs::read(&path) else {
         return envelope::fail(envelope::CODE_NOT_FOUND, "分片不存在");
     };
-    let (ctype, cache) = mime_of(&file);
+    hls_reply(&file, data)
+}
+
+/// 分片 / 播放列表的响应（拆出来是为了能单测头部，不必起会话）。
+fn hls_reply(file: &str, data: Vec<u8>) -> Response {
+    let (ctype, cache) = mime_of(file);
     let len = data.len();
     let mut resp = (StatusCode::OK, data).into_response();
     if let Ok(v) = HeaderValue::from_str(ctype) {
@@ -301,7 +306,9 @@ pub async fn hls(
     }
     resp.headers_mut()
         .insert(header::CONTENT_LENGTH, HeaderValue::from(len as u64));
-    resp
+    // m3u8 / init.mp4 / seg_*.m4s 都是原字节：声明 nosniff，别让浏览器嗅探
+    // （Rust 扩展，Go `compatHLS` 不发此头；t98 入档）。
+    envelope::no_sniff(resp)
 }
 
 /// 会话回收：供 `transcode/quit` 关掉对应分片目录。
@@ -363,6 +370,21 @@ mod tests {
         assert_eq!(mime_of("seg_001.m4s").0, "video/iso.segment");
         assert_eq!(mime_of("init.mp4").0, "video/mp4");
         assert_eq!(mime_of("..%2fescape").0, "application/octet-stream");
+    }
+
+    /// t98：m3u8 / init.mp4 / 分片都是原字节，必须带 nosniff。
+    #[test]
+    fn hls_reply_carries_nosniff_for_playlist_and_segments() {
+        for f in ["preset.m3u8", "init.mp4", "seg_00001.m4s"] {
+            let resp = hls_reply(f, b"data".to_vec());
+            assert_eq!(
+                resp.headers()
+                    .get(header::HeaderName::from_static("x-content-type-options"))
+                    .map(|v| v.to_str().unwrap()),
+                Some("nosniff"),
+                "{f} 缺 nosniff"
+            );
+        }
     }
 
     #[test]

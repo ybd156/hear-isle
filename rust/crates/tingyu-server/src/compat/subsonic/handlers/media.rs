@@ -55,7 +55,7 @@ async fn play(cx: &Ctx<'_>, download: bool) -> Response {
         head_only: cx.head,
     };
     match cx.st.play.stream(&track, &opts).await {
-        Ok(resp) => resp,
+        Ok(resp) => respond::no_sniff(resp),
         Err(e) => stream_error_response(e),
     }
 }
@@ -93,8 +93,35 @@ pub async fn get_cover_art(cx: &Ctx<'_>) -> Response {
     let Ok(data) = tokio::fs::read(&path).await else {
         return not_found();
     };
-    let mime = image_mime(sniff_ext(&data));
-    respond::bytes_response(data, mime)
+    // `sniff_ext` 对 svg 回退 `.jpg`，HTTP 类型必须自己按内容判一次（t98）。
+    let mime = if looks_like_svg(&data) {
+        "image/svg+xml"
+    } else {
+        image_mime(sniff_ext(&data))
+    };
+    let resp = respond::no_sniff(respond::bytes_response(data, mime));
+    if mime == "image/svg+xml" {
+        respond::svg_sandbox(resp)
+    } else {
+        resp
+    }
+}
+
+/// 内容像 SVG 吗？（`sniff_ext` 不认 svg，见 `compat/fnos/media.rs` 同名函数
+/// 的说明：改它会动磁盘命名与索引，故此处只判定 HTTP 类型。）
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(1024)];
+    let text = String::from_utf8_lossy(head);
+    let mut s = text.trim_start_matches('\u{feff}').trim_start();
+    if s.starts_with("<?xml") {
+        match s.find("?>") {
+            Some(i) => s = s[i + 2..].trim_start(),
+            None => return false,
+        }
+    }
+    s.get(..4)
+        .map(|p| p.eq_ignore_ascii_case("<svg"))
+        .unwrap_or(false)
 }
 
 fn cover_key_for(cx: &Ctx<'_>, id: &str) -> String {
@@ -133,6 +160,9 @@ fn image_mime(ext: &str) -> &'static str {
         "gif" => "image/gif",
         "webp" => "image/webp",
         "bmp" => "image/bmp",
+        // `sniff_ext` 对 svg 回退 `.jpg`：以前跟着报 image/jpeg，字节却是
+        // SVG 文本（t98 与 FNOS 一并修正）。
+        "svg" => "image/svg+xml",
         _ => "application/octet-stream",
     }
 }
@@ -239,6 +269,7 @@ mod tests {
     fn image_mimes_are_mapped() {
         assert_eq!(image_mime("png"), "image/png");
         assert_eq!(image_mime("jpg"), "image/jpeg");
+        assert_eq!(image_mime("svg"), "image/svg+xml");
         assert_eq!(image_mime("zzz"), "application/octet-stream");
     }
 }

@@ -240,6 +240,12 @@ curl.exe -s -H 'Cookie: music-token=<userToken>' "http://127.0.0.1:52995/music/a
 3. `search/suggest` 的 `playlist` 恒为空数组（Go 的 plist 建议同样未实现）；
 4. `roam-previous` 的 `previous/current/next` 取自 store 顺序（Go 取 `db.Tracks` 顺序），
    `roamId` 带 `@<毫秒>` 后缀（沿用既有 Rust 的漫步 id 风格）。
+5. **全站 `nosniff` + svg 沙箱 CSP（t98，Rust 扩展）**：Go 不发 `X-Content-Type-Options`，Rust 给
+   `static/cover`、`track/stream`、`track/hls/{guid}/{file}`（m3u8/init.mp4/seg_*.m4s）与 Subsonic
+   `getCoverArt`/`stream`/`download` 都补了；同时 `image_mime` 补 `svg → image/svg+xml`
+   （此前 svg 字节被 `sniff_ext` 回退成 `.jpg`，于是报 `image/jpeg`），svg 封面再加
+   `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox`。详见
+   `docs/authz-parity.md` §D6 第 6 条。
 
 ### 7.3 验证
 

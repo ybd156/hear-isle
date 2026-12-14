@@ -277,6 +277,15 @@ Go 72-74（`/api/v1/visit/info`、`/api/v1/visit/domain`、`/api/v1/fn/con`）�
 3. `x-access-code` 闸门（`fnos/auth.rs:70-83`）Go 无；默认不配 `SY_FNOS_ACCESS_CODE` 时只做形态校验，不拦截。
 4. Rust 多出的端点：`/music/api/v1/`、`task/ack`、`user/check-password`、`static/cover/track`、`static/cover/playlist`、`play-history/delete`。
 5. `track/roam-next`/`roam-previous` 在 Go 是 `compatRoamOne(±1)` 包装（wrapper 内部过 `compatAuth`），Rust 是 handler 内 `require` → 档位等价。
+6. **`X-Content-Type-Options: nosniff` + svg 沙箱 CSP（t98，全库扩展）**：Go 兼容层与 Subsonic
+   都不发 nosniff，Rust 在 FNOS `static/cover`、`track/stream`、`track/hls/{guid}/{file}`
+   （`preset.m3u8` / `init.mp4` / `seg_*.m4s`）与 Subsonic `stream`/`download`/`getCoverArt` 一律补上；
+   声明为 `image/svg+xml` 的封面再加 `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox`
+   （与 t93 原生 `/api/cover` 同一处置）。**这是有意收紧，不是漏抄**：此前 `image_mime` 没有 svg 分支，
+   `cover::sniff_ext` 又对 svg 回退 `.jpg`，导致 FNOS 把 svg 字节标成 `image/jpeg`——客户端拿到错误类型；
+   而 nosniff 挡不住「声明就是 svg」的文档执行（SVG 是 XML，`<script>` 会跑），所以需要 CSP 兜底。
+   另记：`sniff_ext` 的语义是「磁盘文件该用什么扩展名」，不是「HTTP 该回什么类型」；两者混用正是上述 bug
+   的根因，t98 只记录不改（重构成两个函数会影响 t35/t39 的封面索引断言）。
 
 ### D7 — `task/cancel` 语义差（非鉴权）｜ **note**
 Go `compatTaskAck`（`compat.go:2842-2848`）是**空实现**（读 body 后直接 `ok:true`，不改任何状态）；Rust `task.rs:92-102` 真改库。档位一致（登录即可），Rust 语义更强。记录，不改。
