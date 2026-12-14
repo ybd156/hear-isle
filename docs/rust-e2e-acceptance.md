@@ -2,7 +2,12 @@
 
 > 历史档案：本文的 Go 行号引用指向已移除的 Go 实现，原文见 3bfb1a0（归档复算命令见 docs/README.md）。
 
-> **最新（t81：t76/t77 修好后复验 + 纯净度进默认流程，`tingyu.exe` 111,974,400 B / mtime 2026-12-15 01:39:05，全量构建，`BUILD_TARGET_DIR=D:\AItool\rust\target`）**：
+> **最新（t97：SSRF 9 条 + SVG/声明说谎 4 条进默认断言，`tingyu.exe` 112,105,472 B / mtime 2026-12-15 03:31:17，全量构建，`BUILD_TARGET_DIR=D:\AItool\rust\target`）**：
+> `TOTAL=142 PASS=135 FAIL=0 SKIP=7 RETRIED=0 FLAKY_FAIL=0`（56.8s）→ **`RESULT: PASS`**；同日 `-SkipBuild`（112,097,280 B @02:58:36）同为 `142/135/0/7`（56.6s）。
+> 比 t91 的 129 多 **13 行** = §3.10 的 SSRF 9 条（全部打本机、**不走 `net_assert`**：回环直连 / 十进制 / 八进制 / 云元数据 / `file://` / `gopher://` / 白名单放行仍拒 / 本机 `302→内网` 被前置拦截 / 公网 `302` 不跟随）+ §3.11 的 SVG 与「声明说谎」4 条（上游 svg → 502 / 同源位图正例 200 `image/png`+`private` / 声明 `image/png` 而字节非位图 / 本地上传 svg 封面 → `image/svg+xml`+`nosniff`+CSP `sandbox`）。`SKIP` 从 6 涨到 7，多的那 1 条是 §3.11 第 3 行——**判据与现有设计冲突**（白名单声明被采信，见该节），不是环境原因。
+> **同一批断言在 t92 落地前的旧 exe（112,038,400 B @02:23:57）上是 7 条红**：`http://127.0.0.1:<自身端口>/healthz` **直接 200** 且回 `{"code":0,"data":{"ok":true,…}}`、元数据请求 502 且 body 带 `error sending request for url (http://169.254.169.254/…)`（P3 端口 oracle）。既证明断言会红，也说明 `-SkipBuild` 撞上陈旧二进制时 SSRF 是敞开的——判读与处置见 §10.14。
+>
+> **前一轮（t81：t76/t77 修好后复验 + 纯净度进默认流程，`tingyu.exe` 111,974,400 B / mtime 2026-12-15 01:39:05，全量构建，`BUILD_TARGET_DIR=D:\AItool\rust\target`）**：
 > `TOTAL=128 PASS=122 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（54.9s）→ **`RESULT: PASS`**，`PURITY|files=50|handlers=168|hits=0`，`UIPROBE|PASS|clicks=10 posts=10 codes=200×10 flips=10/10 panics=0 favs=0→2 dom=2`。
 > 两轮一致：`-SkipBuild -UiProbe` 复跑同为 `128/122/0/6`（56.3s）、`favs=0→2 dom=2`；`-SkipPurity` 时 `128/121/0/7`（多 1 条 SKIP）。TOTAL 比 t78 少 1 行**不是掉断言**：`dist` 组里的 `exe-vs-dist 时间戳` 只在 exe 早于 dist 时出现（`-SkipBuild` 才会撞上），这次 exe 01:39 > dist 01:17，该行自然不出现；`dist` 仍 5 行 + `purity` 1 行。
 > t67 报的那条真缺陷已关闭：`POST /api/favorite {"on":true,"trackId":"…"}` 现在 10/10 回 200（t76 补 alias），并且服务端**真的落库**——探针把计数 fetch 补上 `Authorization: Bearer <localStorage.ty_token>` 后读回 `favs=0→2`、DOM `aria-pressed=true` 也是 2，两者对账一致（改之前这个计数恒为 0，是**探针自己瞎**，不是产品没落库，详见 §12.2）。
@@ -94,7 +99,7 @@ pwsh -NoProfile -File tools\verify\run-e2e.ps1 -SkipBuild -CleanStale
 
 ---
 
-## 3. 断言矩阵与逐项结果（t11 快照 47 条 → t33 基线 65 条 → 收口 97 条 → t37/t47 复核 102 条 → t56 复验 115 条 → t66 121 条 → t78 包完整性闸门 129 条 → t81 纯净度并入默认 128 条）
+## 3. 断言矩阵与逐项结果（t11 快照 47 条 → t33 基线 65 条 → 收口 97 条 → t37/t47 复核 102 条 → t56 复验 115 条 → t66 121 条 → t78 包完整性闸门 129 条 → t81 纯净度并入默认 128 条 → t91 恒定行 129 条 → t97 SSRF 9 条 138 条 → t97 追加 SVG 4 条 142 条）
 
 标记：**PASS** 契约满足；**FAIL** 契约被违反；**SKIP** 环境/素材不具备（原因见第 4 节）。
 
@@ -259,7 +264,7 @@ pwsh -NoProfile -File tools\verify\run-e2e.ps1 -SkipBuild -CleanStale
 | 3 | `build-stamp.json 哈希一致` | 文件存在时 `wasmSha256_16 == sha256(wasm)[:16]`；不存在 → SKIP | **SKIP**：dist 暂无 `build-stamp.json`（web 的 t82 未落地） |
 | 4 | `index.html SRI 与产物一致 (2 个)` | 声明了 `integrity="sha384-…"` 的资源，其实际字节的 sha384/base64 必须相等 | PASS：`/tingyu-web.js`、`/tingyu-web_bg.wasm` 全匹配 |
 | 5 | `src/** vs dist 时间戳（只 WARN）` | `src/**` 最新 mtime > dist 最新产物 → 只打 `WARN dist …`，**不进 FAIL** | PASS（`src=01:16:21` vs `dist=01:17:17`，无 WARN）；人为把 dist 全体 mtime 改旧后 → `WARN dist 可能过期（内容相同则无害）：…差 106.4 分钟`，`DIST_RESULT: PASS` |
-| 6 | `exe vs dist 新旧（只 WARN）` | exe mtime < dist 最新 → WARN「-SkipBuild 时 exe 内嵌的可能是旧包」 | PASS + WARN：`exe 00:12:39 < dist 01:17:17，差 64.6 分钟` |
+| 6 | `exe vs dist 新旧（只读参考，不进 RESULT）` | **恒定输出一行**（t91）：exe 早于 dist → `WARN`；不早于 → `PASS(exe newer)`；无 `--exe` → `SKIP`。**三个方向都不进 RESULT**，只为让 `TOTAL` 与构建次序无关 | `PASS(exe newer)`：`exe 01:39:05 ≥ dist 01:17:17`；把 exe 副本 mtime 改到 12-14 20:00 再跑 → `WARN| exe 早于 dist（差 317.3 分钟）`、`DIST_RESULT: PASS`、整轮 `RESULT: PASS` |
 | 7 | `PURITY\|hits==0` | `probe_purity_check.py --root <web src>` 的 `hits` 必须 0 | PASS：`files=50 handlers=168 hits=0` |
 
 **为什么第 4 条（SRI）也算硬 FAIL**：index.html 声明的 `integrity` 就是「这份包必须逐字节等于这串哈希」，不一致时浏览器会**直接拒绝加载**该 js/wasm（白屏），属于真坏，不是保守判断。它同时是 stamp 落地前最靠谱的内容判据。
@@ -274,6 +279,61 @@ pwsh -NoProfile -File tools\verify\run-e2e.ps1 -SkipBuild -CleanStale
 
 `python tools/verify/dist_freshness.py --selftest` 把同三条在**临时副本**上自动跑一遍（不碰仓库 dist），另加「stamp 写对 → PASS」的前置对照：输出 6 行全 PASS、`SELFTEST_DIST_RESULT: PASS`。
 
+### 3.10 SSRF 防护（native，9 行；t97 落地，t92 收口后的默认回归）
+
+> 位置：`check_ssrf(ctx)`，紧跟 `check_err_semantics` 之后、`check_preview_slow` 之前（`mode_run` 的调用序列）。
+> **全部打本机、一律不走 `net_assert`** —— 这几条与外网无关，外网抖动不该影响判决，也不会被重试洗白。
+> 判据是「**4xx + 没拿到内网内容**」，不是「必须 400」：白名单分支（域名不在允许表）与 IP 黑名单分支（解析到回环/私网/链路本地）都算拦住，detail 里打出 message，一眼看出命中哪一道。
+
+| # | 断言 | 判据 | 实测（`tingyu.exe` 112,097,280 B / mtime 02:58:36） |
+| --- | --- | --- | --- |
+| 1 | `ssrf 回环直连 127.0.0.1:<自身端口>/healthz → 4xx` | 4xx，且 body 不含 `"code":0`（不许 200） | **400** `目标地址指向内网/回环/链路本地地址，已按 SSRF 防护拒绝` |
+| 2 | `ssrf 十进制 2130706433:<自身端口> → 4xx` | 同上 | **400**（命中**白名单**分支：`域名 2130706433 不在直链白名单…`，见下「两道判据的先后」） |
+| 3 | `ssrf 八进制 0177.0.0.1:<自身端口> → 4xx` | 同上 | **400**（同 2，白名单分支） |
+| 4 | `ssrf 云元数据 169.254.169.254 → 4xx 且无 error sending request` | 4xx，且 body **不含** `error sending request` / `ami-id` / `meta-data` | **400**（白名单分支）；**回归锁**：t92 之前这里是 502 且 body 带完整 URL，等于打开端口 oracle |
+| 5 | `ssrf scheme file:// → 4xx` | 4xx | **400** `只支持 http:// 或 https:// 图片地址（file:// / gopher:// 等一律拒绝）` |
+| 6 | `ssrf scheme gopher:// → 4xx` | 4xx | **400**（同 5，同一处 scheme 校验） |
+| 7 | `ssrf 白名单放行后仍按 IP 拒（黑名单优先于允许表）` | `SY_ONLINE_DIRECT_HOSTS` 含 `127.0.0.1` **且** 第 1 条的 message 命中 IP 判据 | **400** + `SY_ONLINE_DIRECT_HOSTS=httpbin.org,127.0.0.1 命中 IP 判据=是`。默认运行就满足条件（`run-e2e.ps1` 把 `127.0.0.1` 写进白名单给慢源 stub 用），**不需要单起实例** |
+| 8 | `ssrf 本机 302→内网 healthz 被前置拦截（未跟随）` | 4xx/502，且 body 不含 `healthz` | **400**（stub 自己在 `127.0.0.1` → IP 判据先拦，重定向链根本没开始；`SlowUpstream` 新加 `/redir`，`port 0`） |
+| 9 | `ssrf 公网 302→公网 不跟随重定向（3xx 归 502）` | 502，且 body 不含 `<html`（跟随后会变成 200 的 HTML） | **502**（httpbin `/redirect-to?status_code=302&url=https://example.com/`）。**外网不可达时记 SKIP** 并在 detail 写明「需要公网跳板才能越过 IP 判据」 |
+
+**两道判据的先后（读 detail 时别误判）**：`proxy_image` 先查**域名白名单**、再 `lookup_host` 查**解析出的 IP**。因此 `169.254.169.254`、`2130706433`、`0177.0.0.1` 这些**字符串形式**在默认配置下先被白名单拒掉（字面量不在允许表里），只有 `127.0.0.1`（白名单里唯一的内网字面量）会走到 IP 判据——第 7 条断言的正是这件事。想验证「十进制/八进制也能被 IP 判据拦住」，得把它们也写进 `SY_ONLINE_DIRECT_HOSTS`（`link.rs` 的 `validate_extra` 只查字符集，允许），默认运行不做，避免依赖刁钻配置。
+
+**为什么第 9 条不能改成「302→元数据」**：httpbin 自己会拒跳内网目标——实测 `403 Forbidden redirect target: redirect target is an internal address`，那样测到的是 httpbin 的策略，不是我们的 `Policy::none()`。改成「302→公网」后判据才干净：跟随便 200(HTML)，不跟随必 502。
+
+### 3.11 SVG 与「声明说谎」（native，4 行；t97 追加，t93 修复的回归锁）
+
+> 位置：`check_svg_and_proxy_mime(ctx)`，紧跟 `check_ssrf` 之后（同属 `native` 域，早于任何 UI 类断言）。
+> **前两条与最后一条不走 `net_assert`**（第 1、2 条打公网 httpbin，但它"可控"——判据是 502/200 与头，不是"外网通不通"；网络不可达时记 SKIP，**不与 SSRF 的 blocked 混为一谈**）。
+
+| # | 断言 | 判据 | 实测（`tingyu.exe` 112,105,472 B / mtime 03:31:17） |
+| --- | --- | --- | --- |
+| 1 | `svg 上游(声明 image/svg+xml) → 502 且不回 svg` | **502** + body 含「上游不是可用图片」+ `Content-Type` **不是** `image/*` | **502** `{"code":502,"message":"上游不是可用图片"}`，`content-type: application/json; charset=utf-8`（httpbin `/image/svg`） |
+| 2 | `svg 同源位图正例(httpbin/image/png) → 200 image/png + private` | 200 + `image/png` + `nosniff` + `Cache-Control` 含 `private` | **200** `image/png` `private, max-age=3600` `nosniff` **8090 B** |
+| 3 | `声明说谎(头 image/png / 字节非位图) → 502 且 CT 不是 image/*` | 期望 502（captain 判据） | **`SKIP`：现状 200 `image/png`** —— 白名单内的声明被直接采信（`pick_mime` 规则 2，`media_api.rs:191-193`；单测 `:959-973` 也是按"声明 png + PNG 魔数"写的）。**判据与设计冲突，待裁定**；详见下方「三处与现有实现的张力」 |
+| 4 | `本地 svg 封面 → 200 image/svg+xml + nosniff + CSP sandbox` | 200 + `image/svg+xml` + `nosniff` + CSP 含 `sandbox` | **200** `image/svg+xml`，CSP `default-src 'none'; style-src 'unsafe-inline'; sandbox`，`key=v39ce41afa6c4f2580a306066abda7c9`（`POST /api/covers/upload` multipart 上传后立刻 `GET /api/cover/<key>`） |
+
+**这张表覆盖的旧缺陷（新增用例 → 旧缺陷对照）**
+
+| 新增用例 | 覆盖的旧缺陷 | 修在哪 |
+| --- | --- | --- |
+| 1（svg 上游 → 502） | `proxy_image` 曾用 `upstream_type.starts_with("image/")` 原样透传，上游回 `image/svg+xml` 就以 svg 发出 → `<script>` 在**本服务源**执行（同源 XSS，可读 localStorage 的 token） | `api/media_api.rs:137-198`（`BITMAP_MIMES` 6 种白名单 + `looks_like_svg` 优先） |
+| 2（位图正例 + private） | 成功路径曾无 `nosniff`、`Cache-Control` 曾可被共享缓存复用（第三方内容串用户） | `api/media_api.rs:431-443`（`nosniff` + `private, max-age=3600`） |
+| 3（声明说谎） | **未修复**：白名单声明仍被采信（见下方张力 ①） | 待定 |
+| 4（本地 svg 封面） | `/api/cover` 曾把 svg 一律退成 `image/jpeg`（浏览器白屏）；且 svg 本体可执行脚本 | `api/media_api.rs:99-107`（`cover_mime` 认 `<svg`/`<?xml…<svg` + svg 专用 CSP `sandbox`） |
+
+**三处与现有实现的张力（读到这里请一并看，别当成脚本 bug）**
+
+1. **「声明会说谎」这条判不了**：`pick_mime` 的顺序是「字节像 svg → 拒」→「声明在位图白名单 → **采信**」→「字节嗅探」。
+   所以「头写 `image/png`、body 是 JSON」会原样 200 `image/png`。**风险等级 P3**：带 `nosniff` + `image/png`，浏览器只会显示破图，不会执行脚本；
+   要真按 captain 说的 502，得把规则 2 改成「声明与字节嗅探必须一致」——那是 `.rs` 改动，本轮不碰，已交 captain 裁定。
+2. **captain 指定的本机 stub 走不到代理**：`/api/proxy/image` 的 IP 黑名单**优先于**白名单（§3.10 第 7 条的设计），
+   `127.0.0.1` 必然被 400 拦下，所以「本地 stub 回 `image/png` 但 body 是 svg」这条用例**无法构造**（实测 400 `目标地址指向内网/回环/链路本地地址`）。
+   `SlowUpstream` 里 `/fake-png-svg` 路由保留着，等策略变了可直接用；线上等价物改用 httpbin `/response-headers`（只改头不改体）。
+3. **错误信封没有 `nosniff`**：`envelope.rs:112` 只在**纯文本**错误响应上加 `nosniff`，JSON 信封（`{"code":502,…}`）没有。
+   本表第 1 条因此按「响应不是 `image/*`」判，而不是按「必须有 `nosniff`」判——对 JSON body 来说 `nosniff` 无安全意义（不会被当图渲染）。
+   **P2 观察**：如果按"所有出口都应有 nosniff"的口径，这里是缺口；要不要补齐由 captain 定（`.rs` 改动）。
+
 ---
 
 ## 4. SKIP 项（环境/素材原因，非缺陷）
@@ -287,6 +347,8 @@ pwsh -NoProfile -File tools\verify\run-e2e.ps1 -SkipBuild -CleanStale
 | `GET /music/api/v1/shared-library/detail` | 验收环境未创建共享库（创建接口需要真实目录授权），`http=0` → SKIP。 |
 
 > **2026-12-14 18:28:27 复跑（97 条）实测 SKIP 5 条**：`native GET /api/online/cover (源站封面地址)`（400，源站未给封面：`netease:2668397359`，但同一断言的 `id=搜索结果&size=300` 入口仍 PASS，封面链路无缺口）、`fnos static/cover`（无内嵌封面素材）、`fnos playlist/detail`、`fnos playlist/batch-detail`、`fnos shared-library/detail`。**没有一条 FAIL**。
+
+> **t97 起 SKIP 从 6 变 7**：多的那条是 §3.11 第 3 行「声明说谎」——**不是环境原因，是判据与设计冲突**（白名单内的 `image/png` 声明被采信，`media_api.rs:191-193`）。它在 `RESULT` 里不红，但**不要当成绿灯**：待 captain 裁定「改代码（声明须与字节嗅探一致）」还是「改判据（接受 P3 并写进限制）」。
 
 ---
 
@@ -367,6 +429,11 @@ Invoke-WebRequest "http://127.0.0.1:$Port/api/online/cover?id=kugou:最佳损友
 - 历史波动点（已在脚本中修掉）：首版只试「搜索第一条」候选，遇到 `kugou` 单源失效就整体 SKIP；现改为逐源逐入口尝试（url 试 6 条、lyric 试 5 条、cover 试 10 条 × 3 入口）。
 - **t16 复验（2026-12-14 15:48:44，HEAD `3bfb1a0` 不变）**：仓库又落了一版构建（`tingyu.exe` 25,330,176 B @ 15:42:36，新增 t14 的 `rust/crates/tingyu-core/src/online/lx/host_script.rs` 与 `core/assets/`），用同一脚本全量重跑仍为 `TOTAL=47 PASS=45 FAIL=0 SKIP=2`（25.3s，port 53620）→ 断言矩阵对构建变化不敏感，baseline 稳定。
 - Go→Rust 逐项对齐矩阵见 [`docs/rust-parity-matrix.md`](rust-parity-matrix.md)（187 行功能点，t16 快照：ported 129 / partial 15 / missing 26 / rust-only 17；之后 t17/t18/t19/t23/t24 的收口增量见该文档 §15）；本报告的 **121 条**断言（t66 计数）是对其中 `ported` 项的运行时证据。
+- **t97 的三次运行不是三次一致（2026-12-15 03:11–03:32）**：
+  - `142/135/0/7 PASS`（`-SkipBuild`，56.6s，exe 112,097,280 @02:58:36）；
+  - **`82/72/6/4 FAIL`（64.8s）**——`74` 条断言压根没跑到：`subsonic` 4 条与 `fnos password-login` 全是 `http=0`，说明**被测进程中途没了**；同时段另一成员正在 `cargo build`（`EXE_MTIME` 在两次运行之间从 02:58 跳到 03:18、03:31），`BUILD_TARGET_DIR` 同为 `D:\AItool\rust\target`。判读：**并发构建/占锁导致的实例消失**，不是断言回归；处理办法是等构建停下重跑（§8 的锁只防"两个脚本同时跑"，防不住别人直接用 cargo 覆盖 exe）；
+  - `142/135/0/7 PASS`（全量构建，56.8s，exe 112,105,472 @03:31:17）。
+  → **同一构建连跑两次一致才认基线**；遇到 `TOTAL` 骤降 + 大量 `http=0`，先看 `EXE_MTIME`/`GIT_DIRTY_COUNT` 是否在动，别把它算成产品问题。
 
 ---
 
@@ -1036,6 +1103,32 @@ handler 当场中断——**不发请求、不改 `aria-pressed`、不写日志*
 
 ---
 
+### 10.14 SSRF 断言第一次跑就红：`-SkipBuild` 撞上「t92 之前的二进制」（t97 实测）
+
+`check_ssrf` 刚接进默认路径时（t97），`-SkipBuild` 用的是 `D:\AItool\rust\target\debug\tingyu.exe`（112,038,400 B / **02:23:57**），源码里 t92 的防护**已经写好了**（`api/media_api.rs:257-283` 白名单 → IP 黑名单 → 钉 IP，`:316` `Policy::none()`），但那个二进制里**没有**：
+
+```
+[FAIL] ssrf 回环直连 127.0.0.1:<自身端口>/healthz → 4xx   http=200  body={"code":0,"data":{"ok":true,"time":…},"message":"ok"}
+[FAIL] ssrf 十进制 2130706433:<自身端口> → 4xx             http=200  （同上）
+[FAIL] ssrf 八进制 0177.0.0.1:<自身端口> → 4xx             http=200  （同上）
+[FAIL] ssrf 云元数据 169.254.169.254 → 4xx 且无 error sending request
+       http=502  body={"code":502,"message":"拉取失败：error sending request for url (http://169.254.169.254/latest/meta-data/)"}
+[FAIL] ssrf 白名单放行后仍按 IP 拒（黑名单优先于允许表）    http=200
+[FAIL] ssrf 本机 302→内网 healthz 被前置拦截（未跟随）      http=200  （跟到了 /healthz，拿到 {"code":0}）
+[FAIL] ssrf 公网 302→元数据 不跟随重定向                    http=403  （httpbin 拒跳内网，见 §3.10 说明）
+→ TOTAL=138 PASS=125 FAIL=7 SKIP=6   RESULT: FAIL
+```
+
+`cargo build`（全量，56s）换成 112,097,280 B / **02:58:36** 后又跑两轮，9 条全 PASS、`FAIL=0`。
+
+三条可复用的判读结论：
+
+1. **这是「陈旧二进制」类误判的另一面**：同一份源码、同一个 `-SkipBuild`，跑出的是**旧代码的真实行为**（SSRF 敞开 + 端口 oracle 泄漏），不是脚本 bug。§10.11⑥ 说的是「旧包会让 UI 断言假红」，这里是「旧 exe 会让安全断言**真红**」——两者都靠 `EXE_MTIME` vs 源码 mtime 识别，但处理方向相反：前者先怀疑测量对象，后者必须先重建再下结论。
+2. **安全断言天然是「红得起来」的**：不需要像 dist 闸门那样手工造 `Policy::none()` 副本，t92 落地前的真实二进制就是现成的「关掉防护」样本。t97 的会红证明因此是**真机取证**（7 条红），比改代码副本更强——改副本还得有一份完整 target 目录才编得动。
+3. **别把「502 + error sending request」当成「上游不可用」**：这条 body 里带着完整目标 URL，客户端据此能区分「连不上 vs 连上了超时」，就是端口扫描 oracle。判据必须查 body 文本，不能只看状态码（§3.10 第 4 条的 forbid 列表就是干这个的）。
+
+---
+
 ## 11. 跑 UI 类验收的前置与收尾（`-UiProbe` 类任务，t67 起）
 
 UI 类验收（起真 Chrome 点页面）与 HTTP 类不同：**它会留下进程和 profile 目录**。此前累积的 202 个测试 chrome 进程 + 4 个 temp profile 目录（t41 / t50 / t53 / t65）已经由 captain 手工清过一次——清理成本远高于写脚本时的几行 finally。所以从 t67 起，凡是起浏览器的验收脚本都必须满足下面五条，`run-e2e.ps1 -UiProbe` 的脚本按此实现。
@@ -1077,6 +1170,47 @@ t79 真机验证时出现过一次「跑在 62311 的服务端自行退出、Win
 - 「父 shell 结束会不会带走子进程」实测：由**短命**的 `powershell -Command Start-Process …` 拉起，父进程退出 6 秒后子进程仍存活且 `/healthz` 返回 200 → **普通父进程退出不会带走它**。真正会带走的是**控制台关闭**（`0xC000013A`）与**Job Object 回收**（CI/task runner 常把子进程放进 job，任务结束整组杀掉）。
 - 因此：**不要把它当「前台命令」跑在会退出的 shell/任务里**。验收与部署都用「脱离当前会话」的方式启动：`Start-Process`（可加 `-RedirectStandardOutput/-RedirectStandardError`）或服务管理器/容器；在 CI 里跑完就杀是可以的（那属于主动停止），但要预期退出码是 `-1`，不要当成失败。
 - 反向用法：看到退出码 `2` + 上面那条 `[exit] 监听…` 就说明**端口被另一个实例占着**，别去猜是不是崩溃。
+
+### 11.2 feature 构建跑 e2e 崩到 `TOTAL=69`：不是 QuickJS，且现在会打退出码（t96）
+
+t86 遗留报备：用 `--features lx-rquickjs` 构建的服务端跑 `run-e2e.ps1` 会断在 `TOTAL=69`，症状是**服务端不再监听、stderr 一行新增都没有**；t57 的旧 feature exe 同样复现，默认构建 `TOTAL=129 PASS=123 FAIL=0` 是绿的。这条必须先查清，因为「进程没了又没日志」是最坏的一类故障。t96 的复查结论：**崩溃与 feature / QuickJS 无关，且「零日志」这个组合现在几乎不可能再出现。**
+
+**复现矩阵（同一台机、同一套 python 断言）**
+
+| 二进制 | 启动方式 | 次数 | 服务端 |
+|---|---|---|---|
+| 当前树 feature exe（`target-t96\debug\tingyu.exe`，02:49:21，114,190,848 B） | `run-e2e.ps1 -SkipBuild -Exe` | 4 | **4/4 全程存活**（含两次 `TOTAL=142`、一次 `TOTAL=129`） |
+| 当前树 feature exe | 手工 `Start-Process` + python 全量 | 3 | 3/3 存活；5 次自起自停 + 每轮并发 6 个预览后强杀，`[boot]` 5 行齐全、无 `[exit]`/`[panic]` |
+| t86 旧 exe（02:14:53） | 手工 `Start-Process` + python 全量 | 3 | 3/3 存活（`PASS=125`，FAIL 全在 ssrf 组 —— 旧 exe 早于 SSRF 加固，属预期） |
+| t86 旧 exe | `run-e2e.ps1 -SkipBuild -Exe` | 2 | **1 次崩**（`TOTAL=69`）、1 次跑完 |
+
+**崩点与形态**：断在第 66 条 `preview 半开连接(/silent)`——先 `connection reset (WinError 10054)`、耗时 5.0s，随后 `/drip`、`/fast` 全部 `WinError 10061`（目标计算机积极拒绝）。即**服务端在那一刻已经不在了**，而不是「某条路径 hang 住」。
+
+**为什么判定「外部终止」而不是「Rust 侧死亡」**
+
+1. 崩溃那次的 `stderr.log` 最后三行是普通业务告警（`试听上游返回非 2xx … status=429`），**没有 `[panic]`、没有 `[exit]`、没有 `ERROR`**；而 t88 之后所有 Rust 侧退出都会留痕（见 §11.1 表格）。
+2. 系统层证据：`%LOCALAPPDATA%\Microsoft\Windows\WER\ReportArchive` 无 tingyu 报告；`Application` 日志 `Id=1000/1001` 近 3 小时 **0 条**（同机近 30 天有 38 条 1000 事件 ⇒ 该日志本身在工作，所以「无记录」是有意义的）；Defender 近 4 小时 0 条。⇒ 不是访问违例、不是栈溢出、不是 AV 拦截。
+3. 剩下的解释只有 `TerminateProcess`（`.NET Kill`、`taskkill /F`、Job Object 回收、别的脚本按 PID 命中都会走它）。这也解释了「只在 `run-e2e` 路径偶发、手工跑 3/3 存活」：`run-e2e` 是唯一会起「第二个服务实例 + 大量并发探针」的路径，与同机其他成员的探针/清理脚本同时跑的概率最高。
+
+**逐条排除的怀疑方向**
+
+- **QuickJS × `reqwest::blocking`**：blocking client 只出现在 `crates/tingyu-core/src/online/lx/embedded_probe.rs`（:404 / :1242 / :1374），而 `ProbeSession` 一律跑在独立 `std::thread`（:1008）或 `spawn_blocking`（`online/lx/host.rs:54`），不会在 tokio worker 上建 blocking client。更关键：e2e 全程没有启用的 LX 脚本，**QuickJS 根本没被调用**。
+- **预览长连接 × 同步泵事件循环**：4 条并发 `/silent`（各自 504 @30s，日志 `WARN 试听上游超时 … budget_s=30`）+ `/drip` + `/fast` 混合跑，进程全程存活。
+- **`panic=abort` 下栈溢出无输出**：会有 WER/1000 记录，实测 0 条。
+
+**本任务加的可观测（`tools/verify/run-e2e.ps1` 的 `finally`）**：在**清理之前**先判 `$proc.HasExited`，命中就打
+
+```
+WARN 服务端在跑测期间已退出：EXIT=0x…（…）—— 不是收尾停的；stderr 无 [panic]/[exit] 时按外部终止处理
+```
+
+以后同类故障不必再猜：**有这一行 = 服务端在跑测中途先没了**（`0xFFFFFFFF` = `TerminateProcess(-1)`）；**没有这一行 = 服务端活到了收尾**（我们自己 `taskkill /F` 才会得到 `-1`，那时已经判过 `HasExited`，不会误报）。
+
+**发布结论**：**feature 构建可以作为发布默认**。当前 feature exe 连续 4 次全量 e2e 服务端全程存活，`[boot]` 五件套齐全，默认构建的数字没有退（现基线 `TOTAL=142`，含新增的 SVG 治理 3 条）。此刻 `FAIL` 项全部来自 **SVG 治理**（`svg 上游 → 502`、`本地 svg 封面 + nosniff/CSP`，属另一条线、与本 exe 无关）以及上游网络抖动（`partial=True errors=1`、`RETRIED/FLAKY_FAIL`）。
+
+**运维规则**：不要在同一台机上并行跑多套 `run-e2e`/探针——单实例锁只防两份 `run-e2e`，防不住别的脚本按 PID 清理。看到 `EXIT=0xFFFFFFFF` 且无 `[exit]`，按 §11.1「外部带走」排查启动方式与并发，而不是先怀疑业务代码。
+
+**明令禁止（t99 入档）**：**e2e 运行期间不得执行 `tingyu/stop-tingyu.bat`，也不得执行任何 `taskkill /IM tingyu.exe`**。该脚本第 4 行是 `taskkill /IM tingyu.exe /F >nul 2>&1`——**按镜像名杀**，会把这台机上**所有** `tingyu.exe` 一起 `TerminateProcess`，包括 `run-e2e.ps1` 自己刚拉起的被测实例；被杀方无任何机会打 `[exit]`/`[panic]`，于是表现为「服务端零日志消失 + `EXIT=0xFFFFFFFF`」。这是目前**唯一已知**能造成「无痕消失」的同机操作，也是 §11.2 那次 `TOTAL=69` 最合理的解释（`run-e2e` 是唯一会同时存在第二个 `tingyu.exe` 实例的路径）。要停服务端只用 `run-e2e.ps1` 自己的收尾逻辑，或按 PID 精确杀（`Stop-Process -Id <pid>`）——**永远不要按名杀**。删 Go 树会顺带移除这个脚本（见 `docs/go-tree-removal.md` B5）。
 
 ---
 

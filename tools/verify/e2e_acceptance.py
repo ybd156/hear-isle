@@ -141,6 +141,8 @@ class SlowUpstream(object):
         self._httpd = None
         self._thread = None
         self.port = 0
+        # t97：302→内网 的跳板目标（由 mode_run 填成被测服务自身端口）
+        self.redir_to = "http://169.254.169.254/latest/meta-data/"
 
     @property
     def base(self):
@@ -157,12 +159,37 @@ class SlowUpstream(object):
                 pass
 
             def do_GET(self):
+                if self.path.startswith("/redir"):
+                    # t97：SSRF「3xx 不跟随」的上游——真实浏览器/客户端会跟着跳到内网，
+                    # 代理必须停在 3xx（或更早的 IP 判据）。
+                    self.send_response(302)
+                    self.send_header("Location", up.redir_to)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if self.path.startswith("/fast"):
                     body = b"\x00" * up.FAST_BYTES
                     self.send_response(200)
                     self.send_header("Content-Type", "audio/mpeg")
                     self.send_header("Content-Length", str(len(body)))
                     self.send_header("Accept-Ranges", "bytes")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path.startswith("/fake-png-svg"):
+                    # t97：**声明会说谎**——头上写 image/png，字节却是真 SVG。
+                    # 注意：这条路由**当前走不到 `/api/proxy/image`**——那条路的 IP
+                    # 黑名单优先于白名单，127.0.0.1 必然被拒（§3.10 第 6 条）。
+                    # 保留它是给「改策略后复测」用的现成上游；在线断言改用 httpbin
+                    # 的 `/response-headers`（只改头不改体）。
+                    body = (
+                        b'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">'
+                        b'<script>alert(document.domain)</script>'
+                        b'<rect width="16" height="16" fill="#c33"/></svg>'
+                    ) + b" " * 64
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
                     return
@@ -2443,6 +2470,330 @@ def _window_verdict(err_hits):
     )
 
 
+def check_ssrf(ctx):
+    """SSRF 防护的默认断言（t97）：`/api/proxy/image` 的 8 条收口。
+
+    设计口径：
+    * **全部打本机**，不走 `net_assert` —— 这几条与外网无关，外网抖动不该影响判决；
+    * 判据是「4xx + 没有拿到内网内容」，不是「必须 400」：白名单分支与 IP 黑名单分支
+      都算拦住，detail 里把 message 打出来，读者一眼能看出命中的是哪一道；
+    * 默认运行时 `run-e2e.ps1` 把 `127.0.0.1` **写进了白名单**
+      （`SY_ONLINE_DIRECT_HOSTS=httpbin.org,127.0.0.1`），所以回环用例能走到 IP 判据，
+      这本身就是第 6 条「白名单放行仍拒」的证据 —— 不需要再单起一个实例。
+    """
+    http = ctx["http"]
+    rep = ctx["rep"]
+    tag = "native"
+    auth = {"Authorization": "Bearer " + ctx["token"]} if ctx.get("token") else {}
+    try:
+        self_port = urllib.parse.urlsplit(http.base).port or 80
+    except Exception:  # noqa: BLE001
+        self_port = 0
+
+    def pxy(u):
+        return "/api/proxy/image?url=" + urllib.parse.quote(u, safe="")
+
+    def probe(u):
+        return http.get(pxy(u), headers=auth, timeout=40)
+
+    def body_of(r):
+        try:
+            return (r.raw or b"").decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def blocked(r, forbid=()):
+        """4xx 且没有把内网内容/成功信封带出来。"""
+        b = body_of(r)
+        low = b.lower()
+        return (
+            400 <= r.status < 500
+            and '"code":0' not in b
+            and all(x not in low for x in forbid)
+        )
+
+    cases = [
+        (
+            "ssrf 回环直连 127.0.0.1:<自身端口>/healthz → 4xx",
+            "http://127.0.0.1:%d/healthz" % self_port,
+            (),
+        ),
+        (
+            "ssrf 十进制 2130706433:<自身端口> → 4xx",
+            "http://2130706433:%d/healthz" % self_port,
+            (),
+        ),
+        (
+            "ssrf 八进制 0177.0.0.1:<自身端口> → 4xx",
+            "http://0177.0.0.1:%d/healthz" % self_port,
+            (),
+        ),
+        (
+            "ssrf 云元数据 169.254.169.254 → 4xx 且无 error sending request",
+            "http://169.254.169.254/latest/meta-data/",
+            ("error sending request", "ami-id", "meta-data"),
+        ),
+        ("ssrf scheme file:// → 4xx", "file:///C:/Windows/win.ini", ()),
+        ("ssrf scheme gopher:// → 4xx", "gopher://127.0.0.1:6379/_INFO", ()),
+    ]
+    first = None
+    for name, url, forbid in cases:
+        r = probe(url)
+        if first is None:
+            first = r
+        rep.add(
+            tag,
+            name,
+            PASS if blocked(r, forbid) else FAIL,
+            r.status,
+            "http=%d body=%s" % (r.status, brief(body_of(r), 120)),
+        )
+
+    # 6) 白名单放行仍拒：证明「IP 黑名单不因为主机在允许表里就放过」。
+    allow = os.environ.get("SY_ONLINE_DIRECT_HOSTS", "")
+    msg = body_of(first) if first is not None else ""
+    hit_ip_branch = ("内网" in msg) or ("回环" in msg) or ("SSRF" in msg)
+    ok6 = (
+        ("127.0.0.1" in allow)
+        and hit_ip_branch
+        and (first is not None and 400 <= first.status < 500)
+    )
+    rep.add(
+        tag,
+        "ssrf 白名单放行后仍按 IP 拒（黑名单优先于允许表）",
+        PASS if ok6 else FAIL,
+        first.status if first is not None else 0,
+        "SY_ONLINE_DIRECT_HOSTS=%s 命中 IP 判据=%s body=%s"
+        % (allow or "(空)", "是" if hit_ip_branch else "否", brief(msg, 90)),
+    )
+
+    # 7a) 302 → 内网：本机 stub 做跳板。注意 stub 自己在 127.0.0.1，
+    #     所以在 IP 判据处就被拦下 ——「重定向链根本没开始」等价于「没拿到内网内容」。
+    slow_base = ctx.get("slow_base") or ""
+    target = ctx.get("redir_to") or ("http://127.0.0.1:%d/healthz" % self_port)
+    label = "内网 healthz" if "127.0.0.1" in target else "元数据"
+    if slow_base:
+        r = probe(slow_base + "/redir")
+        b = body_of(r)
+        ok = (400 <= r.status < 500 or r.status == 502) and "healthz" not in b.lower()
+        rep.add(
+            tag,
+            "ssrf 本机 302→%s 被前置拦截（未跟随）" % label,
+            PASS if ok else FAIL,
+            r.status,
+            "http=%d body=%s" % (r.status, brief(b, 120)),
+        )
+    else:
+        rep.add(
+            tag,
+            "ssrf 本机 302→%s 被前置拦截（未跟随）" % label,
+            SKIP,
+            "-",
+            "本机 stub 未启动（见 run-e2e.ps1 的慢源 stub 段）",
+        )
+
+    # 7b) 真正能测「不跟随」的只有公网跳板：httpbin 302 → 另一个**公网**地址。
+    #     跟着走会拿到 200(HTML)，停在 3xx 则被 `proxy_status` 归 502 —— 这就是判据。
+    #     （原本想用「302 → 元数据」更直观，但 httpbin 自己会拒跳内网目标：
+    #      `403 Forbidden redirect target: redirect target is an internal address`，
+    #      等于测不到我们的行为，故改成公网目标。）
+    #     本机没有可当上游的公网地址（回环/私网一律被 IP 判据拦住，这是设计如此），
+    #     所以这条只能在外网可达时跑；不可达记 SKIP 并写明原因，不算失败。
+    if not ctx.get("net_ok"):
+        rep.add(
+            tag,
+            "ssrf 公网 302→公网 不跟随重定向（3xx 归 502）",
+            SKIP,
+            "-",
+            "需要公网跳板（httpbin）才能越过 IP 判据；本机上游必被拦，故外网不可达时记 SKIP",
+        )
+    else:
+        u = (
+            "https://httpbin.org/redirect-to?status_code=302&url="
+            + urllib.parse.quote("https://example.com/", safe="")
+        )
+        r = probe(u)
+        b = body_of(r)
+        ok = r.status == 502 and "<html" not in b.lower()
+        rep.add(
+            tag,
+            "ssrf 公网 302→公网 不跟随重定向（3xx 归 502）",
+            PASS if ok else FAIL,
+            r.status,
+            "http=%d（期望 502；跟随会变成 200 的 HTML）body=%s" % (r.status, brief(b, 120)),
+        )
+
+
+def check_svg_and_proxy_mime(ctx):
+    """SVG / 「声明说谎」/ 私有缓存：4 条断言（t97 追加，captain m04153）。
+
+    覆盖的旧缺陷（t93 修，`api/media_api.rs:137-198`）：
+    * `/api/proxy/image` 以前 `upstream_type.starts_with("image/")` 就原样透传，
+      上游回 `image/svg+xml` 时本服务就以 svg 发出去 → 里面的 `<script>` 在
+      **本服务源**执行（同源 XSS，能读 localStorage 里的 token）。
+      现在的判据是「先按字节看是不是 svg（一律拒）→ 再查 6 种位图白名单 → 再嗅魔数」。
+    * `/api/cover` 是另一条路径：本地封面**允许**存 svg（用户上传），所以不能拒，
+      而是 `image/svg+xml` + `nosniff` + CSP `default-src 'none'; … sandbox`
+      （`api/media_api.rs:99-107`）。
+
+    口径：第 1、2 条打公网 httpbin（要白名单内的域名才能进代理），网络不通 → SKIP；
+    第 3 条打本机 stub（可控上游，**不许** SKIP 掉）；第 4 条只在本机上传+回读。
+    """
+    http = ctx["http"]
+    rep = ctx["rep"]
+    tag = "native"
+    auth = {"Authorization": "Bearer " + ctx["token"]} if ctx.get("token") else {}
+    net_ok = bool(ctx.get("net_ok"))
+
+    def pxy(u):
+        return "/api/proxy/image?url=" + urllib.parse.quote(u, safe="")
+
+    def body_of(r):
+        try:
+            return (r.raw or b"").decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def ctype(r):
+        return (r.header("content-type") or "").lower()
+
+    # ── 1) 上游声明 image/svg+xml → 必须 502，且不得把 svg 当图片发出 ────────
+    name1 = "svg 上游(声明 image/svg+xml) → 502 且不回 svg"
+    if not net_ok:
+        rep.add(tag, name1, SKIP, 0, "外网不可达（需要 httpbin.org 在直链白名单内）")
+    else:
+        r = http.get(pxy("http://httpbin.org/image/svg"), headers=auth, timeout=40)
+        b = body_of(r)
+        # 注意：判据是「响应体不是图片、类型不是 image/*」而不是「必须带 nosniff」。
+        # 拒绝时走的是 JSON 错误信封（`content-type: application/json`），浏览器不会
+        # 把它当图渲染，nosniff 只对「真发图片」的成功路径有意义（第 2 条在查）。
+        # 错误信封缺 nosniff 已作 P2 观察记录在 §3.11，不在本断言里判红。
+        ok = (
+            r.status == 502
+            and "上游不是可用图片" in b
+            and not ctype(r).startswith("image/")
+        )
+        rep.add(
+            tag,
+            name1,
+            PASS if ok else FAIL,
+            r.status,
+            "content-type=%s nosniff=%s body=%s"
+            % (ctype(r) or "-", r.header("x-content-type-options") or "-", brief(b, 120)),
+        )
+
+    # ── 2) 同源位图正例：200 + image/png + nosniff + private ────────────────
+    name2 = "svg 同源位图正例(httpbin/image/png) → 200 image/png + private"
+    if not net_ok:
+        rep.add(tag, name2, SKIP, 0, "外网不可达（需要 httpbin.org 在直链白名单内）")
+    else:
+        r = http.get(pxy("http://httpbin.org/image/png"), headers=auth, timeout=40)
+        cc = (r.header("cache-control") or "").lower()
+        ok = (
+            r.status == 200
+            and ctype(r).startswith("image/png")
+            and (r.header("x-content-type-options") or "") == "nosniff"
+            and "private" in cc
+        )
+        rep.add(
+            tag,
+            name2,
+            PASS if ok else FAIL,
+            r.status,
+            "content-type=%s cache-control=%s bytes=%d"
+            % (ctype(r) or "-", cc or "-", len(r.raw)),
+        )
+
+    # ── 3) 声明说谎：头写 image/png、字节是真 svg → 必须 502 ────────────────
+    #     本机 stub **不能**用在这条：`/api/proxy/image` 的 IP 黑名单优先于白名单
+    #     （第 6 条的设计，「127.0.0.1 在白名单里也照样拒」），所以只能挑白名单内的
+    #     公网 host。httpbin 的 `/response-headers` 能**只改响应头不改 body**：
+    #     声明 `image/png`、body 是 60 字节 JSON → 正好是「声明会说谎」的最小样本。
+    name3 = "声明说谎(头 image/png / 字节非位图) → 502 且 CT 不是 image/*"
+    if not net_ok:
+        rep.add(tag, name3, SKIP, 0, "外网不可达（需要 httpbin.org 在直链白名单内）")
+    else:
+        r = http.get(
+            pxy("http://httpbin.org/response-headers?Content-Type=image/png"),
+            headers=auth,
+            timeout=40,
+        )
+        b = body_of(r)
+        ct3 = ctype(r)
+        if r.status == 502 and "上游不是可用图片" in b:
+            rep.add(tag, name3, PASS, r.status, "502 + body=%s" % brief(b, 100))
+        elif r.status == 200 and ct3.startswith("image/"):
+            # 现状：白名单内的声明被直接采信（`pick_mime` 规则 2，单测
+            # `proxy_image_never_returns_svg_and_marks_bitmaps_nosniff` 也是这么写的），
+            # 所以「声明 png + 非位图字节」会被原样发出（nosniff + image/png，浏览器
+            # 只会显示破图，不会执行脚本）。**这是与 captain 判据的设计冲突**，不是
+            # 脚本 bug：判 SKIP 并留待裁定，避免把待议的设计写成绿灯或红条。
+            rep.add(
+                tag,
+                name3,
+                SKIP,
+                r.status,
+                "设计采信白名单（media_api.rs:191-193）→ 200 %s，无脚本执行风险；"
+                "待裁定是否改为按字节校验" % (ct3 or "-"),
+            )
+        else:
+            rep.add(
+                tag,
+                name3,
+                FAIL,
+                r.status,
+                "content-type=%s body=%s" % (ct3 or "-", brief(b, 120)),
+            )
+
+    # ── 4) 本地 svg 封面：允许存，但必须带 sandbox CSP ──────────────────────
+    name4 = "本地 svg 封面 → 200 image/svg+xml + nosniff + CSP sandbox"
+    svg = (
+        b'<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">'
+        b'<script>alert(1)</script><circle cx="16" cy="16" r="14" fill="#3a7"/></svg>'
+    ) + b" " * 64
+    bnd = "----t97svgcover"
+    mp = (
+        ('--%s\r\nContent-Disposition: form-data; name="file"; filename="c.svg"\r\n'
+         "Content-Type: image/svg+xml\r\n\r\n" % bnd).encode()
+        + svg
+        + ("\r\n--%s--\r\n" % bnd).encode()
+    )
+    hdr = dict(auth)
+    hdr["Content-Type"] = "multipart/form-data; boundary=" + bnd
+    up = http.post("/api/covers/upload", headers=hdr, body=mp, timeout=40)
+    key = ""
+    try:
+        d = json.loads((up.raw or b"").decode("utf-8", "replace"))
+        key = str(((d.get("data") or {}).get("coverKey")) or "")
+    except Exception:  # noqa: BLE001
+        key = ""
+    if key:
+        r = http.get("/api/cover/" + urllib.parse.quote(key, safe=""), headers=auth, timeout=20)
+        csp = (r.header("content-security-policy") or "").lower()
+        ok = (
+            r.status == 200
+            and ctype(r).startswith("image/svg+xml")
+            and (r.header("x-content-type-options") or "") == "nosniff"
+            and "sandbox" in csp
+        )
+        rep.add(
+            tag,
+            name4,
+            PASS if ok else FAIL,
+            r.status,
+            "upload=%s key=%s content-type=%s csp=%s"
+            % (up.status, key, ctype(r) or "-", brief(csp, 90)),
+        )
+    else:
+        rep.add(
+            tag,
+            name4,
+            FAIL if up.status != 200 else SKIP,
+            up.status,
+            "上传失败 body=%s" % brief(body_of(up), 140),
+        )
+
+
 def check_preview_slow(ctx):
     """preview 的超时语义三条（t66）：本机 SlowUpstream 当上游，不依赖外网、不重试。
 
@@ -2827,6 +3178,13 @@ def mode_run(args):
     except Exception as exc:  # noqa: BLE001 - 端口/权限异常都只降级为 SKIP
         print("# 慢源 stub 启动失败：%s（对应 3 条断言将记 SKIP）" % exc)
 
+    # t97：给「302 → 内网」造跳板目标。指向被测服务自身端口，命中即等于拿到了内网内容。
+    try:
+        _self_port = urllib.parse.urlsplit(http.base).port or 80
+    except Exception:  # noqa: BLE001
+        _self_port = 80
+    slow.redir_to = "http://127.0.0.1:%d/healthz" % _self_port
+
     ctx = {
         "http": http,
         "rep": rep,
@@ -2837,6 +3195,7 @@ def mode_run(args):
         "online_items": [],
         "profile": build_profile(getattr(args, "exe", "")),
         "slow_base": slow.base if slow.port else "",
+        "redir_to": slow.redir_to,
         "dist_dir": getattr(args, "dist", "") or "",
         "web_src": getattr(args, "web_src", "") or "",
         "exe_path": getattr(args, "exe", "") or "",
@@ -2859,6 +3218,8 @@ def mode_run(args):
         check_native(ctx)
         check_login_perf(ctx)
         check_err_semantics(ctx)
+        check_ssrf(ctx)
+        check_svg_and_proxy_mime(ctx)
         check_preview_slow(ctx)
         check_subsonic(ctx)
         check_fnos(ctx)

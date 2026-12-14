@@ -518,6 +518,13 @@ try {
     }
 } finally {
     # ------------------------------------------------------------ 只清理自己启动的进程（含子孙）
+    # t96：跑测期间服务端「自己没了、而且零日志」是最坏的一类故障，所以先留真实退出码再清理。
+    # .NET/`taskkill /F` 都走 TerminateProcess(-1) ⇒ EXIT=0xFFFFFFFF 说明是被外部收走，不是 Rust panic。
+    if ($proc -and $proc.HasExited) {
+        $diedHex = '?'
+        try { $diedHex = ('0x{0:X8}' -f [uint32]$proc.ExitCode) } catch { }
+        Warn "服务端在跑测期间已退出：EXIT=$diedHex（$($proc.ExitCode)）—— 不是收尾停的；stderr 无 [panic]/[exit] 时按外部终止处理"
+    }
     if ($proc -and -not $proc.HasExited) {
         try { & taskkill /PID $proc.Id /T /F | Out-Null } catch { }
         Start-Sleep -Milliseconds 500
