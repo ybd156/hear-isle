@@ -19,6 +19,16 @@ fn map_err(e: String) -> ApiError {
     }
 }
 
+/// 源没给质量标签时按实际拿到扩展名反推，避免「显示 flac、文件是 mp3」。
+fn quality_from_ext(ext: &str) -> String {
+    match ext.trim().to_ascii_lowercase().as_str() {
+        "flac" | "ape" | "wav" | "dsf" | "dff" | "aiff" => "flac".to_string(),
+        "mp3" => "320k".to_string(),
+        "m4a" | "aac" => "128k".to_string(),
+        _ => String::new(),
+    }
+}
+
 pub async fn status(
     State(st): State<St>,
     headers: HeaderMap,
@@ -48,9 +58,61 @@ pub async fn search(
     if term.is_empty() {
         return Err(ApiError::bad_request("缺少搜索关键词"));
     }
-    let kind = crate::util::q_first_or(&q, &["type", "kind"], "track");
-    let limit = crate::util::q_int_opt(&q, "limit").unwrap_or(20).clamp(1, 100) as usize;
-    st.online.search(&term, &kind, limit).map(ok).map_err(map_err)
+    let Some(core) = st.core_online.clone() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::domain::online::NOT_CONFIGURED.to_string(),
+        ));
+    };
+    let limit = crate::util::q_int_opt(&q, "limit").unwrap_or(30).clamp(1, 200) as usize;
+    let mut req = tingyu_core::online::search::SearchRequest::new(&term).with_limit(limit);
+    if let Some(raw) = q.get("sources") {
+        let list: Vec<String> = raw
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !list.is_empty() {
+            req = req.with_sources(list);
+        }
+    }
+    if let Some(prefer) = q.get("prefer") {
+        if !prefer.trim().is_empty() {
+            req.prefer_source = prefer.clone();
+        }
+    }
+    let outcome = tingyu_core::online::search::collect(&core.ctx, &core.registry, &req)
+        .await
+        .map_err(|e| map_err(e.to_string()))?;
+    Ok(ok(shape_search(outcome.to_json())))
+}
+
+/// 把源层 `Item` 的原始形状调成前端与官方 App 认的形状：
+/// `duration` 统一成秒（源层是 `"3:51"` 文本 + `duration_s`），并补齐
+/// `total` / `partial` / `token` / `songmid` / `cover` 这些前端直接读的键。
+fn shape_search(mut v: Value) -> Value {
+    let mut total = 0i64;
+    if let Some(arr) = v.get_mut("items").and_then(|x| x.as_array_mut()) {
+        total = arr.len() as i64;
+        for it in arr.iter_mut() {
+            let sec = it.get("duration_s").and_then(|x| x.as_u64()).unwrap_or(0);
+            it["duration"] = json!(sec as i64);
+            it["duration_s"] = json!(sec as f64);
+            for key in ["token", "songmid", "cover", "quality", "size"] {
+                if it.get(key).map(|x| x.is_null()).unwrap_or(true) {
+                    it[key] = if key == "size" { json!(0) } else { json!("") };
+                }
+            }
+        }
+    }
+    v["total"] = json!(total);
+    let partial = v
+        .get("errors")
+        .and_then(|e| e.as_array())
+        .map(|e| !e.is_empty())
+        .unwrap_or(false);
+    v["partial"] = json!(partial);
+    v
 }
 
 pub async fn url(
@@ -60,12 +122,35 @@ pub async fn url(
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     auth(&st, &headers, &method, &q)?;
+    let Some(core) = st.core_online.clone() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::domain::online::NOT_CONFIGURED.to_string(),
+        ));
+    };
+    let source = crate::util::q_trim(&q, "source").to_string();
     let id = crate::util::q_first(&q, &["id", "trackId", "onlineId"]);
-    if id.is_empty() {
-        return Err(ApiError::bad_request("缺少 id"));
+    if source.is_empty() || id.is_empty() {
+        return Err(ApiError::bad_request("缺少 source 或 id"));
     }
-    let quality = crate::util::q_trim(&q, "quality").to_string();
-    st.online.url(&id, &quality).map(ok).map_err(map_err)
+    let req = tingyu_core::online::PlayRequest {
+        source,
+        id,
+        name: crate::util::q_trim(&q, "name").to_string(),
+        singer: crate::util::q_trim(&q, "singer").to_string(),
+        album: crate::util::q_trim(&q, "album").to_string(),
+        duration: crate::util::q_int_opt(&q, "duration")
+            .or_else(|| crate::util::q_int_opt(&q, "interval"))
+            .unwrap_or(0) as i64,
+        quality: crate::util::q_trim(&q, "quality").to_string(),
+        lx_only: false,
+    };
+    let budget = tingyu_core::online::Budget::new(std::time::Duration::from_secs(45));
+    let played = core
+        .play(&req, &budget)
+        .await
+        .map_err(|e| map_err(e.to_string()))?;
+    Ok(ok(json!({ "item": played })))
 }
 
 pub async fn cover(
@@ -106,11 +191,34 @@ pub async fn lyric(
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     auth(&st, &headers, &method, &q)?;
-    let id = crate::util::q_first(&q, &["id", "trackId"]);
-    if id.is_empty() {
-        return Err(ApiError::bad_request("缺少 id"));
+    let Some(core) = st.core_online.clone() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::domain::online::NOT_CONFIGURED.to_string(),
+        ));
+    };
+    let source = crate::util::q_trim(&q, "source").to_string();
+    let name = crate::util::q_first(&q, &["name", "title"]);
+    if source.is_empty() {
+        return Err(ApiError::bad_request("缺少 source"));
     }
-    st.online.lyric(&id).map(ok).map_err(map_err)
+    if name.is_empty() {
+        return Err(ApiError::bad_request("缺少 name"));
+    }
+    let singer = crate::util::q_trim(&q, "singer").to_string();
+    let budget = tingyu_core::online::Budget::new(std::time::Duration::from_secs(30));
+    let text = core
+        .resolver
+        .lyric(&source, &name, &singer, &budget)
+        .await
+        .map_err(|e| map_err(e.to_string()))?;
+    Ok(ok(json!({
+        "lyric": text,
+        // 源层歌词接口目前只给原文；译文由前端按需再查，这里留空占位。
+        "trans": "",
+        "source": source,
+        "has_lyric": !text.trim().is_empty(),
+    })))
 }
 
 pub async fn charts(
@@ -183,7 +291,11 @@ pub async fn download(
         &played.url,
     );
     dreq.album = played.album.clone();
-    dreq.quality = if played.quality.is_empty() { input.quality } else { played.quality.clone() };
+    dreq.quality = if played.quality.is_empty() {
+        quality_from_ext(&played.ext)
+    } else {
+        played.quality.clone()
+    };
     dreq.ext = played.ext.clone();
     dreq.headers = played.headers.clone();
     dreq.dest_dir = st.cfg.data_dir.join("downloads");
@@ -344,7 +456,47 @@ online_op!(online_playlist_import, "playlist.import", auth);
 online_op!(online_playlist_import_get, "playlist.import.get", auth, id);
 online_op!(online_playlist_favorite, "playlist.favorite", auth);
 online_op!(online_enrich, "enrich", auth);
-online_op!(online_resolve, "resolve", auth);
+/// `GET /api/online/resolve`：按源取一条可播放直链。
+///
+/// 返回 `{item: Playable}`，与 Go 版同形。跨源兜底由 `Resolver::play` 内部做
+/// （它自带替代源链路），这里不再叠一层。
+pub async fn online_resolve(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let Some(core) = st.core_online.clone() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::domain::online::NOT_CONFIGURED.to_string(),
+        ));
+    };
+    let source = crate::util::q_trim(&q, "source").to_string();
+    let id = crate::util::q_first(&q, &["id"]);
+    if source.is_empty() || id.is_empty() {
+        return Err(ApiError::bad_request("缺少 source 或 id"));
+    }
+    let req = tingyu_core::online::PlayRequest {
+        source,
+        id,
+        name: crate::util::q_trim(&q, "name").to_string(),
+        singer: crate::util::q_trim(&q, "singer").to_string(),
+        album: crate::util::q_trim(&q, "album").to_string(),
+        duration: crate::util::q_int_opt(&q, "interval")
+            .or_else(|| crate::util::q_int_opt(&q, "duration"))
+            .unwrap_or(0) as i64,
+        quality: crate::util::q_trim(&q, "quality").to_string(),
+        lx_only: false,
+    };
+    let budget = tingyu_core::online::Budget::new(std::time::Duration::from_secs(60));
+    let played = core
+        .play(&req, &budget)
+        .await
+        .map_err(|e| map_err(e.to_string()))?;
+    Ok(ok(json!({ "item": played })))
+}
 online_op!(online_chart, "chart", auth);
 /// `POST /api/online/download/batch`
 ///
@@ -437,7 +589,7 @@ pub async fn online_download_batch(
         );
         dreq.album = played.album.clone();
         dreq.quality = if played.quality.is_empty() {
-            quality.clone()
+            quality_from_ext(&played.ext)
         } else {
             played.quality.clone()
         };
