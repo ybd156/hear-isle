@@ -65,7 +65,7 @@ async fn main() {
     let cfg = crate::config::load();
     init_tracing(cfg.log_file.as_deref());
 
-    let state = match AppState::boot(cfg.clone()) {
+        let state = match AppState::boot(cfg.clone()).await {
         Ok(s) => Arc::new(s),
         Err(e) => {
             eprintln!("启动失败：{e}");

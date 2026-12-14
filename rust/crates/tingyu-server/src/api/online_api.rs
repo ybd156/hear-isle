@@ -133,12 +133,62 @@ pub async fn download(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     auth(&st, &headers, &method, &q)?;
-    let req: Value = if body.is_empty() {
-        json!({})
-    } else {
-        json_body(&body, 1 << 20, "参数错误")?
+    let Some(core) = st.core_online.clone() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::domain::online::NOT_CONFIGURED.to_string(),
+        ));
     };
-    st.online.download(&req).map(ok).map_err(map_err)
+    if body.is_empty() {
+        return Err(ApiError::bad_request("参数错误"));
+    }
+    #[derive(serde::Deserialize)]
+    struct In {
+        #[serde(default)]
+        source: String,
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        singer: String,
+        #[serde(default)]
+        album: String,
+        #[serde(default)]
+        duration: i64,
+        #[serde(default)]
+        quality: String,
+    }
+    let input: In = json_body(&body, 1 << 20, "参数错误")?;
+    if input.source.trim().is_empty() || input.id.trim().is_empty() {
+        return Err(ApiError::bad_request("缺少源或曲目 id"));
+    }
+    let req = tingyu_core::online::PlayRequest {
+        source: input.source.clone(),
+        id: input.id.clone(),
+        name: input.name.clone(),
+        singer: input.singer.clone(),
+        album: input.album.clone(),
+        duration: input.duration,
+        quality: input.quality.clone(),
+        lx_only: false,
+    };
+    let budget = tingyu_core::online::Budget::new(std::time::Duration::from_secs(45));
+    let played = core.play(&req, &budget).await.map_err(|e| map_err(e.to_string()))?;
+    let mut dreq = tingyu_core::online::DownloadRequest::new(
+        &played.source,
+        &played.id,
+        &played.name,
+        &played.singer,
+        &played.url,
+    );
+    dreq.album = played.album.clone();
+    dreq.quality = if played.quality.is_empty() { input.quality } else { played.quality.clone() };
+    dreq.ext = played.ext.clone();
+    dreq.headers = played.headers.clone();
+    dreq.dest_dir = st.cfg.data_dir.join("downloads");
+    let task = st.dl_queue.enqueue(dreq).map_err(|e| map_err(e.to_string()))?;
+    Ok(ok(json!({ "ok": true, "task": task })))
 }
 
 pub async fn cover_backfill(
@@ -296,7 +346,116 @@ online_op!(online_playlist_favorite, "playlist.favorite", auth);
 online_op!(online_enrich, "enrich", auth);
 online_op!(online_resolve, "resolve", auth);
 online_op!(online_chart, "chart", auth);
-online_op!(online_download_batch, "download.batch", auth);
+/// `POST /api/online/download/batch`
+///
+/// 每首曲目先经在线解析拿到直链，再进进程内下载队列。单曲失败不拖垮整批：
+/// 失败的放进 `failed` 让前端逐条提示。Go 版是把整批丢给 sidecar，这里改成
+/// 边解析边入队，进度更早可见。
+pub async fn online_download_batch(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let Some(core) = st.core_online.clone() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::domain::online::NOT_CONFIGURED.to_string(),
+        ));
+    };
+
+    #[derive(serde::Deserialize)]
+    struct Item {
+        #[serde(default)]
+        source: String,
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        singer: String,
+        #[serde(default)]
+        album: String,
+        #[serde(default)]
+        duration: i64,
+    }
+    #[derive(serde::Deserialize)]
+    struct In {
+        #[serde(default)]
+        items: Vec<Item>,
+        #[serde(default)]
+        prefer_format: String,
+        #[serde(default)]
+        quality: String,
+    }
+
+    let input: In = json_body(&body, 4 << 20, "参数错误")?;
+    if input.items.is_empty() {
+        return Err(ApiError::bad_request("没有要下载的曲目"));
+    }
+    if input.items.len() > 200 {
+        return Err(ApiError::bad_request("一次最多下载 200 首，请分批"));
+    }
+    let quality = if input.quality.is_empty() {
+        input.prefer_format
+    } else {
+        input.quality
+    };
+
+    let mut tasks: Vec<String> = Vec::new();
+    let mut failed: Vec<Value> = Vec::new();
+    for it in input.items {
+        if it.source.trim().is_empty() || it.id.trim().is_empty() {
+            continue;
+        }
+        let req = tingyu_core::online::PlayRequest {
+            source: it.source.clone(),
+            id: it.id.clone(),
+            name: it.name.clone(),
+            singer: it.singer.clone(),
+            album: it.album.clone(),
+            duration: it.duration,
+            quality: quality.clone(),
+            lx_only: false,
+        };
+        let budget = tingyu_core::online::Budget::new(std::time::Duration::from_secs(45));
+        let played = match core.play(&req, &budget).await {
+            Ok(p) => p,
+            Err(e) => {
+                failed.push(json!({"id": it.id, "name": it.name, "error": e.to_string()}));
+                continue;
+            }
+        };
+        let mut dreq = tingyu_core::online::DownloadRequest::new(
+            &played.source,
+            &played.id,
+            &played.name,
+            &played.singer,
+            &played.url,
+        );
+        dreq.album = played.album.clone();
+        dreq.quality = if played.quality.is_empty() {
+            quality.clone()
+        } else {
+            played.quality.clone()
+        };
+        dreq.ext = played.ext.clone();
+        dreq.headers = played.headers.clone();
+        dreq.dest_dir = st.cfg.data_dir.join("downloads");
+        match st.dl_queue.enqueue(dreq) {
+            Ok(id) => tasks.push(id),
+            Err(e) => failed.push(json!({"id": it.id, "name": it.name, "error": e.to_string()})),
+        }
+    }
+    Ok(ok(json!({
+        "ok": true,
+        "queued": tasks.len(),
+        "tasks": tasks,
+        "failed": failed,
+    })))
+}
 online_op!(lx_scripts, "lx.scripts", auth);
 online_op!(lx_scripts_save, "lx.scripts.save", admin);
 online_op!(lx_scripts_delete, "lx.scripts.delete", admin, id);

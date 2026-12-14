@@ -12,6 +12,9 @@ use axum::http::{HeaderMap, Method};
 use tingyu_core::infra::password;
 use tingyu_core::scan::Scanner;
 use tingyu_core::{Db, Settings, Token, User};
+use tingyu_core::model::Download;
+use tingyu_core::online::downloads::{Queue, QueueConfig};
+use tingyu_core::online::{default_verify, HttpDownloader, TaskState};
 
 use crate::auth::{self, Ctx};
 use crate::config::Config;
@@ -38,6 +41,12 @@ pub struct AppState {
     pub trash: Trash,
     pub backup: Backup,
     pub downloads: Downloads,
+    /// 进程内下载队列：`/api/downloads` 的 tasks、`DELETE /api/downloads/task/:id`
+    /// 都直接读它。Go 版这批任务表在 sidecar 进程里，Rust 收敛到同一进程。
+    pub dl_queue: Arc<Queue>,
+    /// 真实的在线体系（搜索/取链/下载队列都在里面）。`None` = 初始化失败，
+    /// 对外表现仍是「在线音源未配置」，但曲库、播放、管理功能不受影响。
+    pub core_online: Option<Arc<tingyu_core::online::Online>>,
     pub online: Online,
     pub logins: LoginGuard,
     weak_admin: AtomicBool,
@@ -46,7 +55,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn boot(cfg: Config) -> io::Result<Self> {
+    pub async fn boot(cfg: Config) -> io::Result<Self> {
         std::fs::create_dir_all(&cfg.data_dir)?;
         let db = Arc::new(Db::open(&cfg.data_dir)?);
         let scanner = Arc::new(Scanner::new(db.clone(), cfg.lyrics_dir()));
@@ -62,6 +71,31 @@ impl AppState {
         };
 
         let shares = Arc::new(ShareStore::open(cfg.share_file()));
+        // 在线源门面（`domain::online::Online`）只是接口缝，真实能力在
+        // `tingyu_core::online::Online`。这里建一份：成功就以它的队列为准，
+        // 失败就退化成「在线功能未配置」但服务照常起得来。
+        let core_online = match tingyu_core::online::Online::new(tingyu_core::online::OnlineConfig {
+            data_dir: cfg.data_dir.clone(),
+            download_dir: cfg.data_dir.join("downloads"),
+            concurrency: 3,
+            lx: tingyu_core::online::LxConfig::default(),
+        })
+        .await
+        {
+            Ok(o) => Some(Arc::new(o)),
+            Err(e) => {
+                tracing::warn!("在线源初始化失败，在线接口将不可用：{e}");
+                None
+            }
+        };
+        let dl_queue = match &core_online {
+            Some(o) => o.queue.clone(),
+            None => Queue::new(
+                QueueConfig::default().with_dir(cfg.data_dir.join("downloads")),
+                Arc::new(HttpDownloader::new(reqwest::Client::new())),
+                default_verify(),
+            ),
+        };
         let st = Self {
             lib: Library::new(db.clone()),
             coll: Collections::new(db.clone()),
@@ -72,6 +106,8 @@ impl AppState {
             trash: Trash::new(cfg.trash_dir()),
             backup: Backup::new(cfg.data_dir.join("backups")),
             downloads: Downloads::new(db.clone()),
+            dl_queue: dl_queue.clone(),
+            core_online: core_online.clone(),
             online: Online::new(
                 std::time::Duration::from_secs(
                     std::env::var("SY_SOURCE_TIMEOUT")
@@ -116,6 +152,34 @@ impl AppState {
             st.ops.start_scan(false);
         }
         st.ensure_admin()?;
+        // 队列走到终态就落一条下载记录，`/api/downloads` 的历史因此和 Go 版一致：
+        // 任务表（实时）与记录表（持久）各管各的，前端两个都读。
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let q = dl_queue;
+            let dl = st.downloads.clone();
+            handle.spawn(async move {
+                let mut rx = q.subscribe();
+                while let Ok(ev) = rx.recv().await {
+                    if !ev.state.is_terminal() {
+                        continue;
+                    }
+                    // DownloadEvent 只带进度，曲目信息要回查快照（终态快照仍在表里）。
+                    let Some(t) = q.task(&ev.id) else { continue };
+                    dl.record(Download {
+                        id: t.track_id,
+                        name: t.name,
+                        singer: t.singer,
+                        album: t.album,
+                        source: t.source,
+                        path: ev.path.clone(),
+                        bytes: ev.bytes_done as i64,
+                        at: crate::util::now_unix(),
+                        ok: ev.state == TaskState::Done,
+                        error: ev.error.clone(),
+                    });
+                }
+            });
+        }
         Ok(st)
     }
 

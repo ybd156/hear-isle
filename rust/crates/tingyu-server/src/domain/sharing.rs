@@ -964,4 +964,16 @@ impl Downloads {
     pub fn raw(&self) -> Vec<Download> {
         self.db.read().data.downloads.clone()
     }
+
+    /// 队列任务落库。同 id 覆盖：重试/重下不该在历史里留多条。
+    pub fn record(&self, item: Download) {
+        let mut g = self.db.write();
+        if let Some(pos) = g.data.downloads.iter().position(|d| d.id == item.id) {
+            g.data.downloads[pos] = item;
+        } else {
+            g.data.downloads.push(item);
+        }
+        drop(g);
+        self.db.save();
+    }
 }

@@ -567,24 +567,55 @@ pub async fn list_downloads(
     let page = st.downloads.list(limit, offset);
     let c = st.downloads.stats();
     // Go 的 total 是「本页条数」而不是全库记录数，全库数在 counts.records。
-    // counts 供下载页顶部那排数字用，tasks 是进程内任务表：Rust 侧
-    // core::online::downloads::Queue 还没挂进 AppState，所以 pending/running
-    // 恒为 0、tasks 空数组——结构对齐即可，前端拿到 0 不会崩。
+    // counts 供下载页顶部那排数字用：pending/running 来自实时队列，done/failed
+    // 来自持久记录 —— Go 版同样是「队列实时态 + 记录终态」两套数并排放。
     let records = c.get("total").copied().unwrap_or(0);
     let done = c.get("ok").copied().unwrap_or(0);
     let failed = c.get("failed").copied().unwrap_or(0);
+    let qs = st.dl_queue.stats();
+    // 字段名对齐飞牛 App 的 download_tasks.dart（title/artist/status/sizeText…），
+    // 内部 TaskSnapshot 是 name/singer/state，这里做一次改名。
+    let tasks: Vec<serde_json::Value> = st
+        .dl_queue
+        .tasks()
+        .into_iter()
+        .map(|t| {
+            let size = t.bytes_total as i64;
+            json!({
+                "id": t.id,
+                "title": t.name,
+                "artist": t.singer,
+                "album": t.album,
+                "guid": t.track_id,
+                "source": t.source,
+                "quality": t.quality,
+                "status": t.state_str(),
+                "size": size,
+                "sizeText": crate::util::human_bytes(size),
+                "downloadTotal": size,
+                "error": t.error,
+                "msg": t.error,
+                "path": t.path,
+                "savePath": t.path,
+                "fileName": crate::util::file_name_of(&t.path),
+                "type": "track",
+                "pid": 0,
+                "failed": 0,
+            })
+        })
+        .collect();
     Ok(ok(json!({
         "total": page.items.len(),
         "items": page.items,
         "counts": {
-            "pending": 0,
-            "running": 0,
+            "pending": qs.queued,
+            "running": qs.running,
             "done": done,
             "failed": failed,
             "records": records,
-            "tasks": records,
+            "tasks": (qs.queued + qs.running) as i64 + records,
         },
-        "tasks": [],
+        "tasks": tasks,
     })))
 }
 
@@ -718,17 +749,21 @@ pub async fn delete_download(
     })))
 }
 
-/// 取消排队中/下载中的任务。下载队列由 sidecar 托管，进程内没有可取消的
-/// 任务表，因此这里走 Go 版「任务不存在或已结束」的分支。
+/// 取消排队中/下载中的任务。队列在进程内（`AppState::dl_queue`），直接按 id 取消。
+/// 已终态或未知 id 仍回 Go 版那句「任务不存在或已结束」。
 pub async fn cancel_download_task(
     State(st): State<St>,
     headers: HeaderMap,
     method: Method,
     Query(q): Query<HashMap<String, String>>,
-    Path(_id): Path<String>,
+    Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     auth(&st, &headers, &method, &q)?;
-    Err(ApiError::not_found("任务不存在或已结束"))
+    if st.dl_queue.cancel(&id) {
+        Ok(ok(json!({ "ok": true, "id": id })))
+    } else {
+        Err(ApiError::not_found("任务不存在或已结束"))
+    }
 }
 
 pub async fn batch_delete_downloads(
