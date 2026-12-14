@@ -9,6 +9,7 @@ pub mod collections_api;
 pub mod library_api;
 pub mod media_api;
 pub mod online_api;
+pub mod security_headers;
 pub mod share;
 pub mod system_api;
 pub mod web_meta;
@@ -433,6 +434,32 @@ mod router_tests {
         async fn get(&self, uri: &str) -> (StatusCode, header::HeaderMap, String) {
             self.req(Method::GET, uri).await
         }
+
+        /// 带 JSON body 的 POST（登录用）。
+        async fn post_json(
+            &self,
+            uri: &str,
+            body: &str,
+        ) -> (StatusCode, header::HeaderMap, String) {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("造请求");
+            let resp = self.app.clone().oneshot(req).await.expect("取响应");
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .expect("读 body")
+                .to_bytes()
+                .to_vec();
+            (status, headers, String::from_utf8_lossy(&bytes).to_string())
+        }
+
     }
 
     impl Drop for H {
@@ -599,5 +626,110 @@ mod router_tests {
             assert!(body.contains("\"version\""), "{uri} 的 body：{body}");
         }
         let _ = &h.st;
+    }
+
+    /// 断言「恰好一份 `X-Content-Type-Options: nosniff`」——不是「至少一份」：
+    /// t98 显式加过的出口若被中间件再追加一次，就是两份，浏览器行为未定义。
+    fn one_nosniff(headers: &header::HeaderMap, label: &str) {
+        let all: Vec<String> = headers
+            .get_all(header::X_CONTENT_TYPE_OPTIONS)
+            .iter()
+            .map(|v| v.to_str().unwrap_or("<非 ASCII>").to_string())
+            .collect();
+        assert_eq!(
+            all,
+            vec!["nosniff".to_string()],
+            "{label} 必须恰好一份 nosniff，实际 {all:?}"
+        );
+    }
+
+    /// **出口一致性（t102）**：把八类出口逐条打一遍，每类都断言「恰好一份
+    /// `X-Content-Type-Options: nosniff`」。
+    ///
+    /// 为什么按分支抽样而不是只测 happy path：t97 审出的漏法正是「正常路径
+    /// `application/json` 无头、错误路径 `text/plain` 有头」——同一条路由在不同
+    /// 分支上给了不同的安全头。所以这张表覆盖：原生成功 / 原生业务错误 / 原生兜底
+    /// 404 / 飞牛成功信封 / 飞牛 401 / Subsonic XML / Subsonic 二进制口 / 静态资源。
+    ///
+    /// `audio/*`（`/api/stream/<id>` 的 `206`）不在这张表里——路由测试的库里没有曲目；
+    /// 音频由 `api::security_headers::tests::audio_streams_get_the_same_header` 用合成
+    /// `206` 响应钉住。⚠ 原判据是「音频放行」，t102 真机复核推翻：Subsonic 的
+    /// `206 audio/wav` 本来就带 `nosniff`、原生同一路径不带 → 改为**所有出口同权**。
+    #[tokio::test]
+    async fn nosniff_covers_every_exit_class_exactly_once() {
+        let h = harness("nosniff").await;
+
+        // ① 原生 `/api/*` 成功 JSON（`/healthz` 不需要鉴权）。
+        let (status, headers, body) = h.get("/healthz").await;
+        assert_eq!(status, StatusCode::OK, "healthz：{body}");
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/json; charset=utf-8")
+        );
+        one_nosniff(&headers, "原生成功 JSON /healthz");
+
+        // ② 原生业务错误信封（错误密码登录 → 401，键是 `message`）。
+        let (status, headers, body) = h
+            .post_json(
+                "/api/auth/login",
+                r#"{"username":"admin","password":"wrong-password-xyz"}"#,
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "错误密码应 401：{body}");
+        assert!(body.contains("\"message\""), "原生错误信封键是 message：{body}");
+        one_nosniff(&headers, "原生业务错误 /api/auth/login（错密码）");
+
+        // ③ `/api/*` 兜底 404（`接口不存在`）。
+        let (status, headers, body) = h.get("/api/nope/whatever").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.contains("接口不存在："), "实际：{body}");
+        one_nosniff(&headers, "原生兜底 404 /api/nope/whatever");
+
+        // ④ 飞牛成功信封（HTTP 200 + code=0）。
+        let (status, headers, body) = h.get("/api/v1/check-update").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        one_nosniff(&headers, "飞牛成功 /api/v1/check-update");
+
+        // ⑤ 飞牛 401（未带 token → 真 HTTP 401 + `{code:401,msg:"未登录或登录已过期"}`；
+        //    注意与 FNOS 的「业务 404 走 HTTP 200」不同：鉴权失败保留真状态码）。
+        let (status, headers, body) = h.get("/music/api/v1/track/list").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "未带 token 应是 HTTP 401：{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("飞牛信封是 JSON");
+        assert_eq!(v["code"], 401, "未带 token 应是 401 信封：{body}");
+        one_nosniff(&headers, "飞牛 401 /music/api/v1/track/list");
+
+        // ⑥ Subsonic XML。
+        let (status, headers, body) = h
+            .get("/rest/ping.view?u=admin&p=admin12345&v=1.16.1&c=ty&f=xml")
+            .await;
+        assert_eq!(status, StatusCode::OK, "subsonic ping：{body}");
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("text/xml; charset=utf-8"),
+            "subsonic XML 的 content-type 变了"
+        );
+        one_nosniff(&headers, "Subsonic XML /rest/ping.view");
+
+        // ⑦ Subsonic 二进制口：`getCoverArt` 在空库里必然走错误分支，
+        //    但它是「二进制口」的代表——错误分支同样要带头（这正是 t97 的漏法场景）。
+        let (status, headers, body) = h
+            .get("/rest/getCoverArt.view?id=nope&u=admin&p=admin12345&v=1.16.1&c=ty")
+            .await;
+        assert!(
+            status.is_success() || status == StatusCode::NOT_FOUND,
+            "getCoverArt 不该 5xx：{status} {body}"
+        );
+        one_nosniff(&headers, "Subsonic 二进制口 /rest/getCoverArt.view（错误分支）");
+
+        // ⑧ 静态资源：SPA 壳、wasm 胶水、wasm 本体。
+        for uri in ["/", "/tingyu-web.js", "/tingyu-web_bg.wasm"] {
+            let (status, headers, body) = h.get(uri).await;
+            assert!(
+                status == StatusCode::OK,
+                "{uri} 应来自内嵌 dist（status={status}）：{}",
+                &body.chars().take(120).collect::<String>()
+            );
+            one_nosniff(&headers, &format!("静态资源 {uri}"));
+        }
     }
 }

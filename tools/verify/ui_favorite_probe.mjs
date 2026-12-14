@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // t67 · 收藏链路真鼠标回归（CDP）。默认由 run-e2e.ps1 -UiProbe 调用，也可单独跑。
 //
-// 背景（docs/ui-walkthrough.md §9.1 第 2 条）：t65 证明「收藏偶发不触发」是诊断探针
+// 背景（docs/ui.md §9.1 第 2 条）：t65 证明「收藏偶发不触发」是诊断探针
 // 自己把 wasm 打 trap（`assertion failed: old_size > 0` @ `__wbindgen_realloc`），
 // 撤掉探针后 20/20 全绿。本脚本把那条结论固化成可重复的机器闸门：
 //
