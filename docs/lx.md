@@ -31,7 +31,7 @@
 |---|---|---|
 | `rust/crates/tingyu-core/assets/lxhost/host.mjs` | **编译期内嵌**（`host_script.rs:35` 的 `include_str!`），运行期真正执行的就是这份 | 活文件，唯一需要维护的一份 |
 | `tingyu/lxhost/host.mjs` | Go 时代副本 | 随 Go 树归档，不再更新 |
-| `deploy-tingyu/lxhost/host.mjs` | Go 时代镜像构建上下文里的副本 | 同上 |
+| `deploy-tingyu/lxhost/host.mjs` | Go 时代镜像构建上下文里的副本（已随 Go 树归档，仅存档） | 同上 |
 
 **运行期怎么找到它**（`host_script.rs:104` `resolve_host_script`，四级顺序）：
 
@@ -303,7 +303,7 @@ node host.mjs <script? 可省> --serve --port <port> --host 127.0.0.1
 | D5 | Rust 不走 CLI 模式 | 无 | CLI 只用于人工排查（§4） |
 | D6 | 无代理池/无 `hmac`/`sha1`/`sha256`、`rsaEncrypt` 只有 PKCS#1 v1.5、`lx.env` 恒 `desktop` | 个别脚本需要自己做实现 | 明确不做（保持宿主小）；需要时在脚本里纯 JS 实现 |
 | D7 | `openDevTools` 只记录不执行 | 无 | — |
-| D8 | 搜索不在 LX 协议内（没有 `musicSearch`） | `--action` 只有三值 | 搜索走 `/api/online/search`（musicdl sidecar） |
+| D8 | 搜索不在 LX 协议内（没有 `musicSearch`） | `--action` 只有三值 | 搜索走 `/api/online/search`（`tingyu-sources` 内嵌源） |
 | D9 | 沙箱挡不住 `setTimeout` 死循环 | 极端脚本可能卡住一次请求 | 靠 `attempt_timeout`/`request-timeout` 兜 |
 | D10 | 内嵌 prelude 与 `host.mjs` 是两份代码 | 可能漂移 | 改任一侧都要跑 `cargo test -p tingyu-core --features lx-rquickjs`，并同步 §6 表 |
 | D11 | node 后端**没有**用 `node --permission` 拉起宿主（Go 时代有），脚本逃出 `vm` 后仍可能触及文件系统/子进程 | 单机自用无碍；多租户/不可信脚本场景是真实风险 | 要收紧：给 `node.rs` 的 spawn 加 `--permission` + `--allow-fs-read=<脚本目录>`（Node 20 需配 `--experimental-permission`），并在 §12 补一条检查 |

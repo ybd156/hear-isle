@@ -1,18 +1,16 @@
 # 听屿 · 终端用户部署文件（拉现成镜像，不在本机构建）
 #
-#   1. cp .env.example .env，改掉 SY_ADMIN_PASS 与 ONLINE_API_TOKEN
-#   2. mkdir -p data deps && chown -R 10001:10001 data deps
+#   1. cp .env.example .env，改掉 SY_ADMIN_PASS
+#   2. mkdir -p data && chown -R 10001:10001 data
 #   3. docker compose up -d
 #
 # 升级镜像：docker compose pull && docker compose up -d
-# 需要自己从源码构建镜像时，用 deploy/docker-compose.yml（Rust 版；deploy-tingyu/ 已退役）。
+# 需要自己从源码构建镜像时，用 deploy/docker-compose.yml。
 services:
   tingyu:
     image: ghcr.io/ybd156/tingyu:latest
     container_name: tingyu
     restart: unless-stopped
-    depends_on:
-      - online
     ports:
       # 默认只绑回环：反代与 tingyu 同机时，52100 不该对公网开放。
       # 反代在别的机器上时，在 .env 里设 TINGYU_BIND=0.0.0.0。
@@ -28,12 +26,8 @@ services:
       # 必填：变量没设时 compose 直接报错退出，而不是悄悄用默认口令起服务。
       SY_ADMIN_PASS: "${SY_ADMIN_PASS:?请先在 .env 里设置 SY_ADMIN_PASS（至少 8 位）}"
       SY_SCAN_INTERVAL: "${SY_SCAN_INTERVAL:-30m}"
-      # sidecar 是独立容器，用服务名寻址；主程序因此不会重复拉起它。
-      SY_ONLINE_URL: http://online:53000
-      SY_ONLINE_AUTOSTART: "0"
-      # 内嵌源不需要共享 token；Go 版那个 API_TOKEN 现在不再被主程序读取。
-      # SY_ONLINE_TOKEN 留着只会多一条 WARN，所以这里不再传。
       # 部署在反代后面时打开，否则播放地址会退化成 http。
+      # ⚠ 开了它就必须配 SY_TRUSTED_CIDRS，否则启动告警并强制关闭信任（见 README 配置表）。
       SY_TRUST_PROXY: "1"
       # 反代不在私有网段时才需要显式列出，例如 "172.18.0.0/16,10.0.0.5"
       # SY_TRUSTED_CIDRS: ""
@@ -42,39 +36,9 @@ services:
       # 容器只提供明文 HTTP：HTTPS 由反代终结。
       TZ: Asia/Shanghai
     volumes:
-      # 曲库只读；在线下载落在 ${MUSIC_DIR}/在线（由 online 容器写）。
+      # 曲库只读；在线下载与索引都落在 /data 下（下载目录会写到 ${MUSIC_DIR}/在线，因此宿主要可写）。
       - "${MUSIC_DIR:-/opt/music}:/music:ro"
       - ./data:/data
-      - ./deps:/deps
-    logging:
-      driver: json-file
-      options:
-        max-size: "20m"
-        max-file: "3"
-
-  # 在线搜歌 sidecar：解析第三方接口 + 下载入库。不装 musicdl 时搜歌接口返回 503。
-  online:
-    image: ghcr.io/ybd156/tingyu-online:latest
-    container_name: tingyu-online
-    restart: unless-stopped
-    environment:
-      DOWNLOAD_DIR: /downloads
-      SOURCES: netease,kuwo,migu,qq
-      LIMIT_DEFAULT: "20"
-      PORT: "53000"
-      HTTP_TIMEOUT: "20"
-      MAX_CONCURRENCY: "3"
-      LISTEN_HOST: 0.0.0.0
-      API_TOKEN: "${ONLINE_API_TOKEN:?请先在 .env 里设置 ONLINE_API_TOKEN}"
-      # 内置源组件装到这个持久卷（PolyForm-Noncommercial 不允许随镜像分发）。
-      PIP_TARGET: /deps
-      MUSICDL_PIN: "${MUSICDL_PIN:-2.14.2}"
-      TZ: Asia/Shanghai
-    volumes:
-      - "${MUSIC_DIR:-/opt/music}/在线:/downloads"
-      - ./deps:/deps
-    expose:
-      - "53000"
     logging:
       driver: json-file
       options:

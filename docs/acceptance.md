@@ -84,7 +84,7 @@ pwsh -NoProfile -File tools\verify\run-e2e.ps1 -SkipBuild -CleanStale
 
 **构建目录约定（三条，按优先级）**：`-BuildDir` 显式指定 → 默认 `D:\AItool\rust\target`（未被占用时）→ 固定共享目录 `D:\AItool\rust\target-e2e-shared`（自动创建并**复用**，首次全量编译约 100s / 2.0 GB，之后 `cargo build` 0.28s 直接复用）。日志用 `BUILD_REUSED=default|explicit|shared|first` 区分「首次编译」与「复用」，用 `BUILD_SWITCHED=` 记录为什么要切。
 
-脚本行为（与 `docs/fnos-compat-acceptance.md` 第 5 节一致）：
+脚本行为（与 `docs/fnos.md` 第 5 节一致）：
 
 1. `cargo build -p tingyu-server --offline`（`CARGO_HOME` / `RUSTUP_HOME` / `PATH` 由脚本注入）；
 2. **exe 占用预检**：`FileShare.None` 独占打开 + `Get-Process tingyu` 的 `Path` 比对双判据；被占用时不报错、不停别人的进程，而是切到固定共享目录 `target-e2e-shared` 构建（否则 cargo 会以 `os error 5` 失败）；
@@ -177,7 +177,7 @@ pwsh -NoProfile -File tools\verify\run-e2e.ps1 -SkipBuild -CleanStale
 
 ### 3.5 FNOS（飞牛）兼容层（9 条）
 
-口令流程按 `docs/fnos-compat-acceptance.md` 第 5 节：`POST /music/api/v1/user/password-login`，body `{username, password: sha256hex(明文), deviceId}`。
+口令流程按 `docs/fnos.md` 第 5 节：`POST /music/api/v1/user/password-login`，body `{username, password: sha256hex(明文), deviceId}`。
 
 | 断言 | HTTP | 关键证据 | 结论 |
 | --- | --- | --- | --- |
@@ -332,10 +332,47 @@ pwsh -NoProfile -File tools\verify\run-e2e.ps1 -SkipBuild -CleanStale
    `127.0.0.1` 必然被 400 拦下，所以「本地 stub 回 `image/png` 但 body 是 svg」这条用例**无法构造**（实测 400 `目标地址指向内网/回环/链路本地地址`）。
    **captain 裁定：这就是设计正确**（黑名单不因白名单放行而失效），不需要改。`SlowUpstream` 的 `/fake-png-svg` 路由**保留别删**——以后可以用来反证这一点；
    线上等价物改用 httpbin `/response-headers`（只改头不改体）。
-3. **错误信封没有 `nosniff`**：`envelope.rs:112` 只在**纯文本**错误响应上加 `nosniff`，JSON 信封（`{"code":502,…}`）没有。
-   本表第 1 条因此按「响应不是 `image/*`」判，而不是按「必须有 `nosniff`」判——对 JSON body 来说 `nosniff` 无安全意义（不会被当图渲染）。
-   **P2 → 已开 t102**：给 compat 做全局中间件（JSON 信封、兜底 404、Subsonic XML 全盖，`audio/*` 流式除外）。**t102 落地后**把第 1 条判据收紧成
-   「CT 非 `image/*` **且** 有 `nosniff`」，并把本条从 P2 标成已修（注上提交号）。在那之前保持现状。
+3. **错误信封没有 `nosniff`** ｜ **P2 → 已修（t102）**
+   - 原症状：`envelope.rs:112` 只在**纯文本**错误上加 `nosniff`，JSON 信封（`{"code":502,…}`）没有——同一条路由，
+     正常 `application/json` 无头、出错 `text/plain` 有头，安全头取决于分支（典型「按分支补头」漏法）。
+   - 修法：`api/security_headers.rs` 的 `nosniff` 中间件挂在 `main.rs::build_router` **最外层**，
+     JSON 信封、兜底 404、Subsonic XML、静态资源、**音频流（含 206）** 全盖；已有值不覆盖（不会两份）。
+     ⚠ 音频原本想放行，真机一测发现「Subsonic 那条带、原生 `/api/stream` 不带」，改成同权（理由见
+     `docs/security.md` D8）。
+   - **判据可以收紧了**：第 1 条现在能按「CT 非 `image/*` **且** `x-content-type-options` 恰好一份」判，
+     不必再容忍「JSON 没头」。⚠ 本表**先不改行**——第 1 条属于 verify 的脚本断言，改判据与加断言同批做（见 §3.12），
+     免得文档与脚本两侧漂移。本条从 P2 标成已修（实现 t102；提交号由 captain 收口时补）。
+
+### 3.12 出口安全头一致性（t102，9 行；实现已在，e2e 断言待 verify 加入）
+
+**为什么要按分支抽 8 类**：t97 的漏法只在「同一路由的不同分支」上可见——正常路径与错误路径给不同安全头。
+只测一条 happy path 是测不出来的。下表是 `cargo test -p tingyu-server` 已经覆盖的矩阵
+（`api::router_tests::nosniff_covers_every_exit_class_exactly_once` +
+`api::security_headers::tests::*`），e2e 侧照抄即可。
+
+| # | 分支 | 请求 | 期望 |
+|---|---|---|---|
+| 1 | 原生成功 JSON | `GET /healthz` | `x-content-type-options: nosniff` 恰好 1 份 |
+| 2 | 原生业务错误信封 | `POST /api/auth/login`（错密码） | 同上，`code:401` + `message` |
+| 3 | 原生兜底 404 | `GET /api/nope/whatever` | 同上，body 含 `接口不存在：` |
+| 4 | 飞牛成功信封 | `GET /api/v1/check-update` | 同上（`code:0`） |
+| 5 | 飞牛 401 | `GET /music/api/v1/track/list` 无凭据 | 同上，**HTTP 401** + `code:401` |
+| 6 | Subsonic XML | `GET /rest/ping.view?u=…&p=…&v=1.16.1&c=ty&f=xml` | 同上，`content-type: text/xml; charset=utf-8` |
+| 7 | Subsonic 二进制口错误分支 | `GET /rest/getCoverArt.view?id=<坏 id>&u=…` | 同上 |
+| 8 | 静态资源 | `GET /`、`/tingyu-web.js`、`/tingyu-web_bg.wasm` | 同上 |
+| 9 | 音频流（含 `206`） | `GET /api/stream/<id>`（真机有曲目时）、`/rest/stream.view?id=<id>` | 同上，`Content-Type: audio/*`；**`Content-Range`/状态码不被改** |
+
+断言写法（PowerShell，`Invoke-WebRequest` 即可，不需要 curl）：
+
+```powershell
+$r = Invoke-WebRequest -UseBasicParsing -Method Head "http://$Base/healthz"
+$v = @($r.Headers['x-content-type-options'])          # 数组；HEAD 被拒的端点退回 GET
+if ($v.Count -ne 1 -or $v[0] -ne 'nosniff') { $fail += 1 }   # 计数必须 == 1，不是 >= 1
+```
+
+两点要求：① **计数**比「存在」重要（两份头是 t98 显式加 + 中间件重复的典型症状）；
+② 第 9 行要连 `status`/`content-range` 一起断言——中间件只插一行头，`206` 的分段语义
+一个字节都不该动（单测 `security_headers::tests::audio_streams_get_the_same_header` 已钉住）。
 
 ---
 
@@ -431,7 +468,7 @@ Invoke-WebRequest "http://127.0.0.1:$Port/api/online/cover?id=kugou:最佳损友
 - 结果受外网影响：搜索命中数（本次 2 条）、`chart`/`meta` 数据量与延迟、封面候选是否带图。外部源不可达时脚本会把 url/lyric/cover 记为 SKIP 并在明细里写明原因，不会误报 FAIL。
 - 历史波动点（已在脚本中修掉）：首版只试「搜索第一条」候选，遇到 `kugou` 单源失效就整体 SKIP；现改为逐源逐入口尝试（url 试 6 条、lyric 试 5 条、cover 试 10 条 × 3 入口）。
 - **t16 复验（2026-12-14 15:48:44，HEAD `3bfb1a0` 不变）**：仓库又落了一版构建（`tingyu.exe` 25,330,176 B @ 15:42:36，新增 t14 的 `rust/crates/tingyu-core/src/online/lx/host_script.rs` 与 `core/assets/`），用同一脚本全量重跑仍为 `TOTAL=47 PASS=45 FAIL=0 SKIP=2`（25.3s，port 53620）→ 断言矩阵对构建变化不敏感，baseline 稳定。
-- Go→Rust 逐项对齐矩阵见 [`docs/rust-parity-matrix.md`](rust-parity-matrix.md)（187 行功能点，t16 快照：ported 129 / partial 15 / missing 26 / rust-only 17；之后 t17/t18/t19/t23/t24 的收口增量见该文档 §15）；本报告的 **121 条**断言（t66 计数）是对其中 `ported` 项的运行时证据。
+- Go→Rust 逐项对齐矩阵见 [`docs/reference/go-era/rust-parity-matrix.md`](reference/go-era/rust-parity-matrix.md)（187 行功能点，t16 快照：ported 129 / partial 15 / missing 26 / rust-only 17；之后 t17/t18/t19/t23/t24 的收口增量见该文档 §15）；本报告的 **121 条**断言（t66 计数）是对其中 `ported` 项的运行时证据。
 - **t97 的三次运行不是三次一致（2026-12-15 03:11–03:32）**：
 - `142/136/0/6 PASS`（`-SkipBuild`，57.0s，exe 112,105,472 @03:31:17）；**改判据前**同构建是 `142/135/0/7`（第 3 行当时记 SKIP，captain 裁定后转 PASS，TOTAL 不变）；
   - **`82/72/6/4 FAIL`（64.8s）**——`74` 条断言压根没跑到：`subsonic` 4 条与 `fnos password-login` 全是 `http=0`，说明**被测进程中途没了**；同时段另一成员正在 `cargo build`（`EXE_MTIME` 在两次运行之间从 02:58 跳到 03:18、03:31），`BUILD_TARGET_DIR` 同为 `D:\AItool\rust\target`。判读：**并发构建/占锁导致的实例消失**，不是断言回归；处理办法是等构建停下重跑（§8 的锁只防"两个脚本同时跑"，防不住别人直接用 cargo 覆盖 exe）；
@@ -1215,7 +1252,7 @@ WARN 服务端在跑测期间已退出：EXIT=0x…（…）—— 不是收尾�
 
 **运维规则**：不要在同一台机上并行跑多套 `run-e2e`/探针——单实例锁只防两份 `run-e2e`，防不住别的脚本按 PID 清理。看到 `EXIT=0xFFFFFFFF` 且无 `[exit]`，按 §11.1「外部带走」排查启动方式与并发，而不是先怀疑业务代码。
 
-**明令禁止（t99 入档）**：**e2e 运行期间不得执行 `tingyu/stop-tingyu.bat`，也不得执行任何 `taskkill /IM tingyu.exe`**。该脚本第 4 行是 `taskkill /IM tingyu.exe /F >nul 2>&1`——**按镜像名杀**，会把这台机上**所有** `tingyu.exe` 一起 `TerminateProcess`，包括 `run-e2e.ps1` 自己刚拉起的被测实例；被杀方无任何机会打 `[exit]`/`[panic]`，于是表现为「服务端零日志消失 + `EXIT=0xFFFFFFFF`」。这是目前**唯一已知**能造成「无痕消失」的同机操作，也是 §11.2 那次 `TOTAL=69` 最合理的解释（`run-e2e` 是唯一会同时存在第二个 `tingyu.exe` 实例的路径）。要停服务端只用 `run-e2e.ps1` 自己的收尾逻辑，或按 PID 精确杀（`Stop-Process -Id <pid>`）——**永远不要按名杀**。删 Go 树会顺带移除这个脚本（见 `docs/go-tree-removal.md` B5）。
+**明令禁止（t99 入档）**：**e2e 运行期间不得执行 `tingyu/stop-tingyu.bat`，也不得执行任何 `taskkill /IM tingyu.exe`**。该脚本第 4 行是 `taskkill /IM tingyu.exe /F >nul 2>&1`——**按镜像名杀**，会把这台机上**所有** `tingyu.exe` 一起 `TerminateProcess`，包括 `run-e2e.ps1` 自己刚拉起的被测实例；被杀方无任何机会打 `[exit]`/`[panic]`，于是表现为「服务端零日志消失 + `EXIT=0xFFFFFFFF`」。这是目前**唯一已知**能造成「无痕消失」的同机操作，也是 §11.2 那次 `TOTAL=69` 最合理的解释（`run-e2e` 是唯一会同时存在第二个 `tingyu.exe` 实例的路径）。要停服务端只用 `run-e2e.ps1` 自己的收尾逻辑，或按 PID 精确杀（`Stop-Process -Id <pid>`）——**永远不要按名杀**。删 Go 树会顺带移除这个脚本（见 `docs/reference/go-era/go-tree-removal.md` B5）。
 
 ---
 
@@ -1306,7 +1343,7 @@ UIPROBE_RESULT: FAIL；UIPROBE|cleanup|killed=0 profile=removed
 | 闸门 | 谁在跑 / 怎么开 | 拦什么（真错） | 拦不住什么（盲区） | 可以 SKIP 的情形 | SKIP 时怎么读 |
 |---|---|---|---|---|---|
 | **源码纯净度** `probe_purity_check.py` | 默认跑；`-SkipPurity` 跳过；python 侧扫一次，ps1 打 `PURITY\|files=…\|handlers=…\|hits=…` | 在 `on:click/input/change…` 的处理闭包里读 DOM（`get_attribute`/`tag_name`/`closest`/`class_name`）、`.dyn_into::<HtmlElement>`、`console::log*`——这些会把 wasm 侧 `__wbindgen_realloc` 打炸（`assertion failed: old_size > 0`），点一下页面就死 | ①不看产物，dist 换名/缺文件它一无所知；②只认那几类调用，`web_sys::window().document()` 之类绕道写法扫不到；③注释里的字样会误报，靠 `mask_code` + 白名单压掉，新写法可能需要扩白名单 | 只想验证产物、不打算碰前端源码时（例如纯 server 改动） | 记录 `PURITY\|SKIP <原因>`；**不要**把它读成「源码干净」——它只是「这次没看」 |
-| **UI 真点击** `ui_favorite_probe.mjs` | 默认关；`-UiProbe`（需 node≥20 + Chrome）；独立结论 `UIPROBE_RESULT` | 前端发的 body 与服务端契约错位（t67 的 `trackId` 400）、点击落点没打到按钮、`aria` 不翻转、页面 panic | ①只覆盖「曲目列表里点收藏」这一条链路，播放/搜索/歌单没覆盖；②看不到服务端内部错误，只看到它的响应码；③headless 下 CSS 命中区域与真机有差异 | 无非 Chrome 环境、或无 node；或本轮改的是 server-only 且 §3 的 HTTP 断言已覆盖该端点 | `UIPROBE\|SKIP <原因>` 或 `missing-script`——**不许当成通过**；若需要这条证据，就去装 node/Chrome 或手工按 `docs/ui-walkthrough.md` 点一遍 |
+| **UI 真点击** `ui_favorite_probe.mjs` | 默认关；`-UiProbe`（需 node≥20 + Chrome）；独立结论 `UIPROBE_RESULT` | 前端发的 body 与服务端契约错位（t67 的 `trackId` 400）、点击落点没打到按钮、`aria` 不翻转、页面 panic | ①只覆盖「曲目列表里点收藏」这一条链路，播放/搜索/歌单没覆盖；②看不到服务端内部错误，只看到它的响应码；③headless 下 CSS 命中区域与真机有差异 | 无非 Chrome 环境、或无 node；或本轮改的是 server-only 且 §3 的 HTTP 断言已覆盖该端点 | `UIPROBE\|SKIP <原因>` 或 `missing-script`——**不许当成通过**；若需要这条证据，就去装 node/Chrome 或手工按 `docs/ui.md` 点一遍 |
 | **包完整性** `dist_freshness.py`（e2e 的 `check_dist_gate`） | 默认跑（随 e2e）；硬 FAIL 进 `RESULT`，时间戳只 WARN | `index.html` 引用的资源缺文件（构建中断/换名/删了没重建）、`build-stamp.json` 的 wasm 哈希与实际 wasm 不符、SRI 与实际字节不符（浏览器会直接拒载） | ①**证明不了 exe 里嵌的就是这份 dist**（`-SkipBuild` 时只 WARN；等 t82 的 `/api/system/web-meta` 才好比对）；②mtime 只是提示，不构成判决；③不检查资源内容是否「新」，只保证自洽 | `--dist` 没传 / 目录不存在；或刻意只跑 HTTP 断言 | `[SKIP] dist 目录参数` 表示**没测**；`WARN` 表示「可能旧但内容自洽」，可继续跑，但 UI 异常时要回头查 dist 是否真的重建过 |
 
 怎么用这一张表，按顺序：
