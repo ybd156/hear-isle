@@ -13,7 +13,7 @@ use crate::online::stream::LinkMeta;
 use super::host_api::{HostRequest, HostResponse};
 use super::resolve::{link_for, BoxFut, LinkQuery, LxHost};
 use super::types::ScriptSource;
-use super::{EnabledScript, LxEngine};
+use super::{EnabledScript, LxBackend, LxEngine};
 
 impl LxHost for LxEngine {
     fn enabled_for(&self, source: &str) -> OnlineResult<Vec<EnabledScript>> {
@@ -57,10 +57,34 @@ impl LxHost for LxEngine {
                 })
                 .await
                 .map_err(|e| OnlineError::internal(format!("内嵌引擎任务失败：{e}")))?;
-                // 脚本级错误原样上抛；看起来像「引擎缺能力」的，只在文案后面
-                // 补一句诊断，**不改后端**。
                 return match inline {
                     Ok(value) => Ok(HostResponse::ok(super::host_api::stage::REQUEST, value)),
+                    // auto 的**唯一**回落条件：嵌后端缺能力（判据只有 host_api::is_gap）。
+                    // 脚本要 crypto.aes / zlib 而 rquickjs 没实现时，node 多半能跑通；
+                    // 静默失败会让用户看到「脚本执行失败」，其实换 node 就好了。
+                    Err(msg) if should_fall_back(self.cfg.backend, &msg) => {
+                        let detail = super::host_api::gap_detail(&msg);
+                        tracing::info!(
+                            target: "tingyu::lx",
+                            "后端 auto：embedded 能力缺口（{detail}），回落 node"
+                        );
+                        // node 要的是「脚本路径或源码」，而 embedded 走的是
+                        // script_body 读文件、不看 req.script：回落时补上路径，
+                        // 否则 node 只会回「缺少 script（脚本绝对路径）或 code」。
+                        let mut node_req = req.clone();
+                        if node_req.script.is_none() && node_req.code.is_none() {
+                            node_req.script = Some(script.path.clone());
+                        }
+                        match self.node.as_ref() {
+                            Some(node) => node.invoke(&node_req).await,
+                            None => Err(OnlineError::unsupported(format!(
+                                "后端 auto：embedded 能力缺口（{detail}），但 node 后端不可用：\
+                                 装 node，或改用 embedded 能跑的脚本"
+                            ))),
+                        }
+                    }
+                    // 脚本自身错误（接口 403 / 源不存在…）原样上抛：**绝不回落**，
+                    // 否则同一个错误会跑两遍，日志还会骗人。
                     Err(msg) => Ok(HostResponse::err(
                         super::host_api::stage::REQUEST,
                         annotate_backend_hint(msg),
@@ -98,27 +122,22 @@ impl LxHost for LxEngine {
 const BACKEND_HINT: &str = "（该能力在 rquickjs 后端不可用；如需 node 后端请设 \
 SY_LX_BACKEND=node 或 TINGYU_LX_BACKEND=node 后重启生效）";
 
-/// 错误文案分类器：这条错误看起来像不像「进程内引擎缺某个能力」。
+/// `auto` 后端的决策表（t86 D12）：
 ///
-/// **只加提示，不参与控制流**。t70 删掉了「识别到引擎能力标记就自动降级 node」
-/// 那条路：全仓没有任何地方产那个标记，留着就是一条永远不触发、却随时可能被
-/// 人误改成静默切换的死分支。
-fn is_unsupported(msg: &str) -> bool {
-    let m = msg.to_lowercase();
-    // 脚本自己抛的「这个源不支持」是业务错误（4a30 就抛 `source not supported`），
-    // 不能当引擎缺能力来提示，否则会把用户引向无意义的换后端。
-    if m.contains("source not supported") || m.contains("源不支持") || m.contains("音源不支持") {
-        return false;
-    }
-    m.contains("unsupported feature")
-        || m.contains("not implemented")
-        || m.contains("该特性不支持")
-        || m.contains("不支持的特性")
+/// | 失败类型 | 判定 | 动作 |
+/// |---|---|---|
+/// | 嵌后端缺能力（带 [`GAP_MARKER`]） | `is_gap` 为真 | 回落 node，打一条 INFO |
+/// | 脚本自身报错（403/源不存在…） | `is_gap` 为假 | 原样上抛，不回落 |
+/// | node 不可用 | 回落时 `node` 为 `None` | `Unsupported` 错误，说清「缺口 + 没 node」 |
+///
+/// 显式 `embedded` 不回落（运行期不换后端，换后端只能改配置 + 重启）。
+fn should_fall_back(backend: LxBackend, msg: &str) -> bool {
+    matches!(backend, LxBackend::Auto) && super::host_api::is_gap(msg)
 }
 
 /// 给脚本错误补一句「可以换后端，但必须重启」的诊断。没命中就原样返回。
 fn annotate_backend_hint(msg: String) -> String {
-    if is_unsupported(&msg) {
+    if super::host_api::is_gap(&msg) {
         format!("{msg}{BACKEND_HINT}")
     } else {
         msg
@@ -232,14 +251,63 @@ lx.on('request', (source, action, info) => {})
     }
 
     #[test]
-    fn unsupported_detection() {
-        assert!(is_unsupported("Error: unsupported feature"));
-        assert!(is_unsupported("该特性不支持"));
-        assert!(is_unsupported("not implemented"));
-        assert!(!is_unsupported("接口 403"));
+    fn gap_detection_uses_the_shared_marker() {
+        use crate::online::lx::host_api::{gap_message, is_gap};
+        // 标记是唯一判据：prelude 那句「embedded 后端暂不支持 …」现在带标记了，
+        // 这正是 t86 D12 要修的点（改前 is_unsupported 认不出它 → 不回落 node）。
+        assert!(is_gap(&gap_message(
+            "embedded 后端暂不支持 lx.utils.crypto.aesEncrypt"
+        )));
+        assert!(is_gap("Error: unsupported feature"));
+        assert!(is_gap("该特性不支持"));
+        assert!(is_gap("not implemented"));
+        assert!(!is_gap("接口 403"));
         // 脚本级「源不支持」不能被当成引擎缺能力（t57 真脚本踩到过）。
-        assert!(!is_unsupported("Error: source not supported"));
-        assert!(!is_unsupported("该音源不支持"));
+        assert!(!is_gap("Error: source not supported"));
+        assert!(!is_gap("该音源不支持"));
+        // 去掉标记后是给人看的说明。
+        assert_eq!(
+            gap_detail_of(&gap_message("embedded 后端暂不支持 zlib")),
+            "embedded 后端暂不支持 zlib"
+        );
+    }
+
+    fn gap_detail_of(msg: &str) -> String {
+        crate::online::lx::host_api::gap_detail(msg)
+    }
+
+    /// t86 D12 决策表：只有 `auto` + 能力缺口才回落；其它组合一律不回落。
+    #[test]
+    fn auto_only_falls_back_on_capability_gap() {
+        use crate::online::lx::host_api::gap_message;
+        let gap = gap_message("embedded 后端暂不支持 crypto.aesEncrypt");
+        assert!(should_fall_back(LxBackend::Auto, &gap), "auto + 缺口 → 回落 node");
+        assert!(
+            !should_fall_back(LxBackend::Auto, "接口 403"),
+            "auto + 脚本自身错误 → 绝不回落（否则同一个错误跑两遍）"
+        );
+        assert!(
+            !should_fall_back(LxBackend::Auto, "Error: source not supported"),
+            "脚本级「源不支持」不是缺口"
+        );
+        assert!(
+            !should_fall_back(LxBackend::Embedded, &gap),
+            "显式 embedded 不回落：换后端只能改配置 + 重启"
+        );
+        assert!(!should_fall_back(LxBackend::Node, &gap));
+    }
+
+    /// 能力缺口必须报成「缺口 + 怎么修」，不能只剩一句「脚本执行失败」。
+    #[test]
+    fn gap_error_names_the_missing_capability_and_the_fix() {
+        let msg = annotate_backend_hint(crate::online::lx::host_api::gap_message(
+            "embedded 后端暂不支持 crypto.createHash('sha256')",
+        ));
+        assert!(msg.contains("createHash('sha256')"), "原始缺口要说清：{msg}");
+        assert!(msg.contains("rquickjs 后端不可用"), "要能定位后端：{msg}");
+        assert!(msg.contains("重启生效"), "换后端要重启：{msg}");
+        // 普通脚本错误不加误导性提示
+        assert_eq!(annotate_backend_hint("接口 403".into()), "接口 403");
     }
 
     /// 一个永远报错的进程内引擎：用来验证「引擎失败 ≠ 换后端」。
@@ -267,9 +335,17 @@ lx.on('request', (source, action, info) => {})
         tag: &str,
         msg: &'static str,
     ) -> (LxEngine, std::path::PathBuf, EnabledScript) {
+        embedded_engine_with(tag, msg, LxBackend::Auto)
+    }
+
+    fn embedded_engine_with(
+        tag: &str,
+        msg: &'static str,
+        backend: LxBackend,
+    ) -> (LxEngine, std::path::PathBuf, EnabledScript) {
         let (store, dir) = temp_store(tag);
         let cfg = LxConfig {
-            backend: LxBackend::Auto,
+            backend,
             ..Default::default()
         };
         let engine = LxEngine::new(Arc::new(store), cfg)
@@ -287,12 +363,16 @@ lx.on('request', (source, action, info) => {})
         (engine, dir, script)
     }
 
-    /// t70 回归：引擎报「能力不支持」时**只能**加一句诊断提示，
-    /// 不得改变已选后端、不得顺手把 node 宿主拉起来。
+    /// t86 决策表之后的 **显式 embedded** 语义：缺口只补诊断，
+    /// 不得改变已选后端、不得顺手把 node 宿主拉起来（`auto` 才会回落，见下）。
+    #[cfg(feature = "lx-rquickjs")]
     #[tokio::test]
-    async fn engine_gap_only_adds_hint_and_never_switches_backend() {
-        let (eng, dir, script) =
-            embedded_engine("gap", "unsupported feature: TextDecoder('gbk')");
+    async fn explicit_embedded_gap_adds_hint_and_never_switches_backend() {
+        let (eng, dir, script) = embedded_engine_with(
+            "gap",
+            "engine-gap: embedded 后端暂不支持 TextDecoder('gbk')",
+            LxBackend::Embedded,
+        );
         assert_eq!(eng.backend(), "embedded");
 
         let resp = eng
@@ -301,7 +381,7 @@ lx.on('request', (source, action, info) => {})
             .expect("invoke");
         assert!(!resp.ok, "引擎失败必须如实报错");
         assert!(
-            resp.error.contains("unsupported feature: TextDecoder"),
+            resp.error.contains("TextDecoder('gbk')"),
             "脚本/引擎原始原因要保留：{}",
             resp.error
         );
@@ -331,6 +411,70 @@ lx.on('request', (source, action, info) => {})
             .expect("invoke");
         assert!(!resp.ok);
         assert_eq!(resp.error, "接口 403");
+        // 关键：auto 下也没回落 —— node 不该被顺手拉起来（否则同一个错误跑两遍）。
+        let (_, base, _) = eng.host_status();
+        assert!(base.is_none(), "脚本自身错误不得回落 node：{base:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// t86 D12 端到端：`auto` 下嵌后端报能力缺口 → 真回落到 node 并跑通。
+    ///
+    /// 用真 node 宿主（本机 v24）验证「回落之后能成功」，不是只看决策函数。
+    #[tokio::test]
+    #[ignore = "需要本机装 node 与 lxhost/host.mjs"]
+    async fn auto_gap_falls_back_to_node_and_succeeds() {
+        use serde_json::json;
+
+        let (store, dir) = temp_store("fallback");
+        let cfg = LxConfig {
+            backend: LxBackend::Auto,
+            ..Default::default()
+        };
+        let eng = LxEngine::new(Arc::new(store), cfg)
+            .expect("engine")
+            .with_runtime(Arc::new(FailingRuntime {
+                msg: "engine-gap: embedded 后端暂不支持 lx.utils.crypto.aesEncrypt",
+            }));
+        assert_eq!(eng.backend(), "embedded", "回落前是 embedded");
+
+        let path = dir.join("s1.js");
+        std::fs::write(
+            &path,
+            r#"lx.on('request', (data) => {
+  if (data && data.action === 'musicUrl') return 'https://example.test/fallback.mp3';
+  return null;
+});
+lx.send(lx.EVENT_NAMES.inited, {
+  sources: { wy: { name: '网易云音乐', type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } },
+});
+"#,
+        )
+        .expect("write script");
+        let script = EnabledScript {
+            id: "s1".into(),
+            name: "甲".into(),
+            path: path.to_string_lossy().to_string(),
+            rank: 1,
+            rate: 0.5,
+        };
+        let req = HostRequest {
+            source: "wy".into(),
+            action: "musicUrl".into(),
+            info: Some(json!({"type": "128k", "musicInfo": {"name": "晴天", "singer": "周杰伦"}})),
+            ..Default::default()
+        };
+        let resp = eng
+            .invoke(&script, req, Duration::from_secs(15))
+            .await
+            .expect("invoke");
+        assert!(resp.ok, "auto 回落 node 后应当跑通：{:?}", resp.error);
+        assert_eq!(
+            resp.result.as_ref().and_then(|v| v.as_str()),
+            Some("https://example.test/fallback.mp3")
+        );
+        let (_, base, _) = eng.host_status();
+        assert!(base.is_some(), "回落必须真的起了 node 宿主");
+        eng.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
     }
 }

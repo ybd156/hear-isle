@@ -28,6 +28,53 @@ use super::types::{HOST_VERSION, LX_VERSION};
 /// LX 事件名（脚本 `lx.on` 只认这些）。
 pub const EVENT_NAMES: [&str; 4] = ["inited", "request", "updateAlert", "download"];
 
+/// **能力缺口的唯一判据**（t86 D12）。
+///
+/// 后端「做不到某件事」（缺 crypto/aes、缺 zlib、TextDecoder 不认某个编码…）与
+/// 「脚本自己报错」（接口 403、源不存在…）是两类完全不同的失败：前者在 `auto`
+/// 下应该回落 node，后者必须原样上抛、绝不能让同一个错误跑两遍。
+///
+/// 判据只能有**一处** —— 这个常量。任何「缺能力」的报错都必须以它开头：
+/// * 进程内 prelude 的 `unsupported()` / `gapError()` 都拼它；
+/// * Rust 侧用 [`is_gap`] 判断，不自己写字符串列表。
+///
+/// 不要用「调用方的错误文案」做判断（例如匹配 `不支持`）：脚本自己也会说
+/// 「这个源不支持」，那是业务错误。
+pub const GAP_MARKER: &str = "engine-gap:";
+
+/// 给一条能力缺口错误加上标记。
+pub fn gap_message(detail: impl AsRef<str>) -> String {
+    format!("{GAP_MARKER}{}", detail.as_ref())
+}
+
+/// 这条错误是不是「后端缺能力」。
+///
+/// 先看标记（唯一判据）；再兼容 t86 之前引擎产出的旧文案 —— 那些文案只可能来自
+/// 引擎自己（node 侧不产这类措辞），且已排除脚本级的「源不支持」。
+pub fn is_gap(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    if m.contains(GAP_MARKER) {
+        return true;
+    }
+    // 脚本自己抛的「这个源不支持」是业务错误（4a30 就抛 `source not supported`）。
+    if m.contains("source not supported") || m.contains("源不支持") || m.contains("音源不支持") {
+        return false;
+    }
+    m.contains("unsupported feature")
+        || m.contains("not implemented")
+        || m.contains("该特性不支持")
+        || m.contains("不支持的特性")
+}
+
+/// 去掉标记后的缺口说明（日志与用户文案里用它，别把 `engine-gap:` 甩给用户）。
+pub fn gap_detail(msg: &str) -> String {
+    let trimmed = msg.trim();
+    match trimmed.to_lowercase().strip_prefix(GAP_MARKER) {
+        Some(_) => trimmed[GAP_MARKER.len()..].trim().to_string(),
+        None => trimmed.to_string(),
+    }
+}
+
 /// 宿主 `/invoke` 的阶段名，出错时回给前端便于定位。
 pub mod stage {
     pub const SERVE: &str = "serve";
@@ -115,6 +162,8 @@ pub fn prelude() -> String {
     PRELUDE
         .replace("__HOST_VERSION__", HOST_VERSION)
         .replace("__LX_VERSION__", LX_VERSION)
+        // 能力缺口的标记由 Rust 侧唯一常量注入，JS 里不写字面量。
+        .replace("__GAP_MARKER__", GAP_MARKER)
 }
 
 /// prelude 用到的原生原语名（宿主实现、prelude 调用，两边必须一致）。
@@ -303,7 +352,8 @@ const PRELUDE: &str = r#"
 
   function unsupported(name) {
     return function () {
-      throw new Error("embedded 后端暂不支持 lx.utils.crypto." + name + "（将降级到 node 后端）");
+      throw new Error("__GAP_MARKER__embedded 后端暂不支持 lx.utils.crypto." + name +
+                      "（auto 后端会回落 node；embedded 后端请改用其它加密路径）");
     };
   }
   function randomBytes(n) {

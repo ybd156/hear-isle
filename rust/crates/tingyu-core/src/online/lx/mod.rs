@@ -236,8 +236,11 @@ impl LxEngine {
             .with_limits(cfg.min_kbps, 256 * 1024);
         let node = match cfg.backend {
             LxBackend::Embedded => None,
+            // 脚本沙箱（node --permission）要放行读 `<data>/lx`：脚本原文在
+            // `lx/scripts/`，校验临时文件在 `lx/tmp/`（对齐 Go 的 lxRegisterReadDir）。
             _ => Some(
-                node::NodeBackend::new(cfg.node_path.clone(), cfg.host_script.clone(), cfg.port),
+                node::NodeBackend::new(cfg.node_path.clone(), cfg.host_script.clone(), cfg.port)
+                    .with_read_dir(store.dir()),
             ),
         };
         // 进程内后端：特性编进来、且配置要它（embedded/auto）时才装。

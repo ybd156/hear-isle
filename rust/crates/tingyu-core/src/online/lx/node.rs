@@ -11,6 +11,7 @@
 //!    出问题时能给出「宿主最后说了什么」，而不是干等超时。
 
 use std::collections::VecDeque;
+use std::collections::HashSet;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -33,6 +34,113 @@ const READY_TIMEOUT: Duration = Duration::from_secs(12);
 const INVOKE_TIMEOUT: Duration = Duration::from_secs(20);
 /// 留多少行宿主日志。
 const LOG_TAIL: usize = 40;
+
+/// node 权限开关的探测缓存（按 node 路径记一次；`node -v` + 两次 `-e 0` 各是一次进程）。
+static PERM_FLAGS: Mutex<Option<(String, Option<String>)>> = Mutex::new(None);
+
+/// 探测这个 node 认哪个权限开关 —— Go `lxPermissionFlag`（`tingyu/lx.go:1425`）的同款逻辑。
+///
+/// **不能只看版本号**：Node 20/22 认 `--experimental-permission`，`--permission`
+/// 是 Node 23 才有的名字。按「>=20 就加 --permission」会让宿主进程直接
+/// `bad option: --permission` 退出，自定义源全线取链失败；反过来在 Node 24 上
+/// 加 `--experimental-permission` 同样会 `bad option`（本机 v24.21.0 实测）。
+/// 所以两个候选各 `-e 0` 试一次，认哪个记哪个。
+///
+/// 都认不出时**明确记一条 WARN**，不许沉默：那意味着脚本与宿主同权限。
+fn permission_flag(node: &str) -> Option<String> {
+    if let Ok(cache) = PERM_FLAGS.lock() {
+        if let Some((cached, flag)) = cache.as_ref() {
+            if cached == node {
+                return flag.clone();
+            }
+        }
+    }
+    let flag = probe_permission_flag(node);
+    if let Ok(mut cache) = PERM_FLAGS.lock() {
+        *cache = Some((node.to_string(), flag.clone()));
+    }
+    flag
+}
+
+fn probe_permission_flag(node: &str) -> Option<String> {
+    let version = std::process::Command::new(node)
+        .arg("-v")
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let Some(version) = version else {
+        tracing::warn!(
+            target: "tingyu::lx",
+            "读不到 node 版本（{node}）：自定义源脚本与宿主同权限（未做进程沙箱）"
+        );
+        return None;
+    };
+    let major = version
+        .trim_start_matches('v')
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u32>().ok());
+    if !matches!(major, Some(m) if m >= 20) {
+        tracing::warn!(
+            target: "tingyu::lx",
+            "node {version} 低于 20：自定义源脚本与宿主同权限（未做进程沙箱；升级 node 可启用）"
+        );
+        return None;
+    }
+    // 顺序有意义：先试新名字，认不出再试实验名。
+    for flag in ["--permission", "--experimental-permission"] {
+        let ok = std::process::Command::new(node)
+            .arg(flag)
+            .arg("-e")
+            .arg("0")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            tracing::info!(target: "tingyu::lx", "node {version} 进程级沙箱可用（{flag}）");
+            return Some(flag.to_string());
+        }
+    }
+    tracing::warn!(
+        target: "tingyu::lx",
+        "node {version} 不认权限开关：自定义源脚本与宿主同权限（未做进程沙箱）"
+    );
+    None
+}
+
+/// 取一个路径的父目录（`--allow-fs-read` 只认目录）。
+fn dir_of(path: &str) -> String {
+    std::path::Path::new(path)
+        .parent()
+        .map(absolute)
+        .unwrap_or_default()
+}
+
+/// `--allow-fs-read` 只认「绝对 + 不带 Verbatim 前缀」的路径。
+///
+/// Windows 上 `canonicalize` 返回 `\\?\C:\...`，node 的权限匹配用的是 `C:\...`：
+/// 字符串不等 → 白名单永不命中（实测症状：目录确实登记了，读文件仍报
+/// `ERR_ACCESS_DENIED: Use --allow-fs-read`）。
+fn absolute(path: &std::path::Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_verbatim(&resolved.to_string_lossy())
+}
+
+/// 去掉 `\\?\` / `\\?\UNC\` 前缀，其余原样返回。
+fn strip_verbatim(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return rest.to_string();
+    }
+    raw.to_string()
+}
 
 /// base64 编码（宿主约定：脚本正文一律 base64 传，见 host.mjs 的 `/list`、`/invoke`）。
 ///
@@ -69,6 +177,9 @@ pub struct NodeBackend {
     host_script: String,
     port: u16,
     extra_args: Vec<String>,
+    /// 除 host.mjs 所在目录外，脚本还要读哪些目录（`--allow-fs-read`）。
+    /// `<data>/lx` 下有 `scripts/` 与 `tmp/`：脚本原文和校验临时文件都在那儿。
+    read_dirs: Vec<String>,
     child: AsyncMutex<Option<Child>>,
     /// 启动/停止串行化：`ensure()` 是「查缓存 → 探活 → 起进程」，不串行时
     /// 并发调用（例如 `/api/lx/scripts` 一次列两个脚本）会各自起一个 node，
@@ -90,6 +201,7 @@ impl NodeBackend {
             host_script: host_script.into(),
             port,
             extra_args: Vec::new(),
+            read_dirs: Vec::new(),
             child: AsyncMutex::new(None),
             start_lock: AsyncMutex::new(()),
             base: Mutex::new(None),
@@ -100,6 +212,40 @@ impl NodeBackend {
     pub fn with_args(mut self, args: Vec<String>) -> Self {
         self.extra_args = args;
         self
+    }
+
+    /// 登记一个「脚本沙箱允许读取」的目录（幂等）。
+    pub fn with_read_dir(mut self, dir: impl AsRef<std::path::Path>) -> Self {
+        let abs = absolute(dir.as_ref());
+        if !abs.is_empty() && !self.read_dirs.iter().any(|d| d == &abs) {
+            self.read_dirs.push(abs);
+        }
+        self
+    }
+
+    /// 本后端用的是哪个权限开关（`None` = 没做进程沙箱），供状态/报告展示。
+    pub fn sandbox_flag(&self) -> Option<String> {
+        permission_flag(&self.node)
+    }
+
+    /// 宿主进程的沙箱参数：`<flag> --allow-fs-read=host 目录 --allow-fs-read=脚本目录…`。
+    ///
+    /// 一条都探测不到就返回空 —— 此时**启动日志里已有一条 WARN**，不会静默降级。
+    fn sandbox_args(&self) -> Vec<String> {
+        let Some(flag) = permission_flag(&self.node) else {
+            return Vec::new();
+        };
+        let mut args = vec![flag];
+        let mut seen: HashSet<String> = HashSet::new();
+        for dir in std::iter::once(dir_of(&self.host_script))
+            .chain(self.read_dirs.iter().cloned())
+        {
+            if dir.is_empty() || !seen.insert(dir.clone()) {
+                continue;
+            }
+            args.push(format!("--allow-fs-read={dir}"));
+        }
+        args
     }
 
     pub fn host_script(&self) -> &str {
@@ -158,6 +304,11 @@ impl NodeBackend {
 
     async fn spawn(&self) -> OnlineResult<String> {
         let mut cmd = Command::new(&self.node);
+        // 权限开关是 node 自己的选项，必须排在脚本路径**之前**，否则会被当成
+        // 脚本参数透传给宿主（= 等于没加沙箱）。
+        for a in self.sandbox_args() {
+            cmd.arg(a);
+        }
         cmd.arg(&self.host_script)
             .arg("--serve")
             .arg("--port")
