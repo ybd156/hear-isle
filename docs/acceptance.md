@@ -1169,6 +1169,54 @@ handler 当场中断——**不发请求、不改 `aria-pressed`、不写日志*
 
 ---
 
+### 10.15 为什么会出现「exe 内嵌的是旧前端」，以及发布时的顺序（t107）
+
+**现象**：同一份源码，`trunk build` 之后直接用旧 exe 起服务，`GET /` 与 `GET /tingyu-web.js`
+的字节数、sha256 都与磁盘 `rust/crates/tingyu-web/dist` 不一致；更糟的是内嵌旧包的登录页
+发的是 `{"password","user"}`，而服务端只认 `{"username","pw"}` → `POST /api/auth/login`
+**400**，也就是**发布出去的二进制根本登不进去**（t105 审计的 P0-01）。
+
+**机理**（t82 查清，这里只记结论）：`rust/crates/tingyu-server/build.rs` 在**编译期**对
+`dist` 算 sha256、用 `include_bytes!` 把字节嵌进二进制（`TY_WEB_*` 环境变量）。之后
+`trunk build` 只更新 `dist` 目录，**不会**让 `tingyu-server` 重新编译，于是 exe 里永远是
+构建那一刻的旧包。`GET /api/system/web-meta` 只报「我嵌的是什么」，不报「和磁盘差多少」。
+
+**发布前置动作（顺序不能反）**：
+
+```bash
+# 1) 先出前端（dist 变了才有东西可嵌）
+(cd rust/crates/tingyu-web && trunk build --release)
+# 2) 再编服务端（build.rs 在这一步对 dist 算指纹并内嵌）
+cargo build --release -p tingyu-server
+```
+
+反过来（先 `cargo build` 再 `trunk build`）得到的二进制永远落后一版；`-web` 只是运行期
+绕过，不改变「发布物里嵌的是哪份」。
+
+**机器闸门（t107 起默认跑）**：`tools/verify/webmeta_check.py` + `e2e_acceptance.py` 的
+`check_web_meta(ctx)`（与 `check_dist_gate` 同级、计入 `TOTAL`）。判据：`web-meta` 若
+`embedded:true`，把 `data.wasmSha/indexSha/jsSha` 与磁盘 `dist` 三份文件的 sha256 逐项比对，
+任一不等 → **FAIL**，detail 逐行写「磁盘 X vs 内嵌 Y」并给出重建命令；`embedded:false`
+（`-web`/exe 旁 `web/`）→ **SKIP**（服务的是磁盘包，内嵌一致性无从判断）。
+
+**三方向实测（2026-12-15，exe 构建于 04:19:27）**：
+
+| 方向 | 起法 | 结果 |
+| --- | --- | --- |
+| ① 纯内嵌（旧包） | exe 复制到无 `web/` 的临时目录，不加 `-web` | **FAIL**：`wasm: 磁盘 3cd94d3683aa vs 内嵌 70fa8289c211`、`index: de424914cab7 vs 1730b73855c7`、`js: 86c6002a0c63 vs d2bdec25b004`，exit 1 |
+| ② 磁盘包 | 同一 exe 加 `-web D:\Documents\飞牛音乐\rust\crates\tingyu-web\dist` | **SKIP**：`source=explicit`、`embedded=False` |
+| ③ 重建后纯内嵌 | `CARGO_TARGET_DIR=D:\AItool\rust\target-t107 cargo build -p tingyu-server`（默认 target 的 exe 被队友实例占用，`os error 5`），产物 114,369,024 B @06:12:09，复制到无 `web/` 的目录起 | **PASS**：三份 sha 全等（`3cd94d3683aa` / `de424914cab7` / `86c6002a0c63`）；`POST /api/auth/login {"username":"admin","pw":"admin"}` → **200**；`GET /` 14,099 B = 磁盘 14,099 B，`GET /tingyu-web.js` 55,788 B = 磁盘 55,788 B |
+
+**CI / Docker 现状（只记录，不改）**：`.github/workflows/image.yml` 的顺序是对的——
+`build web dist (trunk)`（~L90-94 `trunk build --release`）在 `build server binary`（~L97-101
+`cargo build --release --locked -p tingyu-server`）之前。`docker/Dockerfile` 本身**不跑 trunk**
+（builder 阶段 `COPY rust/` 后直接 `cargo build --release --locked -p tingyu-server`，见 L40-41），
+它依赖「镜像构建前树里已有 dist」这条外部约定；若有人跳过 trunk 直接 `docker build`，
+会打出没有前端（或旧前端）的镜像——属于流程风险，建议 compat 在 Dockerfile 里加一行
+`RUN test -f rust/crates/tingyu-web/dist/tingyu-web_bg.wasm || (echo '先 trunk build' && exit 1)`。
+
+---
+
 ## 11. 跑 UI 类验收的前置与收尾（`-UiProbe` 类任务，t67 起）
 
 UI 类验收（起真 Chrome 点页面）与 HTTP 类不同：**它会留下进程和 profile 目录**。此前累积的 202 个测试 chrome 进程 + 4 个 temp profile 目录（t41 / t50 / t53 / t65）已经由 captain 手工清过一次——清理成本远高于写脚本时的几行 finally。所以从 t67 起，凡是起浏览器的验收脚本都必须满足下面五条，`run-e2e.ps1 -UiProbe` 的脚本按此实现。

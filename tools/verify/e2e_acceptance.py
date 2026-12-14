@@ -540,6 +540,38 @@ def check_dist_gate(ctx):
     rep.add("purity", "PURITY|hits==0", FAIL if hits else PASS, "-", detail)
 
 
+def check_web_meta(ctx):
+    """「exe 内嵌的 dist == 仓库磁盘 dist」闸门（t107）。
+
+    t105 的 P0：`build.rs` 在编译期把 dist 的 sha256 与字节 `include_bytes!` 进
+    二进制；之后 `trunk build` 只换 dist、不触发 `tingyu-server` 重编，于是发出去的
+    exe 里永远是旧前端（实测旧包登录页发 `{"password","user"}` → 400）。
+
+    判据：`GET /api/system/web-meta` 若 `embedded:true`，把 `data.wasmSha/indexSha/jsSha`
+    与磁盘 `dist` 三份文件的 sha256 逐项比对，任一不等即 FAIL（detail 写「磁盘 X vs
+    内嵌 Y」+ 重建命令）；`embedded:false`（`-web`/外置 `web/`）→ SKIP。
+    """
+    rep = ctx["rep"]
+    tag = "dist"
+    token = ctx.get("token") or ""
+    dist_dir = ctx.get("dist_dir") or ""
+    name = "内嵌 dist == 磁盘 dist（web-meta）"
+    if not token or not dist_dir:
+        rep.add(tag, name, SKIP, "-", "缺 token 或 --dist，无法比对")
+        return
+    try:
+        import webmeta_check  # 同目录工具脚本
+    except Exception as e:  # noqa: BLE001
+        rep.add(tag, name, SKIP, "-", "导入 webmeta_check 失败：%s" % e)
+        return
+    try:
+        res = webmeta_check.probe(ctx["http"].base, token, dist_dir)
+    except Exception as e:  # noqa: BLE001
+        rep.add(tag, name, SKIP, "-", "探测失败：%s" % e)
+        return
+    rep.add(tag, name, res["status"], 200, res["detail"])
+
+
 # ---------------------------------------------------------------------------
 # 原生 API
 # ---------------------------------------------------------------------------
@@ -3216,6 +3248,7 @@ def mode_run(args):
 
     try:
         check_dist_gate(ctx)
+        check_web_meta(ctx)
         check_native(ctx)
         check_login_perf(ctx)
         check_err_semantics(ctx)
