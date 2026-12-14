@@ -86,10 +86,25 @@ pub async fn cover(
     let mut resp = Response::new(axum::body::Body::from(data));
     let h = resp.headers_mut();
     h.insert(header::CONTENT_TYPE, header::HeaderValue::from_static(mime));
+    // 封面是**登录后**才下发的私有资源：`public` 会让中间缓存把 A 用户的封面
+    // 发给 B（或给未登录者命中），改成 private；长缓存本身保留（文件按 key 不变）。
     h.insert(
         header::CACHE_CONTROL,
-        header::HeaderValue::from_static("public, max-age=604800, immutable"),
+        header::HeaderValue::from_static("private, max-age=604800, immutable"),
     );
+    h.insert(
+        header::HeaderName::from_static("x-content-type-options"),
+        header::HeaderValue::from_static("nosniff"),
+    );
+    // 本地封面里可能有用户上传的 svg（`CoverStore::put` 采信魔数+扩展名）。
+    // nosniff 不阻止「声明为 svg」的文档执行脚本，所以对 svg 额外上一道沙箱
+    // CSP：禁止一切外部资源与脚本，只允许内联样式画图（SEC-2 同类风险）。
+    if mime == "image/svg+xml" {
+        h.insert(
+            header::HeaderName::from_static("content-security-policy"),
+            header::HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; sandbox"),
+        );
+    }
     Ok(resp)
 }
 
@@ -119,15 +134,66 @@ fn find_svg_tag(data: &[u8]) -> bool {
     data.windows(4).take(1024).any(|w| w == b"<svg")
 }
 
-/// `/api/proxy-image` 的 `Content-Type`：上游给了 `image/*` 就照用，否则按字节判定。
+/// 代理响应允许的位图格式 —— **白名单，不是 `image/` 前缀匹配**。
 ///
-/// 上游的 `Content-Type` 属于「它自己说的」，可能缺失 / `application/octet-stream`
-/// / `text/plain`（图床常见），这时只有字节可信。
-fn pick_mime(upstream_type: &str, bytes: &[u8]) -> String {
-    if upstream_type.starts_with("image/") {
-        upstream_type.to_string()
+/// SEC-2：以前这里是 `upstream_type.starts_with("image/")` 就原样透传，于是上游
+/// 回 `image/svg+xml` 时（图床常见，比如 placeholder 服务）响应头就是 svg，用户
+/// 在浏览器直链打开 → 里面的 `<script>` 在**本服务源**里执行（同源 XSS，能读
+/// localStorage 里的 token）。`image/*` 前缀里还有 svg、ico、`image/vnd.*` 这些
+/// 不能当位图发的东西，所以只认下面六种。
+const BITMAP_MIMES: [&str; 6] = [
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/gif",
+    "image/bmp",
+    "image/avif",
+];
+
+/// 上游声明的类型是否落在位图白名单里（去参数、小写、`image/jpg` 归一成 jpeg）。
+fn bitmap_whitelisted(raw: &str) -> Option<&'static str> {
+    let base = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let base = if base == "image/jpg" {
+        "image/jpeg".to_string()
     } else {
-        cover_mime(bytes).to_string()
+        base
+    };
+    BITMAP_MIMES.iter().copied().find(|m| *m == base)
+}
+
+/// 字节看起来是 SVG 吗（文本格式，魔数不存在，只能在前 1KB 里找 `<svg`）。
+///
+/// 与 [`find_svg_tag`] 的区别：这里接受任意前导空白/BOM/XML 声明，因为上游
+/// 送来的 svg 常常带缩进。
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    find_svg_tag(bytes)
+}
+
+/// `/api/proxy-image` 的 `Content-Type`：位图白名单优先，否则按字节嗅探，
+/// 两者都不成立就 `502 上游不是可用图片`。
+///
+/// 三条规则（顺序不能换）：
+/// 1. 字节其实是 svg → **一律拒绝**，哪怕上游声明的是 `image/png`。声明是可以
+///    说谎的，而 `nosniff` 只保证浏览器不信「嗅探结果」，不保证不信声明。
+/// 2. 上游声明落在位图白名单 → 采信（`image/heic`、`image/svg+xml`、`text/*`、
+///    `application/*` 都不在白名单里，会被送去第 3 步按字节重判）。
+/// 3. 按字节嗅探位图魔数；认不出就 502，**不退化成 `image/jpeg`** —— 兜底成
+///    jpeg 等于把「不知道」伪装成「确定」，浏览器会解出一片白屏。
+fn pick_mime(upstream_type: &str, bytes: &[u8]) -> Result<String, ApiError> {
+    if looks_like_svg(bytes) {
+        return Err(ApiError::new(StatusCode::BAD_GATEWAY, "上游不是可用图片"));
+    }
+    if let Some(m) = bitmap_whitelisted(upstream_type) {
+        return Ok(m.to_string());
+    }
+    match crate::util::sniff_image_mime(bytes) {
+        Some(m) => Ok(m.to_string()),
+        None => Err(ApiError::new(StatusCode::BAD_GATEWAY, "上游不是可用图片")),
     }
 }
 
@@ -351,8 +417,9 @@ async fn proxy_fetch_pinned(
     }
     // 成功响应才去「猜图」；非 2xx 交给上游自己的 Content-Type —— 那多半是
     // 一段 HTML 错误页/纯文本，按图片魔数兜底成 `image/jpeg` 反而误导前端。
+    // 2xx 但既非位图白名单又嗅探不出：`pick_mime` 直接 502（SEC-2）。
     let mime = if status.is_success() {
-        pick_mime(&upstream_type, &bytes)
+        pick_mime(&upstream_type, &bytes)?
     } else if upstream_type.is_empty() {
         "text/plain".to_string()
     } else {
@@ -363,9 +430,17 @@ async fn proxy_fetch_pinned(
     if let Ok(v) = header::HeaderValue::from_str(&mime) {
         h.insert(header::CONTENT_TYPE, v);
     }
+    // 代理的是**第三方**内容，不该进共享缓存（`public` 会让中间缓存
+    // 把内网取回的东西发给别人）；1 小时足够压住同一页面反复取图。
     h.insert(
         header::CACHE_CONTROL,
-        header::HeaderValue::from_static("public, max-age=86400"),
+        header::HeaderValue::from_static("private, max-age=3600"),
+    );
+    // 明确禁止浏览器再嗅探：即使上游头与实际字节不一致，也不会被当成
+    // html/svg 解析（SEC-2 的兜底一层）。
+    h.insert(
+        header::HeaderName::from_static("x-content-type-options"),
+        header::HeaderValue::from_static("nosniff"),
     );
     *out.status_mut() = proxy_status(status);
     Ok(out)
@@ -810,16 +885,97 @@ mod tests {
         assert_eq!(cover_mime(&late), "image/jpeg");
     }
 
-    /// `/api/proxy-image`：上游头可信就用它，不可信就按字节判定。
+    /// `/api/proxy-image`：上游头**只有落在位图白名单里**才采信，其余按字节重判。
+    ///
+    /// 这条测试的前身叫 `pick_mime_prefers_upstream_image_type`，断言
+    /// `pick_mime("image/svg+xml", PNG) == "image/svg+xml"` —— 等于把 SEC-2 的
+    /// 漏洞写成了契约。名字里带 `bitmap_only` 是故意的：看到「上游说 svg 就发
+    /// svg」这种期望时，先读这个名字。
     #[test]
-    fn pick_mime_prefers_upstream_image_type() {
-        assert_eq!(pick_mime("image/svg+xml", PNG), "image/svg+xml");
-        assert_eq!(pick_mime("image/heic", PNG), "image/heic");
-        assert_eq!(pick_mime("application/octet-stream", PNG), "image/png");
-        assert_eq!(pick_mime("text/plain; charset=utf-8", AVIF), "image/avif");
-        assert_eq!(pick_mime("", JPEG), "image/jpeg");
-        // 上游什么都没说、字节也认不出：保持既有兜底不变。
-        assert_eq!(pick_mime("", b"<html>404</html>"), "image/jpeg");
+    fn pick_mime_passes_through_upstream_type_only_for_bitmaps() {
+        // 正例：声明 png、字节也是 png → 必须原样透传（前端靠它决定解码器）。
+        assert_eq!(
+            pick_mime("image/png", PNG).expect("png 是位图白名单"),
+            "image/png"
+        );
+        // 参数与大小写不影响白名单判定。
+        assert_eq!(
+            pick_mime("IMAGE/PNG; charset=binary", PNG).expect("大写 + 参数仍应过"),
+            "image/png"
+        );
+        assert_eq!(
+            pick_mime("image/jpg", JPEG).expect("image/jpg 归一成 jpeg"),
+            "image/jpeg"
+        );
+        // svg 声明 + svg 字节 → 拒绝（不能把脚本当图片发给浏览器）。
+        let err = pick_mime("image/svg+xml", SVG).expect_err("svg 一律拒绝");
+        assert_eq!(err.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(err.message, "上游不是可用图片");
+        // svg 声明 + png 字节 → 不采信声明，按字节改判。
+        assert_eq!(
+            pick_mime("image/svg+xml", PNG).expect("字节是 png 就发 png"),
+            "image/png"
+        );
+        // png 声明 + svg 真字节 → 拒绝（声明会说谎，字节不会）。
+        pick_mime("image/png", SVG).expect_err("声明挡不住真 svg 字节");
+        // 非位图声明（heic/octet-stream/text）→ 按字节判定。
+        assert_eq!(
+            pick_mime("image/heic", PNG).expect("heic 不在白名单，按字节判"),
+            "image/png"
+        );
+        assert_eq!(
+            pick_mime("application/octet-stream", PNG).expect("octet-stream 按字节判"),
+            "image/png"
+        );
+        assert_eq!(
+            pick_mime("text/plain; charset=utf-8", AVIF).expect("text/plain 按字节判"),
+            "image/avif"
+        );
+        assert_eq!(pick_mime("", JPEG).expect("空声明按字节判"), "image/jpeg");
+        // 声明与字节都认不出 → 502，而不是退化成 image/jpeg。
+        let err = pick_mime("", b"<html>404</html>").expect_err("认不出必须拒绝");
+        assert_eq!(err.status, StatusCode::BAD_GATEWAY);
+        let err = pick_mime("image/svg+xml", b"<html>nope</html>").expect_err("非图片字节");
+        assert_eq!(err.message, "上游不是可用图片");
+    }
+
+    /// 端到端锁住 SEC-2：上游回 svg（带 `<script>`）时本地代理必须 502，且
+    /// 成功路径要带 `nosniff` + `private` 缓存头。
+    #[tokio::test]
+    async fn proxy_image_never_returns_svg_and_marks_bitmaps_nosniff() {
+        use tingyu_core::online::mock;
+        let evil = mock::MockServer::start(vec![raw_response(
+            "200 OK",
+            &[("Content-Type", "image/svg+xml")],
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(document.domain)</script></svg>",
+        )])
+        .await;
+        let err = proxy_fetch(&format!("{}/evil.svg", evil.base()))
+            .await
+            .expect_err("上游 svg 必须被拒绝");
+        assert_eq!(err.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(err.message, "上游不是可用图片");
+
+        let ok = mock::MockServer::start(vec![raw_response(
+            "200 OK",
+            &[("Content-Type", "image/png")],
+            b"\x89PNG\r\n\x1a\nbody",
+        )])
+        .await;
+        let resp = proxy_fetch(&format!("{}/ok.png", ok.base()))
+            .await
+            .expect("png 必须放行");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/png");
+        assert_eq!(
+            resp.headers()[header::HeaderName::from_static("x-content-type-options")],
+            "nosniff"
+        );
+        assert_eq!(
+            resp.headers()[header::CACHE_CONTROL],
+            "private, max-age=3600",
+            "第三方内容不能进共享缓存"
+        );
     }
 
     /// `find_svg_tag` 只在前 1024 字节里找 `<svg`。
