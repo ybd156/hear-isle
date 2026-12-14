@@ -2,7 +2,10 @@
 
 > 历史档案：本文的 Go 行号引用指向已移除的 Go 实现，原文见 3bfb1a0（归档复算命令见 docs/README.md）。
 
-> **最新（t66 半开连接真断言落地，`tingyu.exe` 111,393,792 B / mtime 2026-12-14 23:18:06，`BUILD_TARGET_DIR=D:\AItool\rust\target`、服务端带 `SY_ONLINE_DIRECT_HOSTS=httpbin.org,127.0.0.1`）**：
+> **最新（t78 包完整性闸门落地，`tingyu.exe` 111,435,776 B / mtime 2026-12-15 00:12:39，`BUILD_TARGET_DIR=D:\AItool\rust\target`、`-SkipBuild`）**：
+> `TOTAL=129 PASS=123 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（57.7s）→ **`RESULT: PASS`**。新增 7 行：`dist` 6 行（index 存在 / 引用资源齐全 12 个 / build-stamp 缺失记 SKIP / SRI 2 个匹配 / src-vs-dist 只 WARN / exe-vs-dist 只 WARN）+ `purity` 1 行（`files=50 handlers=168 hits=0`）。**mtime 只出 WARN，不进 FAIL**——判据与实证见 §10.11 ⑥、§3.9。
+>
+> **前一轮（t66 半开连接真断言落地，`tingyu.exe` 111,393,792 B / mtime 2026-12-14 23:18:06，`BUILD_TARGET_DIR=D:\AItool\rust\target`、服务端带 `SY_ONLINE_DIRECT_HOSTS=httpbin.org,127.0.0.1`）**：
 > `TOTAL=121 PASS=116 FAIL=0 SKIP=5 RETRIED=2 FLAKY_FAIL=0`（105.0s）→ **`RESULT: PASS`**。§3.8 新增的三条本机慢源断言全部 PASS：半开连接（`/silent` 连上不回头）**30.0s 回 504**、慢流对照（`/drip` 1KB/2s）8s 收到 5120 B **未被误杀**、快源对照（`/fast`）`200 + 4096 B`。`RETRIED=2` 全部来自外网断言（httpbin 抖动），本地三条零重试。
 >
 > **同一天更早的一轮（t66 首测，22:31:13 构建）是 `121/114/2/5` FAIL**：当时半开连接回 **502**（`试听取流失败：error sending request`）而不是 504——t69 把 `Timeout` 单独成类后本项转绿，修复与取证见 §10.13。
@@ -86,7 +89,7 @@ pwsh -NoProfile -File tools\verify\run-e2e.ps1 -SkipBuild -CleanStale
 
 ---
 
-## 3. 断言矩阵与逐项结果（t11 快照 47 条 → t33 基线 65 条 → 收口 97 条 → t37/t47 复核 102 条 → t56 复验 115 条）
+## 3. 断言矩阵与逐项结果（t11 快照 47 条 → t33 基线 65 条 → 收口 97 条 → t37/t47 复核 102 条 → t56 复验 115 条 → t66 121 条 → t78 包完整性闸门 129 条）
 
 标记：**PASS** 契约满足；**FAIL** 契约被违反；**SKIP** 环境/素材不具备（原因见第 4 节）。
 
@@ -238,6 +241,33 @@ pwsh -NoProfile -File tools\verify\run-e2e.ps1 -SkipBuild -CleanStale
 > **仍需注意的一处**：`504` 目前**仍以 ERROR 级**写日志（`ERROR response failed classification=Status code: 504 Gateway Timeout`），t69 要求「504 记 WARN、502 才 ERROR」这半还没落地；本轮 `log` 断言因此改成「排除本轮主动触发的上游 4xx/5xx」口径（§3.6），否则会因我们自己制造的故障而误红。
 
 **封面「搜索结果」断言的通过条件（t56 改，避免下一个人误当硬断言）**：只从搜索结果里挑 `cover` 字段**非空**的条目构造 `source:id`；`200 + image/* + 魔数一致` → PASS，`404` 且命中文案②「该源没有可用的封面地址」/③「该源不支持按 id 取封面」→ SKIP，「源里查不到这首歌」或 5xx/超时 → FAIL；本次搜索无带封面条目 → SKIP（写明条数）。**它的通过与否依赖搜索排序，因此不是硬断言**；硬约束由新增的 `GET /api/online/cover?id=kugou:最佳损友|陈奕迅` 承担——该条任何情况不许 SKIP，实测 `200 image/jpeg 16,840 B`（与 t15 基线逐字节一致）。
+
+### 3.9 包完整性闸门（dist / purity，7 行；t78 落地）
+
+> 位置：`check_dist_gate(ctx)` **排在 `check_native` 之前**——包不完整时，UI 类断言的「红」没有意义，先证测量对象完整。实现在 `tools/verify/dist_freshness.py`（纯标准库，可单独跑：`python tools/verify/dist_freshness.py`）。
+> 判据见 §10.11 ⑥：**mtime 只 WARN**，内容级才是 FAIL。
+
+| # | 断言 | 判据 | 实测（`tingyu.exe` 111,435,776 B / mtime 00:12:39，`-SkipBuild`） |
+| --- | --- | --- | --- |
+| 1 | `dist/index.html 存在` | 文件存在 | PASS |
+| 2 | `index.html 引用资源齐全 (12 个)` | index.html 里 `<link rel=stylesheet\|modulepreload\|preload\|manifest\|icon>` 与 `<script src>` 指向的**本地**资源全部存在 | PASS：`css=8 js=1 wasm=1 manifest=1`（12 = 8 个 `css/*.css` + `tingyu-web.js` + `tingyu-web_bg.wasm` + `manifest.json` + `favicon.svg`；detail 只打印前四类，icon 未单列） |
+| 3 | `build-stamp.json 哈希一致` | 文件存在时 `wasmSha256_16 == sha256(wasm)[:16]`；不存在 → SKIP | **SKIP**：dist 暂无 `build-stamp.json`（web 的 t82 未落地） |
+| 4 | `index.html SRI 与产物一致 (2 个)` | 声明了 `integrity="sha384-…"` 的资源，其实际字节的 sha384/base64 必须相等 | PASS：`/tingyu-web.js`、`/tingyu-web_bg.wasm` 全匹配 |
+| 5 | `src/** vs dist 时间戳（只 WARN）` | `src/**` 最新 mtime > dist 最新产物 → 只打 `WARN dist …`，**不进 FAIL** | PASS（`src=01:16:21` vs `dist=01:17:17`，无 WARN）；人为把 dist 全体 mtime 改旧后 → `WARN dist 可能过期（内容相同则无害）：…差 106.4 分钟`，`DIST_RESULT: PASS` |
+| 6 | `exe vs dist 新旧（只 WARN）` | exe mtime < dist 最新 → WARN「-SkipBuild 时 exe 内嵌的可能是旧包」 | PASS + WARN：`exe 00:12:39 < dist 01:17:17，差 64.6 分钟` |
+| 7 | `PURITY\|hits==0` | `probe_purity_check.py --root <web src>` 的 `hits` 必须 0 | PASS：`files=50 handlers=168 hits=0` |
+
+**为什么第 4 条（SRI）也算硬 FAIL**：index.html 声明的 `integrity` 就是「这份包必须逐字节等于这串哈希」，不一致时浏览器会**直接拒绝加载**该 js/wasm（白屏），属于真坏，不是保守判断。它同时是 stamp 落地前最靠谱的内容判据。
+
+**自测（三条分开证，证据原文见 §10.11 ⑥）**
+
+| 场景 | 期望 | 实测 |
+| --- | --- | --- |
+| 真机删掉被引用的 `dist/tingyu-web.js`（改名 2 秒后还原，sha256 前后一致） | FAIL | `[FAIL] index.html 引用资源齐全 (12 个) 缺 1 个：/tingyu-web.js(modulepreload)`；`DIST_RESULT: FAIL`（exit 1） |
+| 真机写 `build-stamp.json` 的 `wasmSha256_16` 改一位（`70FA8289→00FA8289`） | FAIL | `[FAIL] build-stamp.json 哈希一致 stamp=00FA8289C211AADB 实际=70FA8289C211AADB bytes=84851794`；`DIST_RESULT: FAIL` |
+| 真机只把 dist 全体 mtime 改旧（内容一字未动） | 只 WARN，RESULT 仍 PASS | `WARN dist dist 可能过期（内容相同则无害）…差 106.4 分钟` + `DIST_RESULT: PASS`（exit 0） |
+
+`python tools/verify/dist_freshness.py --selftest` 把同三条在**临时副本**上自动跑一遍（不碰仓库 dist），另加「stamp 写对 → PASS」的前置对照：输出 6 行全 PASS、`SELFTEST_DIST_RESULT: PASS`。
 
 ---
 
@@ -907,6 +937,22 @@ handler 当场中断——**不发请求、不改 `aria-pressed`、不写日志*
 → **判据改成内容级**：（a）硬 FAIL——`dist/index.html` 引用的每个本地资源都在 dist 里存在（包残缺/换名/构建中断的唯一硬信号）；（b）硬 FAIL——`dist/build-stamp.json`（若有）的 `wasmSha256_16` 与 `sha256(dist/tingyu-web_bg.wasm)[:16]` 一致；（c）**软 WARN**——`src/**` 最新 mtime 比 dist 新 **只 WARN，不进 `RESULT: FAIL`**。后续 t82 会在二进制里编入编译期权威戳（`build.rs` 记录内嵌 dist 的 `wasmSha/indexSha/jsSha/builtAt/files/bytes`，经 `GET /api/system/web-meta` 暴露，`source` 区分 `dist|exe-side|explicit|embedded`），届时「是不是当前这份 dist」读该端点比对，mtime 与 stamp 文件只作辅助。
 
 所以遇到 UI 行为异常，**先查服务端契约与点击落点，不要先怀疑包新旧**。
+
+**t78 落地（机器闸门，§3.9）**：`tools/verify/dist_freshness.py` + `e2e_acceptance.py::check_dist_gate()`，**排在所有 UI 类断言之前**。三条硬 FAIL：引用资源齐全、`build-stamp.json` 的 `wasmSha256_16`（存在时）、index.html 声明的 SRI 与产物字节一致；两条只 WARN：`src/**` 比 dist 新、exe 比 dist 旧。实测证据：
+
+- **删资源必须红**（真机，不是副本）：把 `dist/tingyu-web.js` 改名 2 秒 →
+  `[FAIL] dist index.html 引用资源齐全 (12 个)  缺 1 个：/tingyu-web.js(modulepreload)`
+  `[FAIL] dist index.html SRI 与产物一致 (2 个)  /tingyu-web.js(文件缺失)`
+  `DIST|files=5|pass=2|fail=2|skip=1|warn=0` / `DIST_RESULT: FAIL`（exit 1）；还原后 sha256 `D2BDEC25B004C47F` 前后一致，`DIST_RESULT: PASS`。
+- **stamp 改一位必须红**：`wasmSha256_16=00FA8289C211AADB` 而实际 `70FA8289C211AADB` →
+  `[FAIL] dist build-stamp.json 哈希一致  stamp=00FA8289C211AADB 实际=70FA8289C211AADB bytes=84851794` / `DIST_RESULT: FAIL`；写对（`70FA…`）时 PASS，删掉文件回到 SKIP（t82 落地前就是这个状态）。
+- **只改 mtime 必须只 WARN**（这才是本次订正的核心回归锁）：把 dist 全体 14 个文件 mtime 改成 `2026-12-14 23:30`、内容一字未动 →
+  `[PASS] dist src/** vs dist 时间戳（只 WARN）  WARN| dist 可能过期（内容相同则无害）：src=…state.rs(2026-12-15 01:16:21) dist=…favicon.svg(2026-12-14 23:30:00) 差 106.4 分钟`
+  `DIST|files=5|pass=4|fail=0|skip=1|warn=1` / `DIST_RESULT: PASS`（exit 0）；mtime 已按快照还原。
+- 自动化副本自测：`python tools/verify/dist_freshness.py --selftest` → A 基线 PASS / B 删 `/css/tokens.css`→`缺 1 个：/css/tokens.css(stylesheet)` FAIL→恢复 PASS / C stamp 对→PASS、改一位→FAIL / D 源码更新→`fail=0 warn=1` PASS，`SELFTEST_DIST_RESULT: PASS`。
+- e2e 侧接入后的整轮：`TOTAL=129 PASS=123 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（57.7s）→ `RESULT: PASS`；`DIST|files=6|pass=5|fail=0|skip=1|warn=1` + `[PASS] purity PURITY|hits==0 files=50 handlers=168 hits=0`。
+
+**仍不能证明的事**：「exe 里嵌的就是当前这份 dist」。`-SkipBuild` 时 exe 早于 dist 只会得到一条 WARN（实测差 64.6 分钟）——真正的权威判据要等 t82 的 `GET /api/system/web-meta`（`source=dist|exe-side|explicit|embedded`），届时把第 6 条 WARN 换成端点比对。
 
 ### 10.12 登录是 CPU 热点：同步 PBKDF2 会饿死 worker（t63 实测，已修）
 

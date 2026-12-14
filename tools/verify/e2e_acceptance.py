@@ -36,6 +36,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -420,6 +421,78 @@ def probe_network(timeout=6.0):
             last = "%s: %s" % (type(e).__name__, e)
             continue
     return False, "两次外网探测均失败（%s）" % last if "last" in dir() else "外网不可达"
+
+
+# ---------------------------------------------------------------------------
+# 包完整性闸门（dist / purity）——必须早于所有 UI 类断言
+# ---------------------------------------------------------------------------
+def check_dist_gate(ctx):
+    """静态闸门：dist 包是否**内容**完整 + 前端源码纯净度。
+
+    t77 实证：`trunk build` 用 CopyFile 复制 wasm 并保留源 mtime，且
+    `cargo clean -p tingyu-web` 不重跑 bindgen —— 所以「dist mtime 比源码旧」
+    是假象（重建后 wasm 与旧包逐字节相同）。判据随即改成内容级：
+
+    FAIL：index.html 引用的本地资源缺任何一个（包残缺/换名/构建中断的唯一硬信号）
+    FAIL：dist/build-stamp.json 存在时 wasmSha256_16 ≠ sha256(wasm)[:16]
+    FAIL：index.html 声明的 SRI 与产物字节不一致（浏览器会拒绝加载）
+    WARN（只提示）：src/** 比 dist 新；exe 比 dist 旧
+    FAIL：PURITY|hits>0（`probe_purity_check.py` 扫前端源码的伪造 handler）
+
+    不能证明「exe 里嵌的就是这份 dist」——那要等 t82 的 /api/system/web-meta。
+    """
+    rep = ctx["rep"]
+    try:
+        import dist_freshness
+    except Exception as e:  # noqa: BLE001 - 模块被拷走也不炸整轮
+        rep.add("dist", "导入 dist_freshness", SKIP, "-", "模块缺失：%s" % e)
+        dist_freshness = None
+
+    dist_dir = ctx.get("dist_dir") or ""
+    src_dir = ctx.get("web_src") or ""
+    exe = ctx.get("exe_path") or ""
+    if dist_freshness is not None and dist_dir:
+        res = dist_freshness.check(dist_dir, src_dir, exe)
+        for row in res["rows"]:
+            rep.add("dist", row["name"], row["status"], "-", row["detail"])
+        for w in res["warns"]:
+            print("WARN dist %s" % w)
+        c = res["counts"]
+        print(
+            "DIST|files=%d|pass=%d|fail=%d|skip=%d|warn=%d"
+            % (len(res["rows"]), c.get("pass", 0), c.get("fail", 0), c.get("skip", 0), c.get("warn", 0))
+        )
+    elif dist_freshness is not None:
+        rep.add("dist", "dist 目录参数", SKIP, "-", "未传 --dist，跳过包完整性闸门")
+
+    # ---- 前端源码纯净度（PURITY）：伪造 handler 一律 FAIL
+    purity = os.path.join(os.path.dirname(os.path.abspath(__file__)), "probe_purity_check.py")
+    if not (src_dir and os.path.isdir(src_dir) and os.path.isfile(purity)):
+        rep.add("purity", "PURITY|hits==0", SKIP, "-", "缺 src 目录或 probe_purity_check.py，跳过")
+        return
+    try:
+        proc = subprocess.run(
+            [sys.executable, purity, "--root", src_dir],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+        out = (proc.stdout or "") + (proc.stderr or "")
+    except Exception as e:  # noqa: BLE001
+        rep.add("purity", "PURITY|hits==0", SKIP, "-", "执行失败：%s" % e)
+        return
+    m = re.search(r"PURITY\|files=(\d+)\|handlers=(\d+)\|hits=(\d+)", out)
+    if not m:
+        rep.add("purity", "PURITY|hits==0", SKIP, "-", "输出里没有 PURITY| 汇总行：%s" % brief(out, 160))
+        return
+    files, handlers, hits = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    detail = "files=%d handlers=%d hits=%d" % (files, handlers, hits)
+    if hits:
+        first = [ln for ln in out.splitlines() if ln.startswith("HIT")][:3]
+        detail += "；前 3 条：%s" % " | ".join(first)
+    rep.add("purity", "PURITY|hits==0", FAIL if hits else PASS, "-", detail)
 
 
 # ---------------------------------------------------------------------------
@@ -2746,6 +2819,9 @@ def mode_run(args):
         "online_items": [],
         "profile": build_profile(getattr(args, "exe", "")),
         "slow_base": slow.base if slow.port else "",
+        "dist_dir": getattr(args, "dist", "") or "",
+        "web_src": getattr(args, "web_src", "") or "",
+        "exe_path": getattr(args, "exe", "") or "",
     }
 
     # 扫描是后台任务：等曲库出现曲目（最多 20s）
@@ -2759,6 +2835,7 @@ def mode_run(args):
             time.sleep(0.5)
 
     try:
+        check_dist_gate(ctx)
         check_native(ctx)
         check_login_perf(ctx)
         check_err_semantics(ctx)
@@ -2877,6 +2954,17 @@ def main(argv=None):
     )
     p2.add_argument("--timeout", type=float, default=25.0)
     p2.add_argument("--boot-timeout", type=float, default=45.0)
+    _root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    p2.add_argument(
+        "--dist",
+        default=os.path.join(_root, "rust", "crates", "tingyu-web", "dist"),
+        help="dist 目录（包完整性闸门；默认 rust/crates/tingyu-web/dist）",
+    )
+    p2.add_argument(
+        "--web-src",
+        default=os.path.join(_root, "rust", "crates", "tingyu-web", "src"),
+        help="前端源码目录（time-stamp WARN 与 PURITY 扫描；默认 rust/crates/tingyu-web/src）",
+    )
     p2.add_argument(
         "--authz",
         action="store_true",
