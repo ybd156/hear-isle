@@ -668,6 +668,9 @@ pub async fn list_downloads(
                 "source": t.source,
                 "quality": t.quality,
                 "status": t.state_str(),
+                // 前端要区分「等并发位」和「等人按恢复」：status 是飞牛 App 的
+                // 老字段（历史值），state 是这两个新状态的准信。
+                "state": t.state_str(),
                 "size": size,
                 "sizeText": crate::util::human_bytes(size),
                 "downloadTotal": size,
@@ -691,12 +694,14 @@ pub async fn list_downloads(
         "items": page.items,
         "counts": {
             "pending": qs.queued,
+            "paused": qs.paused,
             "running": qs.running,
             "done": done,
             "failed": failed,
             "records": records,
-            "tasks": (qs.queued + qs.running) as i64 + records,
+            "tasks": (qs.queued + qs.paused + qs.running) as i64 + records,
         },
+        "paused": st.dl_queue.is_paused(),
         "tasks": tasks,
     })))
 }
@@ -830,6 +835,49 @@ pub async fn cancel_download_task(
     } else {
         Err(ApiError::not_found("任务不存在或已结束"))
     }
+}
+
+/// 全局暂停下载。登录即可：这是用户自己的下载，不该再要一次 admin。
+///
+/// 语义是「真的停」：在跑的 HTTP 流会被打断，已收字节留在 `.part`，恢复后
+/// 靠 `Range` 续传；排队的任务直接转 `paused`，不占连接也不占并发额度。
+pub async fn pause_downloads(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let changed = st.dl_queue.pause();
+    let s = st.dl_queue.stats();
+    Ok(ok(json!({
+        "ok": true,
+        "paused": true,
+        "changed": changed,
+        "running": s.running,
+        "pending": s.queued,
+        "pausedCount": s.paused,
+    })))
+}
+
+/// 全局恢复：`paused` 的任务重新排队，从各自的 `.part` 续传点接着下。
+pub async fn resume_downloads(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let changed = st.dl_queue.resume();
+    let s = st.dl_queue.stats();
+    Ok(ok(json!({
+        "ok": true,
+        "paused": false,
+        "changed": changed,
+        "running": s.running,
+        "pending": s.queued,
+        "pausedCount": s.paused,
+    })))
 }
 
 pub async fn batch_delete_downloads(

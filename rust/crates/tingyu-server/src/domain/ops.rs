@@ -319,6 +319,28 @@ impl Ops {
                 }
                 "coverEnrichOff" => s.cover_enrich_off = truthy(val),
                 "lyricEnrichOff" => s.lyric_enrich_off = truthy(val),
+                // 下载中心全局闸门（t130）。范围校验放在这里，越界直接报错，
+                // 别让一个手误的 999 把队列撑成「无限并发」。
+                "downloadConcurrency" => {
+                    let v = val
+                        .as_i64()
+                        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                        .unwrap_or(0);
+                    if !(1..=8).contains(&v) {
+                        return Err("同时下载数只能是 1–8".to_string());
+                    }
+                    s.download_concurrency = v as i32;
+                }
+                "downloadRateKbps" => {
+                    let v = val
+                        .as_i64()
+                        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                        .unwrap_or(0);
+                    if v < 0 || v > 1024 * 1024 {
+                        return Err("下载限速只能是 0–1048576 KB/s（0 = 不限）".to_string());
+                    }
+                    s.download_rate_kbps = v as i32;
+                }
                 "scrapeFields" => {
                     s.scrape_fields = val
                         .as_array()

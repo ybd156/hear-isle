@@ -104,6 +104,13 @@ impl AppState {
                 default_verify(),
             ),
         };
+        // 启动即按设置生效：`downloadConcurrency` / `downloadRateKbps` 是用户在
+        // 网页里改过的值，不能因为硬编码的 3 并发就把它当没设过。
+        {
+            let s = db.settings();
+            dl_queue.set_concurrency(s.download_concurrency.clamp(1, 8) as usize);
+            dl_queue.set_rate_kbps(s.download_rate_kbps.max(0) as u32);
+        }
         // 在线门面：能力来自 `tingyu_core`，成功就用它的后端，失败就保持
         // 「未配置」但路由照样在（客户端按接口在不在判断服务端版本）。
         let mut online = Online::new(

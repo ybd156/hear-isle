@@ -179,8 +179,11 @@ impl Online {
         let resolver = Arc::new(
             Resolver::new(ctx.clone(), registry.clone()).with_lx(lx.clone()),
         );
-        let downloader: Arc<dyn Downloader> =
-            Arc::new(HttpDownloader::new(ctx.http.clone()));
+        // 限速器要在下载器与队列之间共享：队列负责「改额度」，下载器负责按块睡。
+        let limiter = Arc::new(downloads::RateLimiter::new(0));
+        let downloader: Arc<dyn Downloader> = Arc::new(
+            HttpDownloader::new(ctx.http.clone()).with_limiter(Arc::clone(&limiter)),
+        );
         let queue = Queue::new(
             QueueConfig {
                 concurrency: config.concurrency,
@@ -190,6 +193,7 @@ impl Online {
             downloader,
             default_verify(),
         );
+        queue.install_limiter(limiter);
         Ok(Online {
             ctx,
             registry,
@@ -229,11 +233,18 @@ impl Online {
 /// 真正的 HTTP 下载器：`Range` 续传 + 进度回调 + 取消。
 pub struct HttpDownloader {
     http: reqwest::Client,
+    /// 全局限速器，与下载队列共用同一个实例（`None` = 不限）。
+    limiter: Option<Arc<downloads::RateLimiter>>,
 }
 
 impl HttpDownloader {
     pub fn new(http: reqwest::Client) -> Self {
-        HttpDownloader { http }
+        HttpDownloader { http, limiter: None }
+    }
+
+    pub fn with_limiter(mut self, limiter: Arc<downloads::RateLimiter>) -> Self {
+        self.limiter = Some(limiter);
+        self
     }
 }
 
@@ -306,6 +317,11 @@ impl Downloader for HttpDownloader {
                 file.write_all(&bytes)
                     .await
                     .map_err(|e| OnlineError::internal(format!("写文件失败：{e}")))?;
+                // 限速记在写盘之后：确实是落了这么多字节才该算这块钱。
+                // 睡在这里的好处是暂停/取消能直接把这个 future 丢掉。
+                if let Some(limiter) = &self.limiter {
+                    limiter.throttle(bytes.len() as u64).await;
+                }
                 done += bytes.len() as u64;
                 // 进度事件按 256KB 步进，避免刷爆事件通道
                 if done - last_emit >= 256 * 1024 {
