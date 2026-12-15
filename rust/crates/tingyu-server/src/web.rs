@@ -176,6 +176,99 @@ fn if_none_match<'a>(inm: Option<&'a str>, etag: &str) -> bool {
     })
 }
 
+// ───────────────────────── 传输层压缩（t126） ─────────────────────────
+//
+// 请求带 `Accept-Encoding: gzip` 时，**文本类**响应在传输层压一遍：wasm / js / css /
+// index.html / 原生 API 的 JSON。这里只决定「压不压」，编码本身由
+// `tower_http::compression::CompressionLayer` 做（`main.rs::build_router` 挂载）。
+//
+// 三条边界，缺一条都会出事：
+//
+// 1. **流式/二进制端点必须排除**：`/api/stream/<id>`（audio/*）、`/api/proxy/image`、
+//    在线 `preview` 都是边下边发的大体量响应，压它们等于把「边下边播」改成
+//    「攒够一块再编码」，内存与首字节双输。做法是**白名单**（只压 text/* 与几种
+//    明确文本的 application/*），而不是黑名单——将来新增音频/视频 MIME 不会被误伤。
+// 2. **上限 8 MiB**：开发机上的 `dist/tingyu-web_bg.wasm` 是 debug 产物（≈99 MB，
+//    这是 trunk 不带 `--release` 的结果），release 产物约 2.17 MB。对 99 MB 的
+//    body 逐块 gzip 会让单请求 CPU 飙到秒级、并且几乎吃掉一个核；超过上限就
+//    原样发（浏览器自己会缓存），release dist 仍在阈值内、照常受益。
+// 3. **已经编码过的响应不再套一层**（`Content-Encoding` 已存在），否则客户端解两次。
+//
+// `Cache-Control` / `ETag` / `304` 都不受影响：304 没有 body，压缩层直接跳过；
+// `ETag` 仍按**原始字节**算，所以「同一份资产、不同编码」共用同一个校验值，
+// 配合 `Vary: accept-encoding`（压缩层自动加）是对的。
+
+/// 小于这个体积不值得压（头部开销 + 徒增变体）。
+pub const COMPRESS_MIN_BYTES: usize = 1024;
+
+/// 超过这个体积不压（见上面第 2 条：debug wasm / 病态大 JSON）。
+pub const COMPRESS_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// 这个 MIME 是不是「可压的文本」。
+///
+/// 参数（`; charset=utf-8` 之类）先剥掉再比；比较不区分大小写。
+pub fn is_textual(mime: &str) -> bool {
+    let base = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    // SSE 是 `text/*` 里的例外：它本身就是"边生成边发"，压了等于给每条事件加缓冲。
+    if base == "text/event-stream" {
+        return false;
+    }
+    base.starts_with("text/")
+        || matches!(
+            base.as_str(),
+            "application/json"
+                | "application/json-seq"
+                | "application/ld+json"
+                | "application/manifest+json"
+                | "application/javascript"
+                | "application/wasm"
+                | "image/svg+xml"
+        )
+}
+
+/// `CompressionLayer` 的谓词：**只压白名单里的文本响应**。
+///
+/// 挂在 `build_router` 上，配置见 `main.rs` 里那条 `.layer(...)` 的注释。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CompressTextual;
+
+impl tower_http::compression::Predicate for CompressTextual {
+    fn should_compress<B>(&self, response: &axum::http::Response<B>) -> bool {
+        let headers = response.headers();
+        // 3) 已经压过的不要重复压。
+        if headers.contains_key(header::CONTENT_ENCODING) {
+            return false;
+        }
+        // 304 / 204 没有 body，压了也没意义（304 连 Content-Type 通常都没有）。
+        if response.status() == StatusCode::NOT_MODIFIED
+            || response.status() == StatusCode::NO_CONTENT
+        {
+            return false;
+        }
+        let ctype = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !is_textual(ctype) {
+            return false;
+        }
+        // 2) 体积窗口。`Content-Length` 缺失（流式）时按「可压」处理，
+        //    但流式端点的 MIME 已经在第 1 条被排除了，所以这里不会误伤。
+        match body_len(headers) {
+            Some(n) => (COMPRESS_MIN_BYTES..=COMPRESS_MAX_BYTES).contains(&n),
+            None => true,
+        }
+    }
+}
+
+/// 取响应里的 `Content-Length`（有的构造路径不写，返回 `None`）。
+fn body_len(headers: &axum::http::HeaderMap) -> Option<usize> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+}
+
 /// 统一的资产响应：MIME + 缓存 + ETag，`If-None-Match` 命中回 304。
 fn bytes_response(rel: &str, data: Vec<u8>, inm: Option<&str>) -> Response {
     let mime = mime_of(rel);
@@ -310,6 +403,7 @@ pub async fn not_found(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tower_http::compression::Predicate;
 
     /// 候选目录里**不许**出现 Go 侧的 web 目录（按路径分段判定，不靠字面量）。
     fn touches_go_web_dir(p: &Path) -> bool {
@@ -408,5 +502,156 @@ mod tests {
         assert!(if_none_match(Some(&format!("\"x\", {a}")), &a));
         assert!(!if_none_match(Some(&b), &a));
         assert!(!if_none_match(None, &a));
+    }
+
+    /// 白名单只放文本类；二进制/流式一律不放行（这是「不压音频流」的那道闸）。
+    #[test]
+    fn textual_mime_whitelist() {
+        // 要压
+        for m in [
+            "text/html; charset=utf-8",
+            "text/css",
+            "text/javascript; charset=utf-8",
+            "application/json; charset=utf-8",
+            "application/wasm",
+            "application/manifest+json",
+            "image/svg+xml",
+            "TEXT/PLAIN",
+        ] {
+            assert!(is_textual(m), "{m} 应当可压");
+        }
+        // 不许压（流式 / 二进制 / 已压缩格式）
+        for m in [
+            "audio/mpeg",
+            "audio/flac",
+            "image/jpeg",
+            "image/png",
+            "application/octet-stream",
+            "text/event-stream",
+            "font/woff2",
+            "application/zip",
+        ] {
+            assert!(!is_textual(m), "{m} 不应被压");
+        }
+        // `text/event-stream` 是前缀 `text/` 的例外：SSE 不能压。
+        assert!(!is_textual("text/event-stream; charset=utf-8"));
+    }
+
+    /// 谓词的体积窗口、已编码与 304 三条边界。
+    #[test]
+    fn compression_predicate_boundaries() {
+        let resp = |ctype: &str, len: usize| {
+            axum::http::Response::builder()
+                .header(header::CONTENT_TYPE, ctype)
+                .header(header::CONTENT_LENGTH, len.to_string())
+                .body(Body::from(vec![0u8; 8]))
+                .unwrap()
+        };
+        assert!(CompressTextual.should_compress(&resp("text/css", 64 * 1024)));
+        assert!(!CompressTextual.should_compress(&resp("text/css", COMPRESS_MIN_BYTES - 1)));
+        assert!(!CompressTextual.should_compress(&resp("text/css", COMPRESS_MAX_BYTES + 1)));
+        assert!(!CompressTextual.should_compress(&resp("audio/mpeg", 64 * 1024)));
+        // 已经编过码的不再套一层
+        let mut already = resp("text/css", 64 * 1024);
+        already
+            .headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        assert!(!CompressTextual.should_compress(&already));
+        // 304 没有 body
+        let mut not_modified = resp("text/css", 0);
+        *not_modified.status_mut() = StatusCode::NOT_MODIFIED;
+        assert!(!CompressTextual.should_compress(&not_modified));
+        // 没有 Content-Length 的文本响应（流式 JSON）仍按可压处理
+        let no_len = axum::http::Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(vec![0u8; 8]))
+            .unwrap();
+        assert!(CompressTextual.should_compress(&no_len));
+    }
+
+    /// 端到端：真的挂上 `CompressionLayer` 之后——
+    /// 文本被 gzip（且能解回原字节）、音频不被压、客户端没要压缩就不压。
+    #[test]
+    fn gzip_layer_compresses_text_only() {
+        use tower::ServiceExt;
+
+        let css: Vec<u8> = b"body{color:red}/*padding*/".repeat(200);
+        let css_len = css.len();
+        let audio: Vec<u8> = vec![0x55u8; 8192];
+
+        let app = axum::Router::new()
+            .route(
+                "/a.css",
+                axum::routing::get(move || {
+                    let css = css.clone();
+                    async move { ([(header::CONTENT_TYPE, "text/css")], css) }
+                }),
+            )
+            .route(
+                "/a.mp3",
+                axum::routing::get(move || {
+                    let audio = audio.clone();
+                    async move { ([(header::CONTENT_TYPE, "audio/mpeg")], audio) }
+                }),
+            )
+            .layer(
+                tower_http::compression::CompressionLayer::new()
+                    .gzip(true)
+                    .compress_when(CompressTextual),
+            );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let ask = |uri: &'static str, gzip: bool| {
+                let mut b = axum::http::Request::builder().uri(uri);
+                if gzip {
+                    b = b.header("accept-encoding", "gzip");
+                }
+                b.body(Body::empty()).unwrap()
+            };
+
+            // 1) 文本 + 客户端要 gzip → 压
+            let res = app.clone().oneshot(ask("/a.css", true)).await.unwrap();
+            assert_eq!(
+                res.headers()
+                    .get(header::CONTENT_ENCODING)
+                    .and_then(|v| v.to_str().ok()),
+                Some("gzip"),
+                "text/css 应当被 gzip"
+            );
+            let vary = res
+                .headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                vary.to_ascii_lowercase().contains("accept-encoding"),
+                "必须带 Vary: accept-encoding（否则中间层会串味），实际 {vary:?}"
+            );
+            let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&body[..]), &mut out)
+                .expect("gzip 解压失败");
+            assert_eq!(out.len(), css_len, "解码后字节数必须与原始一致");
+
+            // 2) 音频 + 客户端要 gzip → 不压（流式端点不受影响）
+            let res = app.clone().oneshot(ask("/a.mp3", true)).await.unwrap();
+            assert!(
+                res.headers().get(header::CONTENT_ENCODING).is_none(),
+                "audio/mpeg 不能被 gzip"
+            );
+
+            // 3) 文本 + 客户端没要 gzip → 不压
+            let res = app.oneshot(ask("/a.css", false)).await.unwrap();
+            assert!(
+                res.headers().get(header::CONTENT_ENCODING).is_none(),
+                "未协商时不得压缩"
+            );
+        });
     }
 }

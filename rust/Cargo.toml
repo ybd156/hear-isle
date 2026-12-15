@@ -28,7 +28,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util
 tokio-util = "0.7"
 axum = "0.7"
 tower = "0.4"
-tower-http = { version = "0.5", features = ["trace"] }
+tower-http = { version = "0.5", features = ["trace", "compression-gzip"] }
 bytes = "1"
 base64 = "0.22"
 # 在线源（tingyu-sources）用：async + rustls，不引入 OpenSSL。

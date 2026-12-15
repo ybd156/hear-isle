@@ -311,6 +311,16 @@ fn build_router(state: Arc<AppState>) -> Router {
         // 为什么挂在最外层而不是各 handler：见 `api::security_headers` 模块文档——
         // 逐 handler 加必然漏分支（t97 审出的就是「正常 JSON 无头、错误 text/plain 有头」）。
         .layer(axum::middleware::from_fn(api::security_headers::nosniff))
+        // 传输层压缩（t126）：请求带 `Accept-Encoding: gzip` 时把**文本类**响应压一遍
+        // （wasm / js / css / index.html / 原生 API 的 JSON）。压不压由 `web::CompressTextual`
+        // 这个白名单谓词决定——音频流（`/api/stream/*`）、图片代理、在线 `preview` 这些
+        // 「边下边发」的二进制端点**必须**排除，否则等于把流式改成攒块再编码。
+        // 语义层面无副作用：`ETag` 仍按原始字节算、304 没有 body 直接跳过、解码后字节一致。
+        .layer(
+            tower_http::compression::CompressionLayer::new()
+                .gzip(true)
+                .compress_when(web::CompressTextual),
+        )
         // `on_failure` 默认是 ERROR 级，而且它由「服务/响应体内部报错」触发——
         // 上游超时也会从这里漏出一条 `response failed classification=504`。
         // 显式压到 WARN，才能让 ERROR 只对应 `log_response` 里那类「我们自己坏了」。
