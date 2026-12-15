@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
@@ -62,6 +62,9 @@ pub struct StreamOpts {
     pub bitrate: String,
     pub download: bool,
     pub range: String,
+    // `If-Range` 目前不参与协商（t95 记录：与 Go 一样只认 `Range`），字段保留避免
+    // 每次请求都改构造点；将来做条件重传时直接用。
+    #[allow(dead_code)]
     pub if_range: String,
     pub head_only: bool,
 }
@@ -100,10 +103,6 @@ impl Playback {
         }
     }
 
-    pub fn library(&self) -> &Library {
-        &self.lib
-    }
-
     /// ffmpeg 可执行路径（Go 的 /api/settings 直接把它吐给前端做状态展示）。
     pub fn ffmpeg_path(&self) -> &str {
         &self.cfg.ffmpeg
@@ -111,10 +110,6 @@ impl Playback {
 
     pub fn ffmpeg_available(&self) -> bool {
         !self.cfg.ffmpeg.trim().is_empty() && Path::new(&self.cfg.ffmpeg).exists()
-    }
-
-    pub fn transcode_busy(&self) -> usize {
-        self.running.load(Ordering::Relaxed)
     }
 
     /// 在线曲目的本地副本：同源同 id 且文件仍在时优先本地，避免再走网络。
@@ -398,21 +393,6 @@ impl Playback {
         before - map.len()
     }
 
-    pub fn session_count(&self) -> usize {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
-    }
-
-    /// 当前活跃会话快照（按创建时间升序）。
-    pub fn sessions(&self) -> Vec<TranscodeSession> {
-        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out: Vec<TranscodeSession> = map.values().cloned().collect();
-        out.sort_by_key(|s| s.created_at);
-        out
-    }
-
     // ── 歌词 ───────────────────────────────────────────────────────────────
 
     /// 取歌词：曲目自带路径 → `<data>/lyrics/<id>.lrc`。
@@ -488,10 +468,6 @@ impl Playback {
         self.db.track(&id)
     }
 
-    pub fn roam_stop(&self, device_id: &str) {
-        let mut map = self.roam.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(device_id);
-    }
 }
 
 /// 歌词文档。

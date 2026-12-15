@@ -19,6 +19,11 @@ pub type BoxFuture<'a, T> =
 pub type BackendFuture<'a> = BoxFuture<'a, Result<Value, String>>;
 
 /// 在线源后端接口。t3 实现它，HTTP 层只调这些方法。
+///
+/// 这些 default 实现是「后端未配置」的兜底，真正的调用统一经 `call(op)` 分派，
+/// 所以本 crate 内并非每个方法都有直接调用点（t117 正在把 HTTP 层收敛成门面）。
+/// 删掉它们会丢掉契约与兜底语义，故整 trait 允许 dead_code。
+#[allow(dead_code)]
 pub trait OnlineBackend: Send + Sync {
     fn name(&self) -> &'static str {
         "unconfigured"
@@ -82,6 +87,8 @@ pub struct Online {
     pub source_limit: usize,
 }
 
+// 门面方法：HTTP 层当前统一走 `call(op)`，其中几条暂无直接调用点（t117 接线中）。
+#[allow(dead_code)]
 impl Online {
     pub fn new(source_timeout: Duration, source_limit: usize) -> Self {
         Self {
@@ -113,12 +120,15 @@ impl Online {
     }
 
     pub async fn search(&self, q: &str, kind: &str, limit: usize) -> Result<Value, String> {
-        self.backend
+        counted(
+            "search",
+            self.backend
             .search(q, kind, limit.min(self.source_limit.max(limit)))
-            .await
+            .await,
+        )
     }
     pub async fn url(&self, id: &str, quality: &str) -> Result<Value, String> {
-        self.backend.url(id, quality).await
+        counted("url", self.backend.url(id, quality).await)
     }
     pub async fn cover(&self, id: &str, size: i64) -> Result<Vec<u8>, String> {
         self.backend.cover(id, size).await
@@ -136,10 +146,10 @@ impl Online {
         self.backend.scrape(req).await
     }
     pub async fn lx_search(&self, req: &Value) -> Result<Value, String> {
-        self.backend.lx_search(req).await
+        counted("lx.search", self.backend.lx_search(req).await)
     }
     pub async fn lx_play(&self, req: &Value) -> Result<Value, String> {
-        self.backend.lx_play(req).await
+        counted("lx.play", self.backend.lx_play(req).await)
     }
     pub async fn cover_backfill(&self, limit: usize) -> Result<Value, String> {
         self.backend.cover_backfill(limit).await
@@ -148,8 +158,21 @@ impl Online {
         self.backend.covers_enrich(limit).await
     }
     pub async fn call(&self, op: &str, req: &Value) -> Result<Value, String> {
-        self.backend.call(op, req).await
+        counted(op, self.backend.call(op, req).await)
     }
+}
+
+/// 在线调用计数（t127）：先按 op 归类，失败再单独 +1。
+///
+/// 放在 `domain::Online` 而不是各 handler 里：在线链路的**所有**出口都是这 5 个方法，
+/// 挂在 handler 上必然漏掉其中几条（compat 层、Subsonic、后台回填都直接调这里）。
+/// 失败时"归类 + 错误"两个数都加：`errors` 是**子集**语义，不是另外一类 op。
+fn counted<T>(op: &str, r: Result<T, String>) -> Result<T, String> {
+    crate::metrics::bump_online_op(op);
+    if r.is_err() {
+        crate::metrics::bump_online_error();
+    }
+    r
 }
 
 impl Default for Online {

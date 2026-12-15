@@ -1,6 +1,7 @@
 use leptos::prelude::*;
 
 use crate::components::icons::Icon;
+use crate::lyrics;
 use crate::player;
 use crate::state::store;
 use crate::util::{fmt_dur, track_cover};
@@ -30,6 +31,17 @@ pub fn LyricsDrawer() -> impl IntoView {
     let sheet = NodeRef::<leptos::html::Aside>::new();
     Effect::new(move |_| set_sheet_closed(sheet.get(), !s.lyrics_open.get()));
     let empty = move || s.lyric_lines.get().is_empty();
+    // 纯文本兜底：没有 `[mm:ss]` 时间轴时照原样展示，不报错、也不假装「没有歌词」。
+    let plain = move || s.lyric_plain.get();
+    let plain_show = move || s.lyric_lines.get().is_empty() && !s.lyric_plain.get().trim().is_empty();
+    let offset = move || s.lyric_offset.get();
+    let off_label = move || format!("偏移 {:+.1}s", offset());
+    let off_aria = move || {
+        format!(
+            "歌词偏移 {:.1} 秒（正数表示歌词提前，负数表示歌词延后）",
+            offset()
+        )
+    };
     let lines = move || {
         s.lyric_lines
             .get()
@@ -40,7 +52,9 @@ pub fn LyricsDrawer() -> impl IntoView {
                     <p
                         class="lx-line"
                         class:on=move || s.lyric_idx.get() == i as i32
-                        on:click=move |_| player::seek(s, t)
+                        class:next=move || s.lyric_idx.get() + 1 == i as i32
+                        title="点击跳到这一句"
+                        on:click=move |_| lyrics::seek_line(s, t)
                     >
                         {text}
                     </p>
@@ -64,11 +78,40 @@ pub fn LyricsDrawer() -> impl IntoView {
                 </button>
             </header>
             <div class="drawer-body lx-body">
-                <div class="empty small" class:hidden=move || !empty()>
+                <div class="empty small" class:hidden=move || !empty() || plain_show()>
                     "这首歌还没有歌词"
+                </div>
+                <div class="lx-plain" class:hidden=move || !plain_show()>
+                    {plain}
                 </div>
                 <div class="lx-lines">{lines}</div>
             </div>
+            <footer class="lx-foot">
+                <button
+                    class="btn ghost small"
+                    title="歌词延后 0.5 秒"
+                    aria-label=move || format!("{}，点此让歌词延后 0.5 秒", off_aria())
+                    on:click=move |_| lyrics::set_offset(s, -lyrics::OFFSET_STEP)
+                >
+                    "−0.5s"
+                </button>
+                <button
+                    class="lx-off"
+                    title="点此把偏移归零"
+                    aria-label=move || format!("{}，点此归零", off_aria())
+                    on:click=move |_| lyrics::reset_offset(s)
+                >
+                    {off_label}
+                </button>
+                <button
+                    class="btn ghost small"
+                    title="歌词提前 0.5 秒"
+                    aria-label=move || format!("{}，点此让歌词提前 0.5 秒", off_aria())
+                    on:click=move |_| lyrics::set_offset(s, lyrics::OFFSET_STEP)
+                >
+                    "+0.5s"
+                </button>
+            </footer>
         </aside>
     }
 }

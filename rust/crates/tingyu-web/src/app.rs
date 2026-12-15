@@ -1,8 +1,6 @@
 //! 根组件与布局壳：侧栏 / 顶栏 / 主区 / 播放条 / 抽屉 / 全局弹层。
 
 use leptos::prelude::*;
-use std::cell::Cell;
-use std::rc::Rc;
 use wasm_bindgen::JsCast;
 
 use crate::components::dialog::DialogHost;
@@ -10,27 +8,31 @@ use crate::components::drawers::{LyricsDrawer, QueueDrawer};
 use crate::components::icons::{BrandDot, Icon};
 use crate::components::player_bar::PlayerBar;
 use crate::components::toast::Toast;
-use crate::router::{nav_key, Route};
+use crate::router::{admin_only, nav_key, Route};
 use crate::state::{store, Store};
 use crate::theme;
 use crate::util::navigate;
 use crate::views;
 
-/// 侧栏导航项：(路由, 图标, 文案)
-const NAV: &[(&str, &str, &str)] = &[
-    ("#/home", "i-home", "首页"),
-    ("#/albums", "i-album", "专辑"),
-    ("#/artists", "i-artist", "艺术家"),
-    ("#/tracks", "i-music", "曲目"),
-    ("#/favorites", "i-heart", "收藏"),
-    ("#/playlists", "i-queue", "歌单"),
-    ("#/history", "i-history", "最近播放"),
-    ("#/folders", "i-folder", "文件夹"),
-    ("#/online", "i-cloud", "在线"),
-    ("#/scrape", "i-sparkle", "刮削"),
-    ("#/downloads", "i-download", "下载"),
-    ("#/logs", "i-log", "日志"),
-    ("#/settings", "i-settings", "设置"),
+/// 侧栏导航项：(路由, 图标, 文案, 仅管理员)
+///
+/// 「仅管理员」的口径见 `router::admin_only`：改库 / 动磁盘 / 调在线源 / 看服务端
+/// 日志的页面归管理，纯播放与浏览（首页…在线搜索）归所有人。普通用户的侧栏里
+/// 不会出现任何管理痕迹（连分组标题都不渲染）。
+const NAV: &[(&str, &str, &str, bool)] = &[
+    ("#/home", "i-home", "首页", false),
+    ("#/albums", "i-album", "专辑", false),
+    ("#/artists", "i-artist", "艺术家", false),
+    ("#/tracks", "i-music", "曲目", false),
+    ("#/favorites", "i-heart", "收藏", false),
+    ("#/playlists", "i-queue", "歌单", false),
+    ("#/history", "i-history", "最近播放", false),
+    ("#/online", "i-cloud", "在线", false),
+    ("#/folders", "i-folder", "文件夹", true),
+    ("#/scrape", "i-sparkle", "刮削", true),
+    ("#/downloads", "i-download", "下载", true),
+    ("#/logs", "i-log", "日志", true),
+    ("#/settings", "i-settings", "设置", true),
 ];
 
 #[component]
@@ -39,14 +41,29 @@ pub fn App() -> impl IntoView {
     // t112：主题按钮要显示当前值；theme::current() 读的是 localStorage、不是信号，
     // 所以点一次就把返回的人话写进这个本地信号，按钮文案才会跟着变。
     let theme_label = RwSignal::new(theme::label());
-    let key = move || nav_key(&s.route.get()).to_string();
     let logged = move || s.user.get().is_some();
+
+    // 非管理员手敲管理类 hash（`#/settings`、`#/logs` …）：踢回首页并提示一次。
+    // 必须等 `auth_ready`（`/api/auth/me` 已给结论）再判，否则管理员深链会在
+    // me 返回前被误判成普通用户。
+    Effect::new(move |_| {
+        let r = s.route.get();
+        if !s.auth_ready.get() {
+            return;
+        }
+        if admin_only(&r) && !s.admin.get() {
+            s.toast("该页面仅管理员可访问".to_string());
+            navigate("#/home");
+        }
+    });
 
     // 顶栏「滚动后加阴影」：监听 .ty-main 的 scroll（被动 + 100ms 节流）。
     // 用自由函数而不是在 view! 里直接 dyn_into —— 事件处理器纯净性闸门
     // (tools/verify/probe_purity_check.py) 禁止在视图宏里做 DOM 类型转换。
     let scrolled = RwSignal::new(false);
-    let last_ms: Rc<Cell<f64>> = Rc::new(Cell::new(0.0));
+    // 必须用 Copy 的 `RwSignal` 而不是 `Rc<Cell<f64>>`：外层 `<Show>` 的 children
+    // 要求 `Fn`，move 一个 Rc 进去就成了 `FnOnce`（E0525），且 Rc 不是 Send/Sync。
+    let last_ms = RwSignal::new(0.0f64);
     // 路由变化回到内容区顶部：.ty-main 是滚动容器，不 reset 会让新页面停在半腰
     let main_ref = NodeRef::<leptos::html::Main>::new();
     Effect::new(move |_| {
@@ -58,6 +75,13 @@ pub fn App() -> impl IntoView {
     });
 
     view! {
+        // 未登录：整页只有登录卡（侧栏/顶栏/播放条一律不渲染）。
+        <Show
+            when=logged
+            fallback=|| {
+                view! { <div class="ty-login-page"><views::login::Login /></div> }
+            }
+        >
         <div class="ty-shell" class:side-open=move || s.sidebar.get()>
             <aside class="ty-rail">
                 <a class="ty-brand" href="#/home" on:click=move |_| s.sidebar.set(false)>
@@ -67,23 +91,17 @@ pub fn App() -> impl IntoView {
                 <nav class="ty-nav">
                     {NAV
                         .iter()
-                        .map(|(href, icon, label)| {
-                            let href = *href;
-                            let icon = *icon;
-                            let label = *label;
-                            view! {
-                                <a
-                                    class="ty-nav-item"
-                                    class:on=move || key() == href
-                                    href=href
-                                    on:click=move |_| s.sidebar.set(false)
-                                >
-                                    <Icon name=icon />
-                                    <span>{label}</span>
-                                </a>
-                            }
-                        })
+                        .filter(|(_, _, _, admin)| !*admin)
+                        .map(|(href, icon, label, _)| nav_item(*href, *icon, *label, s))
                         .collect_view()}
+                    <Show when=move || s.admin.get()>
+                        <div class="ty-nav-sep">"管理"</div>
+                        {NAV
+                            .iter()
+                            .filter(|(_, _, _, admin)| *admin)
+                            .map(|(href, icon, label, _)| nav_item(*href, *icon, *label, s))
+                            .collect_view()}
+                    </Show>
                 </nav>
                 <div class="ty-rail-foot">
                     <button
@@ -117,7 +135,7 @@ pub fn App() -> impl IntoView {
             <main
                 class="ty-main"
                 node_ref=main_ref
-                on:scroll=move |ev| on_main_scroll(&ev, scrolled, &last_ms)
+                on:scroll=move |ev| on_main_scroll(&ev, scrolled, last_ms)
             >
                 <Show when=logged fallback=|| view! { <views::login::Login /> }>
                     <Router s=s />
@@ -130,14 +148,30 @@ pub fn App() -> impl IntoView {
             <DialogHost />
             <Toast />
         </div>
+        </Show>
+    }
+}
+
+/// `.ty-main` 滚动回调：离顶超过 4px 就给顶栏加 `.scrolled`（阴影），
+fn nav_item(href: &'static str, icon: &'static str, label: &'static str, s: Store) -> impl IntoView {
+    view! {
+        <a
+            class="ty-nav-item"
+            class:on=move || nav_key(&s.route.get()) == href
+            href=href
+            on:click=move |_| s.sidebar.set(false)
+        >
+            <Icon name=icon />
+            <span>{label}</span>
+        </a>
     }
 }
 
 /// `.ty-main` 滚动回调：离顶超过 4px 就给顶栏加 `.scrolled`（阴影），
 /// 100ms 节流避免每帧写信号。放在视图宏外，闸门允许。
-fn on_main_scroll(ev: &web_sys::Event, out: RwSignal<bool>, last: &Rc<Cell<f64>>) {
+fn on_main_scroll(ev: &web_sys::Event, out: RwSignal<bool>, last: RwSignal<f64>) {
     let now = js_sys::Date::now();
-    if now - last.get() < 100.0 {
+    if now - last.get_untracked() < 100.0 {
         return;
     }
     last.set(now);
@@ -151,28 +185,99 @@ fn on_main_scroll(ev: &web_sys::Event, out: RwSignal<bool>, last: &Rc<Cell<f64>>
 #[component]
 fn SearchBox() -> impl IntoView {
     let q = RwSignal::new(String::new());
-    let go = move || {
-        let v = q.get_untracked().trim().to_string();
+    let hist = RwSignal::new(crate::search_hist::list());
+    let open = RwSignal::new(false);
+    // `Callback` 是 Copy：三个用点（回车 / 点历史 / 点历史后回车）各拿一份，不用手工克隆
+    let go = Callback::new(move |_: ()| {
+        let v = crate::search_hist::norm(&q.get_untracked());
         if v.is_empty() {
             return;
         }
+        crate::search_hist::push(&v);
+        hist.set(crate::search_hist::list());
+        open.set(false);
         navigate(&format!("#/search/{}", crate::util::enc(&v)));
         q.set(String::new());
+    });
+    let rows = move || {
+        hist.get()
+            .into_iter()
+            .map(|term| {
+                let pick = term.clone();
+                let del_click = term.clone();
+                let del_aria = term.clone();
+                view! {
+                    <div class="hx-row">
+                        <button
+                            class="hx-term"
+                            on:mousedown=move |ev| ev.prevent_default()
+                            on:click=move |_| {
+                                q.set(pick.clone());
+                                go.run(());
+                            }
+                        >
+                            <Icon name="i-history" />
+                            <span class="hx-txt">{term.clone()}</span>
+                        </button>
+                        <button
+                            class="hx-del"
+                            title="删除这条历史"
+                            aria-label=move || format!("删除搜索历史「{}」", del_aria)
+                            on:mousedown=move |ev| ev.prevent_default()
+                            on:click=move |_| {
+                                crate::search_hist::remove(&del_click);
+                                hist.set(crate::search_hist::list());
+                            }
+                        >
+                            "×"
+                        </button>
+                    </div>
+                }
+            })
+            .collect_view()
     };
+    let has_hist = move || !hist.get().is_empty();
+    let show = move || open.get() && has_hist();
     view! {
-        <div class="ty-search">
+        <div class="ty-search has-hist">
             <Icon name="i-search" />
             <input
                 type="search"
                 placeholder="搜索曲目 / 专辑 / 艺术家"
                 prop:value=move || q.get()
                 on:input=move |ev| q.set(event_target_value(&ev))
+                on:focus=move |_| {
+                    hist.set(crate::search_hist::list());
+                    open.set(true);
+                }
+                on:blur=move |_| open.set(false)
                 on:keydown=move |ev| {
                     if ev.key() == "Enter" {
-                        go();
+                        go.run(());
+                    } else if ev.key() == "Escape" {
+                        open.set(false);
                     }
                 }
             />
+            <Show when=show fallback=|| ()>
+                <div class="hx-pop" role="listbox" aria-label="搜索历史">
+                    <div class="hx-head">
+                        <span class="dim small">"搜索历史"</span>
+                        <button
+                            class="hx-clear"
+                            on:mousedown=move |ev| ev.prevent_default()
+                            on:click=move |_| {
+                                crate::search_hist::clear();
+                                hist.set(Vec::new());
+                                open.set(false);
+                            }
+                        >
+                            "清空"
+                        </button>
+                    </div>
+                    {rows}
+                </div>
+            </Show>
         </div>
     }
 }

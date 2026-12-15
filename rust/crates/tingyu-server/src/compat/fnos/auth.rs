@@ -28,6 +28,8 @@ use crate::state::AppState;
 pub struct Who {
     pub user: String,
     pub admin: bool,
+    // 记录本次请求用的是哪条 token：日志/诊断要用，但正文里目前只用 user/admin。
+    #[allow(dead_code)]
     pub token: String,
 }
 
@@ -61,11 +63,6 @@ pub fn token_candidates(headers: &HeaderMap) -> Vec<String> {
     // 4) 听屿本体 token 兜底（少数第三方壳子直接塞过来）。
     push(crate::auth::cookie(headers, "ty_token"));
     out
-}
-
-/// 第一个非空 token（只用于日志/诊断；鉴权请走 `session`，它会逐个试）。
-pub fn token_from(headers: &HeaderMap) -> String {
-    token_candidates(headers).into_iter().next().unwrap_or_default()
 }
 
 /// 把 `?token=` 搬进 header，供 `token_candidates` 统一读取。

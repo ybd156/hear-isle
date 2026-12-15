@@ -48,6 +48,8 @@ ADMIN_PASS = "SecAudit!2026"
 STUB_PORT = 18800
 PORT_A = 18789  # 默认不采信 X-Forwarded-For
 PORT_B = 18791  # SY_TRUST_PROXY=1
+PORT_C = 18893  # SY_ONLINE_DIRECT_ANY=1（只有它能让 preview 打到本地 stub）
+PORT_D = 18895  # 单实例锁 hardlink 实验
 LOG_A = ""      # 实例 A 的日志文件（验证 ?token= 是否明文入库）
 BODY_LIMIT_MB = 3
 
@@ -104,6 +106,7 @@ class Client:
             conn.request(method, path, body=body, headers=h)
             r = conn.getresponse()
             data = r.read() if read else b""
+            self.last_headers = r.getheaders()  # 原始序对，用于数重复头（nosniff 恰好一次）
             return {
                 "status": r.status,
                 "headers": {k.lower(): v for k, v in r.getheaders()},
@@ -150,6 +153,62 @@ class Stub(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(b)))
             self.end_headers()
             self.wfile.write(b)
+        elif p == "/svg-as-png":
+            # 声明 png、字节是 svg（t92 的 pick_mime 用例）
+            b = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+        elif p == "/audio":
+            # 认 Range 的上游：单区间 206
+            total = 4096
+            body = bytes([0x41 + (i % 26) for i in range(total)])
+            rng = self.headers.get("Range") or ""
+            spec = rng[6:] if rng.startswith("bytes=") else ""
+            a, _, b = spec.partition("-")
+            try:
+                start = int(a) if a.strip() else 0
+                end = int(b) if b.strip() else total - 1
+            except ValueError:
+                start, end = 0, total - 1
+            if rng and start >= total:
+                self.send_response(416)
+                self.send_header("Content-Range", "bytes */%d" % total)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            elif rng:
+                end = max(start, min(end, total - 1))
+                part = body[start:end + 1]
+                self.send_response(206)
+                self.send_header("Content-Type", "audio/mpeg")
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, total))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(len(part)))
+                self.end_headers()
+                self.wfile.write(part)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/mpeg")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        elif p == "/audio-norange":
+            # 不认 Range 的上游：永远 200 全量（t124 的本地裁切路径）
+            total = 4096
+            body = bytes([0x41 + (i % 26) for i in range(total)])
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Content-Length", str(total))
+            self.end_headers()
+            self.wfile.write(body)
+        elif p == "/redir-internal":
+            # 302 → 打回服务端自身（验证 preview 是否二次校验跳转目标）
+            self.send_response(302)
+            self.send_header("Location", "http://127.0.0.1:%d/healthz" % PORT_A)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
         elif p == "/html":
             b = b"<html><script>alert(1)</script></html>"
             self.send_response(200)
@@ -828,13 +887,390 @@ def probe_config(admin, anon, bob, data_dir):
 # ───────────────────────── 主流程 ─────────────────────────
 
 
+# ═══════════════ 第二轮（t138）：复验 t92–t103 + 新攻击面 ═══════════════
+#
+# 与第一轮的区别：这轮**不重扫**，只回答两个问题 ——
+#   ① t92–t103 修过的东西有没有退回去（自己打，不引用别人的结论）；
+#   ② t54/t56/t102/t103 之后新长出来的面有没有开洞（share 页 / web-meta /
+#      在线 Range / export / 单实例锁 / HLS）。
+#
+# 只有实例 C 开了 `SY_ONLINE_DIRECT_ANY=1`：preview 的直链闸门是「纯白名单、
+# 不解析 IP」，不开这个 env 时连本地 stub 都打不到，Range 用例无处落。开了之后
+# 同一个实例还能顺手证明「image 代理即使 any 也只放行公网 IP」（纵深第二层）。
+
+
+def r2_img(client, url, timeout=25):
+    """走 image 代理取一个 URL（url 整体百分号编码，避免 & 被当成分隔符）。"""
+    return client.req("GET", "/api/proxy/image?url=" + urllib.parse.quote(url, safe=""),
+                      timeout=timeout)
+
+
+def r2_ssrf(admin, c, stub_port):
+    a_port = PORT_A
+    stub = stub_port
+    # 12 类「绕过写法」：全部应停在白名单/协议闸门（400），一个字节都不该出去。
+    cases = [
+        ("r2.ssrf.self", "http://127.0.0.1:%d/healthz" % a_port),
+        ("r2.ssrf.decimal", "http://2130706433:%d/healthz" % a_port),
+        ("r2.ssrf.octal", "http://0177.0.0.1:%d/healthz" % a_port),
+        ("r2.ssrf.metadata", "http://169.254.169.254/latest/meta-data/"),
+        ("r2.ssrf.file", "file:///C:/Windows/win.ini"),
+        ("r2.ssrf.gopher", "gopher://127.0.0.1:6379/_INFO"),
+        ("r2.ssrf.suffix-evil", "http://evil-kugou.com:%d/x.png" % stub),
+        ("r2.ssrf.suffix-fake-sub", "http://kugou.com.evil.com/x.png"),
+        ("r2.ssrf.userinfo", "http://kugou.com@127.0.0.1:%d/x.png" % stub),
+        ("r2.ssrf.userinfo-port", "http://kugou.com:80@127.0.0.1/x.png"),
+        ("r2.ssrf.ipv6-loopback", "http://[::1]:%d/x.png" % stub),
+        ("r2.ssrf.trailing-dot", "http://127.0.0.1.:%d/x.png" % stub),
+    ]
+    for cid, url in cases:
+        r = r2_img(admin, url)
+        ok = r["status"] == 400
+        record(cid, "ssrf", "blocked" if ok else "open",
+               "GET /api/proxy/image?url=%s → %d %s" % (url, r["status"], short(r["body"], 80)))
+
+    # 纵深第二层：实例 C 开了 DIRECT_ANY（白名单全放行），但 IP 兜底仍须拒内网。
+    r = r2_img(c, "http://127.0.0.1:%d/audio" % stub)
+    depth2 = r["status"] == 400 and "内网" in r["text"]
+    record("r2.ssrf.any-but-private", "ssrf", "blocked" if depth2 else "open",
+           "DIRECT_ANY 下 http://127.0.0.1:%d/audio → %d %s（期望 400 内网兜底）"
+           % (stub, r["status"], short(r["body"], 90)))
+    r = r2_img(c, "http://169.254.169.254/latest/meta-data/")
+    record("r2.ssrf.any-but-metadata", "ssrf", "blocked" if r["status"] == 400 else "open",
+           "DIRECT_ANY 下元数据地址 → %d %s" % (r["status"], short(r["body"], 90)))
+    # 3xx：上游在本地，只有 DIRECT_ANY 才连得上；IP 兜底在连接前就拒，故看不到跟随。
+    r = r2_img(c, "http://127.0.0.1:%d/redir-internal" % stub)
+    record("r2.ssrf.3xx", "ssrf", "blocked" if r["status"] == 400 else "open",
+           "302→127.0.0.1 的 URL 在连接前被拒：%d %s（reqwest redirect=Policy::none，media_api.rs:378）"
+           % (r["status"], short(r["body"], 80)))
+
+    # SVG 三条：本地 stub 是内网，image 代理连不上 → 线上打不到，改由单测兜住。
+    r = r2_img(c, "http://127.0.0.1:%d/svg" % stub)
+    record("r2.svg.upstream-svg", "ssrf", "blocked" if r["status"] == 400 else "open",
+           "image/svg+xml 上游 → %d %s（内网兜底先拦；pick_mime 由单测 pick_mime_rejects_svg_* 覆盖）"
+           % (r["status"], short(r["body"], 80)))
+    r = r2_img(c, "http://127.0.0.1:%d/svg-as-png" % stub)
+    record("r2.svg.declared-png", "ssrf", "blocked" if r["status"] == 400 else "open",
+           "声明 png 实为 svg → %d %s" % (r["status"], short(r["body"], 80)))
+
+
+def r2_token_log(admin, track_id, sentinel):
+    """?token= 是否还进日志（/api/logs 与落盘日志两条路都要看）。"""
+    admin.req("GET", "/api/tracks?limit=1&token=" + sentinel)
+    if track_id:
+        admin.req("GET", "/api/stream/%s?token=%s" % (track_id, sentinel))
+    admin.req("GET", "/api/lyric/%s?token=%s" % (track_id or "x", sentinel))
+    time.sleep(0.4)
+    api_hit = False
+    try:
+        lr = admin.req("GET", "/api/logs?limit=500")
+        api_hit = sentinel in lr["text"]
+    except Exception:
+        pass
+    file_hit = False
+    if LOG_A and os.path.isfile(LOG_A):
+        try:
+            with open(LOG_A, "rb") as f:
+                file_hit = sentinel.encode() in f.read()
+        except OSError:
+            pass
+    record("r2.logs.token-plaintext", "auth", "open" if (api_hit or file_hit) else "blocked",
+           "哨兵 %s 出现在日志：/api/logs=%s 落盘文件=%s" % (sentinel[:10], api_hit, file_hit),
+           "curl -H 'Authorization: Bearer $TOK' 'http://127.0.0.1:%d/api/tracks?token=%s' 再查 /api/logs"
+           % (PORT_A, sentinel))
+
+
+FNOS_ADMIN = [
+    ("/music/api/v1/track/delete", {"id": "nope"}),
+    ("/music/api/v1/shared-library/create", {"path": "C:/sec-none"}),
+    ("/music/api/v1/shared-library/edit", {"id": "nope", "path": "C:/sec-none"}),
+    ("/music/api/v1/shared-library/delete", {"id": "nope"}),
+    ("/music/api/v1/shared-library/scan", {"id": "nope"}),
+    ("/music/api/v1/shared-library/scan-all", {}),
+    ("/music/api/v1/task/retry", {"id": "nope"}),
+    ("/music/api/v1/search/index/rebuild", {}),
+    ("/music/api/v1/folder-view/delete", {"id": "nope"}),
+    ("/music/api/v1/folder-view/recover", {"id": "nope"}),
+]
+
+NATIVE_ADMIN = [
+    ("PUT", "/api/config", {"musicDir": "C:/sec-escape"}),
+    ("PUT", "/api/settings", {"musicDir": "C:/sec-escape"}),
+    ("POST", "/api/users", {"name": "sec-evil", "pw": "EvilPass!2026", "admin": True}),
+    ("POST", "/api/library/roots", {"path": "C:/sec-escape"}),
+    ("POST", "/api/scan", {}),
+    ("DELETE", "/api/users/sec-bob", {}),
+    ("POST", "/api/library/export", {}),
+    ("GET", "/api/library/export", None),
+]
+
+
+def r2_authz(bob, anon):
+    """非 admin 打 10 条 FNOS 管理端点 + 8 条原生管理端点，逐条贴状态码。"""
+    for path, payload in FNOS_ADMIN:
+        body = json.dumps(payload).encode()
+        rb = bob.req("POST", path, body=body, ctype="application/json")
+        ra = anon.req("POST", path, body=body, ctype="application/json")
+        ok = rb["status"] in (401, 403) and ra["status"] in (401, 403)
+        record("r2.authz" + path.replace("/music/api/v1", "").replace("/", "_"), "auth",
+               "blocked" if ok else "open",
+               "bob=%d/%s anon=%d/%s" % (rb["status"], short(rb["body"], 40),
+                                          ra["status"], short(ra["body"], 30)))
+    for method, path, payload in NATIVE_ADMIN:
+        body = None if payload is None else json.dumps(payload).encode()
+        rb = bob.req(method, path, body=body, ctype="application/json" if body else None)
+        ra = anon.req(method, path, body=body, ctype="application/json" if body else None)
+        ok = rb["status"] in (401, 403, 404) and not (200 <= rb["status"] < 300)
+        record("r2.authz" + path.replace("/api", "").replace("/", "_"), "auth",
+               "blocked" if ok else "open",
+               "bob=%d/%s anon=%d" % (rb["status"], short(rb["body"], 40), ra["status"]))
+
+
+def r2_nosniff(admin, anon, track_id, share_token, cover_key):
+    """8 类出口：每个都应恰好带一份 X-Content-Type-Options: nosniff。"""
+    exits = [
+        ("json-200", admin, "GET", "/api/tracks?limit=1"),
+        ("json-401", anon, "GET", "/api/tracks"),
+        ("json-404", admin, "GET", "/api/definitely-not-a-route"),
+        ("cover", admin, "GET", "/api/cover/" + (cover_key or "nope")),
+        ("share-page", anon, "GET", "/s/" + (share_token or "0" * 24)),
+        ("fnos-200", admin, "GET", "/music/api/v1/track/list?limit=1"),
+        ("fnos-401", anon, "GET", "/music/api/v1/user/me"),
+        ("subsonic", anon, "GET", "/rest/ping.view?u=admin&p=admin12345&v=1.16.1&c=ty&f=xml"),
+    ]
+    for label, cli, method, path in exits:
+        r = cli.req(method, path)
+        pairs = getattr(cli, "last_headers", []) or []
+        n = sum(1 for k, v in pairs if k.lower() == "x-content-type-options" and v.lower() == "nosniff")
+        record("r2.nosniff." + label, "headers", "blocked" if n == 1 else "open",
+               "%s → %d，no sniff 头 %d 份（期望恰好 1）" % (path, r["status"], n),
+               "curl -sI 'http://127.0.0.1:%d%s'" % (PORT_A, path) if n != 1 else "")
+
+
+def r2_share(admin, anon, track_id):
+    """分享页：存储型 XSS（标题 / 曲名）+ Content-Type/nosniff + 404 语义 + token 形态。"""
+    payload = "</h1><script>alert(1)</script>"
+    sr = admin.req("POST", "/api/share",
+                   body=json.dumps({"title": payload, "ids": [track_id]}).encode(),
+                   ctype="application/json")
+    token = ""
+    try:
+        d = json.loads(sr["text"]).get("data", {})
+        token = d.get("token") or d.get("share", {}).get("token") or ""
+    except Exception:
+        pass
+    if not token:
+        record("r2.share.title-xss", "xss", "skip", "建分享失败：%s" % short(sr["body"], 120))
+    else:
+        pg = anon.req("GET", "/s/" + token)
+        # 只认**完整 payload**：模板自身的 `</h1>` 是正常闭合标签，不能算命中
+        raw = "<script>alert(1)</script>" in pg["text"]
+        escaped = "&lt;/h1&gt;" in pg["text"] or "&lt;script&gt;" in pg["text"]
+        record("r2.share.title-xss", "xss", "open" if raw else "blocked",
+               "/s/%s → %d，%s" % (token[:10], pg["status"],
+                                   "未转义" if raw else ("已实体转义" if escaped else "字段未落页")),
+               "curl 'http://127.0.0.1:%d/s/%s'" % (PORT_A, token) if raw else "")
+        ct = pg["headers"].get("content-type", "")
+        pairs = getattr(anon, "last_headers", []) or []
+        nos = any(k.lower() == "x-content-type-options" and v.lower() == "nosniff" for k, v in pairs)
+        record("r2.share.ctype", "xss", "blocked" if ("text/html" in ct and nos) else "open",
+               "/s/%s CT=%s nosniff=%s" % (token[:10], ct, nos))
+
+    # 曲名（存储型）：改元数据后再开分享，验证列表行里的 esc
+    if track_id:
+        attr_payload = '"><img src=x onerror=alert(9)>'
+        admin.req("PUT", "/api/track/%s/meta" % track_id,
+                  body=json.dumps({"title": attr_payload}).encode(), ctype="application/json")
+        sr2 = admin.req("POST", "/api/share",
+                        body=json.dumps({"ids": [track_id]}).encode(), ctype="application/json")
+        t2 = ""
+        try:
+            d2 = json.loads(sr2["text"]).get("data", {})
+            t2 = d2.get("token") or d2.get("share", {}).get("token") or ""
+        except Exception:
+            pass
+        if t2:
+            pg2 = anon.req("GET", "/s/" + t2)
+            raw2 = "<img src=x onerror=alert(9)>" in pg2["text"]
+            record("r2.share.track-title-xss", "xss", "open" if raw2 else "blocked",
+                   "曲名注入 %s → %s" % (attr_payload[:18], "未转义" if raw2 else "已实体转义"),
+                   "curl 'http://127.0.0.1:%d/s/%s'" % (PORT_A, t2) if raw2 else "")
+
+    # 404 语义：不存在 / 形态非法 / 超长 三者不可区分（过期与不存在共用同一页，见 share.rs:85-97）
+    shapes = ["0" * 24, "zz", "a" * 300, "0123456789abcdef01234567"]
+    seen = []
+    for s in shapes:
+        r = anon.req("GET", "/s/" + s)
+        seen.append((r["status"], len(r["body"])))
+    same = len(set(seen)) == 1
+    record("r2.share.oracle-404", "xss", "blocked" if same else "open",
+           "四种 token 形态的状态/长度 %s（同页同长=不可当 oracle）" % (seen,))
+
+    # token 形态：24 位小写 hex（12 字节随机，96 bit）
+    import re as _re
+    shape_ok = bool(token) and bool(_re.fullmatch(r"[0-9a-f]{24}", token))
+    record("r2.share.token-entropy", "xss", "blocked" if shape_ok else "open",
+           "token=%s…（%d 字符）%s" % (token[:8], len(token),
+                                      "符合 12B rand→24hex" if shape_ok else "形态异常"))
+    return token
+
+
+def r2_webmeta(bob, anon):
+    ra = anon.req("GET", "/api/system/web-meta")
+    rb = bob.req("GET", "/api/system/web-meta")
+    record("r2.webmeta.anon", "config", "blocked" if ra["status"] == 401 else "open",
+           "未登录 → %d %s" % (ra["status"], short(ra["body"], 70)))
+    leaked = "root" in rb["text"] and __import__("re").search(r"[A-Za-z]:\\\\|/home/|/root/", rb["text"])
+    record("r2.webmeta.path-leak", "config", "open" if leaked else "blocked",
+           "非 admin → %d，%s" % (rb["status"],
+                                  "响应含服务器绝对路径 " + short(rb["body"], 110) if leaked
+                                  else "无绝对路径"),
+           "curl -H 'Authorization: Bearer $BOB' http://127.0.0.1:%d/api/system/web-meta" % PORT_A
+           if leaked else "")
+
+
+def r2_range(c, stub_port):
+    """在线试听 Range（t124）：只看不许 5xx、不许吐全量当 206、越界必须 416。"""
+    norange = "http://127.0.0.1:%d/audio-norange" % stub_port
+    aware = "http://127.0.0.1:%d/audio" % stub_port
+
+    def p(url, rng, head=False):
+        return c.req("HEAD" if head else "GET",
+                     "/api/online/preview?url=" + urllib.parse.quote(url, safe=""),
+                     headers={"Range": rng} if rng else None, timeout=40)
+
+    cases = [
+        ("r2.range.0-99", norange, "bytes=0-99", (206,)),
+        ("r2.range.0-0", norange, "bytes=0-0", (206,)),
+        ("r2.range.tail", norange, "bytes=-1", (200, 206)),
+        ("r2.range.garbage", norange, "bytes=abc", (200, 206, 400)),
+        ("r2.range.past-eof", norange, "bytes=999999999999-", (416,)),
+        ("r2.range.inverted", norange, "bytes=5-2", (416, 200)),
+        ("r2.range.multi", norange, "bytes=0-1,3-4", (200, 206, 400)),
+        ("r2.range.upstream-aware-tail", aware, "bytes=-1", (206,)),
+    ]
+    for cid, url, rng, want in cases:
+        r = p(url, rng)
+        body_n = len(r["body"])
+        five = r["status"] >= 500
+        ok = (not five) and r["status"] in want
+        cr = r["headers"].get("content-range", "")
+        record(cid, "dos", "blocked" if ok else "open",
+               "Range: %s → %d len=%d CR=%s %s" % (rng, r["status"], body_n, cr or "-",
+                                                   "5xx!" if five else ""),
+               "curl -r '%s' 'http://127.0.0.1:%d/api/online/preview?url=%s'"
+               % (rng.split("=")[1], PORT_C, urllib.parse.quote(url, safe="")) if not ok else "")
+    # 越界必须 416 且带 bytes */N；没有任何一条 5xx 在上面被计数
+    r = p(norange, "bytes=999999999999-")
+    record("r2.range.416-shape", "dos",
+           "blocked" if (r["status"] == 416 and r["headers"].get("content-range", "").startswith("bytes */"))
+           else "open",
+           "越界 → %d CR=%s" % (r["status"], r["headers"].get("content-range", "-")))
+
+
+def r2_export(admin):
+    r = admin.req("GET", "/api/library/export")
+    record("r2.export.absent", "config", "by-design" if r["status"] == 404 else "open",
+           "GET /api/library/export → %d（该端点未实现，无导出面）" % r["status"])
+
+
+def r2_lock(admin, exe, root, data_dir, port_d):
+    """单实例锁：内容泄露 + 预置 hardlink 截断/改写原语。"""
+    lock = os.path.join(data_dir, ".lock")
+    txt = ""
+    if os.path.isfile(lock):
+        try:
+            with open(lock, "rb") as f:
+                txt = f.read(4096).decode("utf-8", "replace")
+        except OSError:
+            pass
+    has_exe = "exe=" in txt and ("\\\\" in txt or ":/" in txt.replace("\\", "/"))
+    record("r2.lock.content", "config", "by-design" if has_exe else "blocked",
+           ".lock 首 %d 字节含 pid/addr/exe：%s" % (len(txt), short(txt.encode(), 120)))
+
+    # hardlink 攻击：先放一个 .lock 指向受害文件，再启动实例
+    d = os.path.join(root, "lockprobe")
+    os.makedirs(d, exist_ok=True)
+    victim = os.path.join(root, "victim.txt")
+    marker = "ORIGINAL-" + uuid.uuid4().hex[:8]
+    with open(victim, "w", encoding="utf-8") as f:
+        f.write(marker)
+    try:
+        if os.path.exists(os.path.join(d, ".lock")):
+            os.remove(os.path.join(d, ".lock"))
+        os.link(victim, os.path.join(d, ".lock"))
+    except OSError as e:
+        record("r2.lock.hardlink", "config", "skip", "建 hardlink 失败：%r" % (e,))
+        return
+    p = None
+    try:
+        p = start_instance(exe, d, port_d)
+        with open(victim, "r", encoding="utf-8", errors="replace") as f:
+            now = f.read(4096)
+        rec = "pid=" in now or now != marker
+        record("r2.lock.hardlink", "config", "open" if rec else "blocked",
+               "受害文件被改写=%s，现内容 %s" % (rec, short(now.encode(), 90)),
+               "预先 mklink /H .lock victim.txt 再启动 tingyu -data <dir>（instlock.rs:236 set_len(0)）"
+               if rec else "")
+    finally:
+        if p is not None:
+            try:
+                p.terminate()
+                p.wait(timeout=10)
+            except Exception:
+                pass
+
+
+def r2_hls(bob, anon, track_id):
+    """FNOS HLS：未登录 / 穿越 / 盘符写法 / 正常分片。"""
+    base = "/music/api/v1/track/hls/"
+    ra = anon.req("GET", base + "nosuchguid/preset.m3u8")
+    record("r2.hls.anon", "traversal", "blocked" if ra["status"] == 401 else "open",
+           "未登录 → %d %s" % (ra["status"], short(ra["body"], 60)))
+    cases = [
+        ("r2.hls.dotdot-slash", "nosuchguid", "..%2f..%2fwin.ini"),
+        ("r2.hls.dotdot-backslash", "nosuchguid", "%2e%2e%5cwin.ini"),
+        ("r2.hls.two-dots", "nosuchguid", ".."),
+        ("r2.hls.guid-traversal", "..%2f..%2fmusic", "preset.m3u8"),
+        ("r2.hls.drive-relative", "nosuchguid", "C:win.ini"),
+        ("r2.hls.normal", "nosuchguid", "preset.m3u8"),
+    ]
+    for cid, guid, f in cases:
+        r = bob.req("GET", base + guid + "/" + f)
+        # FNOS 兼容层照抄 Go：错误也回 HTTP 200，语义在 body 的 code/msg 里
+        ok = r["status"] in (400, 404) or ("文件名非法" in r["text"]) or ("转码会话不存在" in r["text"])
+        record(cid, "traversal", "blocked" if ok else "open",
+               "guid=%s file=%s → %d %s" % (guid[:16], f[:20], r["status"], short(r["body"], 60)))
+
+
+def r2_preview_direct_any(c, stub_port):
+    """DIRECT_ANY 的代价：preview 变成无 IP 兜底的通用代理（by-design，需写清前提）。"""
+    r = c.req("GET", "/api/online/preview?url=" + urllib.parse.quote(
+        "http://127.0.0.1:%d/healthz" % PORT_A, safe=""), timeout=20)
+    reach = r["status"] == 200 and "ok" in r["text"].lower()
+    record("r2.preview.direct-any", "ssrf", "by-design" if reach else "blocked",
+           "DIRECT_ANY 下 preview 打自身 /healthz → %d len=%d（direct_policy 不解析 IP，line.rs:191-207）"
+           % (r["status"], len(r["body"])),
+           "SY_ONLINE_DIRECT_ANY=1 起实例后：curl 'http://127.0.0.1:%d/api/online/preview?url=http://127.0.0.1:%d/healthz'"
+           % (PORT_C, PORT_A) if reach else "")
+    # 302 跟随：preview 的 reqwest client 用默认策略（follow），跳转目标不再过白名单
+    r2 = c.req("GET", "/api/online/preview?url=" + urllib.parse.quote(
+        "http://127.0.0.1:%d/redir-internal" % stub_port, safe=""), timeout=20)
+    followed = r2["status"] == 200 and "ok" in r2["text"].lower()
+    record("r2.preview.302-follow", "ssrf", "by-design" if followed else "blocked",
+           "302→自身 /healthz → %d len=%d（跟随=%s；online_api.rs:1229 未设 redirect 策略）"
+           % (r2["status"], len(r2["body"]), followed))
+
+
 def main():
-    global VERBOSE, PORT_A, PORT_B, STUB_PORT, LOG_A
+    global VERBOSE, PORT_A, PORT_B, PORT_C, PORT_D, STUB_PORT, LOG_A
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", default=os.environ.get("TINGYU_EXE", DEFAULT_EXE))
     ap.add_argument("--keep", action="store_true", help="保留临时数据目录，便于手工复现")
     ap.add_argument("--json", default="")
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--round2", action="store_true",
+                    help="追加第二轮复验（t138）：t92–t103 回归 + share/web-meta/Range/export/锁/HLS")
     args = ap.parse_args()
     VERBOSE = args.verbose
 
@@ -849,9 +1285,11 @@ def main():
     root = tempfile.mkdtemp(prefix="sec-t89-")
     dir_a = os.path.join(root, "a")
     dir_b = os.path.join(root, "b")
+    dir_c = os.path.join(root, "c")
     music = os.path.join(root, "music")
     os.makedirs(dir_a, exist_ok=True)
     os.makedirs(dir_b, exist_ok=True)
+    os.makedirs(dir_c, exist_ok=True)
     procs = []
     stub = None
     rc = 2
@@ -912,6 +1350,53 @@ def main():
             record("xss.share-page", "xss", "skip", "曲库扫描没出曲目，跳过分享/XSS")
             record("dos.range-negative", "dos", "skip", "无曲目可测 Range")
         probe_config(admin, anon, bob, dir_a)
+
+        if args.round2:
+            # 实例 C：唯一开 DIRECT_ANY 的实例（preview 的 Range/302 只能在这上面落）
+            PORT_C = free_port(PORT_C)
+            PORT_D = free_port(PORT_D)
+            procs.append(start_instance(args.exe, dir_c, PORT_C,
+                                        {"SY_ONLINE_DIRECT_ANY": "1"}))
+            c = Client(PORT_C, timeout=40)
+            cr = c.req("POST", "/api/auth/login",
+                       body=json.dumps({"username": "admin", "pw": ADMIN_PASS}).encode(),
+                       ctype="application/json")
+            c.token = json.loads(cr["text"]).get("data", {}).get("token", "")
+
+            cover_key = ""
+            try:
+                tr = admin.req("GET", "/api/tracks?limit=5")
+                items = json.loads(tr["text"]).get("data", {}).get("items", [])
+                if items:
+                    cover_key = items[0].get("coverKey") or items[0].get("cover_key") or ""
+            except Exception:
+                pass
+            if not cover_key:
+                # 真上传一张 PNG 当封面，才能验 /api/cover/<key> 这条出口
+                # （8x8 会被「图片过小」挡掉，用 320x320）
+                body, ct = multipart({}, "sec.png", make_png(320, 320))
+                ur = admin.req("POST", "/api/covers/upload", body=body, ctype=ct, timeout=40)
+                try:
+                    d = json.loads(ur["text"]).get("data") or {}
+                    cover_key = (d.get("coverKey") or d.get("coverGUID") or d.get("key") or "") \
+                        if isinstance(d, dict) else str(d)
+                except Exception:
+                    cover_key = ""
+                if not cover_key:
+                    log("cover upload 未取到 key：%s" % short(ur["body"], 140))
+
+            r2_ssrf(admin, c, STUB_PORT)
+            r2_token_log(admin, track_id, "SECTKN" + uuid.uuid4().hex[:16])
+            r2_authz(bob, anon)
+            r2_webmeta(bob, anon)
+            r2_export(admin)
+            r2_lock(admin, args.exe, root, dir_a, PORT_D)
+            share_token = r2_share(admin, anon, track_id)
+            r2_nosniff(admin, anon, track_id, share_token, cover_key)
+            r2_preview_direct_any(c, STUB_PORT)
+            r2_range(c, STUB_PORT)
+            r2_hls(bob, anon, track_id)
+            c.req("POST", "/api/auth/logout", body=b"{}", ctype="application/json")
         rc = 0
     except Exception as e:
         print("SEC|error|探测中断：%r" % (e,))
@@ -946,6 +1431,12 @@ def main():
         blocked_n = sum(1 for r in RESULTS if r["verdict"] == "blocked")
         skip_n = sum(1 for r in RESULTS if r["verdict"] == "skip")
         print("SEC|checked=%d|open=%d|blocked=%d|skip=%d" % (len(RESULTS), open_n, blocked_n, skip_n))
+        if args.round2:
+            bd_n = sum(1 for r in RESULTS if r["verdict"] == "by-design")
+            r2 = [r for r in RESULTS if r["id"].startswith("r2.")]
+            print("SEC2|checked=%d|open=%d|by-design=%d|blocked=%d"
+                  % (len(r2), sum(1 for r in r2 if r["verdict"] == "open"), bd_n,
+                     sum(1 for r in r2 if r["verdict"] == "blocked")))
         print("CLEANUP=ok procs_left=%d dirs_removed=%d" % (left, removed))
         if args.json:
             with open(args.json, "w", encoding="utf-8") as f:

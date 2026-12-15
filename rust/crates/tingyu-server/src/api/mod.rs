@@ -7,10 +7,12 @@ pub mod assets;
 pub mod auth_api;
 pub mod collections_api;
 pub mod library_api;
+pub mod library_io;
 pub mod media_api;
 pub mod online_api;
 pub mod security_headers;
 pub mod share;
+pub mod stats_api;
 pub mod system_api;
 pub mod web_meta;
 
@@ -18,7 +20,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::Query;
 use axum::http::{HeaderMap, Method};
 use axum::response::Response;
 use axum::routing::{any, delete, get, post, put};
@@ -29,7 +30,6 @@ use crate::envelope::{check_body_limit, ApiError};
 use crate::state::AppState;
 
 pub type St = Arc<AppState>;
-pub type Q = Query<HashMap<String, String>>;
 
 /// 组装 `/api/*` 全部路由（117 条，5 条纯重复别名不实现）。
 pub fn router() -> Router<St> {
@@ -46,6 +46,11 @@ pub fn router() -> Router<St> {
         .route("/api/users/:name/pw", post(auth_api::reset_user_password))
         // ── 曲库读 ─────────────────────────────────────────────────────────
         .route("/api/stats", get(library_api::stats))
+        // t127：播放统计的读接口。`/api/stats` 是库统计（曲目数/扫描态），
+        // 这三条是**播放行为**统计，静态段不冲突（axum 里 `/api/stats` 与
+        // `/api/stats/recent` 是两条独立路由，不是通配）。
+        .route("/api/stats/recent", get(stats_api::recent))
+        .route("/api/stats/top", get(stats_api::top))
         .route("/api/albums", get(library_api::albums))
         .route("/api/album/:id", get(library_api::album).delete(library_api::delete_album))
         .route("/api/artists", get(library_api::artists))
@@ -66,8 +71,19 @@ pub fn router() -> Router<St> {
         .route("/api/track/:id/meta", put(media_api::update_track_meta))
         .route("/api/tracks/batch-delete", post(library_api::batch_delete))
         .route("/api/search", get(library_api::search))
-        .route("/api/folders", get(library_api::folders))
-        .route("/api/fs/dirs", get(library_api::fs_dirs))
+    .route("/api/folders", get(library_api::folders))
+    .route("/api/fs/dirs", get(library_api::fs_dirs))
+    // 曲库导出/导入（JSON 搬家工具；前端按钮由后续任务接）
+    .route("/api/library/export", get(library_io::export))
+    .route(
+        "/api/library/import",
+        // axum 的 `Bytes` 默认只收 2MB，正常的大库 JSON 会被它挡在 handler 外面
+        // （2MB 只能装 ~2000 首）。这里放到 32MB+64KB：32MB 以内由 handler 判并
+        // 返回带 `{code,message}` 信封的 413，超出这一档才落到 axum 自己的 413。
+        post(library_io::import).layer(axum::extract::DefaultBodyLimit::max(
+            library_io::MAX_IMPORT_BYTES + 64 * 1024,
+        )),
+    )
     // 注：Go 版没有 /api/genres（风格列表走 /api/library/facets 里的 genres 字段），
     // 这里不再单独暴露，避免与「对外 API 冻结」的约束漂移。
         .route(
@@ -155,6 +171,8 @@ pub fn router() -> Router<St> {
             get(collections_api::list_downloads).delete(collections_api::purge_downloads),
         )
         .route("/api/downloads/batch-delete", post(collections_api::batch_delete_downloads))
+        .route("/api/downloads/pause", post(collections_api::pause_downloads))
+        .route("/api/downloads/resume", post(collections_api::resume_downloads))
         .route("/api/downloads/task/:id", delete(collections_api::cancel_download_task))
         .route("/api/downloads/:id", delete(collections_api::delete_download))
         .route(
@@ -233,6 +251,9 @@ pub fn router() -> Router<St> {
     .route("/api/system/restart", post(system_api::system_restart))
     // 「这枚二进制里的前端到底是哪一份」：只读、需登录，验收脚本用它替代 mtime 判定。
     .route("/api/system/web-meta", get(web_meta::web_meta))
+    // t127：运行指标（只读、需登录）。刻意**不**塞进 web-meta：那条是「这枚二进制
+    // 里的前端是哪一份」，验收脚本用它做哈希比对，掺进随请求变化的计数就毁了。
+    .route("/api/system/metrics", get(system_api::metrics))
         .route("/api/tools", get(system_api::tools))
         .route("/api/tools/install", post(system_api::tools_install))
         .route(
@@ -292,11 +313,6 @@ pub fn admin(
     Ok(ctx)
 }
 
-pub fn read_body(body: &Bytes, max: usize) -> Result<Vec<u8>, ApiError> {
-    check_body_limit(body, max)?;
-    Ok(body.to_vec())
-}
-
 pub fn json_body<T: serde::de::DeserializeOwned>(
     body: &Bytes,
     max: usize,
@@ -306,23 +322,9 @@ pub fn json_body<T: serde::de::DeserializeOwned>(
     crate::envelope::parse_body(body.as_ref(), bad_msg)
 }
 
-/// 统一把 `Result<_, String>` 映射成 400。
-pub fn bad_request_from(e: String) -> ApiError {
-    ApiError::bad_request(e)
-}
-
-pub fn ok_json<T: serde::Serialize>(v: T) -> Response {
-    crate::envelope::ok(v)
-}
-
 /// 成功信封的短名字（各 handler 里大量使用）。
 pub fn ok<T: serde::Serialize>(v: T) -> Response {
     crate::envelope::ok(v)
-}
-
-/// 取路径参数（axum 0.7 的 `Path` 用元组或单值都行）。
-pub fn path_param(p: &str) -> String {
-    p.trim().to_string()
 }
 
 // ── 官方顶层 `/api/v1/*` 的两条小事 ────────────────────────────────────────

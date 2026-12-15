@@ -4,7 +4,6 @@
 //! 收藏与历史按 user 隔离，管理员的可见范围更大。权限判断只在 `can_edit`
 //! 一处实现，原生接口和飞牛兼容层都用它。
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -68,10 +67,6 @@ impl Collections {
             lib: Library::new(db.clone()),
             db,
         }
-    }
-
-    pub fn library(&self) -> &Library {
-        &self.lib
     }
 
     // ── 歌单 ───────────────────────────────────────────────────────────────
@@ -243,45 +238,6 @@ impl Collections {
         Some(removed)
     }
 
-    /// 只查数：这批曲目被多少个歌单引用、其中多少条引用。
-    pub fn purge_count(&self, ids: &[String]) -> (usize, usize) {
-        let set: std::collections::HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
-        let mut playlists = 0usize;
-        let mut refs = 0usize;
-        for p in self.db.playlists() {
-            let hit = p.track_ids.iter().filter(|x| set.contains(x.as_str())).count();
-            if hit > 0 {
-                playlists += 1;
-                refs += hit;
-            }
-        }
-        (playlists, refs)
-    }
-
-    /// 真删：把这些曲目从所有歌单里摘掉。
-    pub fn purge(&self, ids: &[String]) -> (usize, usize) {
-        let set: std::collections::HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
-        let mut playlists = 0usize;
-        let mut refs = 0usize;
-        {
-            let mut g = self.db.write();
-            for p in g.data.playlists.iter_mut() {
-                let before = p.track_ids.len();
-                p.track_ids.retain(|x| !set.contains(x.as_str()));
-                let hit = before - p.track_ids.len();
-                if hit > 0 {
-                    playlists += 1;
-                    refs += hit;
-                    p.updated_at = crate::util::now_unix();
-                }
-            }
-        }
-        if refs > 0 {
-            self.db.save();
-        }
-        (playlists, refs)
-    }
-
     // ── 收藏 ───────────────────────────────────────────────────────────────
 
     pub fn is_favorite(&self, user: &str, track_id: &str) -> bool {
@@ -338,7 +294,7 @@ impl Collections {
     /// 批量删历史（只删当前用户自己的记录）。返回删除条数。
     pub fn delete_history(&self, user: &str, ids: &[String]) -> usize {
         let set: std::collections::HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
-        let mut removed = 0usize;
+        let removed;
         {
             let mut g = self.db.write();
             let before = g.data.history.len();
@@ -433,11 +389,6 @@ impl Collections {
         Some(id)
     }
 
-    /// 收藏时间戳表（飞牛 `/favorite/list` 要按收藏时间排）。
-    pub fn favorite_times(&self, user: &str) -> HashMap<String, i64> {
-        self.db.favorites(user)
-    }
-
     /// 按 id 批量取曲目（保留入参顺序，跳过不存在的）。
     pub fn tracks_by_ids(&self, ids: &[String]) -> Vec<Track> {
         self.lib.visible_tracks_by_ids(ids)
@@ -464,7 +415,7 @@ impl Collections {
 
     /// 清空某用户的全部播放历史，返回删除条数。
     pub fn clear_history(&self, user: &str) -> usize {
-        let mut removed = 0usize;
+        let removed;
         {
             let mut g = self.db.write();
             let before = g.data.history.len();

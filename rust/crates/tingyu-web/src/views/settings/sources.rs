@@ -326,40 +326,46 @@ pub fn Sources() -> impl IntoView {
             <section class="ty-card">
                 <h2>"跨源策略"</h2>
                 <div class="ty-field">
-                    <label>"启用跨源回退"</label>
-                    <input
+                    <label for="st-sources-1">"启用跨源回退"</label>
+                    <input id="st-sources-1"
                         type="checkbox"
                         prop:checked=move || !resp.get().map(|r| r.settings.cross_off).unwrap_or(true)
                         on:change=move |ev| set("crossOff", serde_json::json!(!event_target_checked(&ev)))
                     />
                 </div>
                 <div class="ty-field">
-                    <label>"单源超时（秒）"</label>
+                    <label for="st-sources-sourceTimeout">"单源超时（秒）"</label>
                     <input
+                        id="st-sources-sourceTimeout"
                         type="number"
                         min="1"
+                        aria-invalid=move || if crate::views::settings::bad(s, "sourceTimeout") { "true" } else { "false" }
                         prop:value=move || resp.get().map(|r| r.settings.source_timeout.to_string()).unwrap_or_default()
                         on:change=move |ev| {
                             let n: i64 = event_target_value(&ev).parse().unwrap_or(8);
                             set("sourceTimeout", serde_json::json!(n));
                         }
                     />
+                    <crate::views::settings::FieldErr key="sourceTimeout" />
                 </div>
                 <div class="ty-field">
-                    <label>"单源结果上限"</label>
+                    <label for="st-sources-sourceLimit">"单源结果上限"</label>
                     <input
+                        id="st-sources-sourceLimit"
                         type="number"
                         min="1"
+                        aria-invalid=move || if crate::views::settings::bad(s, "sourceLimit") { "true" } else { "false" }
                         prop:value=move || resp.get().map(|r| r.settings.source_limit.to_string()).unwrap_or_default()
                         on:change=move |ev| {
                             let n: i64 = event_target_value(&ev).parse().unwrap_or(20);
                             set("sourceLimit", serde_json::json!(n));
                         }
                     />
+                    <crate::views::settings::FieldErr key="sourceLimit" />
                 </div>
                 <div class="ty-field">
-                    <label>"优先源"</label>
-                    <input
+                    <label for="st-sources-2">"优先源"</label>
+                    <input id="st-sources-2"
                         type="text"
                         placeholder="例如 netease,qq"
                         prop:value=move || resp.get().map(|r| r.settings.prefer_source).unwrap_or_default()
@@ -367,8 +373,8 @@ pub fn Sources() -> impl IntoView {
                     />
                 </div>
                 <div class="ty-field">
-                    <label>"优先格式"</label>
-                    <input
+                    <label for="st-sources-3">"优先格式"</label>
+                    <input id="st-sources-3"
                         type="text"
                         placeholder="例如 flac,mp3"
                         prop:value=move || resp.get().map(|r| r.settings.prefer_format).unwrap_or_default()
@@ -376,8 +382,8 @@ pub fn Sources() -> impl IntoView {
                     />
                 </div>
                 <div class="ty-field">
-                    <label>"试听音质"</label>
-                    <select
+                    <label for="st-sources-4">"试听音质"</label>
+                    <select id="st-sources-4"
                         class="ty-select"
                         prop:value=move || resp.get().map(|r| r.settings.preview_quality).unwrap_or_default()
                         on:change=move |ev| set("previewQuality", serde_json::json!(event_target_value(&ev)))
@@ -388,8 +394,8 @@ pub fn Sources() -> impl IntoView {
                     </select>
                 </div>
                 <div class="ty-field">
-                    <label>"歌词优先级"</label>
-                    <select
+                    <label for="st-sources-5">"歌词优先级"</label>
+                    <select id="st-sources-5"
                         class="ty-select"
                         prop:value=move || resp.get().map(|r| r.settings.lyric_prefer).unwrap_or_default()
                         on:change=move |ev| set("lyricPrefer", serde_json::json!(event_target_value(&ev)))
@@ -400,8 +406,8 @@ pub fn Sources() -> impl IntoView {
                     </select>
                 </div>
                 <div class="ty-field">
-                    <label>"只用 LX 脚本源"</label>
-                    <input
+                    <label for="st-sources-6">"只用 LX 脚本源"</label>
+                    <input id="st-sources-6"
                         type="checkbox"
                         prop:checked=move || resp.get().map(|r| r.settings.lx_only).unwrap_or(false)
                         on:change=move |ev| set("lxOnly", serde_json::json!(event_target_checked(&ev)))
@@ -447,8 +453,8 @@ pub fn Sources() -> impl IntoView {
             <section class="ty-card">
                 <h2>"添加脚本"</h2>
                 <div class="ty-field">
-                    <label>"名称"</label>
-                    <input
+                    <label for="st-sources-7">"名称"</label>
+                    <input id="st-sources-7"
                         type="text"
                         placeholder="脚本名称"
                         prop:value=move || new_name.get()

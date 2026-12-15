@@ -113,6 +113,13 @@ impl LxHost for LxEngine {
         })
     }
 
+    /// 码率门槛（kbps，`0` = 不判）：阈值唯一来源是 `cfg.min_kbps`
+    /// （`SY_PREVIEW_MIN_KBPS`），判据在 `resolve.rs` 里用 `preview_verdict` 判一次；
+    /// `stream` 侧门槛被设成 0，只做探测。
+    fn floor_kbps(&self) -> f64 {
+        self.cfg.min_kbps
+    }
+
     fn record(&self, script_id: &str, source: &str, ok: bool) {
         self.store.record_result(script_id, source, ok);
     }

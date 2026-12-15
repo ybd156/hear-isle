@@ -1,8 +1,12 @@
 //! 媒体面：音频流、封面、歌词、图片代理、上传、转码会话、漫游。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
+// 注意：本文件上面 `axum::extract::Path` 是**提取器**，磁盘路径统一用 `FsPath` 别名，
+// 避免 `Path` 撞名（`stream(..., Path(id): Path<String>)` 用的是提取器）。
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -13,7 +17,7 @@ use serde_json::json;
 use tingyu_core::online::link::{host_matches, split_url, DirectPolicy};
 
 use super::{admin, auth, json_body, St};
-use crate::domain::playback::{StreamOpts, TranscodeSession};
+use crate::domain::playback::StreamOpts;
 use crate::domain::sharing::{parse_multipart, UploadedFile};
 use crate::envelope::{ok, ApiError};
 
@@ -55,7 +59,23 @@ pub async fn stream(
     let mut opts = stream_opts(&q, &headers);
     opts.head_only = method == Method::HEAD;
     match st.play.stream(&track, &opts).await {
-        Ok(resp) => Ok(resp),
+        Ok(resp) => {
+            // 播放计数（t127）。几点必须说清楚，否则这段看起来像"播一次 +1"：
+            //
+            // - **不在前端按钮上计**：`/api/stream` 是唯一"真的要播"的信号，
+            //   Subsonic / `<audio>` / 第三方客户端都走这里，按钮计会漏掉所有外部播放器。
+            // - **HEAD 不记**：探活/预检（`opts.head_only`）不是播放。
+            // - **"首包"= 成功拿到流响应**（200/206 且文件/远端已打开），不是"浏览器解码出
+            //   第一帧"。要精确到字节得给 body 套一层流，代价是一个可能被调用上千次的
+            //   闭包去抢写锁；而 3 秒去重窗口已经吃掉了拖进度条产生的连发（浏览器每个
+            //   range 请求都会再来一次 `/api/stream`）。
+            // - **去重窗口 3 秒**（`record_play` 内部的 dedupe_secs）：同一首 3 秒内重复
+            //   打只算 1 次，这是任务书要求的口径；没有它能被 `<audio>` 的 range 刷爆。
+            if !opts.head_only {
+                st.db.record_play(&track.id, crate::util::now_unix(), 3);
+            }
+            Ok(resp)
+        }
         Err(e) => Ok(crate::domain::playback::stream_error_response(e)),
     }
 }
@@ -78,11 +98,181 @@ pub async fn cover(
     }
     // 走 `AppState` 里那份唯一的 `CoverStore`：查索引 + 一次读盘，
     // 不再每次请求 stat / 扫目录（与 FNOS `static/cover` 同一解析路径）。
+    // t133：`size=160|320` → 磁盘缓存缩略图（命中即读，未命中按需生成后停下发）；
+    // 其它值或未给 → 原图。**任何情况下都不 4xx**（t35 的四条断言依赖这一点）。
+    let Some(src) = st.covers().resolve(&key) else {
+        return Ok((StatusCode::NOT_FOUND, "封面不存在\n").into_response());
+    };
+    let want = thumb_width(q.get("size").map(|s| s.as_str()));
+    if let Some(width) = want {
+        if let Some((bytes, mime)) = thumbnail(&src, st.covers().dir(), &key, width).await {
+            return Ok(cover_response(bytes, mime, Some(width)));
+        }
+        tracing::warn!(key = %key, width, "缩略图生成失败，回落原图");
+    }
     let data = match st.covers().read(&key) {
         Some(d) => d,
         None => return Ok((StatusCode::NOT_FOUND, "封面不存在\n").into_response()),
     };
     let mime = cover_mime(&data);
+    Ok(cover_response(data, mime, None))
+}
+
+/// 缩略图档位：**只认**这两个数。其它 `size=`（999、0、非数字）继续按「提示」处理。
+const THUMB_WIDTHS: [u32; 2] = [160, 320];
+
+/// 缩略图落在封面目录下的隐藏子目录。`CoverStore::scan_dir` 只扫一层文件、跳过目录，
+/// 所以 `.thumbs/` 不会混进封面索引（索引的「stem 是合法 key」判据也不受影响）。
+const THUMB_DIR: &str = ".thumbs";
+
+/// JPEG 质量：160 档实测 5–9 KB，320 档 15–25 KB（原图 15–40 KB）。
+const THUMB_JPEG_QUALITY: u8 = 82;
+
+/// `?size=` → 档位。只接受 160/320，其余一律 `None`（= 原图）。
+fn thumb_width(raw: Option<&str>) -> Option<u32> {
+    let n: u32 = raw?.trim().parse().ok()?;
+    THUMB_WIDTHS.contains(&n).then_some(n)
+}
+
+/// 单飞集合：同一 `(key,width)` 同时只允许一个人解码，其他人等缓存落地后直接读。
+fn thumb_inflight() -> &'static Mutex<HashSet<String>> {
+    static INFLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    INFLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// 缩略图缓存文件名（`<key>@<w>.<ext>`）。key 已过 `cover_key_ok`，不含分隔符。
+fn thumb_path(dir: &FsPath, key: &str, width: u32, ext: &str) -> PathBuf {
+    dir.join(THUMB_DIR).join(format!("{key}@{width}.{ext}"))
+}
+
+/// 读缓存。`None` = 没生成过 / 源图比缩略图新（mtime 失效）/ 读失败 → 调用方重新生成。
+fn cached_thumb(
+    dir: &FsPath,
+    key: &str,
+    width: u32,
+    src_mtime: Option<SystemTime>,
+) -> Option<(Vec<u8>, &'static str)> {
+    for (ext, mime) in [("jpg", "image/jpeg"), ("png", "image/png")] {
+        let p = thumb_path(dir, key, width, ext);
+        let Ok(meta) = std::fs::metadata(&p) else { continue };
+        if let (Some(sm), Ok(tm)) = (src_mtime, meta.modified()) {
+            // 源图被替换（同 key 重传）→ 旧缩略图作废，按未命中处理。
+            if tm < sm {
+                continue;
+            }
+        }
+        if let Ok(bytes) = std::fs::read(&p) {
+            return Some((bytes, mime));
+        }
+    }
+    None
+}
+
+/// 解码 + 等比缩放到 `width`，再编码成 JPEG（不透明）/ PNG（带 alpha）。
+///
+/// svg 与损坏图都会在 `decode` 这一步失败 → `Err`，调用方回落原图。
+fn make_thumb(src: &FsPath, width: u32) -> Result<(Vec<u8>, &'static str), String> {
+    // `with_guessed_format` 按字节猜格式：封面文件常常没有扩展名（`v3<hex>`）。
+    let reader = image::ImageReader::open(src)
+        .map_err(|e| format!("打开失败：{e}"))?
+        .with_guessed_format()
+        .map_err(|e| format!("识别格式失败：{e}"))?;
+    let img = reader.decode().map_err(|e| format!("解码失败：{e}"))?;
+    let small = img.resize(width, width, image::imageops::FilterType::Lanczos3);
+    let mut out = Vec::new();
+    if small.color().has_alpha() {
+        small
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .map_err(|e| format!("PNG 编码失败：{e}"))?;
+        Ok((out, "png"))
+    } else {
+        let rgb = small.to_rgb8();
+        let mut enc =
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, THUMB_JPEG_QUALITY);
+        enc.encode(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| format!("JPEG 编码失败：{e}"))?;
+        Ok((out, "jpg"))
+    }
+}
+
+/// 原子写缩略图（先写 `.tmp` 同目录再 rename），并清掉另一种扩展名的旧档。
+fn write_thumb(
+    dir: &FsPath,
+    key: &str,
+    width: u32,
+    bytes: &[u8],
+    ext: &str,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir.join(THUMB_DIR))?;
+    let final_path = thumb_path(dir, key, width, ext);
+    let tmp = dir
+        .join(THUMB_DIR)
+        .join(format!(".{key}@{width}.{ext}.tmp{}", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, &final_path)?;
+    let other = if ext == "jpg" { "png" } else { "jpg" };
+    let _ = std::fs::remove_file(thumb_path(dir, key, width, other));
+    Ok(())
+}
+
+/// 取缩略图：缓存命中 → 直接读；否则单飞 + `spawn_blocking` 生成并落盘。
+///
+/// 返回 `None` 表示「这份图做不出缩略图」（svg/损坏/写盘失败），由调用方回落原图。
+async fn thumbnail(
+    src: &FsPath,
+    covers_dir: &FsPath,
+    key: &str,
+    width: u32,
+) -> Option<(Vec<u8>, &'static str)> {
+    let src_mtime = std::fs::metadata(src).ok().and_then(|m| m.modified().ok());
+    if let Some(hit) = cached_thumb(covers_dir, key, width, src_mtime) {
+        return Some(hit);
+    }
+    let flight = format!("{key}@{width}");
+    // 锁只在这个同步块里拿：`MutexGuard` 不是 Send，绝不能跨 await 存活。
+    let already_flying = {
+        let mut set = thumb_inflight().lock().unwrap();
+        !set.insert(flight.clone())
+    };
+    if already_flying {
+        // 已有人在生成：最多等 1.5s（60 × 25ms）吃他的结果，超时自己上手，不无限等。
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if let Some(hit) = cached_thumb(covers_dir, key, width, src_mtime) {
+                return Some(hit);
+            }
+        }
+    }
+    let src = src.to_path_buf();
+    let res = tokio::task::spawn_blocking(move || make_thumb(&src, width)).await;
+    thumb_inflight().lock().unwrap().remove(&flight);
+    match res {
+        Ok(Ok((bytes, ext))) => {
+            if let Err(err) = write_thumb(covers_dir, key, width, &bytes, ext) {
+                // 写盘失败不影响这次请求：字节已在内存里，直接下发。
+                tracing::warn!(%err, key = %key, width, "缩略图写盘失败（本次直接下发）");
+            }
+            Some((bytes, if ext == "jpg" { "image/jpeg" } else { "image/png" }))
+        }
+        Ok(Err(msg)) => {
+            tracing::warn!(key = %key, width, %msg, "缩略图生成失败");
+            None
+        }
+        Err(err) => {
+            tracing::warn!(%err, key = %key, width, "缩略图任务异常退出");
+            None
+        }
+    }
+}
+
+/// `/api/cover` 的统一响应装配：MIME + 私有长缓存 + nosniff（+ svg 沙箱 CSP）
+/// + `X-Cover-Size-Applied`（档位数字或 `none`）。
+fn cover_response(data: Vec<u8>, mime: &'static str, applied: Option<u32>) -> Response {
     let mut resp = Response::new(axum::body::Body::from(data));
     let h = resp.headers_mut();
     h.insert(header::CONTENT_TYPE, header::HeaderValue::from_static(mime));
@@ -105,7 +295,13 @@ pub async fn cover(
             header::HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; sandbox"),
         );
     }
-    Ok(resp)
+    let applied = match applied {
+        Some(w) => header::HeaderValue::from_str(&w.to_string())
+            .unwrap_or_else(|_| header::HeaderValue::from_static("none")),
+        None => header::HeaderValue::from_static("none"),
+    };
+    h.insert(header::HeaderName::from_static("x-cover-size-applied"), applied);
+    resp
 }
 
 /// 路径参数里的 key 能不能拼磁盘路径。
@@ -365,10 +561,6 @@ fn proxy_status(upstream: reqwest::StatusCode) -> StatusCode {
 
 /// 拉取 + 转成响应（不含鉴权与主机策略，便于单测直接打；线上入口是 [`proxy_image`]，
 /// 它一定会先过白名单 + IP 黑名单再调这里）。
-async fn proxy_fetch(url: &str) -> Result<Response, ApiError> {
-    proxy_fetch_pinned(url, None).await
-}
-
 /// 同上，可把「主机名 → 已判定为公网的 SocketAddr」钉死（防 DNS rebinding）。
 async fn proxy_fetch_pinned(
     url: &str,
@@ -726,10 +918,6 @@ pub async fn transcode_quit(
 }
 
 /// compat 层用：直接拿会话列表。
-pub fn sessions(st: &crate::state::AppState) -> Vec<TranscodeSession> {
-    st.play.sessions()
-}
-
 // ── 漫游 ─────────────────────────────────────────────────────────────────
 
 #[derive(Deserialize, Default)]
@@ -1367,4 +1555,190 @@ mod tests {
             );
         }
     }
+
+    // ── t133：封面缩略图（生成 / 复用 / 失效 / 回落） ─────────────────────
+
+    /// 每个用例独立目录，避免并行跑测试时互相删文件。
+    fn thumb_tmp(tag: &str) -> PathBuf {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("tingyu-thumb-{tag}-{}-{uniq}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建临时封面目录");
+        dir
+    }
+
+    fn write_png(dir: &FsPath, name: &str, w: u32, h: u32, alpha: bool) -> PathBuf {
+        let p = dir.join(name);
+        if alpha {
+            let img = image::RgbaImage::from_fn(w, h, |x, y| {
+                image::Rgba([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8, 200])
+            });
+            img.save(&p).expect("写带 alpha 的 png");
+        } else {
+            let img = image::RgbImage::from_fn(w, h, |x, y| {
+                image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+            });
+            img.save(&p).expect("写 png");
+        }
+        p
+    }
+
+    /// 档位只认 160/320：999/0/非数字/缺省一律「原图语义」。
+    #[test]
+    fn thumb_width_accepts_only_160_and_320() {
+        assert_eq!(thumb_width(Some("160")), Some(160));
+        assert_eq!(thumb_width(Some(" 320 ")), Some(320), "两端空白要容忍");
+        for raw in ["999", "0", "80", "1600", "", "abc", "-160"] {
+            assert_eq!(thumb_width(Some(raw)), None, "size={raw} 必须不是缩略图档位");
+        }
+        assert_eq!(thumb_width(None), None, "不给 size 就是原图");
+    }
+
+    /// 生成：160 档真的缩到 160px 宽以内，且写进 `.thumbs/<key>@160.<ext>`。
+    #[tokio::test]
+    async fn thumbnail_generates_and_lands_in_thumbs_dir() {
+        let dir = thumb_tmp("gen");
+        let src = write_png(&dir, "v3cover.png", 640, 640, false);
+        let (bytes, mime) = thumbnail(&src, &dir, "v3cover", 160)
+            .await
+            .expect("正常 png 必须能生成缩略图");
+        assert_eq!(mime, "image/jpeg", "不透明图编码成 JPEG");
+        let thumb = thumb_path(&dir, "v3cover", 160, "jpg");
+        assert!(thumb.is_file(), "缩略图必须落在 {}", thumb.display());
+        assert_eq!(std::fs::read(&thumb).unwrap(), bytes, "下发字节与缓存字节一致");
+        let got = image::ImageReader::open(&thumb)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap()
+            .decode()
+            .expect("缩略图必须可解码");
+        assert_eq!(
+            (got.width(), got.height()),
+            (160, 160),
+            "640×640 缩到 160×160，实际 {:?}",
+            (got.width(), got.height())
+        );
+        assert!(
+            bytes.len() < 40 * 1024,
+            "160 档应当远小于原图，实际 {} B",
+            bytes.len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 带 alpha 的图走 PNG，不能把透明压成黑底。
+    #[tokio::test]
+    async fn thumbnail_keeps_alpha_as_png() {
+        let dir = thumb_tmp("alpha");
+        let src = write_png(&dir, "v3alpha.png", 400, 400, true);
+        let (bytes, mime) = thumbnail(&src, &dir, "v3alpha", 320).await.expect("生成");
+        assert_eq!(mime, "image/png", "带 alpha 必须编码 PNG");
+        assert!(thumb_path(&dir, "v3alpha", 320, "png").is_file());
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "PNG 魔数");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 复用：第二次请求直接吃缓存，**不再重新解码/写盘**。
+    ///
+    /// 判据用「把缓存文件内容改成哨兵」而不是比 mtime：时间戳精度在 Windows 上
+    /// 可能相同，哨兵能确定性地证明「没有再生成」。
+    #[tokio::test]
+    async fn thumbnail_reuses_cache_without_regenerating() {
+        let dir = thumb_tmp("reuse");
+        let src = write_png(&dir, "v3reuse.png", 500, 500, false);
+        thumbnail(&src, &dir, "v3reuse", 160).await.expect("首次生成");
+        let thumb = thumb_path(&dir, "v3reuse", 160, "jpg");
+        std::fs::write(&thumb, b"sentinel-not-an-image").unwrap();
+        let (bytes, _) = thumbnail(&src, &dir, "v3reuse", 160).await.expect("二次命中");
+        assert_eq!(bytes, b"sentinel-not-an-image", "命中缓存就必须原样读回，不再解码");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 失效：源图比缩略图新 → 重建（哨兵被真图覆盖）。
+    #[tokio::test]
+    async fn thumbnail_rebuilds_when_source_is_newer() {
+        let dir = thumb_tmp("stale");
+        let src = write_png(&dir, "v3stale.png", 500, 500, false);
+        thumbnail(&src, &dir, "v3stale", 160).await.expect("首次生成");
+        let thumb = thumb_path(&dir, "v3stale", 160, "jpg");
+        std::fs::write(&thumb, b"sentinel-not-an-image").unwrap();
+        // 把源图 mtime 推到未来，制造「源图更新」。
+        let f = std::fs::OpenOptions::new().write(true).open(&src).unwrap();
+        f.set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+            .expect("改 mtime");
+        drop(f);
+        let (bytes, _) = thumbnail(&src, &dir, "v3stale", 160).await.expect("重建");
+        assert_ne!(bytes, b"sentinel-not-an-image", "源图更新后必须重新生成");
+        assert_eq!(&bytes[..2], b"\xff\xd8", "重建结果仍是 JPEG");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回落：svg 与损坏图都不能让请求变 500 —— 返回 `None`（调用方下发原图）。
+    #[tokio::test]
+    async fn thumbnail_returns_none_for_svg_and_broken_bytes() {
+        let dir = thumb_tmp("fallback");
+        let svg = dir.join("v3svg");
+        std::fs::write(&svg, b"<svg xmlns='http://www.w3.org/2000/svg'><rect width='8' height='8'/></svg>").unwrap();
+        assert!(
+            thumbnail(&svg, &dir, "v3svg", 160).await.is_none(),
+            "svg 必须回落原图"
+        );
+        let broken = dir.join("v3broken");
+        std::fs::write(&broken, b"\x89PNG\r\n\x1a\nnot-really-a-png").unwrap();
+        assert!(
+            thumbnail(&broken, &dir, "v3broken", 160).await.is_none(),
+            "损坏图必须回落原图"
+        );
+        assert!(
+            !dir.join(THUMB_DIR).join("v3broken@160.jpg").exists(),
+            "失败不应留下半成品缓存"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 并发单飞：同一 key 同时来 6 个请求，全部拿到同一份字节，只落一个缓存文件。
+    #[tokio::test]
+    async fn thumbnail_single_flight_under_concurrency() {
+        let dir = thumb_tmp("concurrent");
+        let src = write_png(&dir, "v3conc.png", 800, 800, false);
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let src = src.clone();
+            let dir = dir.clone();
+            handles.push(tokio::spawn(async move {
+                thumbnail(&src, &dir, "v3conc", 320).await
+            }));
+        }
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        for h in handles {
+            let got = h.await.expect("任务不能 panic").expect("每路都要有结果");
+            seen.push(got.0);
+        }
+        assert!(seen.windows(2).all(|w| w[0] == w[1]), "并发下发必须是同一份字节");
+        let entries: Vec<_> = std::fs::read_dir(dir.join(THUMB_DIR))
+            .expect("缩略图目录必须存在")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries.len(), 1, "只应有一个缓存文件，实际 {entries:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `.thumbs` 的路径拼装同样受 `cover_key_ok` 约束：key 里不许出现分隔符/`..`。
+    #[test]
+    fn thumb_paths_cannot_escape_covers_dir() {
+        let dir = FsPath::new("C:/data/covers");
+        let p = thumb_path(dir, "v3abc", 160, "jpg");
+        assert_eq!(p, dir.join(THUMB_DIR).join("v3abc@160.jpg"));
+        for bad in ["../secret", "a/b", "a\\b", ".."] {
+            assert!(!cover_key_ok(bad), "{bad} 必须先被 cover_key_ok 拦掉");
+        }
+    }
+}
+/// 测试用的薄包装：`proxy_fetch_pinned` 的「无 pin」形态。
+#[cfg(test)]
+async fn proxy_fetch(url: &str) -> Result<Response, ApiError> {
+    proxy_fetch_pinned(url, None).await
 }

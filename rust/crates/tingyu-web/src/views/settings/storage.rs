@@ -57,6 +57,66 @@ pub fn Storage() -> impl IntoView {
         reload();
     });
 
+    // ---- 数据（导出 / 导入，t131 的服务端能力接到界面上）
+    let io_busy = RwSignal::new(false);
+    let io_mode = RwSignal::new("merge".to_string());
+    let io_ack = RwSignal::new(false);
+    let io_file = RwSignal::new(false);
+    let io_last = RwSignal::new(String::new());
+    let import_input = NodeRef::<leptos::html::Input>::new();
+
+    let do_export = move |_| {
+        if io_busy.get_untracked() {
+            return;
+        }
+        io_busy.set(true);
+        spawn_local(async move {
+            match api::library_export_text().await {
+                Ok(text) => {
+                    let name = format!("tingyu-library-{}.json", crate::util::today_stamp());
+                    crate::util::download_text_file(&name, &text);
+                    crate::state::toast(&format!("已导出 {name}"));
+                }
+                Err(e) => crate::state::toast_err(&e),
+            }
+            io_busy.set(false);
+        });
+    };
+
+    let do_import = move |_| {
+        if io_busy.get_untracked() {
+            return;
+        }
+        let Some(el) = import_input.get() else {
+            crate::state::toast("请先选择要导入的 JSON 文件");
+            return;
+        };
+        let mode = io_mode.get_untracked();
+        let confirm = mode == "replace" && io_ack.get_untracked();
+        io_busy.set(true);
+        spawn_local(async move {
+            match crate::util::read_input_file_text(&el).await {
+                Ok(text) => match api::library_import(&text, &mode, confirm).await {
+                    Ok(v) => {
+                        let n = |k: &str| v.get(k).and_then(|x| x.as_i64()).unwrap_or(0);
+                        let line = format!(
+                            "新增 {} · 跳过 {} · 失败 {}",
+                            n("added"),
+                            n("skipped"),
+                            n("failed")
+                        );
+                        io_last.set(line.clone());
+                        crate::state::toast(&format!("导入完成：{line}"));
+                        s.reload.update(|x| *x += 1);
+                    }
+                    Err(e) => crate::state::toast_err(&e),
+                },
+                Err(e) => crate::state::toast_err(&e),
+            }
+            io_busy.set(false);
+        });
+    };
+
     let root_rows = move || {
         roots
             .get()
@@ -185,9 +245,13 @@ pub fn Storage() -> impl IntoView {
                 >
                     <div class="ty-list">{root_rows}</div>
                 </Show>
+                <p class="hint">
+                    "添加目录后服务端会立即扫描该目录（进度看「关于 → 扫描状态」）。\
+                     移除只删掉曲库记录，磁盘上的音频文件不动。"
+                </p>
                 <div class="ty-field">
-                    <label>"添加目录"</label>
-                    <input
+                    <label for="st-storage-1">"添加目录"</label>
+                    <input id="st-storage-1"
                         type="text"
                         placeholder="/music 或 D:\\Music"
                         prop:value=move || new_root.get()
@@ -217,7 +281,20 @@ pub fn Storage() -> impl IntoView {
                         <Icon name="i-plus" />
                         "添加"
                     </button>
-                    <button class="ty-btn ghost" on:click=move |_| crate::logic::library::rescan(s, true)>
+                    <button
+                        class="ty-btn ghost"
+                        on:click=move |_| {
+                            s.confirm(
+                                "强制重扫全部根目录",
+                                "会丢弃现有扫描结果，把每个根目录从头再读一遍（按文件重新入库）。\
+                                 音频文件不会被删除；收藏/歌单按曲目 ID 关联，重扫后仍指向原曲目。\
+                                 曲库大时可能要几分钟，期间播放不受影响。",
+                                "开始重扫",
+                                true,
+                                move || crate::logic::library::rescan(s, true),
+                            );
+                        }
+                    >
                         <Icon name="i-sparkle" />
                         "强制重扫"
                     </button>
@@ -307,8 +384,8 @@ pub fn Storage() -> impl IntoView {
                     </span>
                 </div>
                 <div class="ty-field">
-                    <label>"清理上限（MB）"</label>
-                    <input
+                    <label for="st-storage-2">"清理上限（MB）"</label>
+                    <input id="st-storage-2"
                         type="number"
                         min="0"
                         prop:value=move || max_mb.get()
@@ -316,8 +393,8 @@ pub fn Storage() -> impl IntoView {
                     />
                 </div>
                 <div class="ty-field">
-                    <label>"最小文件年龄（分钟）"</label>
-                    <input
+                    <label for="st-storage-3">"最小文件年龄（分钟）"</label>
+                    <input id="st-storage-3"
                         type="number"
                         min="0"
                         prop:value=move || min_age.get()
@@ -356,6 +433,78 @@ pub fn Storage() -> impl IntoView {
                         <Icon name="i-swap" />
                         "清理转码临时文件"
                     </button>
+                </div>
+            </section>
+
+            <section class="ty-card">
+                <h2>"数据"</h2>
+                <p class="hint">
+                    "导出为 JSON（曲目元数据与歌单，不含账号和口令），可用于迁移或备份。\
+                     导入支持 merge（按内容指纹去重合并）与 replace（整库覆盖，服务端会先自动备份）。"
+                </p>
+                <div class="ty-actions">
+                    <button class="ty-btn" disabled=move || io_busy.get() on:click=do_export>
+                        <Icon name="i-download" />
+                        {move || if io_busy.get() { "处理中…" } else { "导出曲库" }}
+                    </button>
+                </div>
+                <div class="ty-field">
+                    <label for="st-storage-4">"导入 JSON 文件"</label>
+                    <input id="st-storage-4"
+                        type="file"
+                        accept=".json,application/json"
+                        node_ref=import_input
+                        on:change=move |_| io_file.set(true)
+                    />
+                </div>
+                <div class="ty-field">
+                    <label>"导入方式"</label>
+                    <div class="dl-opt">
+                        <label>
+                            <input
+                                type="radio"
+                                name="io_mode"
+                                prop:checked=move || io_mode.get() == "merge"
+                                on:change=move |_| io_mode.set("merge".to_string())
+                            />
+                            "合并 merge"
+                        </label>
+                        <label>
+                            <input
+                                type="radio"
+                                name="io_mode"
+                                prop:checked=move || io_mode.get() == "replace"
+                                on:change=move |_| io_mode.set("replace".to_string())
+                            />
+                            "覆盖 replace"
+                        </label>
+                    </div>
+                </div>
+                <Show when=move || io_mode.get() == "replace">
+                    <label class="ty-check">
+                        <input
+                            type="checkbox"
+                            prop:checked=move || io_ack.get()
+                            on:change=move |ev| io_ack.set(event_target_checked(&ev))
+                        />
+                        "我明白 replace 会先清空现有曲目元数据（磁盘音频文件不受影响）"
+                    </label>
+                </Show>
+                <div class="ty-actions">
+                    <button
+                        class="ty-btn"
+                        disabled=move || {
+                            io_busy.get() || !io_file.get()
+                                || (io_mode.get() == "replace" && !io_ack.get())
+                        }
+                        on:click=do_import
+                    >
+                        <Icon name="i-download" />
+                        {move || if io_busy.get() { "导入中…" } else { "导入曲库" }}
+                    </button>
+                    <Show when=move || !io_last.get().is_empty()>
+                        <span class="dim">{move || io_last.get()}</span>
+                    </Show>
                 </div>
             </section>
         </div>

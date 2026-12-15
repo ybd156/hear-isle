@@ -28,6 +28,7 @@ pub mod lyricfetch;
 pub mod norm;
 pub mod postprocess;
 pub mod scrape;
+pub mod tags_write;
 pub mod transcode_policy;
 
 #[cfg(test)]

@@ -285,6 +285,13 @@ pub struct Settings {
     pub lyric_enrich_off: bool,
     #[serde(rename = "scrapeFields")]
     pub scrape_fields: Vec<String>,
+
+    /// 全局同时下载数（1..=8）。超出的一律 `pending`，不占 HTTP 连接。
+    #[serde(rename = "downloadConcurrency", default = "default_download_concurrency")]
+    pub download_concurrency: i32,
+    /// 全局限速（KB/s），0 = 不限。
+    #[serde(rename = "downloadRateKbps", default)]
+    pub download_rate_kbps: i32,
 }
 
 /// Go 侧 `applySettingsDefaults` 对缺失的 `preferFormat` 补的是 `"flac"`。
@@ -292,6 +299,13 @@ pub struct Settings {
 /// 表现为「升级后音质偏好被重置」。
 fn default_prefer_format() -> String {
     "flac".into()
+}
+
+/// 与 `tingyu_core::online::downloads::DEFAULT_CONCURRENCY` 对齐（3）。
+/// 这里写死常数而不是引用，是因为 `Settings` 的 serde 默认值必须能在
+/// 「老库没有该键」时独立生效。
+fn default_download_concurrency() -> i32 {
+    3
 }
 
 impl Default for Settings {
@@ -318,6 +332,8 @@ impl Default for Settings {
             cover_enrich_off: false,
             lyric_enrich_off: false,
             scrape_fields: Vec::new(),
+            download_concurrency: default_download_concurrency(),
+            download_rate_kbps: 0,
         }
     }
 }

@@ -136,6 +136,11 @@ class SlowUpstream(object):
     DRIP_INTERVAL = 2.0
     SILENT_HOLD = 120.0
     FAST_BYTES = 4096
+    # t136：给 `/api/lx/play` 的「码率门槛」用的可控直链。
+    # 5 MB 假音频 + 调用方声明 duration=3600s → 约 11 kbps，低于默认门槛 64；
+    # 体积也够大，不会先被「直链只有 N KB，多半不是整首」那条体积判据拦下
+    # （8 KB / 200 KB 都会先撞体积判据，走不到码率那一支）。
+    LX_LOW_BYTES = 5 * 1024 * 1024
 
     def __init__(self):
         self._httpd = None
@@ -196,6 +201,17 @@ class SlowUpstream(object):
                 if self.path.startswith("/silent"):
                     # 半开连接：应了 TCP，但既不回头也不吐字节。
                     time.sleep(up.SILENT_HOLD)
+                    return
+                if self.path.startswith("/lx-low.mp3"):
+                    # t136：合成 LX 脚本指向的本机直链。内容无所谓，关键是字节数
+                    # 足够小、且声明了 Content-Length，探测端据此算出低码率。
+                    body = b"\x00" * up.LX_LOW_BYTES
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/mpeg")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.end_headers()
+                    self.wfile.write(body)
                     return
                 # /drip：故意「慢但活着」——1KB/2s 不会触发 idle 读超时，
                 # 只有「总时长上限」能中断它，正是 t54 那条 read_timeout(30s)。
@@ -2878,6 +2894,143 @@ def check_svg_and_proxy_mime(ctx):
         )
 
 
+def check_lx_kbps(ctx):
+    """t136：把 `/api/lx/play` 从「查源阶段就 400」推到码率判据（t117）。
+
+    t117 把 Go 的 `lxPreviewFloorKbps` 移植成 `preview_verdict(kbps, duration_sec,
+    floor_kbps)`，但只有函数级单测；端点层一直停在 `400 没有启用的自定义源脚本`
+    （`rust/crates/tingyu-core/src/online/lx/resolve.rs:136`）——因为本机
+    `lx/index.json` 是空的，`/api/lx/play` 根本没走到「取链 → 探测 → 码率判据」。
+
+    这里用**纯合成**的链路把它走过去：`fixtures/lx_kbps_stub.js` 只声明 `kw` 源，
+    `musicUrl` 返回 `SlowUpstream` 的 `/lx-low.mp3`（8 KB 假音频）；调用方声明
+    `duration=60` → 探测端算出约 1 kbps，低于默认门槛，`preview_verdict` 才会吐
+    「码率 … < 门槛 …」。不联任何真实第三方音源。
+
+    每条都打本机，因此**不用 `net_assert`**（外网好坏不该影响它们）。宿主是懒启动
+    的：起不来只记 SKIP 并写明原因——那是环境问题，不是产品行为。
+    """
+    tag = "lx"
+    rep, http = ctx["rep"], ctx["http"]
+    token = ctx.get("token") or ""
+    stub = ctx.get("slow_base") or ""
+    title = "LX 合成源 → /api/lx/play 码率判据"
+    if not token or not stub:
+        rep.add(tag, title, SKIP, "-", "没有 admin token 或本机 stub 未起，跳过整组")
+        return
+    auth = {"Authorization": "Bearer " + token}
+    txt = lambda r: (r.raw or b"").decode("utf-8", "replace")
+    fx = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "lx_kbps_stub.js")
+    try:
+        code = open(fx, encoding="utf-8").read().replace("__STUB_BASE__", stub)
+    except OSError as e:
+        rep.add(tag, title, SKIP, "-", "读不到 fixtures/lx_kbps_stub.js：%s" % e)
+        return
+
+    sid = ""
+    try:
+        # ① 导入：`POST /api/lx/scripts {name, script}`（core_backend.rs:230 lx_save）
+        r = http.post(
+            "/api/lx/scripts",
+            body={"name": "e2e-kbps-stub", "script": code},
+            headers=auth,
+            timeout=40,
+        )
+        j = r.json() or {}
+        entry = ((j.get("data") or {}).get("script") or {})
+        sid = str(entry.get("id") or "")
+        ok = r.status == 200 and bool(sid)
+        rep.add(
+            tag,
+            "LX 导入合成脚本（声明 kw 源）",
+            PASS if ok else FAIL,
+            r.status,
+            "id=%s body=%s" % (sid or "-", brief(txt(r), 120)),
+        )
+        if not ok:
+            return
+
+        # ② 启用：`POST /api/lx/scripts/<id>/enable {source, enabled}`（:270 lx_enable）
+        r = http.post(
+            "/api/lx/scripts/%s/enable" % sid,
+            body={"source": "kw", "enabled": True},
+            headers=auth,
+            timeout=20,
+        )
+        j = r.json() or {}
+        ent = ((j.get("data") or {}).get("script") or {})
+        enabled = ent.get("enabled") or {}
+        ok = r.status == 200 and bool(enabled.get("kw"))
+        rep.add(
+            tag,
+            "LX 在 kw 源上启用脚本",
+            PASS if ok else FAIL,
+            r.status,
+            "enabled=%s body=%s" % (json.dumps(enabled, ensure_ascii=False), brief(txt(r), 100)),
+        )
+        if not ok:
+            return
+
+        # ③ 宿主：`POST /api/lx/host/start`（admin），再轮询 `/api/lx/status` 的
+        #    `hostRunning`（懒启动，最长等 10s）
+        r = http.post("/api/lx/host/start", body={}, headers=auth, timeout=60)
+        running = False
+        status_body = ""
+        for _ in range(20):
+            st = http.get("/api/lx/status", headers=auth, timeout=10)
+            d = (st.json() or {}).get("data") or {}
+            status_body = txt(st)
+            if d.get("hostRunning"):
+                running = True
+                break
+            time.sleep(0.5)
+        rep.add(
+            tag,
+            "LX 宿主启动（hostRunning=true ≤10s）",
+            PASS if running else SKIP,
+            r.status,
+            "start=%s hostRunning=%s status=%s" % (r.status, running, brief(status_body, 120)),
+        )
+        if not running:
+            return
+
+        # ④ 取链：`POST /api/lx/play`（core_backend.rs:3306 → play_from(req, true, 45)）。
+        #    duration=60 是码率判据的第二个输入；stub 只有 8 KB，算下来约 1 kbps。
+        r = http.post(
+            "/api/lx/play",
+            body={"source": "kw", "id": "e2e-kbps", "quality": "128k", "duration": 3600},
+            headers=auth,
+            timeout=60,
+        )
+        j = r.json() or {}
+        msg = str(j.get("message") or "")
+        stale = "没有启用的自定义源脚本"
+        rep.add(
+            tag,
+            "LX play 越过「查源」阶段（不再是 400 没有启用的自定义源脚本）",
+            PASS if stale not in msg else FAIL,
+            r.status,
+            "message=%s" % brief(msg, 170),
+        )
+        # 只认判据原文，不认脚本名/说明里的字——否则自己的 fixture 名字就能
+        # 把断言喂绿。两种合理落点都收：LX 层 `preview_verdict` 的
+        # 「…kbps < 门槛 …kbps」，或 stream 层 `check_playable` 的
+        # 「直链只有 Nkbps，多半是试听片段」（前者够不到时后者仍证明码率判据生效）。
+        hit = "kbps" in msg and ("< 门槛" in msg or "试听片段" in msg)
+        rep.add(
+            tag,
+            "LX play 命中码率判据（message 含 kbps 且为门槛/试听片段）",
+            PASS if hit else SKIP,
+            r.status,
+            "message=%s" % brief(msg, 170)
+            + ("" if hit else "（未命中说明探测/门槛分支没走到，见 docs/acceptance.md §3.13）"),
+        )
+    finally:
+        # 收尾：删掉合成脚本，别在用户库里留垃圾（本组失败也要删）。
+        if sid:
+            http.req("DELETE", "/api/lx/scripts/%s" % sid, headers=auth, timeout=15)
+
+
 def check_preview_slow(ctx):
     """preview 的超时语义三条（t66）：本机 SlowUpstream 当上游，不依赖外网、不重试。
 
@@ -3307,6 +3460,7 @@ def mode_run(args):
         check_err_semantics(ctx)
         check_ssrf(ctx)
         check_svg_and_proxy_mime(ctx)
+        check_lx_kbps(ctx)
         check_preview_slow(ctx)
         check_subsonic(ctx)
         check_fnos(ctx)

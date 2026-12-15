@@ -184,6 +184,7 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 /// 内存里一次算完（小文件、单测、内嵌资产校验）。
+#[cfg(test)]
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);

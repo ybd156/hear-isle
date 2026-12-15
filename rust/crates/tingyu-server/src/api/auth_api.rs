@@ -19,7 +19,6 @@ use super::{admin, auth, json_body, St};
 use crate::auth::{is_local_ip, origin_ok};
 use crate::envelope::{ok, ApiError};
 use crate::guard::DEFAULT_PW_HINT;
-use crate::state::AppState;
 
 const TOKEN_TTL: i64 = 30 * 86_400;
 const MAX_LOGIN_BODY: usize = 1 << 20;
@@ -386,9 +385,4 @@ pub async fn reset_user_password(
     st.clear_tokens_for(&name);
     st.db.save();
     Ok(ok(json!({"ok": true})))
-}
-
-/// 供 compat 层复用：按 token 拿用户（不做信封）。
-pub fn user_of(st: &AppState, token: &str) -> Option<User> {
-    st.token_user(token)
 }

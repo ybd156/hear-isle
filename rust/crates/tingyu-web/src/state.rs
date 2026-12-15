@@ -76,6 +76,9 @@ impl PlayMode {
 pub struct Store {
     pub user: RwSignal<Option<String>>,
     pub admin: RwSignal<bool>,
+    /// `/api/auth/me` 的结论是否已经拿到。路由守卫要等它——否则 admin 深链
+    /// `#/settings` 会在 me 返回前被当成普通用户踢回首页。
+    pub auth_ready: RwSignal<bool>,
     pub route: RwSignal<Route>,
     pub queue: RwSignal<Vec<Track>>,
     pub qindex: RwSignal<i32>,
@@ -87,6 +90,9 @@ pub struct Store {
     pub mode: RwSignal<PlayMode>,
     pub favs: RwSignal<HashSet<String>>,
     pub settings: RwSignal<Settings>,
+    /// 设置保存失败时，把「哪个字段 → 服务端原话」挂在这里，字段内联显示
+    /// （`aria-invalid` + 文案）。成功保存后清空，所以不会长期留在界面上。
+    pub settings_err: RwSignal<Option<(String, String)>>,
     pub toast: RwSignal<Option<String>>,
     pub sidebar: RwSignal<bool>,
     pub lyrics_open: RwSignal<bool>,
@@ -94,6 +100,10 @@ pub struct Store {
     pub lyric_lines: RwSignal<Vec<(f64, String)>>,
     pub lyric_idx: RwSignal<i32>,
     pub lyric_for: RwSignal<String>,
+    /// 歌词偏移（秒）：正值 = 歌词提前。全局共用，存 `localStorage`。
+    pub lyric_offset: RwSignal<f64>,
+    /// 没有时间轴时的兜底纯文本（解析失败不退化成「没有歌词」）。
+    pub lyric_plain: RwSignal<String>,
     pub autosave: RwSignal<bool>,
     pub confirm: RwSignal<Option<Confirm>>,
     pub prompt: RwSignal<Option<Prompt>>,
@@ -101,6 +111,11 @@ pub struct Store {
     pub pl_pick: RwSignal<Option<Vec<String>>>,
     /// 递增计数：任何需要整页重取的数据都靠它触发
     pub reload: RwSignal<u32>,
+    /// 睡眠定时器状态。**不持久化**（理由见 `sleep.rs` 文件头：跨会话的定时器会让人
+    /// 第二天打开页面莫名其妙暂停）。
+    pub sleep: RwSignal<crate::sleep::Kind>,
+    /// 播放条「睡眠定时」菜单是否展开
+    pub sleep_open: RwSignal<bool>,
 }
 
 impl Store {
@@ -111,6 +126,7 @@ impl Store {
         Store {
             user: RwSignal::new(None),
             admin: RwSignal::new(false),
+            auth_ready: RwSignal::new(false),
             route: RwSignal::new(Route::Home),
             queue: RwSignal::new(Vec::new()),
             qindex: RwSignal::new(-1),
@@ -122,6 +138,7 @@ impl Store {
             mode: RwSignal::new(PlayMode::Loop),
             favs: RwSignal::new(HashSet::new()),
             settings: RwSignal::new(Settings::default()),
+            settings_err: RwSignal::new(None),
             toast: RwSignal::new(None),
             sidebar: RwSignal::new(false),
             lyrics_open: RwSignal::new(false),
@@ -129,11 +146,15 @@ impl Store {
             lyric_lines: RwSignal::new(Vec::new()),
             lyric_idx: RwSignal::new(-1),
             lyric_for: RwSignal::new(String::new()),
+            lyric_offset: RwSignal::new(crate::lyrics::load_offset()),
+            lyric_plain: RwSignal::new(String::new()),
             autosave: RwSignal::new(true),
             confirm: RwSignal::new(None),
             prompt: RwSignal::new(None),
             pl_pick: RwSignal::new(None),
             reload: RwSignal::new(0),
+            sleep: RwSignal::new(crate::sleep::Kind::Off),
+            sleep_open: RwSignal::new(false),
         }
     }
 
@@ -264,6 +285,8 @@ impl Store {
         ls_del(TOKEN_KEY);
         self.user.set(None);
         self.admin.set(false);
+        // 换个人登录不该看到上一个人的队列
+        crate::persist::clear();
         self.queue.set(Vec::new());
         self.qindex.set(-1);
         self.playing.set(false);
@@ -371,10 +394,14 @@ pub fn bootstrap(s: Store) {
                 Ok(me) => {
                     s.user.set(Some(me.user));
                     s.admin.set(me.admin);
+                    s.auth_ready.set(true);
+                    // 登录态有效 → 把上次的队列/进度复位（不自动播放）
+                    crate::persist::restore(s);
                 }
                 Err(_) => {
                     api::set_token("");
                     ls_del(TOKEN_KEY);
+                    s.auth_ready.set(true);
                 }
             }
         }

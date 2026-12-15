@@ -35,9 +35,6 @@ impl ApiError {
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, message)
     }
-    pub fn too_many(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::TOO_MANY_REQUESTS, message)
-    }
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
     }
@@ -78,16 +75,6 @@ pub fn ok<T: Serialize>(data: T) -> Response {
     ok_status(StatusCode::OK, data)
 }
 
-/// 已经是 `Value` 的数据（省一次序列化）。
-pub fn ok_value(data: Value) -> Response {
-    json_response(StatusCode::OK, json!({"code": 0, "message": "ok", "data": data}))
-}
-
-/// `{"ok":true}`
-pub fn ok_true() -> Response {
-    ok(json!({"ok": true}))
-}
-
 /// `writeErr(w, status, msg)` —— 注意：**没有 data 字段**。
 pub fn err_response(status: StatusCode, message: &str) -> Response {
     json_response(
@@ -110,14 +97,6 @@ pub fn text_error(status: StatusCode, message: &str) -> Response {
     );
     resp.headers_mut()
         .insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    resp
-}
-
-/// 空 404（封面查不到时 Go 版回的就是空体）。
-pub fn empty(status: StatusCode) -> Response {
-    let mut resp = status.into_response();
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
 }
 

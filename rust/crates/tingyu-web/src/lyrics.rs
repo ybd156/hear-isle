@@ -7,6 +7,46 @@ use wasm_bindgen::JsCast;
 use crate::api;
 use crate::state::Store;
 
+/// 偏移量存这里；**正值 = 歌词提前**（现场常见「歌词慢半拍」用它救）。
+pub const OFFSET_KEY: &str = "ty_lyric_offset";
+pub const OFFSET_STEP: f64 = 0.5;
+/// 最多 ±10s：再大就不是「校准」而是对错歌词了。
+pub const OFFSET_LIMIT: f64 = 10.0;
+
+pub fn load_offset() -> f64 {
+    crate::util::ls_get(OFFSET_KEY)
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .clamp(-OFFSET_LIMIT, OFFSET_LIMIT)
+}
+
+fn round_step(v: f64) -> f64 {
+    (v / OFFSET_STEP).round() * OFFSET_STEP
+}
+
+/// 调整偏移并立刻重算高亮（`-2` 是「与任何行都不相等」的哨兵，强制下一帧重算）。
+pub fn set_offset(s: Store, delta: f64) {
+    let v = round_step((s.lyric_offset.get_untracked() + delta).clamp(-OFFSET_LIMIT, OFFSET_LIMIT));
+    s.lyric_offset.set(v);
+    crate::util::ls_set(OFFSET_KEY, &format!("{v:.2}"));
+    s.lyric_idx.set(-2);
+    tick(s);
+}
+
+pub fn reset_offset(s: Store) {
+    s.lyric_offset.set(0.0);
+    crate::util::ls_set(OFFSET_KEY, "0.00");
+    s.lyric_idx.set(-2);
+    tick(s);
+}
+
+/// 点某一行 = 把播放头挪到这一行**真正响起**的时刻（要抵消偏移）。
+pub fn seek_line(s: Store, t: f64) {
+    let at = (t - s.lyric_offset.get_untracked()).max(0.0);
+    crate::player::seek(s, at);
+}
+
 #[derive(Deserialize, Default)]
 struct LyricResp {
     #[serde(default)]
@@ -19,8 +59,6 @@ struct LyricResp {
     translated: String,
     #[serde(default)]
     tlyric: String,
-    #[serde(default)]
-    source: String,
 }
 
 fn parse_ts(tag: &str) -> Option<f64> {
@@ -91,6 +129,13 @@ pub fn load(s: Store, track_id: String) {
             return; // 已经切歌
         }
         let lines = parse_lrc(&raw);
+        // 有 `[mm:ss]` 时间轴就按行渲染；没有（纯文本 / 解析失败 / 空）就走纯文本兜底。
+        let plain = if lines.is_empty() {
+            raw.trim().to_string()
+        } else {
+            String::new()
+        };
+        s.lyric_plain.set(plain);
         s.lyric_lines.set(lines);
         s.lyric_idx.set(-1);
     });
@@ -103,6 +148,7 @@ pub fn tick(s: Store) {
         return;
     }
     let pos = s.pos.get_untracked() + 0.18;
+    let pos = pos + s.lyric_offset.get_untracked();
     let mut idx: i32 = -1;
     for (i, (t, _)) in lines.iter().enumerate() {
         if *t <= pos {

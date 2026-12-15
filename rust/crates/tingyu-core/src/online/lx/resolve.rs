@@ -68,6 +68,15 @@ pub trait LxHost: Send + Sync {
 
     /// 记一次成功/失败。
     fn record(&self, script_id: &str, source: &str, ok: bool);
+
+    /// 直链码率门槛（kbps，`0` = 不判）。
+    ///
+    /// 判据本身放在 `try_script` 里用 [`super::preview_verdict`] 判一次，
+    /// `check_playable` 只负责探测（能不能连、多大、什么类型）。默认值与
+    /// `DEFAULT_MIN_KBPS` 一致；`LxEngine` 用 `cfg.min_kbps`（`SY_PREVIEW_MIN_KBPS`）覆盖。
+    fn floor_kbps(&self) -> f64 {
+        super::DEFAULT_MIN_KBPS
+    }
 }
 
 /// 一次取链请求。
@@ -284,18 +293,43 @@ async fn try_script(
         .and_then(result_url)
         .ok_or_else(|| (format!("{label} 没有返回可用的直链"), true))?;
 
+    // 带上来源（`kw`/`tx`…）：拒绝原因要能直接告诉用户是哪家给的直链，
+    // 否则「码率 < 门槛」这类判据在 30 个源里无从定位（t117）。
+    let src = q.source.trim();
+    let origin = if src.is_empty() {
+        String::new()
+    } else {
+        format!("[{src}] ")
+    };
+
+    // 码率门槛（t117，对齐 Go 的 `lxPreviewFloorKbps`）：判据只在这里判一次。
+    // `check_playable` 只做探测（能不能连、多大、什么类型）—— `LxEngine` 把
+    // stream 侧的门槛设成 0，阈值唯一来源是 `cfg.min_kbps`，避免两套数各拦一半。
+    let floor = host.floor_kbps();
+    let verdict = |meta: &crate::online::stream::LinkMeta| {
+        super::preview_verdict(meta.bitrate_kbps(q.duration), q.duration, floor)
+    };
+
     // 直链可用性：不行就试一次镜像
     match host.check_playable(&url, q.duration, budget).await {
-        Ok(meta) => Ok(Link {
-            url,
-            quality,
-            script: script.name.clone(),
-            script_id: script.id.clone(),
-            size: meta.size,
-        }),
+        Ok(meta) => {
+            if let Some(reason) = verdict(&meta) {
+                return Err((format!("{label} {origin}{reason}"), true));
+            }
+            Ok(Link {
+                url,
+                quality,
+                script: script.name.clone(),
+                script_id: script.id.clone(),
+                size: meta.size,
+            })
+        }
         Err(first) => {
             if let Some(mirrored) = mirror_url(&url) {
                 if let Ok(meta) = host.check_playable(&mirrored, q.duration, budget).await {
+                    if let Some(reason) = verdict(&meta) {
+                        return Err((format!("{label} {origin}{reason}"), true));
+                    }
                     return Ok(Link {
                         url: mirrored,
                         quality,
@@ -305,7 +339,7 @@ async fn try_script(
                     });
                 }
             }
-            Err((format!("{label} {}", first.message()), true))
+            Err((format!("{label} {origin}{}", first.message()), true))
         }
     }
 }
@@ -344,6 +378,9 @@ mod tests {
         invokes: Mutex<Vec<String>>,
         /// 每次 invoke 收到的 `info` 原文（验协议形状用）
         infos: Mutex<Vec<serde_json::Value>>,
+        /// 码率门槛（kbps，`0` = 不判）。默认不判：这些用例验的是调度与降级，
+        /// 码率判据由 `low_bitrate_link_is_rejected_with_source` 单独验。
+        floor: f64,
     }
 
     impl FakeHost {
@@ -356,6 +393,7 @@ mod tests {
                 records: Mutex::new(Vec::new()),
                 invokes: Mutex::new(Vec::new()),
                 infos: Mutex::new(Vec::new()),
+                floor: 0.0,
             }
         }
         fn reply(mut self, id: &str, url: &str) -> Self {
@@ -373,6 +411,10 @@ mod tests {
             self.playable.insert(url.to_string(), ok);
             self
         }
+        fn floor(mut self, kbps: f64) -> Self {
+            self.floor = kbps;
+            self
+        }
         fn records(&self) -> Vec<(String, bool)> {
             self.records.lock().map(|v| v.clone()).unwrap_or_default()
         }
@@ -387,6 +429,9 @@ mod tests {
     impl LxHost for FakeHost {
         fn enabled_for(&self, _source: &str) -> OnlineResult<Vec<EnabledScript>> {
             Ok(self.scripts.clone())
+        }
+        fn floor_kbps(&self) -> f64 {
+            self.floor
         }
         fn source_decl(&self, script_id: &str, _source: &str) -> Option<ScriptSource> {
             self.decls.get(script_id).cloned()
@@ -441,6 +486,23 @@ mod tests {
 
     fn q() -> LinkQuery {
         LinkQuery::new("wy", "123", "同花顺", "某某").with_duration(200)
+    }
+
+    /// t117：码率门槛在取链层判（与 Go 的 `lxPreviewFloorKbps` 同构），
+    /// 且拒绝原因必须带来源 —— 30 个源里不写来源就无从定位。
+    #[tokio::test]
+    async fn low_bitrate_link_is_rejected_with_source() {
+        let host = FakeHost::new(vec![script("s1", "甲", "/a.js")])
+            .reply("s1", "https://a.test/1.flac")
+            .floor(64.0);
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(10));
+        let err = link_for(&host, &cfg, &q(), &budget).await.unwrap_err();
+        assert_eq!(err.kind(), ErrKind::NotFound);
+        let msg = err.message();
+        assert!(msg.contains("[wy]"), "原因要带来源：{msg}");
+        assert!(msg.contains("门槛 64kbps"), "原因要带门槛：{msg}");
+        assert!(msg.contains("SY_PREVIEW_MIN_KBPS"), "原因要给出改法：{msg}");
     }
 
     #[tokio::test]

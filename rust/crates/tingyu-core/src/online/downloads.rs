@@ -18,12 +18,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, Semaphore};
+use tokio::sync::{broadcast, watch, Semaphore};
 
 use crate::online::budget::CancelToken;
 use crate::online::error::{ErrKind, OnlineError, OnlineResult};
@@ -34,6 +34,8 @@ use super::download_meta::{ext_of, unique_path};
 pub const DEFAULT_MAX_QUEUE: usize = 200;
 /// 默认并发下载数。
 pub const DEFAULT_CONCURRENCY: usize = 3;
+/// 并发上限（再高也吃不满带宽，只会把磁盘/连接数拖垮）。
+pub const MAX_CONCURRENCY: usize = 8;
 /// 默认最大尝试次数（含首次）。
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
 /// 退避基数。
@@ -47,7 +49,11 @@ pub const PART_SUFFIX: &str = ".part";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TaskState {
+    /// 等并发额度（不占 HTTP 连接）。
     Queued,
+    /// 全局暂停：流已经断掉，`.part` 留着等恢复（与 `Queued` 的区别是
+    /// 前者在等额度、后者在等人按 resume）。
+    Paused,
     Running,
     Done,
     Failed,
@@ -57,7 +63,8 @@ pub enum TaskState {
 impl TaskState {
     pub fn as_str(self) -> &'static str {
         match self {
-            TaskState::Queued => "queued",
+            TaskState::Queued => "pending",
+            TaskState::Paused => "paused",
             TaskState::Running => "running",
             TaskState::Done => "done",
             TaskState::Failed => "failed",
@@ -72,7 +79,7 @@ impl TaskState {
 
     /// 是否还占着并发额度。
     pub fn is_active(self) -> bool {
-        matches!(self, TaskState::Queued | TaskState::Running)
+        matches!(self, TaskState::Queued | TaskState::Paused | TaskState::Running)
     }
 }
 
@@ -191,6 +198,7 @@ pub struct DownloadEvent {
 #[serde(rename_all = "camelCase")]
 pub struct QueueStats {
     pub queued: i32,
+    pub paused: i32,
     pub running: i32,
     pub done: i32,
     pub failed: i32,
@@ -201,7 +209,74 @@ pub struct QueueStats {
 
 impl QueueStats {
     pub fn active(&self) -> i32 {
-        self.queued + self.running
+        self.queued + self.paused + self.running
+    }
+}
+
+/// 全局字节令牌桶（下载限速）。
+///
+/// 只做「按块摊平」这一件事：每个写盘块记一次账，超出额度就 sleep 到该有的
+/// 时间点。刻意不用精确到毫秒的令牌数——下载是长流，1 秒粒度完全够用，
+/// 而且 sleep 被 pause/取消打断时不会留下负额度。
+pub struct RateLimiter {
+    kbps: AtomicU32,
+    state: Mutex<RateState>,
+}
+
+#[derive(Default)]
+struct RateState {
+    /// 本轮计费窗口的起点（第一次记账时建立）。
+    start: Option<tokio::time::Instant>,
+    /// 本窗口已记账的字节数。
+    bytes: u64,
+}
+
+impl RateLimiter {
+    pub fn new(kbps: u32) -> Self {
+        RateLimiter {
+            kbps: AtomicU32::new(kbps),
+            state: Mutex::new(RateState::default()),
+        }
+    }
+
+    pub fn kbps(&self) -> u32 {
+        self.kbps.load(Ordering::Relaxed)
+    }
+
+    /// 改额度；0 表示不限。改完重置计费窗口（否则新额度会拿旧账惩罚用户）。
+    pub fn set_kbps(&self, kbps: u32) {
+        self.kbps.store(kbps, Ordering::Relaxed);
+        let mut st = match self.state.lock() {
+            Ok(v) => v,
+            Err(e) => e.into_inner(),
+        };
+        st.start = None;
+        st.bytes = 0;
+    }
+
+    /// 记 `bytes` 个字节；超出额度就睡到该有的时间点。
+    pub async fn throttle(&self, bytes: u64) {
+        let kbps = self.kbps.load(Ordering::Relaxed);
+        if kbps == 0 || bytes == 0 {
+            return;
+        }
+        let per_sec = u64::from(kbps) * 1024;
+        let wait = {
+            let mut st = match self.state.lock() {
+                Ok(v) => v,
+                Err(e) => e.into_inner(),
+            };
+            let now = tokio::time::Instant::now();
+            let start = *st.start.get_or_insert(now);
+            st.bytes = st.bytes.saturating_add(bytes);
+            let elapsed = now.saturating_duration_since(start);
+            let expected = Duration::from_secs_f64(st.bytes as f64 / per_sec as f64);
+            expected.saturating_sub(elapsed)
+        };
+        if wait > Duration::ZERO {
+            // 单次最多睡 1s：再长的话 pause/取消要等太久才生效。
+            tokio::time::sleep(wait.min(Duration::from_secs(1))).await;
+        }
     }
 }
 
@@ -237,6 +312,8 @@ pub type VerifyFn = Arc<dyn Fn(&Path, &FetchOutcome) -> OnlineResult<()> + Send 
 #[derive(Debug, Clone)]
 pub struct QueueConfig {
     pub concurrency: usize,
+    /// 全局限速（KB/s），0 = 不限。
+    pub rate_kbps: u32,
     pub max_queue: usize,
     pub max_attempts: u32,
     pub backoff_base: Duration,
@@ -248,6 +325,7 @@ impl Default for QueueConfig {
     fn default() -> Self {
         QueueConfig {
             concurrency: DEFAULT_CONCURRENCY,
+            rate_kbps: 0,
             max_queue: DEFAULT_MAX_QUEUE,
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             backoff_base: DEFAULT_BACKOFF_BASE,
@@ -264,7 +342,12 @@ impl QueueConfig {
     }
 
     pub fn with_concurrency(mut self, n: usize) -> Self {
-        self.concurrency = n.max(1);
+        self.concurrency = n.clamp(1, MAX_CONCURRENCY);
+        self
+    }
+
+    pub fn with_rate_kbps(mut self, kbps: u32) -> Self {
+        self.rate_kbps = kbps;
         self
     }
 }
@@ -297,6 +380,14 @@ pub struct Queue {
     /// 用 `Arc` 包一层，好让进度回调跨任务持有（回调里只做很短的加锁）。
     inner: Arc<Mutex<Inner>>,
     permits: Arc<Semaphore>,
+    /// 当前并发上限（`set_concurrency` 会改）。
+    concurrency: AtomicU64,
+    /// 全局暂停开关。
+    paused: AtomicBool,
+    /// 暂停状态广播：`true` = 暂停。任务在等额度、下载中都用它等待/中断。
+    pause_tx: watch::Sender<bool>,
+    /// 限速器（与 `HttpDownloader` 共用同一个实例）。
+    rate: Mutex<Arc<RateLimiter>>,
     events: broadcast::Sender<DownloadEvent>,
     idle: Arc<tokio::sync::Notify>,
     in_flight: AtomicU64,
@@ -305,8 +396,14 @@ pub struct Queue {
 impl Queue {
     pub fn new(cfg: QueueConfig, downloader: Arc<dyn Downloader>, verify: VerifyFn) -> Arc<Queue> {
         let (events, _) = broadcast::channel(256);
+        let (pause_tx, _) = watch::channel(false);
+        let concurrency = cfg.concurrency.clamp(1, MAX_CONCURRENCY);
         Arc::new(Queue {
-            permits: Arc::new(Semaphore::new(cfg.concurrency.max(1))),
+            permits: Arc::new(Semaphore::new(concurrency)),
+            concurrency: AtomicU64::new(concurrency as u64),
+            paused: AtomicBool::new(false),
+            pause_tx,
+            rate: Mutex::new(Arc::new(RateLimiter::new(cfg.rate_kbps))),
             cfg,
             downloader,
             verify,
@@ -324,6 +421,149 @@ impl Queue {
 
     pub fn config(&self) -> &QueueConfig {
         &self.cfg
+    }
+
+    /// 当前并发上限。
+    pub fn concurrency(&self) -> usize {
+        self.concurrency.load(Ordering::SeqCst) as usize
+    }
+
+    /// 运行时改并发上限（1..=8）。超出部分等正在跑的任务自然还回额度后再收走，
+    /// 不会砍断正在进行的下载。
+    pub fn set_concurrency(&self, n: usize) {
+        let want = n.clamp(1, MAX_CONCURRENCY);
+        let cur = self.concurrency.load(Ordering::SeqCst) as usize;
+        if want == cur {
+            return;
+        }
+        self.concurrency.store(want as u64, Ordering::SeqCst);
+        if want > cur {
+            self.permits.add_permits(want - cur);
+            return;
+        }
+        let sem = self.permits.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            for _ in 0..(cur - want) {
+                match sem.clone().acquire_owned().await {
+                    Ok(p) => held.push(p),
+                    Err(_) => break,
+                }
+            }
+            // 有意不放回：这些额度就是从池子里永久拿掉的。
+            for p in held {
+                p.forget();
+            }
+        });
+    }
+
+    /// 共享同一个限速器（`HttpDownloader` 也要用它，否则只在队列里记账没用）。
+    pub fn rate_limiter(&self) -> Arc<RateLimiter> {
+        match self.rate.lock() {
+            Ok(v) => Arc::clone(&v),
+            Err(e) => Arc::clone(&e.into_inner()),
+        }
+    }
+
+    pub fn install_limiter(&self, limiter: Arc<RateLimiter>) {
+        match self.rate.lock() {
+            Ok(mut v) => *v = limiter,
+            Err(e) => *e.into_inner() = limiter,
+        }
+    }
+
+    pub fn rate_kbps(&self) -> u32 {
+        self.rate_limiter().kbps()
+    }
+
+    pub fn set_rate_kbps(&self, kbps: u32) {
+        self.rate_limiter().set_kbps(kbps);
+    }
+
+    /// 全局是否暂停。
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    /// 全局暂停：在跑的流会被立刻打断（`.part` 保留），排队的直接标 `paused`。
+    /// 返回 true 表示状态真的从「未暂停」翻成「暂停」。
+    pub fn pause(&self) -> bool {
+        if self.paused.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let _ = self.pause_tx.send(true);
+        let snaps: Vec<TaskSnapshot> = {
+            let mut inner = match self.inner.lock() {
+                Ok(v) => v,
+                Err(e) => e.into_inner(),
+            };
+            inner
+                .tasks
+                .values_mut()
+                .filter(|t| t.snap.state == TaskState::Queued)
+                .map(|t| {
+                    t.snap.state = TaskState::Paused;
+                    t.snap.clone()
+                })
+                .collect()
+        };
+        for s in &snaps {
+            self.emit(s);
+        }
+        true
+    }
+
+    /// 全局恢复：`paused` 的任务重新排队，从 `.part` 的续传点接着下。
+    pub fn resume(&self) -> bool {
+        if !self.paused.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        let snaps: Vec<TaskSnapshot> = {
+            let mut inner = match self.inner.lock() {
+                Ok(v) => v,
+                Err(e) => e.into_inner(),
+            };
+            inner
+                .tasks
+                .values_mut()
+                .filter(|t| t.snap.state == TaskState::Paused)
+                .map(|t| {
+                    t.snap.state = TaskState::Queued;
+                    t.snap.clone()
+                })
+                .collect()
+        };
+        let _ = self.pause_tx.send(false);
+        for s in &snaps {
+            self.emit(s);
+        }
+        true
+    }
+
+    /// 等到全局不再暂停。
+    async fn wait_unpaused(&self) {
+        if !self.is_paused() {
+            return;
+        }
+        let mut rx = self.pause_tx.subscribe();
+        while *rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// 暂停信号：已经暂停时立刻返回，否则等下一次翻成 `true`。
+    async fn pause_signal(&self) {
+        let mut rx = self.pause_tx.subscribe();
+        loop {
+            if *rx.borrow_and_update() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     /// 入队。返回任务 id。
@@ -365,7 +605,13 @@ impl Queue {
             singer: req.singer.clone(),
             album: req.album.clone(),
             quality: req.quality.clone(),
-            state: TaskState::Queued,
+            // 全局暂停期间入队的任务不会去抢额度，直接就是 paused，
+            // 前端一眼能看出「它在等人按 resume」而不是「卡在排队」。
+            state: if self.is_paused() {
+                TaskState::Paused
+            } else {
+                TaskState::Queued
+            },
             created_at: now_secs(),
             path: final_path.to_string_lossy().to_string(),
             ..Default::default()
@@ -406,8 +652,8 @@ impl Queue {
             return false;
         }
         task.cancel.cancel();
-        // 排队中的直接落终态；进行中的由 run_task 收尾
-        if task.snap.state == TaskState::Queued {
+        // 排队/暂停中的直接落终态；进行中的由 run_task 收尾
+        if matches!(task.snap.state, TaskState::Queued | TaskState::Paused) {
             task.snap.state = TaskState::Cancelled;
             task.snap.ended_at = now_secs();
             task.snap.error = "已取消".to_string();
@@ -467,6 +713,7 @@ impl Queue {
         for t in inner.tasks.values() {
             match t.snap.state {
                 TaskState::Queued => s.queued += 1,
+                TaskState::Paused => s.paused += 1,
                 TaskState::Running => s.running += 1,
                 TaskState::Done => s.done += 1,
                 TaskState::Failed => s.failed += 1,
@@ -554,79 +801,96 @@ impl Queue {
     }
 
     async fn run_task(self: Arc<Self>, id: String) {
-        // 拿并发额度；拿不到就一直排队（Semaphore 是公平的，FIFO）
-        let permit = match self.permits.clone().acquire_owned().await {
-            Ok(p) => p,
-            Err(_) => {
-                self.finish(&id, TaskState::Failed, "队列已关闭");
-                return;
-            }
-        };
+        // 外层是「全局闸门」：每次进循环都先确认没被暂停、再抢一个并发额度。
+        // 暂停恢复后会重新走一遍，续传点由 `.part` 的长度决定。
+        'gate: loop {
+            self.wait_unpaused().await;
 
-        // 排队期间被取消了就别干了
-        let (cancel, req, part, final_path) = {
-            let inner = match self.inner.lock() {
-                Ok(v) => v,
-                Err(e) => e.into_inner(),
+            // 拿并发额度；拿不到就一直排队（Semaphore 是公平的，FIFO）
+            let permit = match self.permits.clone().acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => {
+                    self.finish(&id, TaskState::Failed, "队列已关闭");
+                    break 'gate;
+                }
             };
-            match inner.tasks.get(&id) {
-                Some(t) if t.snap.state == TaskState::Queued => {
-                    (t.cancel.clone(), t.req.clone(), t.part.clone(), t.final_path.clone())
-                }
-                _ => {
-                    drop(inner);
-                    drop(permit);
-                    self.settle_idle();
-                    return;
-                }
-            }
-        };
-
-        self.update(&id, |s| {
-            s.state = TaskState::Running;
-            s.started_at = now_secs();
-        });
-
-        if req.url.trim().is_empty() {
-            self.finish(&id, TaskState::Failed, "没有可用的直链");
-            drop(permit);
-            self.settle_idle();
-            return;
-        }
-
-        if let Some(dir) = final_path.parent() {
-            if let Err(e) = tokio::fs::create_dir_all(dir).await {
-                self.finish(&id, TaskState::Failed, format!("创建目录失败：{e}"));
+            // 抢额度期间可能刚好被暂停：额度还回去，回到闸门重新等
+            if self.is_paused() {
                 drop(permit);
-                self.settle_idle();
-                return;
+                continue 'gate;
             }
-        }
 
-        let mut attempt = 0u32;
-        let mut verify_fails = 0u32;
-        loop {
-            attempt += 1;
-            self.update(&id, |s| s.attempts = attempt);
+            // 排队期间被取消（或已终止）就别干了
+            let (cancel, req, part, final_path) = {
+                let inner = match self.inner.lock() {
+                    Ok(v) => v,
+                    Err(e) => e.into_inner(),
+                };
+                match inner.tasks.get(&id) {
+                    Some(t) if matches!(t.snap.state, TaskState::Queued | TaskState::Paused) => {
+                        (t.cancel.clone(), t.req.clone(), t.part.clone(), t.final_path.clone())
+                    }
+                    _ => {
+                        drop(inner);
+                        drop(permit);
+                        break 'gate;
+                    }
+                }
+            };
 
-            let resume_from = tokio::fs::metadata(&part)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0);
-            let progress = self.progress_hook(&id);
-            let got = self
-                .downloader
-                .download(
-                    &req.url,
-                    &req.headers,
-                    &part,
-                    resume_from,
-                    progress,
-                    cancel.clone(),
-                )
-                .await;
+            self.update(&id, |s| {
+                s.state = TaskState::Running;
+                if s.started_at == 0 {
+                    s.started_at = now_secs();
+                }
+            });
 
-            match got {
+            if req.url.trim().is_empty() {
+                self.finish(&id, TaskState::Failed, "没有可用的直链");
+                drop(permit);
+                break 'gate;
+            }
+
+            if let Some(dir) = final_path.parent() {
+                if let Err(e) = tokio::fs::create_dir_all(dir).await {
+                    self.finish(&id, TaskState::Failed, format!("创建目录失败：{e}"));
+                    drop(permit);
+                    break 'gate;
+                }
+            }
+
+            let mut attempt = 0u32;
+            let mut verify_fails = 0u32;
+            'attempt: loop {
+                attempt += 1;
+                self.update(&id, |s| s.attempts = attempt);
+
+                let resume_from = tokio::fs::metadata(&part)
+                    .await
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                let progress = self.progress_hook(&id);
+                // 暂停 = 真的把这个 future 丢掉（连接随之关掉），`.part` 里已写的
+                // 字节留在盘上，恢复时靠 `resume_from` 续传。
+                let got = tokio::select! {
+                    r = self.downloader.download(
+                        &req.url,
+                        &req.headers,
+                        &part,
+                        resume_from,
+                        progress,
+                        cancel.clone(),
+                    ) => Some(r),
+                    _ = self.pause_signal() => None,
+                };
+
+                let Some(got) = got else {
+                    self.update(&id, |s| s.state = TaskState::Paused);
+                    drop(permit);
+                    continue 'gate;
+                };
+
+                match got {
                 Ok(outcome) => {
                     // 校验：不通过就当「这份文件坏了」，重下（不是重试同一份）
                     let verdict = (self.verify)(&part, &outcome);
@@ -639,13 +903,13 @@ impl Queue {
                                 TaskState::Failed,
                                 format!("校验失败：{}", e.message()),
                             );
-                            break;
+                            break 'attempt;
                         }
                         self.update(&id, |s| {
                             s.bytes_done = 0;
                             s.error = format!("校验失败，重新下载：{}", e.message());
                         });
-                        continue;
+                        continue 'attempt;
                     }
                     // 改名落位
                     match tokio::fs::rename(&part, &final_path).await {
@@ -662,13 +926,13 @@ impl Queue {
                             self.finish(&id, TaskState::Failed, format!("写入文件失败：{e}"));
                         }
                     }
-                    break;
+                    break 'attempt;
                 }
                 Err(e) => {
                     if e.kind() == ErrKind::Cancelled || cancel.is_cancelled() {
                         let _ = tokio::fs::remove_file(&part).await;
                         self.finish(&id, TaskState::Cancelled, "已取消");
-                        break;
+                        break 'attempt;
                     }
                     let retryable = retryable(&e);
                     let last = attempt >= self.cfg.max_attempts;
@@ -680,7 +944,7 @@ impl Queue {
                             e.message().to_string()
                         };
                         self.finish(&id, TaskState::Failed, msg);
-                        break;
+                        break 'attempt;
                     }
                     let wait = self.backoff(attempt);
                     self.update(&id, |s| {
@@ -696,14 +960,17 @@ impl Queue {
                         _ = cancel.cancelled() => {
                             let _ = tokio::fs::remove_file(&part).await;
                             self.finish(&id, TaskState::Cancelled, "已取消");
-                            break;
+                            break 'attempt;
                         }
                     }
                 }
             }
+            }
+
+            drop(permit);
+            break 'gate;
         }
 
-        drop(permit);
         self.settle_idle();
     }
 
@@ -1145,6 +1412,262 @@ mod tests {
             assert_eq!(q.clear_finished(), 1);
             assert!(q.task(&id).is_none());
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 边写边等的假下载器：用来观察「同时在跑几个」和「暂停有没有真的断流」。
+    /// `resume_from` 会被记账，方便断言恢复后是续传而不是从头下。
+    struct SlowDownloader {
+        chunk: u64,
+        chunks: u64,
+        gap: Duration,
+        max_resume: AtomicU64,
+        /// 每块写完歇一下，模拟真实网络的分块到达。
+        calls: AtomicU32,
+    }
+
+    impl SlowDownloader {
+        fn new(chunk: u64, chunks: u64, gap_ms: u64) -> Arc<SlowDownloader> {
+            Arc::new(SlowDownloader {
+                chunk,
+                chunks,
+                gap: Duration::from_millis(gap_ms),
+                max_resume: AtomicU64::new(0),
+                calls: AtomicU32::new(0),
+            })
+        }
+    }
+
+    impl Downloader for SlowDownloader {
+        fn download<'a>(
+            &'a self,
+            _url: &'a str,
+            _headers: &'a [(String, String)],
+            dest: &'a Path,
+            resume_from: u64,
+            progress: ProgressFn,
+            cancel: CancelToken,
+        ) -> BoxFut<'a, OnlineResult<FetchOutcome>> {
+            self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+            self.max_resume.fetch_max(resume_from, AtomicOrdering::SeqCst);
+            Box::pin(async move {
+                let total = self.chunk * self.chunks;
+                let mut done = resume_from;
+                for _ in (resume_from / self.chunk)..self.chunks {
+                    if cancel.is_cancelled() {
+                        return Err(OnlineError::cancelled("下载已取消"));
+                    }
+                    let mut f = tokio::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(dest)
+                        .await
+                        .map_err(|e| OnlineError::internal(e.to_string()))?;
+                    tokio::io::AsyncWriteExt::write_all(&mut f, &vec![7u8; self.chunk as usize])
+                        .await
+                        .map_err(|e| OnlineError::internal(e.to_string()))?;
+                    tokio::io::AsyncWriteExt::flush(&mut f)
+                        .await
+                        .map_err(|e| OnlineError::internal(e.to_string()))?;
+                    done += self.chunk;
+                    progress(done, total);
+                    // 这一觉就是「暂停能插进来的窗口」：future 被丢掉时连接也就断了。
+                    tokio::time::sleep(self.gap).await;
+                }
+                Ok(FetchOutcome {
+                    bytes: done,
+                    total,
+                    ctype: "audio/flac".into(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrency_gate_never_runs_more_than_the_limit() {
+        let dir = temp_dir("gate");
+        let dl = SlowDownloader::new(8, 6, 15);
+        let q = Queue::new(
+            QueueConfig::default().with_dir(&dir).with_concurrency(3),
+            dl,
+            ok_verify(),
+        );
+        for _ in 0..8 {
+            q.enqueue(req()).expect("enqueue");
+        }
+        let mut peak = 0;
+        for _ in 0..40 {
+            let s = q.stats();
+            assert!(s.running <= 3, "同时在跑 {} 个，超过并发上限 3", s.running);
+            peak = peak.max(s.running);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(peak >= 2, "并发 3 却从没跑过 2 个，闸门可能根本没放开");
+        assert!(q.wait_idle(Duration::from_secs(20)).await);
+        assert_eq!(q.stats().done, 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pause_stops_streams_and_resume_continues_from_part() {
+        let dir = temp_dir("pause");
+        // 20 块 × 4KB、每块 20ms：整个任务约 400ms，够中途按暂停。
+        let dl = SlowDownloader::new(4096, 20, 20);
+        let q = Queue::new(
+            QueueConfig::default().with_dir(&dir).with_concurrency(2),
+            dl.clone(),
+            ok_verify(),
+        );
+        let id = q.enqueue(req()).expect("enqueue");
+        let part = PathBuf::from(format!("{}{}", q.task(&id).unwrap().path, PART_SUFFIX));
+
+        // 等它真的开始写
+        for _ in 0..50 {
+            if tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(q.pause(), "第一次 pause 应返回 true");
+        assert!(q.is_paused());
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(q.stats().running, 0, "暂停后 running 必须归零");
+        assert_eq!(q.task(&id).unwrap().state, TaskState::Paused);
+
+        let size1 = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
+        assert!(size1 > 0, "暂停前应已收到字节");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let size2 = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
+        assert_eq!(size1, size2, ".part 在暂停期间不能继续增长");
+
+        assert!(q.resume(), "第一次 resume 应返回 true");
+        assert!(q.wait_idle(Duration::from_secs(20)).await);
+        let snap = q.task(&id).expect("task");
+        assert_eq!(snap.state, TaskState::Done, "err={}", snap.error);
+        assert_eq!(snap.bytes_done, 4096 * 20, "最终字节数应与不暂停一致");
+        assert!(
+            dl.max_resume.load(AtomicOrdering::SeqCst) > 0,
+            "恢复后必须带 Range 续传，不能从头下"
+        );
+        assert!(!part.exists(), "完成后 .part 应被改名");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 真机验收（默认忽略）：用真 HTTP 下载跑三件事 —— 并发闸门、暂停/恢复
+    /// 续传、全局限速。靠 `TINGYU_DL_URL` 指一个能按字节服的地址（本地静态
+    /// 服务就够），不联网也能复现。
+    ///
+    /// ```text
+    /// TINGYU_DL_URL=http://127.0.0.1:8111/big.bin \
+    ///   cargo test -p tingyu-core --offline --lib -- --ignored live_gate_acceptance --nocapture
+    /// ```
+    #[tokio::test]
+    #[ignore = "真机验收：需要 TINGYU_DL_URL 指向一个可下载的大文件"]
+    async fn live_gate_acceptance() {
+        let Ok(url) = std::env::var("TINGYU_DL_URL") else {
+            eprintln!("跳过：没有 TINGYU_DL_URL");
+            return;
+        };
+        let dir = temp_dir("live");
+        let sha = |p: PathBuf| -> String {
+            let bytes = std::fs::read(&p).unwrap_or_default();
+            crate::infra::sha256::sha256(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+        let build = |tag: &str, kbps: u32| {
+            let limiter = Arc::new(RateLimiter::new(kbps));
+            let dl: Arc<dyn Downloader> = Arc::new(
+                crate::online::HttpDownloader::new(reqwest::Client::new())
+                    .with_limiter(limiter.clone()),
+            );
+            let q = Queue::new(
+                QueueConfig::default()
+                    .with_dir(dir.join(tag))
+                    .with_concurrency(3)
+                    .with_rate_kbps(kbps),
+                dl,
+                ok_verify(),
+            );
+            q.install_limiter(limiter);
+            q
+        };
+
+        // ① 并发闸门：6 个任务，同时 running 不能超过 3
+        // 本地静态服务太快，不限速的话 5MB 几十毫秒就完了，采样看不到并发；
+        // 用 256 KB/s 把每个任务拉长到 ~20s，才能真的观察「同时几个在跑」。
+        let q = build("gate", 256);
+        let ids: Vec<String> = (0..6)
+            .map(|i| {
+                let mut r = DownloadRequest::new("wy", &format!("{i}"), &format!("t{i}"), "x", &url);
+                r.file_name = format!("t{i}");
+                q.enqueue(r).expect("enqueue")
+            })
+            .collect();
+        let mut peak = 0;
+        let mut samples = Vec::new();
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let s = q.stats();
+            peak = peak.max(s.running);
+            samples.push(format!(
+                "running={} pending={} paused={} done={}",
+                s.running, s.queued, s.paused, s.done
+            ));
+        }
+        eprintln!("并发采样: {}", samples.join(" | "));
+        assert!(peak <= 3, "同时 running 峰值 {peak} > 3");
+        assert!(q.wait_idle(Duration::from_secs(600)).await);
+        let first_sha = sha(PathBuf::from(&q.task(&ids[0]).unwrap().path));
+        eprintln!("未暂停基准 sha256 = {first_sha}");
+
+        // ② 暂停/恢复：中途 pause，.part 不再增长；resume 后 sha 与基准一致
+        let q2 = build("pause", 256);
+        let id = q2
+            .enqueue(DownloadRequest::new("wy", "p", "p", "x", &url))
+            .expect("enqueue");
+        let part = PathBuf::from(format!("{}{}", q2.task(&id).unwrap().path, PART_SUFFIX));
+        for _ in 0..400 {
+            if tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        q2.pause();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let a = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let b = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
+        eprintln!("暂停采样: running={} part={a} → {b}", q2.stats().running);
+        assert_eq!(q2.stats().running, 0, "暂停后 running 必须归零");
+        assert_eq!(a, b, "暂停期间 .part 不能继续增长");
+        q2.resume();
+        assert!(q2.wait_idle(Duration::from_secs(600)).await);
+        let snap = q2.task(&id).unwrap();
+        let paused_sha = sha(PathBuf::from(&snap.path));
+        eprintln!("暂停恢复 sha256 = {paused_sha}（state={}）", snap.state_str());
+        assert_eq!(snap.state, TaskState::Done);
+        assert_eq!(first_sha, paused_sha, "暂停恢复后的文件必须与基准逐字节一致");
+
+        // ③ 限速：512 KB/s，5 MiB 应约 10s
+        let total = std::fs::metadata(Path::new(&snap.path)).map(|m| m.len()).unwrap_or(0);
+        let q3 = build("rate", 512);
+        let t0 = std::time::Instant::now();
+        let id3 = q3
+            .enqueue(DownloadRequest::new("wy", "r", "r", "x", &url))
+            .expect("enqueue");
+        assert!(q3.wait_idle(Duration::from_secs(900)).await);
+        let took = t0.elapsed();
+        let got = q3.task(&id3).map(|t| t.bytes_done).unwrap_or(0);
+        eprintln!(
+            "限速采样: {} 字节用时 {:.2}s（{:.0} KB/s）",
+            got,
+            took.as_secs_f64(),
+            got as f64 / 1024.0 / took.as_secs_f64()
+        );
+        assert!(got >= total, "限速下载字节数应不少于基准文件");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

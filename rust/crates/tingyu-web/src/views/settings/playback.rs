@@ -34,8 +34,8 @@ pub fn Playback() -> impl IntoView {
                 <h2>"播放器"</h2>
 
                 <div class="ty-field">
-                    <label>"默认音量"</label>
-                    <input
+                    <label for="st-playback-1">"默认音量"</label>
+                    <input id="st-playback-1"
                         type="range"
                         min="0"
                         max="100"
@@ -51,8 +51,8 @@ pub fn Playback() -> impl IntoView {
                 </div>
 
                 <div class="ty-field">
-                    <label>"播放模式"</label>
-                    <select
+                    <label for="st-playback-2">"播放模式"</label>
+                    <select id="st-playback-2"
                         class="ty-select"
                         prop:value=move || mode.get()
                         on:change=move |ev| {
@@ -74,8 +74,8 @@ pub fn Playback() -> impl IntoView {
                 </div>
 
                 <div class="ty-field">
-                    <label>"播放速度"</label>
-                    <select
+                    <label for="st-playback-3">"播放速度"</label>
+                    <select id="st-playback-3"
                         class="ty-select"
                         prop:value=move || rate.get()
                         on:change=move |ev| {
@@ -99,8 +99,8 @@ pub fn Playback() -> impl IntoView {
                 </div>
 
                 <div class="ty-field">
-                    <label>"睡眠定时"</label>
-                    <select
+                    <label for="st-playback-4">"睡眠定时"</label>
+                    <select id="st-playback-4"
                         class="ty-select"
                         prop:value=move || sleep.get()
                         on:change=move |ev| {
@@ -123,8 +123,8 @@ pub fn Playback() -> impl IntoView {
                 </div>
 
                 <div class="ty-field">
-                    <label>"试听片段阈值"</label>
-                    <select
+                    <label for="st-playback-5">"试听片段阈值"</label>
+                    <select id="st-playback-5"
                         class="ty-select"
                         prop:value=move || clip.get().to_string()
                         on:change=move |ev| {
@@ -141,8 +141,8 @@ pub fn Playback() -> impl IntoView {
                 </div>
 
                 <div class="ty-field">
-                    <label>"跳过试听片段"</label>
-                    <input
+                    <label for="st-playback-6">"跳过试听片段"</label>
+                    <input id="st-playback-6"
                         type="checkbox"
                         prop:checked=move || !clip_off.get()
                         on:change=move |ev| {
@@ -154,8 +154,8 @@ pub fn Playback() -> impl IntoView {
                 </div>
 
                 <div class="ty-field">
-                    <label>"桌面通知"</label>
-                    <input
+                    <label for="st-playback-7">"桌面通知"</label>
+                    <input id="st-playback-7"
                         type="checkbox"
                         prop:checked=move || notify.get()
                         on:change=move |ev| {
@@ -167,8 +167,8 @@ pub fn Playback() -> impl IntoView {
                 </div>
 
                 <div class="ty-field">
-                    <label>"列表每页条数"</label>
-                    <select
+                    <label for="st-playback-8">"列表每页条数"</label>
+                    <select id="st-playback-8"
                         class="ty-select"
                         prop:value=move || page.get().to_string()
                         on:change=move |ev| {

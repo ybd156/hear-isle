@@ -16,6 +16,25 @@ pub const AUDIO_ID: &str = "audio";
 thread_local! {
     static AUDIO: RefCell<Option<HtmlAudioElement>> = const { RefCell::new(None) };
     static LAST_REPORTED: RefCell<String> = const { RefCell::new(String::new()) };
+    /// 预取用的第二个 `<audio>`（全站最多一个）。它**不参与**常规播放，
+    /// 只负责把「下一首」提前拉成 `readyState >= 3`，ended 时与主元素互换角色。
+    static AUX: RefCell<Option<HtmlAudioElement>> = const { RefCell::new(None) };
+    /// 预取元素里装的是哪首歌（切歌时用来确认「备的就是要播的」）。
+    static AUX_TRACK: RefCell<String> = const { RefCell::new(String::new()) };
+    /// 预取计划：ended 时直接照着它切，保证「预取的」与「要切的」是同一首
+    /// （shuffle 下尤其重要：不能在预取之后重新抽一次）。
+    static PLAN: RefCell<Option<(i32, String)>> = const { RefCell::new(None) };
+    /// 已经为哪首歌做过预取（同一首只做一次）。
+    static PREFETCHED: RefCell<String> = const { RefCell::new(String::new()) };
+    /// 下一首的整份音频（`fetch` 下来的 Blob 的 objectURL）以及它对应的曲目 id。
+    ///
+    /// 为什么不再用「第二个 `<audio>` 去下载」：实测（t142，200KB/s 限速）用元素预取时，
+    /// 预取元素缓冲完就被挂起（CDP `Media` 域：`kSuspended`），等 ended 交接、`play()`
+    /// 把它 resume 时，Chrome 会**整份重新取一遍**（`kResuming`→`kPlaying` 之间没有新的
+    /// `kLoad`，Network 侧却多出一条同 URL、同长度的请求，initiator=other）。
+    /// 结果是 2 首 240KB 的曲子下成 480KB。改用 Blob：一次 `fetch` 拿到内存，交接时
+    /// `src` 指向 `blob:` URL，媒体管线直接从内存读，不会再走网络。
+    static PREFETCH_BLOB: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
 }
 
 /// 取得全站唯一的 `<audio>`：先复用 `index.html` 里已写好的 `<audio id="audio">`，
@@ -60,6 +79,58 @@ pub fn audio() -> Option<HtmlAudioElement> {
     })
 }
 
+/// 交换「正在播」与「预取」两个槽位。`id="audio"` 跟着正在播的那个走，
+/// 这样任何按 id 取元素的老代码始终拿到出声的那个。
+fn swap_slots() {
+    let playing = AUDIO.with(|c| c.borrow().clone());
+    let spare = AUX.with(|c| c.borrow().clone());
+    AUDIO.with(|c| *c.borrow_mut() = spare);
+    AUX.with(|c| *c.borrow_mut() = playing.clone());
+    if let Some(p) = playing {
+        let _ = p.remove_attribute("id");
+    }
+    if let Some(cur) = AUDIO.with(|c| c.borrow().clone()) {
+        let _ = cur.set_attribute("id", AUDIO_ID);
+    }
+}
+
+/// 两个 `HtmlAudioElement` 是不是同一个 DOM 元素（`PartialEq` 在 web-sys 版本间不稳定，走 Object.is）
+fn same(a: &HtmlAudioElement, b: &HtmlAudioElement) -> bool {
+    let ja: JsValue = a.clone().into();
+    let jb: JsValue = b.clone().into();
+    js_sys::Object::is(&ja, &jb)
+}
+
+/// 事件处理器只认「当前出声」的那个元素：另一个在预取/静置时也会发事件，
+/// 不加这道闸门就会出现「备用元素的 timeupdate 把进度改回 0」这类串台。
+fn is_active(a: &HtmlAudioElement) -> bool {
+    audio().map(|cur| same(&cur, a)).unwrap_or(false)
+}
+
+/// 拿到（必要时创建）预取元素。它没有 `id`：`document.querySelectorAll('audio')`
+/// 会是 2，但 `#audio` 始终唯一，页面里没有任何 `get_element_by_id("audio")` 会拿到它。
+fn aux_audio(s: Store) -> Option<HtmlAudioElement> {
+    AUX.with(|c| {
+        if c.borrow().is_none() {
+            let a = crate::util::doc()
+                .create_element("audio")
+                .ok()?
+                .dyn_into::<HtmlAudioElement>()
+                .ok()?;
+            let _ = a.set_attribute("data-role", "prefetch");
+            let _ = a.set_attribute("preload", "auto");
+            let _ = a.set_attribute("playsinline", "");
+            if let Some(body) = crate::util::doc().body() {
+                let _ = body.append_child(&a);
+            }
+            a.set_volume(if s.muted.get_untracked() { 0.0 } else { s.volume.get_untracked() });
+            bind_events(&a, s);
+            *c.borrow_mut() = Some(a);
+        }
+        c.borrow().clone()
+    })
+}
+
 fn on(a: &HtmlAudioElement, ev: &str, f: impl FnMut() + 'static) {
     let cb = Closure::<dyn FnMut()>::new(f);
     let _ = a.add_event_listener_with_callback(ev, cb.as_ref().unchecked_ref());
@@ -74,31 +145,100 @@ thread_local! {
 pub fn init(s: Store) {
     let Some(a) = audio() else { return };
     a.set_volume(s.volume.get_untracked());
+    bind_events(&a, s);
+    // 页面切到后台 / 被丢弃前也落一次：手机上最常见的退出方式
+    {
+        let d = crate::util::doc();
+        let target: &web_sys::EventTarget = d.as_ref();
+        let cb = Closure::<dyn FnMut()>::new(move || {
+            if crate::util::doc().hidden() {
+                crate::persist::save(s);
+            }
+        });
+        let _ =
+            target.add_event_listener_with_callback("visibilitychange", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+    // 空间有限：Media Session 动作绑定
+    bind_media_actions(s);
+}
 
+/// 给一个 `<audio>` 挂全套播放事件。主元素与预取元素挂同一套，
+/// 由 `is_active` 决定谁真正驱动 UI。
+fn bind_events(a: &HtmlAudioElement, s: Store) {
     {
         let a2 = a.clone();
-        on(&a, "timeupdate", move || {
+        on(a, "timeupdate", move || {
+            if !is_active(&a2) {
+                return;
+            }
             s.pos.set(a2.current_time());
             crate::lyrics::tick(s);
+            // 进度节流落盘（每 5 秒最多一次），刷新/重启后能接着听
+            crate::persist::tick(s);
+            update_position_state(s);
+            maybe_prefetch(s, a2.current_time());
         });
     }
     {
         let a2 = a.clone();
-        on(&a, "durationchange", move || {
+        on(a, "durationchange", move || {
+            if !is_active(&a2) {
+                return;
+            }
             let d = a2.duration();
             if d.is_finite() && d > 0.0 {
                 s.dur.set(d);
             }
         });
     }
-    on(&a, "play", move || s.playing.set(true));
-    on(&a, "pause", move || s.playing.set(false));
-    on(&a, "playing", move || FAILS.with(|c| c.set(0)));
-    on(&a, "ended", move || advance(s, true));
+    {
+        let a2 = a.clone();
+        on(a, "play", move || {
+            if !is_active(&a2) {
+                return;
+            }
+            s.playing.set(true);
+        });
+    }
+    {
+        let a2 = a.clone();
+        on(a, "pause", move || {
+            if !is_active(&a2) {
+                return;
+            }
+            s.playing.set(false);
+            // 暂停是最可靠的落盘点（用户随时可能关页面）
+            crate::persist::save(s);
+        });
+    }
+    {
+        let a2 = a.clone();
+        on(a, "playing", move || {
+            if !is_active(&a2) {
+                return;
+            }
+            FAILS.with(|c| c.set(0));
+        });
+    }
+    {
+        let a2 = a.clone();
+        on(a, "ended", move || {
+            if !is_active(&a2) {
+                return;
+            }
+            on_ended(s);
+        });
+    }
     {
         let me = s;
         let a2 = a.clone();
-        on(&a, "error", move || {
+        on(a, "error", move || {
+            if !is_active(&a2) {
+                // 预取失败不影响当前播放，静默丢弃即可
+                clear_prefetch();
+                return;
+            }
             // 不静默跳歌：说清是哪个源的直链坏了；连续全坏就停下并解释。
             let n = FAILS.with(|c| {
                 let n = c.get() + 1;
@@ -110,6 +250,7 @@ pub fn init(s: Store) {
                 .current()
                 .map(|t| crate::source::label(&t.online_source))
                 .unwrap_or_else(|| "本地库".to_string());
+            clear_prefetch();
             if len <= 1 || n >= len {
                 FAILS.with(|c| c.set(0));
                 me.toast(format!(
@@ -123,9 +264,378 @@ pub fn init(s: Store) {
             }
         });
     }
-    // 空间有限：Media Session 动作绑定
-    bind_media_actions(s);
 }
+
+/// 播放自然结束：优先用预取好的元素直接交接，否则走原来的 `advance`。
+fn on_ended(s: Store) {
+    dbg_count("pf_ended");
+    // 睡眠定时「本曲结束」：到这儿就停，**不**自动下一首。
+    // 先丢备用元素再 fire——否则交接逻辑正好在这一刻顶上，定时等于没设。
+    if crate::sleep::end_of_track(s) {
+        clear_prefetch();
+        crate::sleep::fire(s);
+        return;
+    }
+    // 单曲循环不预取，也不交接
+    if s.mode.get_untracked() == PlayMode::One {
+        advance(s, true);
+        return;
+    }
+    let plan = PLAN.with(|c| c.borrow_mut().take());
+    if let Some((ni, want)) = plan {
+        let aux = AUX.with(|c| c.borrow().clone());
+        if let Some(aux) = aux {
+            let prepared = AUX_TRACK.with(|c| c.borrow().clone());
+            if prepared == want {
+                // 备的就是要播的：一律交接。哪怕还没缓冲满，也比让老元素
+                // 重新发一次同曲请求更快（且不会产生重复下载）。
+                // Blob 在内存里也算「备好了」：它不需要元素先攒 buffered
+                dbg_count(if blob_ready(&want) || ready_to_take(&aux) {
+                    "pf_swap"
+                } else {
+                    "pf_swap_partial"
+                });
+                swap_to_prefetched(s, aux, ni);
+                return;
+            }
+            dbg_count("pf_mismatch");
+        }
+    } else {
+        dbg_count("pf_noplan");
+    }
+    clear_prefetch();
+    advance(s, true);
+}
+
+/// 预取元素是不是真的「攒够了」能立刻出声。
+/// 只判 `readyState >= 3` 不够：Chrome 会给非播放中的媒体降网络优先级，
+/// 拿到一小段缓冲就报 HAVE_FUTURE_DATA，真到 `play()` 又卡 1 秒多。
+fn ready_to_take(a: &HtmlAudioElement) -> bool {
+    if a.ready_state() < 3 {
+        return false;
+    }
+    let d = a.duration();
+    if !(d.is_finite() && d > 0.0) {
+        return a.ready_state() >= 4;
+    }
+    // web-sys 这一版没开 `TimeRanges` feature，直接反射读 `buffered`
+    let Ok(b) = js_sys::Reflect::get(a.as_ref(), &JsValue::from_str("buffered")) else {
+        return a.ready_state() >= 4;
+    };
+    let Some(len) = js_sys::Reflect::get(&b, &JsValue::from_str("length"))
+        .ok()
+        .and_then(|v| v.as_f64())
+    else {
+        return a.ready_state() >= 4;
+    };
+    if len < 1.0 {
+        return false;
+    }
+    let Ok(end_fn) = js_sys::Reflect::get(&b, &JsValue::from_str("end")) else {
+        return a.ready_state() >= 4;
+    };
+    let Some(end_fn) = end_fn.dyn_ref::<js_sys::Function>() else {
+        return a.ready_state() >= 4;
+    };
+    let end = end_fn
+        .call1(&b, &JsValue::from_f64(len - 1.0))
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    // 判据放宽到「能马上出声」：rs>=4 直接认；否则至少 2 秒可播缓冲。
+    // 更严的「整首缓冲完」在限速下经常等不到，错过交接反而退化成 2 秒以上的重取。
+    a.ready_state() >= 4 || end >= 2.0 || end >= d - 1.0
+}
+
+/// 把预取元素接上来当主播放器：两个元素互换角色，不做 src 重载。
+fn swap_to_prefetched(s: Store, aux: HtmlAudioElement, ni: i32) {
+    let old = audio();
+    // 立刻放掉老元素：它已经 ended，不会有第二份声音；拖到之后再 pause
+    // 反而实测更差（2.2s 级别的抖动）。
+    if let Some(old) = old.clone() {
+        let _ = old.pause();
+    }
+    s.qindex.set(ni);
+    swap_slots();
+    aux.set_volume(if s.muted.get_untracked() {
+        0.0
+    } else {
+        s.volume.get_untracked()
+    });
+    // 有 Blob 就改成从内存喂（`src = blob:`）：媒体管线不再发网络请求，
+    // 也就不会出现「挂起后被整份重取」（见 `PREFETCH_BLOB` 的注释）。
+    if let Some(u) = PREFETCH_BLOB.with(|c| c.borrow().as_ref().map(|(_, u)| u.clone())) {
+        aux.set_src(&u);
+        let _ = aux.load();
+        dbg_count("pf_blob_use");
+    } else if let Some(t) = s.current() {
+        // Blob 还没到（整份 fetch 慢于本曲结束）：退回让元素自己取流，
+        // 否则新元素 src 是空的，swap 完就是「静音但显示在播」。
+        aux.set_src(&stream_url(&t.id));
+        let _ = aux.load();
+        dbg_count("pf_fallback");
+    }
+    let _ = aux.play();
+    s.playing.set(true);
+    s.pos.set(0.0);
+    if let Some(t) = s.current() {
+        s.dur.set(t.duration as f64);
+        s.lyric_for.set(t.id.clone());
+        crate::lyrics::load(s, t.id.clone());
+        install_media_session(s);
+        report_history(s, &t);
+    }
+    crate::persist::save(s);
+    if let Some(old) = old {
+        // 老元素清干净，变成下一次预取的目标
+        let _ = old.remove_attribute("src");
+        let _ = old.load();
+        // 万一新元素播放被拦（iOS 无手势），400ms 后自愈
+        let aux2 = aux.clone();
+        leptos::task::spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(400).await;
+            if aux2.paused() {
+                let _ = aux2.play();
+            }
+        });
+    }
+    clear_prefetch_state_only();
+    maybe_prefetch(s, 0.0);
+}
+
+/// 清掉预取计划/记录（不动元素本身）
+fn clear_prefetch_state_only() {
+    PLAN.with(|c| *c.borrow_mut() = None);
+    AUX_TRACK.with(|c| c.borrow_mut().clear());
+}
+
+/// 丢弃预取：`removeAttribute('src'); load()`，立刻停止后台下载
+fn clear_prefetch() {
+    clear_prefetch_state_only();
+    PREFETCHED.with(|c| c.borrow_mut().clear());
+    // 丢掉还没用上的 Blob（它的 objectURL 也要一起释放，否则内存泄漏）
+    if let Some((_, u)) = PREFETCH_BLOB.with(|c| c.borrow_mut().take()) {
+        revoke_object_url(&u);
+    }
+    if let Some(aux) = AUX.with(|c| c.borrow().clone()) {
+        let _ = aux.pause();
+        let _ = aux.remove_attribute("src");
+        let _ = aux.load();
+    }
+}
+
+/// 对外暴露的「丢备用元素」：睡眠定时一设上就调，
+/// 保证当前曲播完后没有别的元素能顶上。
+pub fn discard_prefetch() {
+    clear_prefetch();
+}
+
+/// `navigator.connection.saveData` 为真时不许预取（省流量模式）
+fn save_data() -> bool {
+    let Some(win) = web_sys::window() else { return false };
+    let nav = win.navigator();
+    let Ok(conn) = js_sys::Reflect::get(&nav, &JsValue::from_str("connection")) else {
+        return false;
+    };
+    if conn.is_undefined() || conn.is_null() {
+        return false;
+    }
+    js_sys::Reflect::get(&conn, &JsValue::from_str("saveData"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// 预取「下一首」的整份音频到一个 Blob（见 `PREFETCH_BLOB` 的说明）。
+///
+/// 全程走 JS（`fetch` → `response.blob()` → `URL.createObjectURL`），
+/// 这样不用给 `web-sys` 加 `Blob` / `Url` feature。
+fn start_blob_prefetch(id: String) {
+    let Some(win) = web_sys::window() else { return };
+    let url = stream_url(&id);
+    let fetched = (|| -> Option<js_sys::Promise> {
+        let f = js_sys::Reflect::get(win.as_ref(), &JsValue::from_str("fetch")).ok()?;
+        let f = f.dyn_into::<js_sys::Function>().ok()?;
+        f.call1(win.as_ref(), &JsValue::from_str(&url))
+            .ok()?
+            .dyn_into::<js_sys::Promise>()
+            .ok()
+    })();
+    let Some(fetched) = fetched else { return };
+    let want = id.clone();
+    leptos::task::spawn_local(async move {
+        let Ok(resp) = wasm_bindgen_futures::JsFuture::from(fetched).await else {
+            return;
+        };
+        let ok = js_sys::Reflect::get(&resp, &JsValue::from_str("ok"))
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !ok {
+            return;
+        }
+        let blob = (|| -> Option<js_sys::Promise> {
+            let f = js_sys::Reflect::get(&resp, &JsValue::from_str("blob")).ok()?;
+            let f = f.dyn_into::<js_sys::Function>().ok()?;
+            f.call0(&resp).ok()?.dyn_into::<js_sys::Promise>().ok()
+        })();
+        let Some(blob) = blob else { return };
+        let Ok(blob) = wasm_bindgen_futures::JsFuture::from(blob).await else {
+            return;
+        };
+        // 太大的曲子不占内存（32 MiB 上限）：退回「不预取」，比多下一倍流量强
+        let size = js_sys::Reflect::get(&blob, &JsValue::from_str("size"))
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        if size > 32.0 * 1024.0 * 1024.0 {
+            dbg_count("pf_blob_too_big");
+            return;
+        }
+        let Some(w) = web_sys::window() else { return };
+        let made = (|| -> Option<String> {
+            let ctor = js_sys::Reflect::get(w.as_ref(), &JsValue::from_str("URL")).ok()?;
+            let f = js_sys::Reflect::get(&ctor, &JsValue::from_str("createObjectURL")).ok()?;
+            let f = f.dyn_into::<js_sys::Function>().ok()?;
+            f.call1(&ctor, &blob).ok()?.as_string()
+        })();
+        let Some(obj) = made else { return };
+        // 交接前计划可能已经变了：不是「要播的那首」就丢掉，别占内存
+        let wanted = PLAN.with(|c| {
+            c.borrow()
+                .as_ref()
+                .map(|(_, id)| id.as_str() == want.as_str())
+                .unwrap_or(false)
+        });
+        if !wanted {
+            revoke_object_url(&obj);
+            return;
+        }
+        PREFETCH_BLOB.with(|c| {
+            if let Some((_, old)) = c.borrow_mut().replace((want, obj)) {
+                revoke_object_url(&old);
+            }
+        });
+        dbg_count("pf_blob");
+    });
+}
+
+fn revoke_object_url(u: &str) {
+    let Some(win) = web_sys::window() else { return };
+    // 可观测：`pf_blob_revoke` 每次释放 +1（自测脚本读 window 上的计数），
+    // 没这个数就看不出「Blob 到底有没有被放掉」——泄漏整首音频比多下一次更糟。
+    dbg_count("pf_blob_revoke");
+    let _ = (|| -> Option<()> {
+        let ctor = js_sys::Reflect::get(win.as_ref(), &JsValue::from_str("URL")).ok()?;
+        let f = js_sys::Reflect::get(&ctor, &JsValue::from_str("revokeObjectURL")).ok()?;
+        let f = f.dyn_into::<js_sys::Function>().ok()?;
+        f.call1(&ctor, &JsValue::from_str(u)).ok()?;
+        Some(())
+    })();
+}
+
+/// 预取的下一首是不是已经整份在内存里（可以立刻出声）。
+fn blob_ready(id: &str) -> bool {
+    PREFETCH_BLOB.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map(|(i, _)| i.as_str() == id)
+            .unwrap_or(false)
+    })
+}
+
+/// 自测用的轻量计数：只往 `window` 上累加数字，纯观测、不参与业务逻辑。
+fn dbg_count(k: &str) {
+    let Some(win) = web_sys::window() else { return };
+    let cur = js_sys::Reflect::get(win.as_ref(), &JsValue::from_str(k))
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let _ = js_sys::Reflect::set(
+        win.as_ref(),
+        &JsValue::from_str(k),
+        &JsValue::from_f64(cur + 1.0),
+    );
+}
+
+/// 预取时机：**已播 20 秒**或**剩余 ≤ 30 秒**（先到者），且每首只做一次。
+///
+/// 四种边界：
+/// - 队列末尾且非循环：不预取（没有下一首）
+/// - 单曲循环：不预取（ended 只会 seek 回 0）
+/// - 随机播放：现在就抽定下一首并记进 `PLAN`，ended 时照它切（否则两次随机会不一致）
+/// - 列表循环：末尾时预取第 0 首
+fn maybe_prefetch(s: Store, pos: f64) {
+    dbg_count("pf_calls");
+    // 睡眠定时生效期间不预取：定了「本曲结束就停」还提前下载下一首，
+    // 既浪费流量，也让「停止」变得不可信（备用元素一接上就继续出声）。
+    if crate::sleep::armed(s) {
+        return;
+    }
+    // SAFETY: 计数器定义在文件下方（dbg_count），这里只做自测观测
+    let Some(cur) = s.current() else { return };
+    if s.queue.get_untracked().len() < 2 || s.mode.get_untracked() == PlayMode::One || save_data() {
+        return;
+    }
+    let dur = s.dur.get_untracked();
+    let soon = pos >= 20.0 || (dur.is_finite() && dur > 0.0 && dur - pos <= 30.0);
+    if !soon {
+        return;
+    }
+    if PREFETCHED.with(|c| c.borrow().as_str() == cur.id.as_str()) {
+        return;
+    }
+    let Some(ni) = pick_next(s, true) else { return };
+    let Some(next) = s.queue.get_untracked().get(ni as usize).cloned() else {
+        return;
+    };
+    let Some(aux) = aux_audio(s) else { return };
+    // 已经备过同一首（Blob 已在内存）：只记计划，不重复下载
+    if AUX_TRACK.with(|c| c.borrow().as_str() == next.id.as_str()) && blob_ready(&next.id) {
+        PLAN.with(|c| *c.borrow_mut() = Some((ni, next.id.clone())));
+        PREFETCHED.with(|c| *c.borrow_mut() = cur.id.clone());
+        return;
+    }
+    // 用 `fetch` 把整首拉进 Blob，而不是让备用元素自己下载：
+    // 备用元素缓冲完会被挂起，交接时 Chrome 会整份重取一次（见 `PREFETCH_BLOB`）。
+    aux.set_volume(if s.muted.get_untracked() {
+        0.0
+    } else {
+        s.volume.get_untracked()
+    });
+    start_blob_prefetch(next.id.clone());
+    dbg_count("pf_start");
+    AUX_TRACK.with(|c| *c.borrow_mut() = next.id.clone());
+    PLAN.with(|c| *c.borrow_mut() = Some((ni, next.id.clone())));
+    PREFETCHED.with(|c| *c.borrow_mut() = cur.id.clone());
+}
+
+/// 与 `advance` 同一套选曲规则，抽出来给「预取」和「切歌」共用。
+fn pick_next(s: Store, auto: bool) -> Option<i32> {
+    let n = s.queue.get_untracked().len() as i32;
+    if n == 0 {
+        return None;
+    }
+    let mode = s.mode.get_untracked();
+    if auto && mode == PlayMode::One {
+        return None;
+    }
+    let i = s.qindex.get_untracked();
+    let ni = if mode == PlayMode::Shuffle && n > 1 {
+        let r = (js_sys::Math::random() * n as f64).floor() as i32;
+        if r == i {
+            (r + 1) % n
+        } else {
+            r
+        }
+    } else if i + 1 >= n {
+        0
+    } else {
+        i + 1
+    };
+    Some(ni)
+}
+
 
 /// 取 `navigator.mediaSession`；不支持时返回 None（用 Reflect，避开 web-sys 版本差异）
 fn media_session() -> Option<JsValue> {
@@ -157,41 +667,142 @@ fn bind_media_actions(s: Store) {
     set("pause", Box::new(move || toggle(s)));
     set("nexttrack", Box::new(move || advance(s, false)));
     set("previoustrack", Box::new(move || back(s)));
+    set("seekbackward", Box::new(move || seek_rel(s, -10.0)));
+    set("seekforward", Box::new(move || seek_rel(s, 10.0)));
+    // seekto 带 `details.seekTime`：单独用带参闭包，别塞进无参的 `set`
+    let cb = Closure::<dyn FnMut(JsValue)>::new(move |d: JsValue| {
+        let ms = js_sys::Reflect::get(&d, &JsValue::from_str("seekTime"))
+            .ok()
+            .and_then(|v| v.as_f64());
+        if let Some(t) = ms {
+            // 注意：这里只调既有 store/player 方法，不做任何 DOM 类型转换
+            seek(s, t);
+        }
+    });
+    let f_obj: &js_sys::Function = cb.as_ref().unchecked_ref();
+    let _ = handler.call2(&ms, &JsValue::from_str("seekto"), f_obj);
+    cb.forget();
+}
+
+/// 把当前播放位置同步到系统媒体面板（锁屏进度条 / 车机）。
+/// 位置状态更新很便宜，但没必要每帧写：`timeupdate` 本来就是 ~4Hz，这里限到 1 秒。
+pub fn update_position_state(s: Store) {
+    thread_local! {
+        static LAST: std::cell::Cell<f64> = const { std::cell::Cell::new(-1e9) };
+    }
+    let Some(ms) = media_session() else { return };
+    let pos = s.pos.get_untracked();
+    let dur = s.dur.get_untracked();
+    if !(dur.is_finite() && dur > 0.0) {
+        return;
+    }
+    let last = LAST.with(|c| c.get());
+    if (pos - last).abs() < 1.0 {
+        return;
+    }
+    LAST.with(|c| c.set(pos));
+    let Ok(f) = js_sys::Reflect::get(&ms, &JsValue::from_str("setPositionState")) else {
+        return;
+    };
+    let Some(f) = f.dyn_ref::<js_sys::Function>() else {
+        return;
+    };
+    let o = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(
+        &o,
+        &JsValue::from_str("duration"),
+        &JsValue::from_f64(dur),
+    );
+    let _ = js_sys::Reflect::set(
+        &o,
+        &JsValue::from_str("playbackRate"),
+        &JsValue::from_f64(1.0),
+    );
+    let _ = js_sys::Reflect::set(
+        &o,
+        &JsValue::from_str("position"),
+        &JsValue::from_f64(pos.clamp(0.0, dur)),
+    );
+    let _ = f.call1(&ms, &o);
+}
+
+/// 恢复上次会话：把 `<audio>` 挂到当前曲、seek 回上次进度，但**保持暂停**。
+/// （`load_current` 会 `play()`，浏览器在无手势时本来也会拒绝，这里显式不播。）
+pub fn restore_current(s: Store, pos: f64) {
+    let Some(t) = s.current() else { return };
+    let Some(a) = audio() else { return };
+    a.set_src(&stream_url(&t.id));
+    let _ = a.load();
+    let _ = a.pause();
+    s.playing.set(false);
+    s.dur.set(t.duration as f64);
+    s.lyric_for.set(t.id.clone());
+    if pos > 0.0 {
+        // metadata 到位前 seek 会被丢掉，等 `loadedmetadata` 再跳
+        let a2 = a.clone();
+        on(&a, "loadedmetadata", move || {
+            let _ = a2.set_current_time(pos);
+        });
+    }
+    install_media_session(s);
 }
 
 /// 把当前曲目写进系统媒体面板（失败静默）
 pub fn install_media_session(s: Store) {
     let Some(t) = s.current() else { return };
     let Some(ms) = media_session() else { return };
-    let md = js_sys::Object::new();
     let artist = if t.artist.is_empty() {
         t.album_artist.clone()
     } else {
         t.artist.clone()
     };
-    let _ = js_sys::Reflect::set(&md, &JsValue::from_str("title"), &JsValue::from_str(&t.title));
-    let _ = js_sys::Reflect::set(&md, &JsValue::from_str("artist"), &JsValue::from_str(&artist));
-    let _ = js_sys::Reflect::set(&md, &JsValue::from_str("album"), &JsValue::from_str(&t.album));
+    // 注意：`navigator.mediaSession.metadata` 的类型是 `MediaMetadata`，**不能**塞普通
+    // 对象（赋值会被静默忽略，`metadata` 一直是 null，锁屏就不显示歌名）。
+    // 当前 web-sys 版本没导出 `MediaMetadata` 类型，所以直接 `new MediaMetadata({...})`。
+    let init = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&init, &JsValue::from_str("title"), &JsValue::from_str(&t.title));
+    let _ = js_sys::Reflect::set(&init, &JsValue::from_str("artist"), &JsValue::from_str(&artist));
+    let _ = js_sys::Reflect::set(&init, &JsValue::from_str("album"), &JsValue::from_str(&t.album));
     let cover = crate::util::track_cover(&t);
     if !cover.is_empty() {
         let art = js_sys::Object::new();
         let _ = js_sys::Reflect::set(&art, &JsValue::from_str("src"), &JsValue::from_str(&cover));
+        let _ = js_sys::Reflect::set(
+            &art,
+            &JsValue::from_str("sizes"),
+            &JsValue::from_str("512x512"),
+        );
         let arr = js_sys::Array::new();
         arr.push(&art);
-        let _ = js_sys::Reflect::set(&md, &JsValue::from_str("artwork"), &arr);
+        let _ = js_sys::Reflect::set(&init, &JsValue::from_str("artwork"), &arr);
     }
+    let Ok(ctor) = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("MediaMetadata"))
+        .map(|v| v.dyn_into::<js_sys::Function>())
+    else {
+        return;
+    };
+    let Ok(ctor) = ctor else { return };
+    let args = js_sys::Array::of1(&init.into());
+    let Ok(md) = js_sys::Reflect::construct(&ctor, &args) else {
+        return;
+    };
+    // 会话对象本身仍走 Reflect（web-sys 的 `MediaSession` 类型没在这个版本暴露出来），
+    // 但 `metadata` 必须是真 `MediaMetadata` 实例，否则赋值被静默丢弃。
     let _ = js_sys::Reflect::set(&ms, &JsValue::from_str("metadata"), &md);
     let state = if s.playing.get_untracked() {
         "playing"
     } else {
         "paused"
     };
-    let _ = js_sys::Reflect::set(&ms, &JsValue::from_str("playbackState"), &JsValue::from_str(state));
+    let _ =
+        js_sys::Reflect::set(&ms, &JsValue::from_str("playbackState"), &JsValue::from_str(state));
 }
 
 /// 载入队列当前位置并开始播放
 pub fn load_current(s: Store) {
     let Some(t) = s.current() else { return };
+    // 手动换歌 / 点播放：预取的东西不再对应目标曲目，立刻丢弃（省一倍流量）
+    clear_prefetch();
     let Some(a) = audio() else { return };
     a.set_src(&stream_url(&t.id));
     let _ = a.load();
@@ -202,7 +813,11 @@ pub fn load_current(s: Store) {
     s.lyric_for.set(t.id.clone());
     crate::lyrics::load(s, t.id.clone());
     install_media_session(s);
+    // 切歌了：立刻把「当前是哪首」落盘，别等 5 秒节流
+    crate::persist::save(s);
     report_history(s, &t);
+    // 短曲目：一开始就满足「剩余 ≤30 秒」，这里直接预取
+    maybe_prefetch(s, 0.0);
 }
 
 fn report_history(s: Store, t: &Track) {
@@ -261,8 +876,17 @@ pub fn seek_rel(s: Store, d: f64) {
 }
 
 pub fn apply_volume(s: Store) {
+    let v = if s.muted.get_untracked() {
+        0.0
+    } else {
+        s.volume.get_untracked()
+    };
     if let Some(a) = audio() {
-        a.set_volume(if s.muted.get_untracked() { 0.0 } else { s.volume.get_untracked() });
+        a.set_volume(v);
+    }
+    // 预取元素也要跟着调，否则交接瞬间会「啪」一下变回旧音量
+    if let Some(aux) = AUX.with(|c| c.borrow().clone()) {
+        aux.set_volume(v);
     }
 }
 
@@ -295,37 +919,17 @@ pub fn back(s: Store) {
 
 /// `auto` = 由 ended 触发（单曲循环在这里生效）
 pub fn advance(s: Store, auto: bool) {
-    let n = s.queue.get_untracked().len() as i32;
-    if n == 0 {
+    if s.queue.get_untracked().is_empty() {
         return;
     }
-    let mode = s.mode.get_untracked();
-    if auto && mode == PlayMode::One {
+    if auto && s.mode.get_untracked() == PlayMode::One {
         seek(s, 0.0);
         if let Some(a) = audio() {
             let _ = a.play();
         }
         return;
     }
-    let i = s.qindex.get_untracked();
-    let ni = if mode == PlayMode::Shuffle && n > 1 {
-        let r = (js_sys::Math::random() * n as f64).floor() as i32;
-        if r == i {
-            (r + 1) % n
-        } else {
-            r
-        }
-    } else if i + 1 >= n {
-        if auto && mode == PlayMode::Loop {
-            0
-        } else if i + 1 >= n {
-            0
-        } else {
-            i + 1
-        }
-    } else {
-        i + 1
-    };
+    let Some(ni) = pick_next(s, auto) else { return };
     s.qindex.set(ni);
     load_current(s);
 }
@@ -363,6 +967,7 @@ pub fn remove_at(s: Store, idx: usize) {
 }
 
 pub fn clear_queue(s: Store) {
+    clear_prefetch();
     s.queue.set(Vec::new());
     s.qindex.set(-1);
     s.playing.set(false);

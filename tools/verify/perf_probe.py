@@ -798,6 +798,103 @@ class Probe:
         return data, music
 
     @staticmethod
+    def mp3_audio() -> bytes:
+        """真实 mp3 音频负载。
+
+        合成帧只够 Go 版读标签：Rust 侧的 lofty 在帧不合法时整体解析失败，
+        专辑/艺术家会退化成空串（实测 `album="" artist=""`，全部并成「未知专辑」）。
+        所以用 ffmpeg 造过一次的小模板（`%TEMP%\\tingyu-perf-mp3top\\tpl.mp3`，
+        0.2 s 静音、32 kbps、1.7 KB），之后每首只重写前面的 ID3 标签、复用这段音频。
+        """
+        tpl = os.path.join(tempfile.gettempdir(), "tingyu-perf-mp3top", "tpl.mp3")
+        try:
+            with open(tpl, "rb") as fh:
+                raw = fh.read()
+            # 帧同步字不是只有 `FF FB`：ffmpeg 这份模板是 MPEG-2.5（`FF E3`）。
+            # 判据放宽成「0xFF + 高 3 位全 1」。
+            for i in range(len(raw) - 1):
+                if raw[i] == 0xFF and (raw[i + 1] & 0xE0) == 0xE0:
+                    return raw[i:]
+        except OSError:
+            pass
+        return b"\xff\xfb\x90\x00" + b"\x00" * 413
+
+    @staticmethod
+    def mp3_bytes(title: str, artist: str, album: str, audio: bytes = b"") -> bytes:
+        """一小段带 ID3v2.4 标签的「mp3」：读标签用，不用来听。
+
+        为什么要它：`wav` 没标签，而 **Go 版的专辑/艺术家只来自标签**
+        （`meta.go` 读 tag，缺专辑只交给在线补全链路 `cover_enrich` 去刮，没有「按目录名兜底」），
+        所以拿无标签 wav 测 `/api/albums`、`/api/search` 时 Go 侧恒为 0 专辑 —— 不能同口径比。
+        这里手写 ID3v2.4（UTF-8，`TIT2/TPE1/TALB`）+ 一个 417 字节的 MPEG-1 Layer III 帧，
+        两个版本的扫描器都能从中拿到标题/艺术家/专辑（时长会是 0.03 s 左右，不影响索引计数）。
+        """
+
+        def syncsafe(n: int) -> bytes:
+            return bytes([(n >> 21) & 0x7F, (n >> 14) & 0x7F, (n >> 7) & 0x7F, n & 0x7F])
+
+        # 用 ID3v2.3 + 编码 0（ISO-8859-1）：夹具的标题/艺术家/专辑都是 ASCII，
+        # 这样最保守 —— v2.4 的 UTF-8 编码位（0x03）在个别老旧读标签实现里会被忽略。
+        frames = b""
+        for fid, text in (("TIT2", title), ("TPE1", artist), ("TALB", album)):
+            body = b"\x00" + text.encode("latin-1", "replace")
+            # v2.3 的帧长是**普通 4 字节大端**，不是 syncsafe（那是 v2.4 的规矩）。
+            frames += fid.encode("ascii") + len(body).to_bytes(4, "big") + b"\x00\x00" + body
+        tag = b"ID3\x03\x00\x00" + syncsafe(len(frames)) + frames
+        return tag + (audio or (b"\xff\xfb\x90\x00" + b"\x00" * 413))
+
+    @staticmethod
+    def set_roots(data_dir: str, music: str) -> None:
+        """把 `library.json` 的 `roots` 指向本次夹具目录。
+
+        必须改配置、不能只靠命令行：两个版本的行为都是「配置里已经有 roots 就听配置的」，
+        `-library` / `-music` 只在**空配置**时生效。`ensure_base()` 是用「无音乐目录」建的，
+        所以拿它复制出来的 data 目录如果不改 roots，被测实例会去扫一个不存在的
+        `/music`（Go 日志：`曲库目录不可用：/music`、`共 0`）—— 那样测出来的是空库。
+        """
+        path = os.path.join(data_dir, "library.json")
+        with open(path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+        doc["roots"] = [music]
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, ensure_ascii=False)
+
+    def ensure_music_albums(self, albums: int, per: int) -> str:
+        """`albums` 张专辑 × `per` 首（`ArtistNN/AlbumNNNN/Track…`）。
+
+        为什么不用 `ensure_music`：那个夹具全部平铺在**一个**目录里、
+        文件名是 `ArtistNN - TrackNNNNN.wav`，扫出来的专辑数只有个位数，
+        拿它测 `/api/albums` 的分页/排序等于没测（t140 踩过同一个坑）。
+        这里让每张专辑独占一个父目录，专辑数 = `albums`。
+
+        `--fmt mp3` 写**带 ID3 标签**的小 mp3（见 `mp3_bytes`）：Go 版的专辑/艺术家
+        只认标签，无标签 wav 会让 Go 侧 albums=0、两边的 `/api/albums` 完全不可比。
+        """
+        fmt = getattr(self.args, "fmt", "wav") or "wav"
+        d = os.path.join(self.fixtures, "music", f"a{albums}x{per}-{fmt}v4")
+        marker = os.path.join(d, ".complete")
+        if os.path.exists(marker):
+            return d
+        shutil.rmtree(d, ignore_errors=True)
+        blob = wav_bytes()
+        audio = self.mp3_audio() if fmt == "mp3" else b""
+        for a in range(albums):
+            artist = f"Artist{a % 25:02d}"  # 25 艺术家 × N 专辑：艺术家维度不至于只有 1 个
+            album = f"Album{a:04d}"
+            sub = os.path.join(d, artist, album)
+            os.makedirs(sub, exist_ok=True)
+            for k in range(per):
+                title = f"Track{a:04d}-{k:02d}"
+                if fmt == "mp3":
+                    with open(os.path.join(sub, title + ".mp3"), "wb") as fh:
+                        fh.write(self.mp3_bytes(title, artist, album, audio))
+                else:
+                    with open(os.path.join(sub, title + ".wav"), "wb") as fh:
+                        fh.write(blob)
+        open(marker, "w").close()
+        return d
+
+    @staticmethod
     def scan_state(srv: Server) -> Dict[str, Any]:
         assert srv.clerk
         st, body = srv.clerk.get_json("/api/scan", retry=True)
@@ -1078,7 +1175,11 @@ class Probe:
             smp.start()
             busy = load_test(srv.port, "/api/tracks?limit=50", qps=50, duration=6.0, token=token)
             rss_peak, cpu_peak = smp.stop()
-            self.wait_scan(srv, timeout=900, prev_started=int(prev.get("startedAt") or 0))
+            # 扫描在 t100 之后只要 0.5~1.7s，6 s 压测期间就已经跑完 →
+            # require_move=True 会一直等「再看到一次 running=True」，白等到 900 s 超时。
+            # 这里用 require_move=False：只要求「这一轮已经结束」，不要求必须再观测到翻转。
+            self.wait_scan(srv, timeout=900, prev_started=int(prev.get("startedAt") or 0),
+                           require_move=False)
             self.record("scan5000.contention", "contention", busy,
                         note=f"基线 p50={base['p50_ms']}ms p95={base['p95_ms']}ms；"
                              f"全扫期间 50qps 打 /api/tracks；force 扫描已启动={started_ok}",
@@ -1104,6 +1205,8 @@ class Probe:
         stub_port = free_port()
         stop_stub = threading.Event()
         payload = (b"\xff\xf3\x00\x00" + os.urandom(1024 * 1024))  # 1MB
+        payload_big = (b"\xff\xf3\x00\x00" + os.urandom(8 * 1024 * 1024))  # 8MB（判别流式用）
+        payloads = {"small": payload, "big": payload_big}
 
         def stub() -> None:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1118,7 +1221,7 @@ class Probe:
                     continue
                 except OSError:
                     break
-                threading.Thread(target=self._stub_conn, args=(c, payload), daemon=True).start()
+                threading.Thread(target=self._stub_conn, args=(c, payloads), daemon=True).start()
             s.close()
 
         th = threading.Thread(target=stub, daemon=True)
@@ -1210,6 +1313,54 @@ class Probe:
             thr = 1.0 / (summarize([pv["p50_ms"] / 1000.0])["p50"]) if pv["p50_ms"] else 0
             self.record("online.preview.1mb", "online", pv,
                         note=f"本地 stub 1MB；缓冲式代理，首字节≈全量；吞吐≈{thr:.1f} req/s")
+
+            # 4.3a preview 的「首字节」与「全量」分开计，并用「1 MB vs 8 MB」判别流式与否：
+            #   ttfb 与大小无关 → 真流式；ttfb ∝ 大小 → 缓冲式代理（整包收完才吐首字节）。
+            def ttfb_probe(path: str, hdrs: Dict[str, str],
+                           n: int) -> Tuple[Dict[str, float], Dict[str, float], List[int]]:
+                tt: List[float] = []
+                to: List[float] = []
+                sz: List[int] = []
+                for _ in range(n):
+                    c = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=120)
+                    h = {"Authorization": "Bearer " + srv.clerk.token}
+                    h.update(hdrs)
+                    try:
+                        t0 = time.perf_counter()
+                        c.request("GET", path, headers=h)
+                        resp = c.getresponse()
+                        firstb = resp.read(1)
+                        t1 = time.perf_counter()
+                        sz.append(len(firstb) + len(resp.read()))
+                    finally:
+                        c.close()
+                    tt.append(t1 - t0)
+                    to.append(time.perf_counter() - t0)
+                return summarize(tt), summarize(to), sz
+
+            prev_base = f"/api/online/preview?url=http://127.0.0.1:{stub_port}"
+            for case, sub, hdrs in (
+                ("online.preview.ttfb", "/small.mp3", {}),
+                ("online.preview.ttfb.range", "/small.mp3", {"Range": "bytes=0-1023"}),
+                ("online.preview.ttfb.8mb", "/big.mp3", {}),
+            ):
+                s_tt, s_to, sz = ttfb_probe(prev_base + sub, hdrs, max(5, self.args.online_n))
+                self.record(case, "online",
+                            {"p50_ms": ms(s_tt["p50"]), "p95_ms": ms(s_tt["p95"]),
+                             "min_ms": ms(s_tt["min"]), "max_ms": ms(s_tt["max"]),
+                             "n_ok": s_tt["n"],
+                             "value": (f"total_p50={ms(s_to['p50']):.2f}ms "
+                                       f"ttfb/total={s_tt['p50'] / s_to['p50']:.2f} "
+                                       f"bytes={sorted(set(sz))}")},
+                            note="首字节 vs 全量（1MB 与 8MB 对比即可判定流式/缓冲）")
+
+            # 4.3b 取链（只解析直链、不传输字节）：与 preview 的差即传输成本
+            rv = spot(srv.clerk,
+                      "/api/online/resolve?source=tx&id=1&name=perf&singer=stub"
+                      "&album=stub&duration=100",
+                      n=max(5, self.args.online_n))
+            self.record("online.resolve", "online", rv,
+                        note="只解析直链不传字节；与 preview 的差=传输成本")
             # 4.4 LX：status / scripts / search / play（假源 tx → 本地 stub 直链）
             r = spot(srv.clerk, "/api/lx/status", n=3)
             self.record("lx.status", "lx", r)
@@ -1284,12 +1435,14 @@ class Probe:
             stop_stub.set()
 
     @staticmethod
-    def _stub_conn(c: socket.socket, payload: bytes) -> None:
+    def _stub_conn(c: socket.socket, payloads: Dict[str, bytes]) -> None:
         try:
             c.settimeout(10)
             req = c.recv(4096)
             head = req.split(b"\r\n")
             method = head[0].split(b" ")[0] if head else b"GET"
+            # 路径里带 big 就给 8MB：让 preview 的 ttfb 能用「大小是否影响首字节」判别流式/缓冲
+            payload = payloads["big"] if b"/big" in head[0] else payloads["small"]
             body = b""
             if method != b"HEAD":
                 body = payload
@@ -1373,6 +1526,70 @@ class Probe:
         finally:
             srv.stop()
 
+    # -- 6. 读接口 apple-to-apple（Rust / Go 用同一套文件、同一批请求） --------
+    def case_apiread(self) -> None:
+        albums = int(self.args.albums)
+        per = int(self.args.per_album)
+        music = self.ensure_music_albums(albums, per)
+        work = fresh_dir(os.path.join(self.root, "work", f"apiread-{self.label}"))
+        copy_tree(self.ensure_base(), work)
+        self.set_roots(work, music)
+        srv = Server(self.bin, work, music=music, tag=f"apiread-{self.label}",
+                     log_dir=os.path.join(self.root, "logs"))
+        srv.start()
+        try:
+            srv.login()
+
+            def track_total() -> int:
+                _s, body = srv.clerk.get_json("/api/tracks?limit=1", retry=True)
+                return int(((body or {}).get("data") or {}).get("total") or 0)
+
+            # 两个版本的「首次扫描」触发方式不同：Rust 靠 `POST /api/scan?force=1`，
+            # Go 是启动时发现空库就自己扫（`[boot] 曲库为空，启动首次扫描`），且它没有
+            # `done` 字段语义。所以判据统一成「库里真的出现了曲目」，不看 /api/scan 的字段。
+            t_scan = time.time()
+            if track_total() == 0:
+                srv.clerk.req("POST", "/api/scan?force=1", body=b"{}")
+            # 「总数连续 1.2 s 不变」才算扫完：只看 >0 会在**扫到一半**时就开始测
+            # （Go 首扫 5000 首约 2 s，第一次实测就撞上了 tracks=530 的半成品状态）。
+            deadline = time.time() + 240
+            last, stable_at = -1, time.time()
+            while time.time() < deadline:
+                cur = track_total()
+                if cur != last:
+                    last, stable_at = cur, time.time()
+                if cur > 0 and (time.time() - stable_at) > 1.2:
+                    break
+                time.sleep(0.15)
+            scan_wait = round(time.time() - t_scan, 3)
+            counts: Dict[str, Any] = {}
+            for key, path in (("tracks", "/api/tracks?limit=1"),
+                              ("albums", "/api/albums?limit=1"),
+                              ("artists", "/api/artists?limit=1")):
+                _s, body = srv.clerk.get_json(path, retry=True)
+                data = (body or {}).get("data") or {}
+                counts[key] = data.get("total")
+            # Go 版首页之外还有一层 `data`；`counts` 全为 None 时说明字段名不同，
+            # 此时按 0 记并在 note 里标明 —— 数字可争议，但不能悄悄编。
+            needle = os.environ.get("PERF_NEEDLE", "track1")
+            rows = []
+            for name, path in (
+                ("tracks500", "/api/tracks?limit=500"),
+                ("albums.name50", "/api/albums?limit=50&sort=name"),
+                ("albums.recent50", "/api/albums?limit=50&sort=recent"),
+                ("artists.name50", "/api/artists?limit=50&sort=name"),
+                ("search.track", f"/api/search?q={needle}&limit=100"),
+            ):
+                print(f"BEGIN|apiread.{name}", flush=True)
+                r = spot(srv.clerk, path, n=self.args.spot_n)
+                note = (f"库计数 tracks={counts.get('tracks')} albums={counts.get('albums')} "
+                        f"artists={counts.get('artists')}；就绪等扫描 {scan_wait}s")
+                self.record(f"apiread.{name}", "apiread", r, note=note)
+                rows.append({"case": name, **{k: r[k] for k in ("n_ok", "p50_ms", "p95_ms")}})
+            self.meta["apiread"] = {"kind": Server.kind, "counts": counts, "rows": rows}
+        finally:
+            srv.stop()
+
     # -- 驱动 ---------------------------------------------------------------
     def run(self) -> None:
         self.meta.update(
@@ -1419,6 +1636,7 @@ class Probe:
             ("ladder", self.case_ladder),
             ("online", self.case_online),
             ("idle", self.case_idle),
+            ("apiread", self.case_apiread),
         ):
             if name not in todo:
                 continue
@@ -1455,10 +1673,14 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="听屿 Rust 服务端性能探针（纯标准库）")
     ap.add_argument("--bin", help="tingyu 可执行文件路径")
     ap.add_argument("--label", default="local", help="标签（debug / release）")
-    ap.add_argument("--only", default="", help="逗号分隔：boot,scan,ladder,online,idle")
+    ap.add_argument("--only", default="", help="逗号分隔：boot,scan,shapes,ladder,online,idle,apiread")
     ap.add_argument("--qps", default="20,50,100,200", help="并发阶梯")
     ap.add_argument("--load-secs", type=float, default=5.0, help="每一档 QPS 的测量时长")
     ap.add_argument("--lib", type=int, default=5000, help="阶梯 / 常驻用例用多大的库")
+    ap.add_argument("--albums", type=int, default=1000, help="apiread 用例的专辑数（每张一个目录）")
+    ap.add_argument("--per-album", type=int, default=5, help="apiread 用例每张专辑几首")
+    ap.add_argument("--fmt", default="mp3", choices=["mp3", "wav"],
+                    help="apiread 夹具格式：mp3=带 ID3 标签（Go 版专辑/艺术家只认标签）")
     ap.add_argument("--spot-n", type=int, default=10, help="闭环单请求采样次数")
     ap.add_argument("--online-n", type=int, default=5, help="在线/LX 每档采样次数")
     ap.add_argument("--boot-samples", type=int, default=5, help="冷启动重复次数")

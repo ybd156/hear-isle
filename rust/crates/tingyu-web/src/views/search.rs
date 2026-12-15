@@ -9,7 +9,7 @@ use crate::components::icons::Icon;
 use crate::components::tracklist::TrackTable;
 use crate::state::store;
 use crate::util::navigate;
-use crate::views::{Empty, ErrLine, Spinner};
+use crate::views::{ErrLine, Spinner};
 
 #[component]
 pub fn SearchPage(#[prop(into, default = String::new())] q: String) -> impl IntoView {
@@ -35,7 +35,7 @@ pub fn SearchPage(#[prop(into, default = String::new())] q: String) -> impl Into
         }
         loading.set(true);
         spawn_local(async move {
-            match crate::api::search(term.trim()).await {
+            match crate::api::search(&crate::search_hist::norm(&term)).await {
                 Ok(v) => {
                     tracks.set(v.tracks.clone());
                     res.set(v);
@@ -82,8 +82,12 @@ pub fn SearchPage(#[prop(into, default = String::new())] q: String) -> impl Into
                         on:input=move |ev| kw.set(event_target_value(&ev))
                         on:keydown=move |ev| {
                             if ev.key() == "Enter" {
-                                let v = kw.get();
-                                navigate(&format!("#/search?q={}", crate::util::enc(v.trim())));
+                                let v = crate::search_hist::norm(&kw.get_untracked());
+                                if v.is_empty() {
+                                    return;
+                                }
+                                crate::search_hist::push(&v);
+                                navigate(&format!("#/search/{}", crate::util::enc(&v)));
                             }
                         }
                     />
@@ -96,7 +100,41 @@ pub fn SearchPage(#[prop(into, default = String::new())] q: String) -> impl Into
             <Show when=move || done.get() fallback=|| ()>
                 <Show
                     when=move || { total() > 0 }
-                    fallback=|| view! { <Empty text="没有匹配的结果" /> }
+                    fallback=move || {
+                        let term = move || crate::search_hist::norm(&kw.get());
+                        view! {
+                            <div class="empty state-view">
+                                <p class="hint">
+                                    {move || format!("没有匹配「{}」的曲目、专辑或艺术家", term())}
+                                </p>
+                                <div class="ty-actions">
+                                    <button
+                                        class="ty-btn"
+                                        on:click=move |_| {
+                                            let v = term();
+                                            if v.is_empty() {
+                                                return;
+                                            }
+                                            navigate(
+                                                &format!("#/online?q={}", crate::util::enc(&v)),
+                                            );
+                                        }
+                                    >
+                                        {move || format!("到在线源搜「{}」", term())}
+                                    </button>
+                                    <button
+                                        class="ty-btn ghost"
+                                        on:click=move |_| {
+                                            kw.set(String::new());
+                                            navigate("#/search/");
+                                        }
+                                    >
+                                        "清空筛选"
+                                    </button>
+                                </div>
+                            </div>
+                        }
+                    }
                 >
                     <section class="ty-sec">
                         <div class="ty-sec-head">

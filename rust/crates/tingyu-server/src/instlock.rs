@@ -94,6 +94,12 @@ pub enum AcquireError {
     Busy { owner: Owner },
     /// 连锁文件都建不出来/打不开（权限、只读目录、磁盘满…）。
     Io(String),
+    /// 锁文件本身不可信（符号链接 / 硬链接 / 不是普通文件）。
+    ///
+    /// 这不是「打不开」，而是「打开了就会写错东西」：`create(true)` 会跟随链接，
+    /// 于是 `.lock` 可能指向任意文件，`write_owner()` 一 truncate 就把别人的文件毁了。
+    /// 这种必须**明确失败**，不许「忽略链接继续锁」。
+    Unsafe(String),
 }
 
 impl AcquireError {
@@ -105,6 +111,7 @@ impl AcquireError {
                 owner.busy_detail(dir),
             ),
             AcquireError::Io(e) => ("无法建立单实例锁", e),
+            AcquireError::Unsafe(e) => ("拒绝使用被劫持的锁文件", e),
         }
     }
 }
@@ -117,6 +124,8 @@ pub struct LockHandle {
 }
 
 impl LockHandle {
+    /// 单测要断言「锁文件就是 `<data>/.lock`」；运行期没人读，故仅测试构建保留。
+    #[cfg(test)]
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -168,6 +177,11 @@ fn lock_dir_with_owner(dir: &Path, me: &Owner) -> Result<LockHandle, AcquireErro
         AcquireError::Io(format!("创建数据目录 {} 失败：{e}", dir.display()))
     })?;
     let path = dir.join(LOCK_NAME);
+    // 开文件之前先按「路径本身」看一眼：`.lock` 若是符号链接，`create(true)` 会
+    // 跟着它去写目标文件（那条路径连 nlink 检查都救不了，因为目标可能是普通文件）。
+    if let Some(reason) = suspicious_lock_path(&path) {
+        return Err(AcquireError::Unsafe(reason));
+    }
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -177,6 +191,27 @@ fn lock_dir_with_owner(dir: &Path, me: &Owner) -> Result<LockHandle, AcquireErro
         .map_err(|e| {
             AcquireError::Io(format!("打开锁文件 {} 失败：{e}", path.display()))
         })?;
+
+    // 再按**句柄**看一眼：硬链接是「同一份内容有多个名字」，`symlink_metadata`
+    // 看不出区别（它就是个普通文件）。只有句柄级的链接计数能发现：
+    // `.lock` 被 `mklink /H` 指向了受害者文件时，nlink 会是 2 ⇒ 拒绝。
+    // 这一步必须在 `try_lock_range0` / `write_owner` **之前**：写元数据会 truncate。
+    match os::link_count(&file) {
+        Ok(1) => {}
+        Ok(n) => {
+            return Err(AcquireError::Unsafe(format!(
+                "锁文件 {} 的链接数为 {n}（>1），说明它被硬链接到了别处；为免覆写那个文件，本次启动中止。请确认 {} 的来源后删除它再重试",
+                path.display(),
+                path.display()
+            )))
+        }
+        Err(e) => {
+            return Err(AcquireError::Io(format!(
+                "无法读取锁文件 {} 的链接数：{e}",
+                path.display()
+            )))
+        }
+    }
 
     match os::try_lock_range0(&file) {
         Ok(true) => {}
@@ -230,6 +265,36 @@ pub fn release_current() {
     }
 }
 
+/// 按「路径」做一次可疑性检查（符号链接 / 非普通文件）。
+///
+/// 和 [`os::link_count`] 分工：这里查的是**名字**（符号链接只有名字层面才看得出），
+/// 那边查的是**句柄**（硬链接只有句柄层面的 nlink 才看得出）。
+fn suspicious_lock_path(path: &Path) -> Option<String> {
+    let md = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        // 不存在是常态：第一次启动就是在这里「准备创建」。
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(format!("无法检查锁文件 {}：{e}", path.display())),
+    };
+    let ft = md.file_type();
+    if ft.is_symlink() {
+        let target = std::fs::read_link(path)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "（读不出目标）".to_string());
+        return Some(format!(
+            "锁文件 {} 是一个符号链接（→ {target}），拒绝使用：写元数据会改到链接目标",
+            path.display()
+        ));
+    }
+    if !ft.is_file() {
+        return Some(format!(
+            "锁文件 {} 不是普通文件（目录/设备/其它特殊文件），拒绝使用",
+            path.display()
+        ));
+    }
+    None
+}
+
 fn write_owner(file: &mut File, owner: &Owner) -> io::Result<()> {
     file.set_len(0)?;
     file.seek(SeekFrom::Start(0))?;
@@ -248,7 +313,8 @@ fn read_owner_from(file: &mut File) -> Option<Owner> {
     Some(Owner::parse(&buf))
 }
 
-/// 读锁文件的持有者信息（只读；占用排查与单测用）。
+/// 读锁文件的持有者信息（只读；单测用，运行期的占用提示走 `acquire` 内部的句柄）。
+#[cfg(test)]
 pub fn read_owner(dir: &Path) -> Option<Owner> {
     let path = dir.join(LOCK_NAME);
     let mut f = File::open(path).ok()?;
@@ -294,6 +360,52 @@ mod os {
             bytes_low: u32,
             bytes_high: u32,
         ) -> i32;
+        fn GetFileInformationByHandle(
+            file: *mut c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    /// `BY_HANDLE_FILE_INFORMATION`（winbase.h）。字段顺序/宽度必须一致 ——
+    /// 结构体对不上时 `nNumberOfLinks` 会读到偏移错位的内存。
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        dw_file_attributes: u32,
+        ft_creation_time: [u32; 2],
+        ft_last_access_time: [u32; 2],
+        ft_last_write_time: [u32; 2],
+        dw_volume_serial_number: u32,
+        n_file_size_high: u32,
+        n_file_size_low: u32,
+        n_number_of_links: u32,
+        n_file_index_high: u32,
+        n_file_index_low: u32,
+    }
+
+    /// 打开句柄的链接数（硬链接会让它 >1）。
+    ///
+    /// 为什么要走句柄而不是 `symlink_metadata`：硬链接在路径层面**就是**普通文件，
+    /// 只有句柄信息里的 `nNumberOfLinks` 能看出「这份内容还有别的名字」。
+    pub fn link_count(f: &File) -> io::Result<u32> {
+        let mut info = ByHandleFileInformation {
+            dw_file_attributes: 0,
+            ft_creation_time: [0; 2],
+            ft_last_access_time: [0; 2],
+            ft_last_write_time: [0; 2],
+            dw_volume_serial_number: 0,
+            n_file_size_high: 0,
+            n_file_size_low: 0,
+            n_number_of_links: 0,
+            n_file_index_high: 0,
+            n_file_index_low: 0,
+        };
+        let ok = unsafe {
+            GetFileInformationByHandle(f.as_raw_handle() as *mut c_void, &mut info)
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.n_number_of_links)
     }
 
     /// 独占锁住 [`LOCK_OFFSET`] 处的 1 个字节（非阻塞）。返回 `Ok(false)` 表示被别人占着。
@@ -351,6 +463,7 @@ mod os {
 mod os {
     use std::fs::File;
     use std::io;
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::AsRawFd;
 
     extern "C" {
@@ -361,6 +474,11 @@ mod os {
     const LOCK_UN: i32 = 8;
     /// `EAGAIN`（Linux）与 `EWOULDBLOCK`（BSD/macOS，值恰好都是 35）。
     const WOULD_BLOCK: [i32; 2] = [11, 35];
+
+    /// 打开句柄的链接数（`fstat` 的 `st_nlink`；硬链接会让它 >1）。
+    pub fn link_count(f: &File) -> io::Result<u32> {
+        Ok(f.metadata()?.nlink() as u32)
+    }
 
     /// `flock` 是建议性锁：占着锁的进程也不会挡住别人读文件，元数据照样能读。
     pub fn try_lock_range0(f: &File) -> io::Result<bool> {
@@ -572,6 +690,84 @@ mod tests {
         assert!(!stdout.contains("CHILD_ACQUIRED"), "子进程不该拿到锁：{stdout}");
 
         drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── 硬链接/符号链接劫持（t139）─────────────────────────────────────────
+
+    /// `.lock` 被预置成指向受害者文件的硬链接时，必须**明确失败**且不写一个字节。
+    ///
+    /// 复现同 sec 报告（`mklink /H a\.lock victim.txt`）：`create(true)` 会跟随硬链接，
+    /// 后续 `set_len(0)` 就把受害者清空了。修法是**句柄级** nlink 校验 ——
+    /// 硬链接在路径层面就是普通文件，只有 `GetFileInformationByHandle` / `fstat`
+    /// 能看出「这份内容还有第二个名字」。
+    #[test]
+    fn hardlinked_lock_file_is_rejected_without_touching_the_victim() {
+        let dir = tmp("hardlink");
+        std::fs::create_dir_all(&dir).expect("建目录");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"private-bytes").expect("写受害者文件");
+        let lock = dir.join(LOCK_NAME);
+        if let Err(e) = std::fs::hard_link(&victim, &lock) {
+            // 非 NTFS / 受限账户建不了硬链接：这是「本机测不了」，不是通过。
+            eprintln!("SKIP hardlinked_lock_file_is_rejected：本机建不了硬链接（{e}）");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let err = lock_dir(&dir, "127.0.0.1:1000").expect_err("硬链接的锁文件必须被拒");
+        match err {
+            AcquireError::Unsafe(msg) => {
+                assert!(msg.contains("链接"), "原因要说清楚是链接问题：{msg}");
+            }
+            other => panic!("应当是 Unsafe，实际 {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(&victim).expect("读受害者文件"),
+            b"private-bytes",
+            "被拒绝时受害者文件一个字节都不许变"
+        );
+
+        // 清掉劫持的 .lock 之后，正常启动必须还能拿锁（不能把目录永久锁死）。
+        std::fs::remove_file(&lock).expect("删掉劫持的锁文件");
+        let ok = lock_dir(&dir, "127.0.0.1:1001").expect("清掉劫持后应能正常拿锁");
+        drop(ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `.lock` 是符号链接时同样要拒：这条只有「按路径看」才能发现（nlink 是 1）。
+    #[test]
+    fn symlinked_lock_file_is_rejected() {
+        let dir = tmp("symlink");
+        std::fs::create_dir_all(&dir).expect("建目录");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, b"target-bytes").expect("写目标文件");
+        let lock = dir.join(LOCK_NAME);
+
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&target, &lock);
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&target, &lock);
+        #[cfg(not(any(windows, unix)))]
+        let made: std::io::Result<()> = Err(std::io::Error::other("unsupported platform"));
+
+        if let Err(e) = made {
+            // Windows 默认要开发者模式/管理员才能建符号链接 ⇒ SKIP 并说明。
+            eprintln!("SKIP symlinked_lock_file_is_rejected：建不了符号链接（{e}）");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let err = lock_dir(&dir, "127.0.0.1:1000").expect_err("符号链接的锁文件必须被拒");
+        assert!(
+            matches!(err, AcquireError::Unsafe(_)),
+            "应当是 Unsafe，实际 {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&target).expect("读目标文件"),
+            b"target-bytes",
+            "链接目标不许被改写"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

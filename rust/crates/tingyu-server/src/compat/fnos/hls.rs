@@ -57,15 +57,6 @@ impl Options {
 
     /// Go `compatTranscode` 的默认口径（`compat.go:2350` 的 HLS 兜底也用它）：
     /// aac + 设置里的码率 + 双声道。
-    pub fn go_default(st: &AppState) -> Options {
-        let kbps = Options::parse_kbps(&st.db.settings().transcode_bitrate).clamp(64, 320);
-        Options {
-            codec: "aac".to_string(),
-            bitrate: kbps,
-            channel: 2,
-        }
-    }
-
     /// ffmpeg 的编码器与采样率（Go `compat.go:2256-2259`）。
     fn encoder(&self) -> (&'static str, &'static str) {
         if self.codec == "opus" {

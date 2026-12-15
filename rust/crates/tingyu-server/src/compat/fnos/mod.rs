@@ -43,16 +43,12 @@ mod view;
 
 use std::sync::Arc;
 
-use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::routing::{any, get, post};
 use axum::Router;
 
 use crate::state::AppState;
-
-/// 兼容层里所有 handler 的 state 别名。
-pub type St = State<Arc<AppState>>;
 
 /// 挂在主路由上的 FNOS 树。`main.rs` 通过 `compat::router()` 间接拿到它。
 pub fn router() -> Router<Arc<AppState>> {
@@ -409,10 +405,6 @@ pub fn remember_credential(data_dir: &std::path::Path, name: &str, plain: &str) 
 }
 
 /// 用户被删/改密后让旧的飞牛摘要失效。
-pub fn forget_credential(data_dir: &std::path::Path, name: &str) {
-    credentials::forget(data_dir, name);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

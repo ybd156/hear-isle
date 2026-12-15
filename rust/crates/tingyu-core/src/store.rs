@@ -17,6 +17,22 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 pub const DB_FILE: &str = "library.json";
 
+/// 播放统计的一行（t127）。
+///
+/// 形状对齐任务书的 `play_stats(track_id TEXT PRIMARY KEY, plays INTEGER,
+/// last_played_at INTEGER)`：`track_id` 是 `play_stats` 这个 map 的键，
+/// 这里只存 `plays` 与 `last_played_at`。**「最近播放」不另建表**——按
+/// `last_played_at` 倒序就是它，多存一份列表只会多一处要同步的地方。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayStat {
+    #[serde(default, deserialize_with = "de_default")]
+    pub plays: i64,
+    /// 最近一次「真正开始播放」的秒级时间戳（0 = 还没播过）。
+    #[serde(default, deserialize_with = "de_default")]
+    pub last_played_at: i64,
+}
+
 /// `library.json` 的完整形状。字段名与 Go 版逐字一致，两边可以交替启动。
 ///
 /// 每个字段都走 `de_default`：**键缺失**与**显式 `null`** 都归一到默认值。
@@ -70,6 +86,30 @@ pub struct Persisted {
         deserialize_with = "de_default"
     )]
     pub online_refs: HashMap<String, String>,
+    /// 播放统计（t127）：`trackId → {plays, lastPlayedAt}`。
+    ///
+    /// 老库没有这个键 → `de_default` 给空 map，**不需要迁移脚本**；
+    /// 空的时候 `skip_serializing_if` 不写盘，所以不播的库文件形状与改前一致。
+    #[serde(
+        rename = "playStats",
+        default,
+        skip_serializing_if = "HashMap::is_empty",
+        deserialize_with = "de_default"
+    )]
+    pub play_stats: HashMap<String, PlayStat>,
+    /// 最近播放的**小时桶** `(unixHour, count)`，只为 `/api/system/metrics` 的
+    /// `plays24h` 服务（t127）。
+    ///
+    /// 为什么不复用 `play_stats` 求和：那个是**累计**计数，答不出「最近 24 小时」。
+    /// 为什么不用逐日桶：按日粒度只能给「今天 + 昨天」（≥24h 且 ≤48h）的含糊值。
+    /// 小时桶定长 48 条（滚动裁掉 48 小时前的），单条 16 字节，比多一张表便宜得多。
+    #[serde(
+        rename = "playHours",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "de_default"
+    )]
+    pub play_hours: Vec<(i64, i64)>,
 }
 
 /// 派生索引。所有下标指向 `data.tracks`，增删后必须 reindex。
@@ -78,6 +118,13 @@ pub struct Inner {
     pub data: Persisted,
     pub albums: Vec<Album>,
     pub artists: Vec<Artist>,
+    /// 写代数：任何会移动 `tracks` / 聚合结果 / 影响可见性的写路径都 +1。
+    ///
+    /// 只给「读路径缓存」用（例如 `tingyu-server` 的 `domain::library_index`）：
+    /// 缓存里同时存下建索引时的代数，取数据时比对，不符就重建。
+    /// 放在 `Inner` 里而不是 `Db` 上，是为了和 `tracks` / `albums` 同一把锁读到，
+    /// 否则「读到新代数 + 旧曲目表」会让缓存错位。
+    pub generation: u64,
     by_id: HashMap<String, usize>,
     by_album: HashMap<String, Vec<usize>>,
     by_artist: HashMap<String, Vec<usize>>,
@@ -248,6 +295,29 @@ impl Db {
         f(&inner.data.tracks)
     }
 
+    /// 写代数（见 [`Inner::generation`]）。读路径缓存拿它判断要不要重建。
+    pub fn generation(&self) -> u64 {
+        self.read().generation
+    }
+
+    /// 在读锁内一次性借出「代数 + 曲目 + 专辑聚合 + 艺术家聚合」。
+    ///
+    /// 读路径缓存（小写键、排序键）要的正是这四样。分两次锁会出现
+    /// 「代数已经变新、数据还是旧的」的错位窗口，缓存按旧代数对新数据会用出
+    /// 越界或串行的结果，所以这里必须同锁读出。
+    pub fn with_index_inputs<R>(
+        &self,
+        f: impl FnOnce(u64, &[Track], &[Album], &[Artist]) -> R,
+    ) -> R {
+        let inner = self.read();
+        f(
+            inner.generation,
+            &inner.data.tracks,
+            &inner.albums,
+            &inner.artists,
+        )
+    }
+
     /// 可见曲目（去重后的副本被 hidden 掉，默认不返回）。
     pub fn visible_tracks(&self) -> Vec<Track> {
         let inner = self.read();
@@ -290,6 +360,8 @@ impl Db {
     /// 返回 true 表示是新插入。
     pub fn upsert_track(&self, t: Track) -> bool {
         let mut inner = self.write();
+        // 曲目内容可能整个换掉（标题/艺术家/专辑都会变），读路径缓存一律作废。
+        inner.generation = inner.generation.wrapping_add(1);
         let idx = inner.by_id.get(&t.id).copied();
         match idx {
             Some(i) => {
@@ -539,6 +611,87 @@ impl Db {
     /// 记下「这条在线曲目已经下载到哪个文件」，供播放时本地优先。
     ///
     /// 任一参数为空直接忽略（Go 版同）；值没变则不落盘，返回 false。
+    // ── 播放统计（t127） ─────────────────────────────────────────────────
+
+    /// 记一次「真正开始播放」。**同一首 3 秒内的重复请求只算 1 次**（拖进度条
+    /// 会连续打 `/api/stream`，不拦就是刷计数）。
+    ///
+    /// 去重状态直接复用 `last_played_at`，不额外维护「最近 N 秒里播过谁」的表：
+    /// 多一张表就多一份要和曲目删除同步的状态，而 `last_played_at` 本来就是
+    /// 要持久化的东西。进程重启后这条判断依然成立（不会把刚播过的歌重复计一次）。
+    ///
+    /// 返回 `true` 表示这次真的累加了（调用方据此决定要不要再打日志）。
+    pub fn record_play(&self, id: &str, at: i64, dedupe_secs: i64) -> bool {
+        if id.is_empty() {
+            return false;
+        }
+        let mut inner = self.write();
+        let entry = inner.data.play_stats.entry(id.to_string()).or_default();
+        if entry.last_played_at > 0 && at.saturating_sub(entry.last_played_at) < dedupe_secs {
+            return false;
+        }
+        entry.plays += 1;
+        entry.last_played_at = at;
+        bump_play_hour(&mut inner.data, at);
+        Self::save_locked(&self.path, &inner.data);
+        true
+    }
+
+    /// 最近 24 小时（含当前这一小时）的播放次数，小时粒度。
+    ///
+    /// `now` 由调用方传入而不是在这里取 `now_unix()`：单测要能造时间，
+    /// 而且同一个响应里 `plays24h` 和 `http.p95Ms` 用同一个时刻更对得上账。
+    pub fn plays_last_24h(&self, now: i64) -> i64 {
+        let hour = now.div_euclid(3600);
+        self.read()
+            .data
+            .play_hours
+            .iter()
+            .filter(|(h, _)| *h >= hour - 23)
+            .map(|(_, n)| *n)
+            .sum()
+    }
+
+    /// 全库累计播放次数（`play_stats` 的 plays 求和）。
+    pub fn plays_total(&self) -> i64 {
+        self.read().data.play_stats.values().map(|s| s.plays).sum()
+    }
+
+    /// 单曲统计（`None` = 从没播过）。
+    pub fn play_stat(&self, id: &str) -> Option<PlayStat> {
+        self.read().data.play_stats.get(id).copied()
+    }
+
+    /// 全量统计快照。排序/截断留给读接口在锁外做（`/api/stats/*`）。
+    pub fn play_stats(&self) -> Vec<(String, PlayStat)> {
+        let inner = self.read();
+        inner
+            .data
+            .play_stats
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect()
+    }
+
+    /// 删曲目时连带删掉统计行，**不落盘**。
+    ///
+    /// 批量删除（删专辑）会一次删几十首，逐首 `save_locked` 等于把整个
+    /// `library.json` 重写几十遍；调用方在那个循环之后本来就会
+    /// `reindex_and_save()`，一次落盘就够。单曲入口用 [`Db::remove_play_stat`]。
+    pub fn forget_play_stat(&self, id: &str) -> bool {
+        self.write().data.play_stats.remove(id).is_some()
+    }
+
+    /// 删统计行并立刻落盘（单曲删除路径用）。
+    pub fn remove_play_stat(&self, id: &str) -> bool {
+        let mut inner = self.write();
+        if inner.data.play_stats.remove(id).is_none() {
+            return false;
+        }
+        Self::save_locked(&self.path, &inner.data);
+        true
+    }
+
     pub fn set_online_ref(&self, source: &str, id: &str, path: &str) -> bool {
         let (source, id, path) = (source.trim(), id.trim(), path.trim());
         if source.is_empty() || id.is_empty() || path.is_empty() {
@@ -805,6 +958,10 @@ pub fn fallback(s: &str, def: &str) -> String {
 }
 
 fn reindex_locked(inner: &mut Inner) {
+    // 聚合结果、`album_id` / `artist_id`、`hidden` 都会在这一轮里被改写，
+    // 所以无论从哪个写路径进来（reindex / remove_track / prune / set_settings），
+    // 代数都要 +1，读路径缓存才不会拿着旧键去对新数据。
+    inner.generation = inner.generation.wrapping_add(1);
     let Inner {
         data,
         albums,
@@ -812,6 +969,8 @@ fn reindex_locked(inner: &mut Inner) {
         by_id,
         by_album,
         by_artist,
+        // 代数在上面已经 +1，这里不参与重建。
+        generation: _,
     } = inner;
 
     by_id.clear();
@@ -940,6 +1099,23 @@ fn reindex_locked(inner: &mut Inner) {
 
     *artists = artist_map.into_values().collect();
     artists.sort_by(|a, b| a.name.cmp(&b.name));
+}
+
+/// 把一次播放记进 `play_hours` 的小时桶，并裁掉 48 小时前的桶。
+///
+/// 时钟回拨（`at` 比最后一个桶还小）时退化成「插入 + 重排」，不 panic、不丢计数：
+/// NTP 校时、双系统切换都可能让 `now_unix()` 往回跳。
+fn bump_play_hour(data: &mut Persisted, at: i64) {
+    let hour = at.div_euclid(3600);
+    if let Some(last) = data.play_hours.last_mut() {
+        if last.0 == hour {
+            last.1 += 1;
+            return;
+        }
+    }
+    data.play_hours.push((hour, 1));
+    data.play_hours.sort_by_key(|(h, _)| *h);
+    data.play_hours.retain(|(h, _)| *h >= hour - 47);
 }
 
 #[cfg(test)]
@@ -1259,5 +1435,73 @@ mod tests {
         );
         let got = db2.local_track_for_online("netease", "1001").expect("重组后仍应命中");
         assert_eq!(got.id, "t-local");
+    }
+
+    /// t127：同一首 3 秒内的连续请求只算 1 次（拖进度条会连打 `/api/stream`），
+    /// 过了窗口才算下一次；统计落盘后重启仍在，且老库（没有 `playStats` 键）
+    /// 照常能开——这条同时守着「不用迁移脚本」这个前提。
+    #[test]
+    fn play_stats_dedupe_and_persist() {
+        let dir = tmpdir("play-stats");
+        let db = Db::open(&dir).unwrap();
+        db.upsert_track(track("a", "艺人", "专辑", "歌", 200));
+        db.reindex_and_save();
+
+        // 0s / 1s / 2s 三次请求相距都 < 3s，只算第一下。
+        assert!(db.record_play("a", 1_000, 3), "第一次播放要计");
+        assert!(!db.record_play("a", 1_001, 3), "1 秒后重复不该再计");
+        assert!(!db.record_play("a", 1_002, 3), "2 秒后重复不该再计");
+        let st = db.play_stat("a").expect("应有一条统计");
+        assert_eq!(st.plays, 1, "4 次请求里只有 1 次进窗口");
+        assert_eq!(st.last_played_at, 1_000, "被去重时 lastPlayedAt 不动");
+
+        // 距上次满 3 秒 → 算新的一次。
+        assert!(db.record_play("a", 1_005, 3), "满 3 秒该计第二次");
+        let st = db.play_stat("a").expect("应有一条统计");
+        assert_eq!(st.plays, 2);
+        assert_eq!(st.last_played_at, 1_005, "lastPlayedAt 跟最后一次走");
+
+        // 重启后仍在：`playStats` 落盘了，老库缺这个键也不影响打开。
+        let db2 = Db::open(&dir).unwrap();
+        assert_eq!(db2.play_stat("a").map(|s| s.plays), Some(2), "重启后 plays 不丢");
+        let all = db2.play_stats();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].0, "a");
+
+        // 删曲目连带删统计：否则重启后会留一行读不到曲目的孤儿统计。
+        assert!(db2.remove_play_stat("a"));
+        assert!(db2.play_stat("a").is_none());
+        assert!(Db::open(&dir).unwrap().play_stat("a").is_none(), "删除也要落盘");
+        assert!(!db2.remove_play_stat("a"), "删第二次返回 false");
+    }
+
+    /// `plays24h` 走小时桶：窗口外的桶不计数，且桶数量有上限（不能随播放次数无限长）。
+    #[test]
+    fn plays24h_uses_rolling_hour_buckets() {
+        let dir = tmpdir("play-hours");
+        let db = Db::open(&dir).unwrap();
+        db.upsert_track(track("a", "艺人", "专辑", "歌", 200));
+        db.reindex_and_save();
+
+        // 固定时刻只用来构造相对距离，不依赖真实时钟。
+        let now = 1_700_000_000_i64;
+        // 同一小时播 2 次（相距 >3s 才算两次，这里隔 10s）。
+        assert!(db.record_play("a", now, 3));
+        assert!(db.record_play("a", now + 10, 3));
+        assert_eq!(db.plays_last_24h(now + 10), 2, "当前小时算在窗口内");
+
+        // 30 小时后再播：新桶入窗，30 小时前的旧桶已经出窗。
+        assert!(db.record_play("a", now + 30 * 3600, 3));
+        assert_eq!(db.plays_last_24h(now + 30 * 3600), 1, "30 小时前的桶已出窗");
+
+        // 再往后 15 小时：连 48 小时滚动窗口都待不住的桶要被裁掉。
+        assert!(db.record_play("a", now + 45 * 3600, 3));
+        let kept = db.read().data.play_hours.len();
+        assert!(kept <= 48, "小时桶个数有上限（实际 {kept}）");
+        // 此刻 24 小时窗口回溯到 `now+21h`，所以 `now+30h` 那一次**仍在窗口内**，
+        // 只有 `now` 那一小时（2 次）出窗 —— 计数 2 才是对的。
+        assert_eq!(db.plays_last_24h(now + 45 * 3600), 2, "窗口是滚动的，不是'只看最新一次'");
+        // 累计口径不受窗口影响。
+        assert_eq!(db.play_stat("a").map(|s| s.plays), Some(4));
     }
 }

@@ -14,6 +14,42 @@ pub fn PlayerBar() -> impl IntoView {
         s.current()
     };
     let cover = move || cur().map(|t| track_cover(&t)).unwrap_or_default();
+    // 封面可能为空串（没封面）或 404（在线源挂了）——两种情况都要回落占位图，
+    // 不能让 <img src=""> 变成破图图标。失败标记只用一个信号，切曲时复位。
+    let cover_fail = RwSignal::new(false);
+    Effect::new(move |_| {
+        let _ = cover();
+        cover_fail.set(false);
+    });
+    // 封面 404 的判定：`error` 不冒泡、Leptos 的委托接不到（实测 `on:error` 在 <img>
+    // 上不触发，挂原生 listener 也因挂载时机对不上而失效），所以改成「载入后看
+    // naturalWidth」——宽度为 0 就是解码失败/404。两次采样覆盖慢网络。
+    let cover_img = NodeRef::<leptos::html::Img>::new();
+    Effect::new(move |_| {
+        let src = cover();
+        cover_fail.set(false);
+        if src.is_empty() {
+            return;
+        }
+        leptos::task::spawn_local(async move {
+            for _ in 0..2 {
+                gloo_timers::future::TimeoutFuture::new(900).await;
+                let bad = match cover_img.get() {
+                    Some(el) => js_sys::Reflect::get(&el, &"naturalWidth".into())
+                        .ok()
+                        .and_then(|v| v.as_f64())
+                        .map(|w| w <= 0.0)
+                        .unwrap_or(false),
+                    None => false,
+                };
+                if bad {
+                    cover_fail.set(true);
+                    return;
+                }
+            }
+        });
+    });
+    let show_cover = move || !cover().is_empty() && !cover_fail.get();
     let title = move || {
         cur()
             .map(|t| t.title)
@@ -56,7 +92,16 @@ pub fn PlayerBar() -> impl IntoView {
         <footer class="player">
             <div class="pl-left">
                 <div class="pl-cover">
-                    <img src=cover alt="" loading="lazy" />
+                    <div class="pl-cover-ph" class:hidden=move || show_cover() aria-hidden="true">
+                        <span>"♪"</span>
+                    </div>
+                    <img
+                        node_ref=cover_img
+                        src=cover
+                        alt=""
+                        loading="lazy"
+                        class:hidden=move || !show_cover()
+                    />
                 </div>
                 <div class="pl-meta">
                     <div class="pl-title" title=title>{title}</div>
@@ -126,6 +171,55 @@ pub fn PlayerBar() -> impl IntoView {
             </div>
 
             <div class="pl-right">
+                // 睡眠定时（t129）：按钮上带当前态，菜单里四个时长 + 本曲结束 + 关闭。
+                // 菜单是绝对定位的小浮层，点任一选项即关闭（set_* 里统一 `sleep_open=false`）。
+                <div class="sleep-wrap">
+                    <button
+                        class="icon-btn"
+                        class:on=move || s.sleep.get().is_on()
+                        title=move || crate::sleep::label(s)
+                        aria-label=move || crate::sleep::label(s)
+                        aria-expanded=move || if s.sleep_open.get() { "true" } else { "false" }
+                        on:click=move |_| s.sleep_open.update(|v| *v = !*v)
+                    >
+                        <Icon name="i-mode-one" />
+                    </button>
+                    <div
+                        class="sleep-pop"
+                        class:hidden=move || !s.sleep_open.get()
+                        role="menu"
+                        aria-label="睡眠定时"
+                    >
+                        <div class="sleep-h">{move || crate::sleep::label(s)}</div>
+                        <button class="sleep-i" role="menuitem" on:click=move |_| crate::sleep::set_minutes(s, 15)>
+                            "15 分钟"
+                        </button>
+                        <button class="sleep-i" role="menuitem" on:click=move |_| crate::sleep::set_minutes(s, 30)>
+                            "30 分钟"
+                        </button>
+                        <button class="sleep-i" role="menuitem" on:click=move |_| crate::sleep::set_minutes(s, 60)>
+                            "60 分钟"
+                        </button>
+                        <button class="sleep-i" role="menuitem" on:click=move |_| crate::sleep::set_minutes(s, 90)>
+                            "90 分钟"
+                        </button>
+                        <button
+                            class="sleep-i"
+                            role="menuitem"
+                            on:click=move |_| crate::sleep::set_end_of_track(s)
+                        >
+                            "本曲结束"
+                        </button>
+                        <button
+                            class="sleep-i danger"
+                            role="menuitem"
+                            class:hidden=move || !s.sleep.get().is_on()
+                            on:click=move |_| crate::sleep::cancel(s)
+                        >
+                            "关闭"
+                        </button>
+                    </div>
+                </div>
                 <button
                     class="icon-btn"
                     title="歌词"

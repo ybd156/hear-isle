@@ -9,15 +9,34 @@ pub async fn load() -> Result<SettingsResp, String> {
 
 /// 只提交白名单字段，避免把只读字段回写触发服务端校验失败
 pub fn save(s: Store, patch: serde_json::Value) {
+    save_keyed(s, "", patch);
+}
+
+/// 带字段键的保存（t144）。
+///
+/// 失败时做两件事：①`toast_err` 把**服务端原话**（`api::exec` 已经从
+/// `{"message":"同时下载数只能是 1–8"}` 里取出来了）原样弹出来，不吞；
+/// ②把「键 → 原话」写进 `Store::settings_err`，让对应字段自己显示
+/// `aria-invalid` 和同一句话，用户不用去追一个已经消失的 toast。
+///
+/// 成功时清空该错误并弹「已保存」——克制的一行确认，不弹详情。
+pub fn save_keyed(s: Store, key: &str, patch: serde_json::Value) {
+    let key = key.to_string();
     leptos::task::spawn_local(async move {
         match api::update_settings(patch).await {
             Ok(_) => {
+                s.settings_err.set(None);
                 s.toast("已保存");
                 if let Ok(r) = load().await {
                     s.settings.set(r.settings);
                 }
             }
-            Err(e) => s.toast(e),
+            Err(e) => {
+                if !key.is_empty() {
+                    s.settings_err.set(Some((key, e.clone())));
+                }
+                crate::state::toast_err(&e);
+            }
         }
     });
 }

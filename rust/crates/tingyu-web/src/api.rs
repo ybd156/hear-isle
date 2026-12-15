@@ -337,6 +337,12 @@ pub struct Settings {
     pub lyric_enrich_off: bool,
     #[serde(rename = "scrapeFields")]
     pub scrape_fields: Vec<String>,
+    /// t130：下载并发上限（1..=8，服务端 `downloadConcurrency`）。
+    #[serde(rename = "downloadConcurrency")]
+    pub download_concurrency: i64,
+    /// t130：下载限速 KB/s（0 = 不限，服务端 `downloadRateKbps`）。
+    #[serde(rename = "downloadRateKbps")]
+    pub download_rate_kbps: i64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -918,6 +924,8 @@ pub struct DownloadsResp {
     pub items: Vec<Download>,
     pub counts: DownloadCounts,
     pub tasks: Vec<Value>,
+    /// t130 起的全局暂停开关（顶层镜像 `counts.paused` 的布尔态）。
+    pub paused: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -929,6 +937,8 @@ pub struct DownloadCounts {
     pub failed: i64,
     pub records: i64,
     pub tasks: i64,
+    /// t130：被全局暂停挂起的任务数（已在跑的不计入）。
+    pub paused: i64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1098,7 +1108,115 @@ pub async fn tracks(query: &str) -> Result<List<Track>, String> {
 }
 
 pub async fn track(id: &str) -> Result<Track, String> {
-    get(&format!("/api/track/{}", crate::util::enc(id))).await
+    // `/api/track/:id` 的 data 是 `{ track, lyric }`，不是裸 Track。直接按 Track 反序列化
+    // 会因为每个字段都有 default 而「成功」返回一个空 id 的曲目（persist.rs 踩过这个坑）。
+    let w: TrackWrap = get(&format!("/api/track/{}", crate::util::enc(id))).await?;
+    if w.track.id.is_empty() {
+        return Err("曲目不存在".to_string());
+    }
+    Ok(w.track)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct TrackWrap {
+    track: Track,
+}
+
+/// 播放统计行（`/api/stats/recent|top` 的 `items[]`）。字段名与 t127 的接口逐字对齐。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct StatItem {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    /// 已是可直接用的地址（`/api/cover/…` 或图片代理），空串表示无封面
+    pub cover: String,
+    #[serde(rename = "lastPlayedAt")]
+    pub last_played_at: i64,
+    pub plays: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct StatItems {
+    items: Vec<StatItem>,
+}
+
+/// 最近播放（`lastPlayedAt` 降序），limit 由服务端夹在 200 以内。
+pub async fn stats_recent(limit: usize) -> Result<Vec<StatItem>, String> {
+    let v: StatItems = get(&format!("/api/stats/recent?limit={limit}")).await?;
+    Ok(v.items)
+}
+
+/// 最常听。`window` = `30d` 或 `all`（服务端语义：先按近 30 天筛，再按累计次数排）。
+pub async fn stats_top(limit: usize, window: &str) -> Result<Vec<StatItem>, String> {
+    let v: StatItems = get(&format!("/api/stats/top?limit={limit}&window={window}")).await?;
+    Ok(v.items)
+}
+
+/// `/api/system/metrics` 的进程指标（t127）。全部 `serde(default)`：服务端加字段
+/// 不该让首页白屏，减字段也不该。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Metrics {
+    #[serde(rename = "uptimeSec")]
+    pub uptime_sec: i64,
+    pub version: String,
+    pub tracks: i64,
+    pub albums: i64,
+    pub artists: i64,
+    #[serde(rename = "plays24h")]
+    pub plays24h: i64,
+    pub http: HttpMetrics,
+    pub online: OnlineMetrics,
+    pub downloads: DownloadMetrics,
+    pub lx: LxMetrics,
+    pub mem: MemMetrics,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct HttpMetrics {
+    pub total: i64,
+    #[serde(rename = "p95Ms")]
+    pub p95_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct OnlineMetrics {
+    pub searches: i64,
+    pub resolves: i64,
+    pub errors: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct DownloadMetrics {
+    pub running: i64,
+    pub pending: i64,
+    pub done: i64,
+    pub failed: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct LxMetrics {
+    pub backend: String,
+    #[serde(rename = "hostRunning")]
+    pub host_running: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct MemMetrics {
+    #[serde(rename = "rssBytes")]
+    pub rss_bytes: i64,
+}
+
+pub async fn metrics() -> Result<Metrics, String> {
+    get("/api/system/metrics").await
 }
 
 pub async fn favorites() -> Result<List<Track>, String> {
@@ -1962,6 +2080,37 @@ pub async fn downloads_batch_delete(ids: &[String], with_file: bool) -> Result<V
 pub async fn downloads_clear(with_file: bool) -> Result<Value, String> {
     let q = if with_file { "?file=1" } else { "" };
     del(&format!("/api/downloads{q}")).await
+}
+
+/// t130：全局暂停下载队列（幂等，服务端回 `{changed,paused}`）。
+pub async fn downloads_pause() -> Result<Value, String> {
+    post_empty("/api/downloads/pause").await
+}
+
+/// t130：全局继续下载队列。
+pub async fn downloads_resume() -> Result<Value, String> {
+    post_empty("/api/downloads/resume").await
+}
+
+/// t131：取整库导出 JSON 的**文本**。
+///
+/// 刻意不用 `<a download href="/api/library/export?token=…">`：那样 token 会落进
+/// 浏览器历史、`Referer` 头和服务端访问日志。这里带 Authorization 头取文本，
+/// 再由前端拼 Blob 触发保存。
+pub async fn library_export_text() -> Result<String, String> {
+    get_text("/api/library/export").await
+}
+
+/// t131：导入整库 JSON（`mode` = merge|replace；replace 必须 `confirm=true`）。
+pub async fn library_import(body: &str, mode: &str, confirm: bool) -> Result<Value, String> {
+    post_json(
+        &format!(
+            "/api/library/import?mode={mode}&confirm={}",
+            if confirm { "true" } else { "false" }
+        ),
+        body,
+    )
+    .await
 }
 
 pub async fn scrape(

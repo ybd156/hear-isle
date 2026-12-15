@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, Method, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, Method};
+use axum::response::Response;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -184,6 +184,9 @@ struct TracksBody {
     /// 另有 `track`（`:1720`）这一别名。只发一条时客户端通常不带数组。
     #[serde(default, alias = "trackId", alias = "track")]
     single_track_id: String,
+    // Go `handlePlaylistAdd` 也接受 `index`（插到指定位置）。Rust 侧按 Go 语义
+    // 一律追加（与 Go 默认行为一致），字段保留是为了**协议对齐**：客户端照发不报错。
+    #[allow(dead_code)]
     #[serde(default)]
     index: Option<i64>,
 }
@@ -428,9 +431,9 @@ pub async fn create_share(
 
 pub async fn get_share(
     State(st): State<St>,
-    headers: HeaderMap,
-    method: Method,
-    Query(q): Query<HashMap<String, String>>,
+    _headers: HeaderMap,
+    _method: Method,
+    Query(_q): Query<HashMap<String, String>>,
     Path(token): Path<String>,
 ) -> Result<Response, ApiError> {
     let Some(s) = st.shares.get(token.trim()) else {
@@ -665,6 +668,9 @@ pub async fn list_downloads(
                 "source": t.source,
                 "quality": t.quality,
                 "status": t.state_str(),
+                // 前端要区分「等并发位」和「等人按恢复」：status 是飞牛 App 的
+                // 老字段（历史值），state 是这两个新状态的准信。
+                "state": t.state_str(),
                 "size": size,
                 "sizeText": crate::util::human_bytes(size),
                 "downloadTotal": size,
@@ -688,25 +694,16 @@ pub async fn list_downloads(
         "items": page.items,
         "counts": {
             "pending": qs.queued,
+            "paused": qs.paused,
             "running": qs.running,
             "done": done,
             "failed": failed,
             "records": records,
-            "tasks": (qs.queued + qs.running) as i64 + records,
+            "tasks": (qs.queued + qs.paused + qs.running) as i64 + records,
         },
+        "paused": st.dl_queue.is_paused(),
         "tasks": tasks,
     })))
-}
-
-pub async fn clear_downloads(
-    State(st): State<St>,
-    headers: HeaderMap,
-    method: Method,
-    Query(q): Query<HashMap<String, String>>,
-) -> Result<Response, ApiError> {
-    admin(&st, &headers, &method, &q)?;
-    let removed = st.downloads.clear();
-    Ok(ok(json!({"ok": true, "removed": removed})))
 }
 
 // ── 事件上报 ─────────────────────────────────────────────────────────────
@@ -731,11 +728,6 @@ pub async fn report_events(
     };
     let n = st.ops.record_events(&b.events);
     Ok(ok(json!({"ok": true, "accepted": n})))
-}
-
-/// compat 层复用：分页参数。
-pub fn page_of(q: &HashMap<String, String>, default: usize) -> (usize, usize) {
-    crate::util::page_params(q, default)
 }
 
 // ── 下载记录删除 / 回收站清理 / 备份（Go 的规范路径） ─────────────────────
@@ -843,6 +835,49 @@ pub async fn cancel_download_task(
     } else {
         Err(ApiError::not_found("任务不存在或已结束"))
     }
+}
+
+/// 全局暂停下载。登录即可：这是用户自己的下载，不该再要一次 admin。
+///
+/// 语义是「真的停」：在跑的 HTTP 流会被打断，已收字节留在 `.part`，恢复后
+/// 靠 `Range` 续传；排队的任务直接转 `paused`，不占连接也不占并发额度。
+pub async fn pause_downloads(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let changed = st.dl_queue.pause();
+    let s = st.dl_queue.stats();
+    Ok(ok(json!({
+        "ok": true,
+        "paused": true,
+        "changed": changed,
+        "running": s.running,
+        "pending": s.queued,
+        "pausedCount": s.paused,
+    })))
+}
+
+/// 全局恢复：`paused` 的任务重新排队，从各自的 `.part` 续传点接着下。
+pub async fn resume_downloads(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let changed = st.dl_queue.resume();
+    let s = st.dl_queue.stats();
+    Ok(ok(json!({
+        "ok": true,
+        "paused": false,
+        "changed": changed,
+        "running": s.running,
+        "pending": s.queued,
+        "pausedCount": s.paused,
+    })))
 }
 
 pub async fn batch_delete_downloads(
