@@ -64,6 +64,69 @@ pub const DEFAULT_CHEAP_TOP: usize = 4;
 /// 试听片段判定线（kbps）。
 pub const DEFAULT_MIN_KBPS: f64 = 64.0;
 
+/// `SY_PREVIEW_MIN_KBPS` 的生效值（kbps）；`0.0` = 关闭拦截。
+///
+/// 对齐 Go 的 `lxPreviewFloorKbps`（`tingyu/lx.go`）：未设置/空 → 64；能解析且
+/// `>= 0` → 用原值（`0` 即关闭判据）；解析失败、负数或非有限数（`NaN`/`inf`）
+/// → WARN 回落 64，绝不 panic、不退出。
+pub fn effective_floor(raw: Option<&str>) -> f64 {
+    let raw = raw.map(str::trim).unwrap_or("");
+    if raw.is_empty() {
+        return DEFAULT_MIN_KBPS;
+    }
+    match raw.parse::<f64>() {
+        Ok(f) if f.is_finite() && f >= 0.0 => {
+            if f == 0.0 {
+                tracing::info!(
+                    "SY_PREVIEW_MIN_KBPS=0：LX 直链码率门槛拦截已关闭（低码率试听片段按正常直链放行）"
+                );
+            }
+            f
+        }
+        Ok(f) => {
+            tracing::warn!(
+                value = raw,
+                parsed = f,
+                fallback = DEFAULT_MIN_KBPS,
+                "SY_PREVIEW_MIN_KBPS 取值非法（要求 >= 0 的有限数），已回落默认门槛"
+            );
+            DEFAULT_MIN_KBPS
+        }
+        Err(_) => {
+            tracing::warn!(
+                value = raw,
+                fallback = DEFAULT_MIN_KBPS,
+                "SY_PREVIEW_MIN_KBPS 不是数字，已回落默认门槛"
+            );
+            DEFAULT_MIN_KBPS
+        }
+    }
+}
+
+/// 从进程环境取 [`effective_floor`]（`SY_PREVIEW_MIN_KBPS`）。
+///
+/// 由 [`LxConfig::default`] 调用：server 侧只构造 `LxConfig::default()`
+/// （`state.rs:89` / `core_backend.rs:3762` 都不走 `from_env`），与 Go 在 `init`
+/// 时读一次 `lxPreviewFloorKbps` 同构。
+pub fn floor_from_env() -> f64 {
+    effective_floor(std::env::var("SY_PREVIEW_MIN_KBPS").ok().as_deref())
+}
+
+/// 码率判据（纯函数，便于无网络单测）：`Some(原因)` 表示判为不可播。
+///
+/// 与 Go 逐条对齐：`kbps > 0` 才判（体积未知/算不出就放过）、`duration_sec <= 0`
+/// 不判、门槛 `0` 时关闭、`kbps == floor` 放行（Go 也是 `kbps < floor` 才拦）。
+/// 非有限数一律不拦（`!(x > 0.0)` 对 `NaN` 为真），避免 `NaN` 误杀整库。
+pub fn preview_verdict(kbps: f64, duration_sec: i64, floor_kbps: f64) -> Option<String> {
+    if duration_sec <= 0 || !(floor_kbps > 0.0) || !(kbps > 0.0) || kbps >= floor_kbps {
+        return None;
+    }
+    Some(format!(
+        "LX 直链码率 {kbps:.0}kbps < 门槛 {floor_kbps:.0}kbps（整首 {duration_sec} 秒，多半是试听片段；\
+         如需「能听就行」把 SY_PREVIEW_MIN_KBPS 设为 0）"
+    ))
+}
+
 /// 后端选择。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LxBackend {
@@ -139,7 +202,7 @@ impl Default for LxConfig {
             link_budget: DEFAULT_LINK_BUDGET,
             wave: DEFAULT_WAVE,
             cheap_top: DEFAULT_CHEAP_TOP,
-            min_kbps: DEFAULT_MIN_KBPS,
+            min_kbps: floor_from_env(),
             fetch_timeout: fetch::FETCH_TIMEOUT,
             max_script_bytes: fetch::MAX_SCRIPT_BYTES,
         }
@@ -232,8 +295,11 @@ impl LxEngine {
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| OnlineError::internal(format!("创建 LX HTTP 客户端失败：{e}")))?;
+        // 码率门槛（`SY_PREVIEW_MIN_KBPS`）由 LX 层判：`resolve::try_script` 拿
+        // `cfg.min_kbps` 调 `preview_verdict`，所以 stream 侧门槛设 0 只做探测，
+        // 避免同一件事两套阈值。体积上限仍是硬的（试听片段常常很小）。
         let stream = StreamClient::new(http.clone(), DirectPolicy::from_env())
-            .with_limits(cfg.min_kbps, 256 * 1024);
+            .with_limits(0.0, 256 * 1024);
         let node = match cfg.backend {
             LxBackend::Embedded => None,
             // 脚本沙箱（node --permission）要放行读 `<data>/lx`：脚本原文在
@@ -534,5 +600,126 @@ mod tests {
         assert_eq!(cfg.wave, 32);
         assert_eq!(cfg.cheap_top, 4);
         assert_eq!(cfg.port, 0, "默认让宿主自己挑端口");
+    }
+
+    // ── t117：SY_PREVIEW_MIN_KBPS（对齐 Go 的 lxPreviewFloorKbps）──────
+
+    #[test]
+    fn preview_floor_defaults_to_64() {
+        assert_eq!(effective_floor(None), 64.0, "未设置 → 64");
+        assert_eq!(effective_floor(Some("")), 64.0, "空字符串等同未设置");
+        assert_eq!(effective_floor(Some("   ")), 64.0, "纯空白等同未设置");
+    }
+
+    #[test]
+    fn preview_floor_accepts_explicit_values() {
+        assert_eq!(effective_floor(Some("96")), 96.0);
+        assert_eq!(effective_floor(Some(" 96 ")), 96.0, "两端空白要吃掉");
+        assert_eq!(effective_floor(Some("64.5")), 64.5);
+        assert_eq!(effective_floor(Some("0")), 0.0, "显式 0 = 关闭判据");
+    }
+
+    #[test]
+    fn preview_floor_falls_back_on_bad_values() {
+        for bad in ["abc", "-5", "-0.1", "NaN", "inf", "64kbps"] {
+            assert_eq!(
+                effective_floor(Some(bad)),
+                64.0,
+                "非法值 {bad} 必须回落 64（WARN，不 panic）"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_verdict_blocks_low_bitrate_by_default() {
+        let reason = preview_verdict(48.0, 200, 64.0).expect("48kbps 应判不可播");
+        assert!(reason.contains("48"), "原因要带实测码率：{reason}");
+        assert!(reason.contains("64"), "原因要带门槛：{reason}");
+        assert!(
+            reason.contains("SY_PREVIEW_MIN_KBPS"),
+            "原因要给出改法：{reason}"
+        );
+    }
+
+    #[test]
+    fn preview_verdict_allows_full_bitrate() {
+        assert_eq!(preview_verdict(320.0, 200, 64.0), None, "320kbps 必须放行");
+        assert_eq!(
+            preview_verdict(64.0, 200, 64.0),
+            None,
+            "正好等于门槛放行（Go 也是 kbps < floor 才拦）"
+        );
+    }
+
+    #[test]
+    fn preview_verdict_off_when_floor_is_zero() {
+        assert_eq!(
+            preview_verdict(48.0, 200, 0.0),
+            None,
+            "SY_PREVIEW_MIN_KBPS=0 时不拦"
+        );
+        assert_eq!(preview_verdict(1.0, 200, 0.0), None);
+    }
+
+    #[test]
+    fn preview_verdict_skips_unknown_duration_or_bitrate() {
+        assert_eq!(preview_verdict(48.0, 0, 64.0), None, "时长未知不拦");
+        assert_eq!(preview_verdict(48.0, -1, 64.0), None, "负时长不拦");
+        assert_eq!(
+            preview_verdict(0.0, 200, 64.0),
+            None,
+            "码率算不出（size 为 0）不拦"
+        );
+    }
+
+    /// 真机两档（t117）：同一条 ≈49kbps 的直链，走真实 reqwest + 真实 socket。
+    /// 门槛 64 判不可播（给可读原因），门槛 0（`SY_PREVIEW_MIN_KBPS=0`）放行。
+    ///
+    /// 覆盖「探测 → 由真实 size 算 kbps → 判据」整条链：判据就是 `resolve.rs`
+    /// 用的同一个 `preview_verdict`，探测走 `StreamClient::probe`（和 LX 取链时同一份）。
+    ///
+    /// `cargo test -p tingyu-core --lib preview_floor_two_pass --offline -- --nocapture`
+    #[tokio::test]
+    async fn preview_floor_two_pass_on_real_http() {
+        // 1.2 MB / 200s ≈ 49 kbps
+        const CLIP: &str = "HTTP/1.1 206 Partial Content\r\n\
+                            Content-Type: audio/mpeg\r\n\
+                            Content-Range: bytes 0-0/1228800\r\n\
+                            Content-Length: 1\r\n\
+                            Connection: close\r\n\r\n\
+                            X";
+        const DURATION: i64 = 200;
+        let budget = Budget::new(std::time::Duration::from_secs(5));
+        let client = crate::online::stream::StreamClient::new(
+            reqwest::Client::new(),
+            crate::online::link::DirectPolicy {
+                any: true,
+                extra: vec![],
+            },
+        );
+
+        let addr = crate::online::mock::serve_once(CLIP).await;
+        let meta = client
+            .probe(&format!("http://{addr}/clip.mp3"), None, &budget)
+            .await
+            .expect("真实 HTTP 探测应当成功");
+        let kbps = meta.bitrate_kbps(DURATION);
+        println!("probe      : size={} kbps={kbps:.0}", meta.size);
+
+        let show = |v: &Option<String>| match v {
+            Some(reason) => format!("Err(Validation) {reason}"),
+            None => format!("Ok(size={}, quality={})", meta.size, meta.quality),
+        };
+
+        let strict = preview_verdict(kbps, DURATION, effective_floor(None));
+        println!("DEFAULT(64): {}", show(&strict));
+        let reason = strict.expect("默认 64 门槛应拦下 49kbps 直链");
+        assert!(reason.contains("< 门槛 64kbps"), "原因要带门槛：{reason}");
+        assert!(reason.contains("49"), "原因要带实测码率：{reason}");
+
+        let loose = preview_verdict(kbps, DURATION, effective_floor(Some("0")));
+        println!("FLOOR=0    : {}", show(&loose));
+        assert_eq!(loose, None, "SY_PREVIEW_MIN_KBPS=0 时低码率必须放行");
+        assert_eq!(meta.size, 1228800, "探测到的总长度要能算码率");
     }
 }
