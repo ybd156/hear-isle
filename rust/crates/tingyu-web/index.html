@@ -42,6 +42,14 @@
 <link data-trunk rel="rust" data-wasm-opt="0" />
 </head>
 <body>
+<!-- 首屏占位：wasm 还没就绪时不要给用户一片空白。
+     背景曾出现「打开就是暖色空白、没有登录框也没有报错」——那是 wasm 停住时的空壳。 -->
+<div id="ty-boot" role="status" aria-live="polite">正在加载界面…</div>
+<style>
+  #ty-boot{position:fixed;inset:0;display:grid;place-items:center;font:15px/1.5 var(--font-ui,system-ui,-apple-system,sans-serif);color:var(--content-secondary,#5a6472);background:var(--surface,#f2f4f7);z-index:60}
+  html.dark #ty-boot{background:#0b0f14;color:#9aa5b4}
+  #ty-boot[hidden]{display:none}
+</style>
 <noscript>听屿需要启用 JavaScript 才能播放音乐。</noscript>
 <svg class="ty-sprite" aria-hidden="true" focusable="false" width="0" height="0" style="position:absolute">
   <symbol id="i-home" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 11 12 3.5l8.5 7.5"/><path d="M6 9.5v11h12v-11"/><path d="M10 20.5v-5h4v5"/></symbol>
@@ -101,6 +109,50 @@
   window.addEventListener('load', function () {
     navigator.serviceWorker.register('/sw.js').catch(function () {});
   });
+})();
+</script>
+<!-- 启动兜底：Trunk 注入的 <script type="module"> 会 `await init({module_or_path})`，而它前面的
+     <link rel="preload" as="fetch" integrity=…> 在「chunked、无 Content-Length」的响应上会与那次
+     模块请求互锁：wasm 一次也不被请求，模块永不完成，页面只剩静态骨架（线上实例实测 5/5 复现）。
+     这里做两件事：① 未挂载时提供可见占位；② 2.5s / 7s 各兜底一次，把挂住的那次初始化整个绕开：
+     去掉 preload 提示 → 用带缓存破坏参数的 URL 取字节 → **再 import 一份带不同 query 的胶水**
+     （胶水内部会缓存「正在进行的 init」promise，复用同一份模块只会拿到那个卡住的 promise）。
+     wasm 的 start 导出在实例化时就会挂载应用，所以新实例照样能把界面渲染出来。 -->
+<script>
+(function () {
+  var el = document.getElementById('ty-boot');
+  function mounted() {
+    return !!(document.querySelector('.ty-shell') || document.querySelector('.ty-login-page'));
+  }
+  function hide() { if (el && mounted()) el.hidden = true; }
+  try {
+    new MutationObserver(hide).observe(document.body, { childList: true, subtree: true });
+  } catch (e) {}
+  setTimeout(hide, 1500);
+
+  var tries = 0;
+  function rescue() {
+    if (mounted() || tries >= 2) return;
+    tries++;
+    Array.prototype.forEach.call(
+      document.querySelectorAll('link[rel="preload"],link[rel="modulepreload"]'),
+      function (n) { if (n.parentNode) n.parentNode.removeChild(n); }
+    );
+    var stamp = Date.now();
+    var bust = '/tingyu-web_bg.wasm?boot=' + tries + '-' + stamp;
+    fetch(bust, { cache: 'no-store' })
+      .then(function (r) {
+        if (!r.ok) throw new Error('wasm ' + r.status);
+        return r.arrayBuffer();
+      })
+      .then(function (buf) {
+        return import('/tingyu-web.js?boot=' + tries + '-' + stamp).then(function (m) { return m.default(buf); });
+      })
+      .then(function () { window.__tyBootRescued = tries; })
+      .catch(function (e) { window.__tyBootRescueError = String((e && e.message) || e); });
+  }
+  setTimeout(rescue, 2500);
+  setTimeout(rescue, 7000);
 })();
 </script>
 </body>

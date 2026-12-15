@@ -39,10 +39,19 @@ async fn exec(req: Request, auth_redirect: bool) -> Result<Value, String> {
     let status = res.status();
     let text = res.text().await.unwrap_or_default();
     if status == 401 {
+        // 401 有两种含义：会话过期（要踢回登录页）与「用户名或密码错误」（登录接口）。
+        // 服务端给的 message 一律照抄——否则用户输错密码会看到「登录已过期，请重新登录」，
+        // 完全指错方向（线上实例真机复现过）。
+        let server_msg = serde_json::from_str::<Value>(&text).ok().and_then(|v| {
+            v.get("message")
+                .and_then(|m| m.as_str())
+                .filter(|m| !m.is_empty() && *m != "ok")
+                .map(|m| m.to_string())
+        });
         if auth_redirect {
             crate::state::force_logout();
         }
-        return Err("登录已过期，请重新登录".into());
+        return Err(server_msg.unwrap_or_else(|| "登录已过期，请重新登录".into()));
     }
     if status >= 400 {
         if let Ok(v) = serde_json::from_str::<Value>(&text) {
