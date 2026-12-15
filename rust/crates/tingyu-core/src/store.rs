@@ -232,6 +232,22 @@ impl Db {
         self.read().data.tracks.clone()
     }
 
+    /// 在读锁内**借用**曲目表（不 clone），闭包返回值原样带出。
+    ///
+    /// 给「筛选 → 排序 → 分页」这类只要最后一页的读取路径用。旧做法是先把整份
+    /// `Vec<Track>` 复制出来再在副本上筛排（5000 首库上每请求要克隆
+    /// 5000 × 十几个 String，`/api/tracks` 13.55 ms/请求、200 QPS 时 CPU 236.7%）；
+    /// 走这个入口时筛选与排序都只碰 `&Track` 与下标，只有当前页被 clone。
+    ///
+    /// # 锁纪律
+    /// 闭包在**读锁内**执行：闭包里不要再调 `Db` 上任何会加锁的方法
+    /// （`read` / `write` / `tracks` / `visible_tracks` / `settings`…）。
+    /// 有写者在排队时 `std::sync::RwLock` 会为写者让路，闭包里二次加读锁可能自锁。
+    pub fn with_tracks<R>(&self, f: impl FnOnce(&[Track]) -> R) -> R {
+        let inner = self.read();
+        f(&inner.data.tracks)
+    }
+
     /// 可见曲目（去重后的副本被 hidden 掉，默认不返回）。
     pub fn visible_tracks(&self) -> Vec<Track> {
         let inner = self.read();
