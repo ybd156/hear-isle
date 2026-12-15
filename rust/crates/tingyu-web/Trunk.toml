@@ -2,6 +2,9 @@
 target = "index.html"
 dist = "dist"
 filehash = false
+# 关掉 SRI：内联 init 的 modulepreload/preload 带 integrity 时，在 chunked
+# 无 Content-Length 的响应上会与 module 请求互锁，wasm 一直不发起（线上 6 秒白屏）。
+no_sri = true
 offline = true
 
 [watch]
