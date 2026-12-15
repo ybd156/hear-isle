@@ -14,24 +14,6 @@ use crate::state::store;
 use crate::util::{enc, navigate};
 use crate::views::{Empty, ErrLine, PageHead, Spinner};
 
-fn load<F, T>(f: F) -> (RwSignal<Vec<T>>, RwSignal<String>, RwSignal<bool>)
-where
-    F: std::future::Future<Output = Result<Vec<T>, String>> + 'static,
-    T: Clone + Send + Sync + 'static,
-{
-    let data = RwSignal::new(Vec::<T>::new());
-    let err = RwSignal::new(String::new());
-    let loading = RwSignal::new(true);
-    spawn_local(async move {
-        match f.await {
-            Ok(v) => data.set(v),
-            Err(e) => err.set(e),
-        }
-        loading.set(false);
-    });
-    (data, err, loading)
-}
-
 // ───────────────────────── 专辑 ─────────────────────────
 
 #[component]

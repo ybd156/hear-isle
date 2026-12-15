@@ -2,8 +2,8 @@
 
 > 历史档案：本文的 Go 行号引用指向已移除的 Go 实现，原文见 3bfb1a0（归档复算命令见 docs/README.md）。
 
-> **最新（2026-12-15 15:29 出货件：`target\release\tingyu.exe` 9,766,912 B / sha256[:16] `52B0D0D8ABEB963B`，`BUILD_TARGET_DIR=D:\AItool\rust\target`、`-SkipBuild`）**：
-> `TOTAL=149 PASS=143 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（62.6s）→ **`RESULT: PASS`**；`web-meta` 组 `[PASS] 内嵌 dist == 磁盘 dist`（`index 14,499 / 18FE2F0B1CD2699B`、`js 54,799 / CE6BD94159BC2E7B`、`wasm 2,489,343 / 2B2364FB06BD8E4F`，`trunk build --release` 15:16:52）；`PURITY|files=55|handlers=207|hits=0`；`cargo test -p tingyu-server` **336 passed / 0 failed / 4 ignored**；`cargo build --release -p tingyu-server` **0 warning**。
+> **最新（2026-12-15 15:29 出货件：`target\release\tingyu.exe` 9,766,912 B / mtime 2026-12-15 15:46:45 / sha256[:16] `3E499EBD6BC97DD8`，`BUILD_TARGET_DIR=D:\AItool\rust\target`、`-SkipBuild`）**：
+> `TOTAL=149 PASS=143 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（67.8s）→ **`RESULT: PASS`**；`web-meta` 组 `[PASS] 内嵌 dist == 磁盘 dist`（`index 14,499 / 34FCA1C177530844`、`js 54,799 / CE6BD94159BC2E7B`、`wasm 2,488,915 / 1BF1CAB65EA55227`，`trunk build --release` 15:43:12）；`PURITY|files=55|handlers=207|hits=0`；`cargo test -p tingyu-server` **336 passed / 0 failed / 4 ignored**；`cargo build --release -p tingyu-server` **0 warning**。
 > 这一版包含白天追加的 t120–t144（鉴权外壳、占位图、歌词双行与偏移、搜索历史、移动端、睡眠定时、首页三段、下载中心全局控件、曲库导出/导入、设置页重排与内联错误、Blob 预取、`/api/tracks` 序列化 19.36→6.90ms 且响应体逐字节不变）。逐项见 `docs/ui-acceptance-2026-12-15.md` §十。
 >
 > **前一轮（t136：LX 码率判据进默认断言，`tingyu.exe` 136,156,672 B / mtime 2026-12-15 11:19:05，`BUILD_TARGET_DIR=D:\AItool\rust\target`、`-SkipBuild`）**：

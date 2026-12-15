@@ -9,9 +9,5 @@ license.workspace = true
 name = "tingyu-cli"
 path = "src/main.rs"
 
-[dependencies]
-tingyu-core = { path = "../tingyu-core" }
-serde.workspace = true
-serde_json.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
+# 占位 crate：命令子集（scan / export / stats）尚未实现，因此这里刻意不声明任何依赖。
+# 一旦真的加子命令再从 workspace 里取 serde/clap，别提前挂着不用。

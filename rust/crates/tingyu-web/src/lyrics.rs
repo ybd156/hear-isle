@@ -59,8 +59,6 @@ struct LyricResp {
     translated: String,
     #[serde(default)]
     tlyric: String,
-    #[serde(default)]
-    source: String,
 }
 
 fn parse_ts(tag: &str) -> Option<f64> {

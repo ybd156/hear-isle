@@ -2,8 +2,8 @@
 
 > 给"只想知道能不能用"的人。工程细节在 `docs/acceptance.md` 与各任务报告里，这里只讲**你打开会看到什么**。
 > 文档最后一次更新：**2026-12-15 15:35**（白天又追加了一波 t120–t144，见 §十）。
-> 本轮二进制：**`target\release\tingyu.exe` 9,766,912 B / `2026-12-15 15:29:53` / sha256[:16] `52B0D0D8ABEB963B`**——release 构建 + release 前端、**0 条编译 warning**。
-> 全量 e2e：**`TOTAL=149 PASS=143 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（62.6s）→ `RESULT: PASS`**；`PURITY|files=55|handlers=207|hits=0`；`cargo test -p tingyu-server` **336 passed / 0 failed**。
+> 本轮二进制：**`target\release\tingyu.exe` 9,766,912 B / `2026-12-15 15:46:45` / sha256[:16] `3E499EBD6BC97DD8`**——release 构建 + release 前端、**0 条编译 warning**。
+> 全量 e2e：**`TOTAL=149 PASS=143 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（67.8s）→ `RESULT: PASS`**；`PURITY|files=55|handlers=207|hits=0`；`cargo test -p tingyu-server` **336 passed / 0 failed**。
 > 早上那一轮的 debug 包（29,645,312 B @08:42:34）与 release 包（8,607,232 B @09:16:57）都已被这版取代，别拿它们当出货件。
 
 ## 一、首屏三行结论
@@ -86,13 +86,13 @@
 
 ## 八、本轮数字（可复核）
 
-- **dist 三项**（`trunk build --release`，15:16:52）：`index.html` 14,499 B / sha256[:16] `18FE2F0B1CD2699B`；`tingyu-web.js` 54,799 B / `CE6BD94159BC2E7B`；`tingyu-web_bg.wasm` **2,489,343 B** / `2B2364FB06BD8E4F`；整包 **19 文件 / 2,782,385 B**。
+- **dist 三项**（`trunk build --release`，15:16:52）：`index.html` 14,499 B / sha256[:16] `34FCA1C177530844`；`tingyu-web.js` 54,799 B / `CE6BD94159BC2E7B`；`tingyu-web_bg.wasm` **2,488,915 B** / `1BF1CAB65EA55227`；整包 **19 文件 / 2,781,957 B**。
 - **web-meta**（`GET /api/system/web-meta`，Bearer token；`files`/`bytes`/`builtAt` 以实跑为准）：e2e 的 `[PASS] 内嵌 dist == 磁盘 dist（web-meta）` 就是上面三行 sha **逐项相等**的证据——闸门读 `wasmSha/indexSha/jsSha` 与磁盘实物比，任一不等即 FAIL 并打印两侧值。
-- **e2e**（`run-e2e.ps1 -SkipBuild -Exe …\release\tingyu.exe`）：`TOTAL=149 PASS=143 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（62.6s）→ `RESULT: PASS`；`EXE_BYTES=9766912`、`EXE_MTIME=2026-12-15 15:29:53`。
+- **e2e**（`run-e2e.ps1 -SkipBuild -Exe …\release\tingyu.exe`）：`TOTAL=149 PASS=143 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（67.8s）→ `RESULT: PASS`；`EXE_BYTES=9766912`、`EXE_MTIME=2026-12-15 15:46:45`。
 - **purity**：`PURITY|files=55|handlers=207|hits=0`。
 - **编译 warning**：`cargo build --release -p tingyu-server` **0 条**（t121 清到 0 后，本轮又出 1 条 `dead_code`：`Library::matches` 只被 `#[cfg(test)]` 调用；已收进 `cfg(test)` 并写明理由，不是 `allow(dead_code)` 糊过去）。
-- **体积对照（为什么 exe 从 119 MB 变成 9.8 MB）**：release wasm **2,489,343 B** vs 昨夜 dev 包 **92,309,914 B**——37× 差距来自 debug 符号与未优化代码，不是功能差异；这也是"确实换成了 release 前端"的物证。
-- **出货二进制（release profile）**：`target\release\tingyu.exe` **9,766,912 B @15:29:53** / sha256[:16] `52B0D0D8ABEB963B`，内嵌上面那份 dist，`RESULT: PASS`。
+- **体积对照（为什么 exe 从 119 MB 变成 9.8 MB）**：release wasm **2,488,915 B** vs 昨夜 dev 包 **92,309,914 B**——37× 差距来自 debug 符号与未优化代码，不是功能差异；这也是"确实换成了 release 前端"的物证。
+- **出货二进制（release profile）**：`target\release\tingyu.exe` **9,766,912 B @15:46:45** / sha256[:16] `3E499EBD6BC97DD8`，内嵌上面那份 dist，`RESULT: PASS`（web-meta 三行 sha 逐项相等）。
 
 ## 九、对比度实测（WCAG 2.1，算出货 CSS 的值，不是截图取色）
 

@@ -2405,13 +2405,6 @@ dependencies = [
 [[package]]
 name = "tingyu-cli"
 version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "tingyu-core",
- "tracing",
- "tracing-subscriber",
-]
 
 [[package]]
 name = "tingyu-core"
