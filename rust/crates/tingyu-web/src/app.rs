@@ -185,28 +185,99 @@ fn on_main_scroll(ev: &web_sys::Event, out: RwSignal<bool>, last: RwSignal<f64>)
 #[component]
 fn SearchBox() -> impl IntoView {
     let q = RwSignal::new(String::new());
-    let go = move || {
-        let v = q.get_untracked().trim().to_string();
+    let hist = RwSignal::new(crate::search_hist::list());
+    let open = RwSignal::new(false);
+    // `Callback` 是 Copy：三个用点（回车 / 点历史 / 点历史后回车）各拿一份，不用手工克隆
+    let go = Callback::new(move |_: ()| {
+        let v = crate::search_hist::norm(&q.get_untracked());
         if v.is_empty() {
             return;
         }
+        crate::search_hist::push(&v);
+        hist.set(crate::search_hist::list());
+        open.set(false);
         navigate(&format!("#/search/{}", crate::util::enc(&v)));
         q.set(String::new());
+    });
+    let rows = move || {
+        hist.get()
+            .into_iter()
+            .map(|term| {
+                let pick = term.clone();
+                let del_click = term.clone();
+                let del_aria = term.clone();
+                view! {
+                    <div class="hx-row">
+                        <button
+                            class="hx-term"
+                            on:mousedown=move |ev| ev.prevent_default()
+                            on:click=move |_| {
+                                q.set(pick.clone());
+                                go.run(());
+                            }
+                        >
+                            <Icon name="i-history" />
+                            <span class="hx-txt">{term.clone()}</span>
+                        </button>
+                        <button
+                            class="hx-del"
+                            title="删除这条历史"
+                            aria-label=move || format!("删除搜索历史「{}」", del_aria)
+                            on:mousedown=move |ev| ev.prevent_default()
+                            on:click=move |_| {
+                                crate::search_hist::remove(&del_click);
+                                hist.set(crate::search_hist::list());
+                            }
+                        >
+                            "×"
+                        </button>
+                    </div>
+                }
+            })
+            .collect_view()
     };
+    let has_hist = move || !hist.get().is_empty();
+    let show = move || open.get() && has_hist();
     view! {
-        <div class="ty-search">
+        <div class="ty-search has-hist">
             <Icon name="i-search" />
             <input
                 type="search"
                 placeholder="搜索曲目 / 专辑 / 艺术家"
                 prop:value=move || q.get()
                 on:input=move |ev| q.set(event_target_value(&ev))
+                on:focus=move |_| {
+                    hist.set(crate::search_hist::list());
+                    open.set(true);
+                }
+                on:blur=move |_| open.set(false)
                 on:keydown=move |ev| {
                     if ev.key() == "Enter" {
-                        go();
+                        go.run(());
+                    } else if ev.key() == "Escape" {
+                        open.set(false);
                     }
                 }
             />
+            <Show when=show fallback=|| ()>
+                <div class="hx-pop" role="listbox" aria-label="搜索历史">
+                    <div class="hx-head">
+                        <span class="dim small">"搜索历史"</span>
+                        <button
+                            class="hx-clear"
+                            on:mousedown=move |ev| ev.prevent_default()
+                            on:click=move |_| {
+                                crate::search_hist::clear();
+                                hist.set(Vec::new());
+                                open.set(false);
+                            }
+                        >
+                            "清空"
+                        </button>
+                    </div>
+                    {rows}
+                </div>
+            </Show>
         </div>
     }
 }

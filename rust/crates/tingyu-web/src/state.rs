@@ -97,6 +97,10 @@ pub struct Store {
     pub lyric_lines: RwSignal<Vec<(f64, String)>>,
     pub lyric_idx: RwSignal<i32>,
     pub lyric_for: RwSignal<String>,
+    /// 歌词偏移（秒）：正值 = 歌词提前。全局共用，存 `localStorage`。
+    pub lyric_offset: RwSignal<f64>,
+    /// 没有时间轴时的兜底纯文本（解析失败不退化成「没有歌词」）。
+    pub lyric_plain: RwSignal<String>,
     pub autosave: RwSignal<bool>,
     pub confirm: RwSignal<Option<Confirm>>,
     pub prompt: RwSignal<Option<Prompt>>,
@@ -133,6 +137,8 @@ impl Store {
             lyric_lines: RwSignal::new(Vec::new()),
             lyric_idx: RwSignal::new(-1),
             lyric_for: RwSignal::new(String::new()),
+            lyric_offset: RwSignal::new(crate::lyrics::load_offset()),
+            lyric_plain: RwSignal::new(String::new()),
             autosave: RwSignal::new(true),
             confirm: RwSignal::new(None),
             prompt: RwSignal::new(None),

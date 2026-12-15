@@ -12,6 +12,7 @@ pub mod player;
 pub mod persist;
 pub mod prefs;
 pub mod router;
+pub mod search_hist;
 pub mod source;
 pub mod state;
 pub mod theme;

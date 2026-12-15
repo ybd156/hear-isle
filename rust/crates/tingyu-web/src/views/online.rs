@@ -275,6 +275,26 @@ pub fn Online() -> impl IntoView {
     let ds_enter = do_search.clone();
     let ds_btn = do_search.clone();
 
+    // 深链带入关键词：`#/online?q=…`（搜索页「没有匹配」的空态用这个跳过来）。
+    // `Route::Online` 不解析 query，所以这里自己从 hash 取；只在挂载时跑一次。
+    {
+        let ds = do_search.clone();
+        Effect::new(move |_| {
+            let h = crate::util::current_hash();
+            let Some((_, tail)) = h.split_once("?q=") else {
+                return;
+            };
+            let raw = tail.split('&').next().unwrap_or("");
+            let term = crate::util::dec(raw).trim().to_string();
+            if term.is_empty() || kw.get_untracked() == term {
+                return;
+            }
+            kw.set(term);
+            tab.set("search");
+            ds();
+        });
+    }
+
     // 非流式路径（回退时）用平铺列表
     let flat_rows = move || {
         let f = format.get();
@@ -770,6 +790,5 @@ pub fn OnlinePlaylistPage(
         </div>
     }
 }
-
 
 

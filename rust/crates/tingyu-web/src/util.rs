@@ -136,6 +136,14 @@ pub fn enc(s: &str) -> String {
         .unwrap_or_default()
 }
 
+/// `enc` 的逆运算（hash 里带的中文关键词要能还原）。
+pub fn dec(s: &str) -> String {
+    js_sys::decode_uri_component(s)
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_else(|| s.to_string())
+}
+
 pub fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
