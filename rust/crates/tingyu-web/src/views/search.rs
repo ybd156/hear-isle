@@ -5,6 +5,7 @@ use leptos::task::spawn_local;
 
 use crate::api::SearchResult;
 use crate::components::cards::{AlbumCard, ArtistCard};
+use crate::components::highlight::highlight;
 use crate::components::icons::Icon;
 use crate::components::tracklist::TrackTable;
 use crate::state::store;
@@ -19,6 +20,7 @@ pub fn SearchPage(#[prop(into, default = String::new())] q: String) -> impl Into
         tracks: Vec::new(),
         albums: Vec::new(),
         artists: Vec::new(),
+        playlists: Vec::new(),
     });
     let err = RwSignal::new(String::new());
     let loading = RwSignal::new(true);
@@ -63,7 +65,31 @@ pub fn SearchPage(#[prop(into, default = String::new())] q: String) -> impl Into
     };
     let total = move || {
         let r = res.get();
-        r.tracks.len() + r.albums.len() + r.artists.len()
+        r.tracks.len() + r.albums.len() + r.artists.len() + r.playlists.len()
+    };
+
+    // 命中高亮：关键词取自输入框（`kw`），纯前端切词包 <mark>。
+    let playlists = move || {
+        let term = crate::search_hist::norm(&kw.get());
+        res.get()
+            .playlists
+            .into_iter()
+            .map(|p| {
+                let href = format!("#/playlist/{}", crate::util::enc(&p.id));
+                let sub = if p.owner.is_empty() {
+                    format!("{} 首", p.track_count)
+                } else {
+                    format!("{} · {} 首", p.owner, p.track_count)
+                };
+                let name = highlight(&p.name, &term);
+                view! {
+                    <a class="pl-hit" href=href>
+                        <span class="pl-hit-name">{name}</span>
+                        <span class="dim small">{sub}</span>
+                    </a>
+                }
+            })
+            .collect_view()
     };
 
     view! {
@@ -136,6 +162,24 @@ pub fn SearchPage(#[prop(into, default = String::new())] q: String) -> impl Into
                         }
                     }
                 >
+                    <section class="ty-sec">
+                        <div class="ty-sec-head">
+                            <h2>"歌单"</h2>
+                            <span class="dim">{move || res.get().playlists.len()}</span>
+                        </div>
+                        <Show
+                            when=move || !res.get().playlists.is_empty()
+                            fallback=move || {
+                                view! {
+                                    <p class="dim small">
+                                        "当前服务端还不支持按歌单搜索（服务端补齐后这里会自动出现）"
+                                    </p>
+                                }
+                            }
+                        >
+                            <div class="pl-hits">{playlists}</div>
+                        </Show>
+                    </section>
                     <section class="ty-sec">
                         <div class="ty-sec-head">
                             <h2>"曲目"</h2>

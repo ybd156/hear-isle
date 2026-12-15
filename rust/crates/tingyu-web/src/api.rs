@@ -429,6 +429,22 @@ pub struct SearchResult {
     pub tracks: Vec<Track>,
     pub albums: Vec<Album>,
     pub artists: Vec<Artist>,
+    /// 歌单命中（字段由服务端 t148 补齐）：老服务端不回这一项，
+    /// 所以整段 `#[serde(default)]`，前端按空列表处理即可。
+    pub playlists: Vec<SearchPlaylist>,
+}
+
+/// 搜索命中的歌单。字段与 `Playlist` 不完全一致（详情页要 `trackIds`，
+/// 搜索结果只要数量），所以单独一个宽松结构：**少字段不报错**。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SearchPlaylist {
+    pub id: String,
+    pub name: String,
+    pub owner: String,
+    pub cover: String,
+    #[serde(alias = "trackCount")]
+    pub track_count: i64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

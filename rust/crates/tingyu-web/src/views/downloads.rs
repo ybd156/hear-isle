@@ -311,7 +311,9 @@ pub fn Downloads() -> impl IntoView {
                                 {format!("{} · {}", d.singer, d.album)}
                             </div>
                         </td>
-                        <td>{d.source.clone()}</td>
+                        // 源名统一走 source::label()：后端给的是 key（`wy`/`kw`…），
+                        // 直出 key 用户看不懂。
+                        <td>{crate::source::label(&d.source)}</td>
                         <td>{fmt_size(d.bytes as f64)}</td>
                         <td>{fmt_when_iso(&d.at.to_string())}</td>
                         <td>

@@ -355,7 +355,13 @@ pub fn Tracks() -> impl IntoView {
             </div>
             <StateView state=vs rows=8 />
             <Show when=move || vs.get().is_ready() fallback=|| ()>
-                <TrackTable tracks=shown removable=true remove_label="删除" pick=Some(pick_ctl) />
+                <TrackTable
+                    tracks=shown
+                    removable=true
+                    remove_label="删除"
+                    pick=Some(pick_ctl)
+                    empty_hint="曲库还是空的：到「设置」里添加曲库目录，再回来点「重新扫描」"
+                />
                 <Pager page=page total=total per=100 />
             </Show>
         </div>

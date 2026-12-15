@@ -256,6 +256,7 @@ pub fn Online() -> impl IntoView {
                     <button
                         class="ty-chip"
                         class:active=active
+                        title=name.clone()
                         on:click=move |_| {
                             let mut set = picked.get();
                             if !set.remove(&n) {
@@ -264,7 +265,8 @@ pub fn Online() -> impl IntoView {
                             picked.set(set);
                         }
                     >
-                        {name}
+                        // 芯片显示中文源名（用户看到 `wy`/`kg` 就是这里漏了 label）
+                        {crate::source::label(&name)}
                     </button>
                 }
             })
@@ -752,7 +754,9 @@ pub fn OnlinePlaylistPage(
                     <img src=move || img_src(&cover.get()) alt="" />
                 </div>
                 <div class="ty-hero-body">
-                    <p class="eyebrow">{move || source.clone()}</p>
+                    <p class="eyebrow">
+                        {move || crate::source::label(&src_sv.get_value())}
+                    </p>
                     <h1>{move || name.get()}</h1>
                     <p class="dim">{move || format!("{} 首", items.get().len())}</p>
                     <div class="ty-actions">
@@ -790,5 +794,3 @@ pub fn OnlinePlaylistPage(
         </div>
     }
 }
-
-

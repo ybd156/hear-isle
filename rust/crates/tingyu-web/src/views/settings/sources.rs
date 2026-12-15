@@ -87,6 +87,7 @@ pub fn Sources() -> impl IntoView {
                                                     <button
                                                         class="ty-chip"
                                                         class:active=on
+                                                        title=src2.clone()
                                                         on:click=move |_| {
                                                             let src = src2.clone();
                                                             let id = id.clone();
@@ -96,7 +97,8 @@ pub fn Sources() -> impl IntoView {
                                                             s.reload.update(|n| *n += 1);
                                                         }
                                                     >
-                                                        {src}
+                                                        // 芯片显示中文源名，raw key 留在 title 里方便排查
+                                                        {crate::source::label(&src)}
                                                     </button>
                                                 }
                                             })
