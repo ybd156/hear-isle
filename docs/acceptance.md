@@ -2,7 +2,11 @@
 
 > 历史档案：本文的 Go 行号引用指向已移除的 Go 实现，原文见 3bfb1a0（归档复算命令见 docs/README.md）。
 
-> **最新（t97：SSRF 9 条 + SVG/声明说谎 4 条进默认断言，`tingyu.exe` 112,138,240 B / mtime 2026-12-15 03:44:56，全量构建，`BUILD_TARGET_DIR=D:\AItool\rust\target`）**：
+> **最新（t113：release 前端 + 重建 exe 的交付验收，`tingyu.exe` 29,645,312 B / mtime 2026-12-15 08:42:34，`BUILD_TARGET_DIR=D:\AItool\rust\target`、`-SkipBuild`）**：
+> `TOTAL=144 PASS=138 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（56.7s）→ **`RESULT: PASS`**；`web-meta` 组 `[PASS] 内嵌 dist == 磁盘 dist`（wasm `999a80ab4c45` / index `6122f2e66eaf` / js `2b9cb899058f` 三行逐项相等），`PURITY|files=52|handlers=178|hits=0`，`EXE_BYTES=29645312`、`EXE_MTIME=2026-12-15 08:42:34`、`GIT_DIRTY_COUNT=0`。
+> dist 三项：`index.html` 14,099 B / `6122F2E66EAF1576`、`tingyu-web.js` 52,656 B / `2B9CB899058F80D7`、`tingyu-web_bg.wasm` 2,170,739 B / `999A80AB4C453243`；`GET /` 与 `GET /tingyu-web.js` 的 content-length 与服务端 web-meta 一致。exe 由昨夜的 119,785,984 B（内嵌 ~92 MB dev 包）降到 29,645,312 B——这个体积落差就是"换成了 release 前端"的物证（release wasm 2,170,739 vs dev 92,309,914 vs 上一版 release 2,162,430）。
+>
+> **前一轮（t97：SSRF 9 条 + SVG/声明说谎 4 条进默认断言，`tingyu.exe` 112,138,240 B / mtime 2026-12-15 03:44:56，全量构建，`BUILD_TARGET_DIR=D:\AItool\rust\target`）**：
 > `TOTAL=142 PASS=136 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（56.9s）→ **`RESULT: PASS`**；同日 `-SkipBuild`（112,105,472 B @03:31:17）同为 `142/136/0/6`（57.0s）。
 > 比 t91 的 129 多 **13 行** = §3.10 的 SSRF 9 条（全部打本机、**不走 `net_assert`**：回环直连 / 十进制 / 八进制 / 云元数据 / `file://` / `gopher://` / 白名单放行仍拒 / 本机 `302→内网` 被前置拦截 / 公网 `302` 不跟随）+ §3.11 的 SVG 与「声明说谎」4 条（上游 svg → 502 / 同源位图正例 200 `image/png`+`private` / 声明 `image/png` 而字节非位图 → 200 + 位图 CT + `nosniff` / 本地上传 svg 封面 → `image/svg+xml`+`nosniff`+CSP `sandbox`）。
 > **同一批断言在 t92 落地前的旧 exe（112,038,400 B @02:23:57）上是 7 条红**：`http://127.0.0.1:<自身端口>/healthz` **直接 200** 且回 `{"code":0,"data":{"ok":true,…}}`、元数据请求 502 且 body 带 `error sending request for url (http://169.254.169.254/…)`（P3 端口 oracle）。既证明断言会红，也说明 `-SkipBuild` 撞上陈旧二进制时 SSRF 是敞开的——判读与处置见 §10.14。
