@@ -130,18 +130,30 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/webcheck/data
-          ( cd /tmp/webcheck && exec "$GITHUB_WORKSPACE/rust/target/release/tingyu" \
-              -data /tmp/webcheck/data -addr 127.0.0.1:53199 -pass ci-check-pass \
+          ( cd /tmp/webcheck && exec "$GITHUB_WORKSPACE/target/release/tingyu" \
+              -data /tmp/webcheck/data -addr 127.0.0.1:53199 \
+              -user ci -pass ci-check-pass \
               > /tmp/webcheck/server.log 2>&1 ) &
           SRV=$!
           trap 'kill $SRV 2>/dev/null || true' EXIT
+          UP=no
           for i in $(seq 1 40); do
-            curl -fsS -m 1 http://127.0.0.1:53199/healthz >/dev/null 2>&1 && break
+            if curl -fsS -m 1 http://127.0.0.1:53199/healthz >/dev/null 2>&1; then UP=yes; break; fi
+            if ! kill -0 $SRV 2>/dev/null; then break; fi   # 进程已退出，不必再等
             sleep 0.25
           done
-          CODE=$(curl -s -m 5 -o /tmp/webcheck/index.html -w '%{http_code}' http://127.0.0.1:53199/)
+          if [ "$UP" != yes ]; then
+            echo "::error::二进制没有起来（/healthz 不通，进程状态见下）"
+            cat /tmp/webcheck/server.log || true
+            exit 1
+          fi
+          CODE=$(curl -s -m 5 -o /tmp/webcheck/index.html -w '%{http_code}' http://127.0.0.1:53199/ || echo "000")
           echo "GET / -> ${CODE}"
-          test "$CODE" = "200" || { echo "::error::内嵌前端没生效：GET / 返回 ${CODE}"; cat /tmp/webcheck/server.log; exit 1; }
+          if [ "$CODE" != "200" ]; then
+            echo "::error::内嵌前端没生效：GET / 返回 ${CODE}"
+            head -c 2000 /tmp/webcheck/server.log || true
+            exit 1
+          fi
           grep -q "tingyu-web.js" /tmp/webcheck/index.html || {
             echo "::error::返回的 HTML 没有引用 tingyu-web.js，可能服务的是空壳"; exit 1
           }
