@@ -4,13 +4,16 @@ use std::collections::HashMap;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, Method};
-use axum::response::Response;
-use serde::Deserialize;
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
+use tingyu_core::model::Track;
 
 use super::{admin, auth, json_body, St};
 use crate::domain::library::TrackQuery;
+use crate::domain::Page;
 use crate::envelope::{ok, ApiError};
 
 fn track_query(q: &HashMap<String, String>) -> TrackQuery {
@@ -246,6 +249,101 @@ pub async fn artist_renormalize(
     Ok(ok(json!({"ok": true})))
 }
 
+/// `/api/tracks` 的响应体直写器：**与 `ok(Page<Track>)` 逐字节等价**，但不在
+/// `serde_json::Value` 中间树上绕一圈。
+///
+/// 来龙去脉：`envelope::ok()` 的链路是 `to_value(data)` → `json!{code,data,message}`
+/// → `to_string(&Value)`。`serde_json` 默认的 `Map` 是 `BTreeMap<String, Value>`，
+/// 于是每首歌都要在树里插 ~30 个键、每个字符串都被复制一次，最后再把整棵树再扫一遍
+/// 转成文本 —— 500 首一页实测 27µs/首（t141：13.93ms vs Go 5.88ms，唯一还慢的读路径）。
+///
+/// 这里改成一次性 `to_writer`：只借字段、不建树、不复制字符串。为了 **byte-identical**，
+/// 键序必须照抄 `BTreeMap` 的字典序（也就是线上 JSON 现在的键序），并且保留
+/// `Track` 上 `skip_serializing_if` 的语义（`hidden=false`、空的 `online*` 不出现）。
+/// 一致性由单测 `tracks_page_body_is_byte_identical_to_value_path` 用 sha256 钉住。
+mod fast_page {
+    use super::*;
+
+    /// 一页 `Track`，按字典序写出（键序 = Value 路径的键序）。
+    pub(super) struct PageView<'a>(pub(super) &'a Page<Track>);
+
+    impl Serialize for PageView<'_> {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            // `Page` 只有两个字段：字典序 items < total。
+            let mut st = s.serialize_struct("Page", 2)?;
+            let views: Vec<TrackView<'_>> = self.0.items.iter().map(TrackView).collect();
+            st.serialize_field("items", &views)?;
+            st.serialize_field("total", &self.0.total)?;
+            st.end()
+        }
+    }
+
+    /// `Track` 的键数（`serialize_struct` 的长度提示；`hidden`/`online*` 可能不出现）。
+    const TRACK_FIELDS: usize = 30;
+
+    struct TrackView<'a>(&'a Track);
+
+    impl Serialize for TrackView<'_> {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            let t = self.0;
+            let mut st = s.serialize_struct("Track", TRACK_FIELDS)?;
+            st.serialize_field("addedAt", &t.added_at)?;
+            st.serialize_field("album", &t.album)?;
+            st.serialize_field("albumArtist", &t.album_artist)?;
+            st.serialize_field("albumId", &t.album_id)?;
+            st.serialize_field("artist", &t.artist)?;
+            st.serialize_field("artistId", &t.artist_id)?;
+            st.serialize_field("bitrate", &t.bitrate)?;
+            st.serialize_field("bitsPerSample", &t.bits_per_sample)?;
+            st.serialize_field("channels", &t.channels)?;
+            st.serialize_field("coverKey", &t.cover_key)?;
+            st.serialize_field("discNo", &t.disc_no)?;
+            st.serialize_field("duration", &t.duration)?;
+            st.serialize_field("format", &t.format)?;
+            st.serialize_field("genre", &t.genre)?;
+            st.serialize_field("hasCover", &t.has_cover)?;
+            // 条件字段也必须落在自己的字典序位置上。
+            if t.hidden {
+                st.serialize_field("hidden", &true)?;
+            }
+            st.serialize_field("id", &t.id)?;
+            st.serialize_field("lyricPath", &t.lyric_path)?;
+            st.serialize_field("mtime", &t.mtime)?;
+            if !t.online_cover.is_empty() {
+                st.serialize_field("onlineCover", &t.online_cover)?;
+            }
+            if !t.online_id.is_empty() {
+                st.serialize_field("onlineId", &t.online_id)?;
+            }
+            if !t.online_source.is_empty() {
+                st.serialize_field("onlineSource", &t.online_source)?;
+            }
+            st.serialize_field("path", &t.path)?;
+            st.serialize_field("relPath", &t.rel_path)?;
+            st.serialize_field("root", &t.root)?;
+            st.serialize_field("sampleRate", &t.sample_rate)?;
+            st.serialize_field("size", &t.size)?;
+            st.serialize_field("title", &t.title)?;
+            st.serialize_field("trackNo", &t.track_no)?;
+            st.serialize_field("year", &t.year)?;
+            st.end()
+        }
+    }
+
+    /// 曲目表一行里最长的一条（用于估算容量，避免反复 realloc）。
+    const TRACK_BYTES_GUESS: usize = 640;
+
+    /// 生成 `{"code":0,"data":<Page>,"message":"ok"}` 的 UTF-8 字节。
+    pub(super) fn body(page: &Page<Track>) -> Result<Vec<u8>, ApiError> {
+        let mut buf = Vec::with_capacity(64 + page.items.len() * TRACK_BYTES_GUESS);
+        buf.extend_from_slice(b"{\"code\":0,\"data\":");
+        serde_json::to_writer(&mut buf, &PageView(page))
+            .map_err(|_| ApiError::internal("序列化失败"))?;
+        buf.extend_from_slice(b",\"message\":\"ok\"}");
+        Ok(buf)
+    }
+}
+
 pub async fn tracks(
     State(st): State<St>,
     headers: HeaderMap,
@@ -254,7 +352,17 @@ pub async fn tracks(
 ) -> Result<Response, ApiError> {
     auth(&st, &headers, &method, &q)?;
     let tq = track_query(&q);
-    Ok(ok(st.lib.tracks(&tq)))
+    let page = st.lib.tracks(&tq);
+    // 与 `envelope::json_response` 同款响应头，只是 body 直接是字节。
+    let body = fast_page::body(&page)?;
+    let mut resp = (StatusCode::OK, body).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
 }
 
 pub async fn track(
@@ -651,4 +759,208 @@ async fn delete_tracks(
         }
     }
     v
+}
+
+// ── /api/tracks 直写器的闸门 ────────────────────────────────────────────────
+//
+// `fast_page` 换掉的是 `/api/tracks` 的序列化路径，**输出必须逐字节不变**：
+// 键序、条件字段（`hidden=false` / 空 `online*` 不出现）、转义规则全都要与
+// `envelope::ok()`（`to_value` + `json!` + `to_string`）一致。
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// 故意塞满「容易出错」的内容：中文、引号、反斜杠、换行、制表、控制字符、
+    /// emoji、空串、负数、i64 大值，以及两条条件字段（`hidden` / `online*`）。
+    fn samples() -> Vec<Track> {
+        let mut v = Vec::new();
+        for i in 0..20 {
+            let mut t = Track {
+                id: format!("t{i:03}"),
+                path: format!("C:\\音乐\\专辑{i}\\曲目 \"quote\" \\back\\slash.flac"),
+                root: "C:\\音乐".into(),
+                rel_path: format!("专辑{i}/曲目{i}.flac"),
+                title: format!("夜航船 {i} — 测试\u{1}控制符\t制表"),
+                artist: "未知艺术家".into(),
+                album_artist: "群星".into(),
+                album: format!("精选集 {i}"),
+                genre: "民谣/流行".into(),
+                year: 1990 + i as i32,
+                track_no: i as i32 + 1,
+                disc_no: 1,
+                duration: 200 + i as i32,
+                bitrate: 999_000,
+                sample_rate: 44_100,
+                channels: 2,
+                bits_per_sample: 16,
+                format: "flac".into(),
+                size: 9_000_000_000 + i as i64,
+                mtime: 1_700_000_000 + i as i64,
+                cover_key: format!("c{i}"),
+                has_cover: i % 2 == 0,
+                lyric_path: String::new(),
+                added_at: 1_700_000_100 + i as i64,
+                hidden: i % 3 == 0,
+                online_source: if i % 4 == 0 { "netease".into() } else { String::new() },
+                online_id: if i % 4 == 0 { format!("{i}") } else { String::new() },
+                online_cover: if i % 5 == 0 { "https://x/y?a=1&b=2".into() } else { String::new() },
+                album_id: format!("al{i}"),
+                artist_id: format!("ar{i}"),
+            };
+            // 空字段与 emoji
+            if i == 7 {
+                t.title = "🎵 只有 emoji 的标题".into();
+                t.genre = String::new();
+            }
+            v.push(t);
+        }
+        v
+    }
+
+    /// 现行 `ok()` 链路产出的 JSON 文本（`to_value` + `json!` + `to_string`）。
+    fn legacy_body(page: &Page<Track>) -> String {
+        let value = serde_json::to_value(page).unwrap();
+        let env = json!({"code": 0, "message": "ok", "data": value});
+        serde_json::to_string(&env).unwrap()
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        // 不引入新依赖：用简单的 FNV-1a 64 位指纹做「同一份字节」的自证，
+        // 真正的 sha256 对照在真机验收脚本里用 Get-FileHash/curl 做。
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in bytes {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x1000_0000_01b3);
+        }
+        format!("{h:016x}")
+    }
+
+    #[test]
+    fn tracks_page_body_is_byte_identical_to_value_path() {
+        for n in [0usize, 1, 7, 20] {
+            let page = Page::new(5000, samples().into_iter().take(n).collect());
+            let want = legacy_body(&page);
+            let got = fast_page::body(&page).unwrap();
+            assert_eq!(
+                String::from_utf8(got.clone()).unwrap(),
+                want,
+                "n={n}：直写器与 ok() 链路不一致（键序/转义/条件字段）"
+            );
+            assert_eq!(got, want.into_bytes(), "n={n}：字节不等");
+            eprintln!("EQ|n={n}|len={}|fnv={}", got.len(), hex(&got));
+        }
+    }
+
+    /// 全字段与「只有 id」的稀疏曲目都要覆盖：前者 30 个键，后者 26 个
+    /// （`hidden` / `online*` 被跳过）。字段数一旦变动，这条会先红，提醒同步 `fast_page`。
+    #[test]
+    fn track_json_key_count_and_order_still_hold() {
+        // `samples()[0]`：hidden=true、online_source/id/cover 都非空 → 30 个键全在。
+        let full = serde_json::to_value(&samples()[0]).unwrap();
+        let full_keys: Vec<String> = full.as_object().unwrap().keys().cloned().collect();
+        let mut sorted = full_keys.clone();
+        sorted.sort();
+        assert_eq!(full_keys, sorted, "Value 的键不再是字典序，直写器的键序假设失效");
+        assert_eq!(full_keys.len(), 30, "全字段曲目应有 30 个键，实际 {full_keys:?}");
+
+        let sparse = Track {
+            id: "only-id".into(),
+            ..Track::default()
+        };
+        let sk = serde_json::to_value(&sparse).unwrap();
+        let sparse_keys: Vec<String> = sk.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(sparse_keys.len(), 26, "稀疏曲目应有 26 个键，实际 {sparse_keys:?}");
+        let page = Page::new(1, vec![sparse]);
+        assert_eq!(
+            String::from_utf8(fast_page::body(&page).unwrap()).unwrap(),
+            legacy_body(&page),
+            "稀疏曲目（条件字段被跳过）的字节不一致"
+        );
+    }
+
+    fn pcts(mut v: Vec<f64>) -> (f64, f64) {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let at = |p: f64| v[((v.len() as f64 - 1.0) * p).round() as usize];
+        (at(0.50), at(0.95))
+    }
+
+    /// 产线路径分段量（release、5000 首、limit=500、n=30）：
+    /// `cargo test --release -p tingyu-server --offline bench_page_serialization -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_page_serialization() {
+        const N: usize = 30;
+        let all = {
+            let base = samples();
+            (0..5000)
+                .map(|i| {
+                    let mut t = base[i % base.len()].clone();
+                    t.id = format!("t{i}");
+                    t.title = format!("夜航船 {i} — 第 {i} 曲");
+                    t
+                })
+                .collect::<Vec<Track>>()
+        };
+        let want: Vec<Track> = all[..500].to_vec();
+
+        let mut p_clone = Vec::new(); // 分页 clone（500 首）
+        let mut p_value = Vec::new(); // to_value(Page<Track>)
+        let mut p_env = Vec::new(); // json!({code,data,message})
+        let mut p_tostr = Vec::new(); // to_string(&Value)
+        let mut p_direct = Vec::new(); // to_vec(&Page)（声明序，不建树）
+        let mut p_writer = Vec::new(); // 直写器（本实现）
+        let mut p_total = Vec::new(); // clone→value→env→string 全链
+
+        for _ in 0..(N + 5) {
+            let t0 = Instant::now();
+            let items = want.clone();
+            let page = Page::new(all.len(), items);
+            p_clone.push(t0.elapsed().as_secs_f64() * 1e3);
+
+            let t1 = Instant::now();
+            let value = serde_json::to_value(&page).unwrap();
+            p_value.push(t1.elapsed().as_secs_f64() * 1e3);
+
+            let t2 = Instant::now();
+            let env = json!({"code": 0, "message": "ok", "data": value});
+            p_env.push(t2.elapsed().as_secs_f64() * 1e3);
+
+            let t3 = Instant::now();
+            let text = serde_json::to_string(&env).unwrap();
+            p_tostr.push(t3.elapsed().as_secs_f64() * 1e3);
+
+            let t4 = Instant::now();
+            let direct = serde_json::to_vec(&page).unwrap();
+            p_direct.push(t4.elapsed().as_secs_f64() * 1e3);
+
+            let t5 = Instant::now();
+            let fast = fast_page::body(&page).unwrap();
+            p_writer.push(t5.elapsed().as_secs_f64() * 1e3);
+
+            let t6 = Instant::now();
+            let full = serde_json::to_string(&json!({
+                "code": 0, "message": "ok",
+                "data": serde_json::to_value(&Page::new(all.len(), want.clone())).unwrap()
+            }))
+            .unwrap();
+            p_total.push(t6.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(fast, text.into_bytes());
+            assert!(direct.len() > 0 && full.len() > 0);
+        }
+
+        for (name, v) in [
+            ("page_clone_500", p_clone),
+            ("to_value(page)", p_value),
+            ("json!envelope", p_env),
+            ("to_string(&Value)", p_tostr),
+            ("to_vec(&page) (声明序)", p_direct),
+            ("fast_page::body", p_writer),
+            ("全链 clone+value+env+string", p_total),
+        ] {
+            let v = v[v.len() - N..].to_vec();
+            let (p50, p95) = pcts(v);
+            eprintln!("BENCH|{name}|p50={p50:.3}ms|p95={p95:.3}ms");
+        }
+    }
 }
