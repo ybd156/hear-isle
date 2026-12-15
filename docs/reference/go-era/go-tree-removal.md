@@ -314,3 +314,16 @@ git rm -r tingyu deploy-tingyu
 | P2 | 文件数 `$before` | > 0，且移动后目标侧**相等** | 数量不等 → 立刻停手，回滚 `Move-Item` 并重试（别在数量不明的状态下删树） |
 | P3 | `Test-Path tingyu/data-real`（移动后） | `False` | 若仍 `True`：还有子目录没搬走，检查是否有进程占用句柄 |
 | P4 | 备份目录的可读性 | 能 `Get-ChildItem` 列出顶层条目 | 不可读 → 先修权限，再删树 |
+
+## 附：合并时对 `main` 上新 Go 提交的处置（2026-12-15）
+
+删树之前，`main` 上又落了 5 个提交（其中 1 个是 #1 的合并提交），其余 4 个都改在 Go 侧。合并 `origin/main` 时这些改动与"已删除"冲突，处置如下——**逐条给出 Rust 侧等价物或明确记为缺口，不静默丢**。
+
+| main 提交 | 改了什么 | 处置 | 证据 |
+|---|---|---|---|
+| `5d47993` 可播性门禁可配 `SY_PREVIEW_MIN_KBPS` | `tingyu/lx.go`：把「试听片段」的码率下限从常量 `64.0` 改为 env 可配（`0` = 不拦） | **缺口，已开 t117 移植**：Rust `lx/` 下无此判据（grep `kbps`/`64.0` 无命中） | 该提交只动 `lx.go`；Rust 侧 `rust/crates/tingyu-core/src/online/lx/*` 无对应常量 |
+| `9e38a4c` 下载链路 | 候选按歌手校验、网易云支持登录态与降码率、失败原因聚合 | **大部分已覆盖**：候选按歌手 → `matching.rs` 的 `MatchMode::Singer`（`singer` 命中 0.8+0.2+0.1）；网易云登录态 → `tingyu-sources/src/lib.rs:133 pub netease_cookie` + `core_backend.rs:542` 明确"手工配置 env `NETEASE_COOKIE`"；**失败原因聚合未做**（Rust 是每任务单条 `error`，见 `downloads.rs:599/640`）→ 记为已知差异 | 上述 file:line |
+| `b17982f` compose 把网易云 cookie 传给 online sidecar | 只动 `deploy-tingyu/docker-compose.yml` | **N/A**：sidecar 已随树删除，Rust 直接读 env（同上） | 该提交仅 compose |
+| `dee1dff` compose 深度取链超时 90s→45s | 只动 `deploy-tingyu/docker-compose.yml` | **N/A**：同上，Rust 的取链超时由 `SCRAPE_*`/preview 自身预算控制，不在 compose 里 | 该提交仅 compose |
+
+> 结论：真正会丢行为的只有 `SY_PREVIEW_MIN_KBPS` 一条，且它是"把常量变成 env"，移植成本很低（已在 t117 里做）；其余三条要么 Rust 侧已有更完整实现（歌手校验、登录态），要么属于已删除组件的部署参数。
