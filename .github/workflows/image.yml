@@ -117,11 +117,33 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --locked -p tingyu-server 2>&1 | tee /tmp/cargo-build.log
-          # 二次确认 build.rs 真的把 dist 内嵌了（否则镜像会缺前端，且上面那步可能白跑）
-          grep -q "web dist 命中" /tmp/cargo-build.log || {
-            echo "::error::build.rs 没有内嵌前端 dist（镜像会缺页面），检查 rust/crates/tingyu-web/dist"
-            exit 1
+
+      # 二次确认 build.rs 真的把 dist 内嵌了（否则镜像会缺前端，且上面那步可能白跑）。
+      # 注意：不能 grep cargo 输出里「web dist 命中」—— build.rs:191-195 明确写了「命中是正常路径，
+      # 不刷 cargo:warning」（否则每次干净构建都多一条警告）。2026-12-15 的 run 49497251919 就是
+      # 因为这条 grep 永远不命中而红在最后一步，二进制其实是好的。
+      # 这里改成从**真实行为**判：在 /tmp 里起二进制（cwd 不在仓库内 ⇒ 磁盘兜底路径都不命中，
+      # 只能走内嵌），GET / 必须是 200 且返回的 HTML 引用 tingyu-web.js。
+      - name: verify embedded web dist (run the binary, not grep the log)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/webcheck/data
+          ( cd /tmp/webcheck && exec "$GITHUB_WORKSPACE/rust/target/release/tingyu" \
+              -data /tmp/webcheck/data -addr 127.0.0.1:53199 -pass ci-check-pass \
+              > /tmp/webcheck/server.log 2>&1 ) &
+          SRV=$!
+          trap 'kill $SRV 2>/dev/null || true' EXIT
+          for i in $(seq 1 40); do
+            curl -fsS -m 1 http://127.0.0.1:53199/healthz >/dev/null 2>&1 && break
+            sleep 0.25
+          done
+          CODE=$(curl -s -m 5 -o /tmp/webcheck/index.html -w '%{http_code}' http://127.0.0.1:53199/)
+          echo "GET / -> ${CODE}"
+          test "$CODE" = "200" || { echo "::error::内嵌前端没生效：GET / 返回 ${CODE}"; cat /tmp/webcheck/server.log; exit 1; }
+          grep -q "tingyu-web.js" /tmp/webcheck/index.html || {
+            echo "::error::返回的 HTML 没有引用 tingyu-web.js，可能服务的是空壳"; exit 1
           }
+          echo "内嵌前端 OK：$(wc -c < /tmp/webcheck/index.html) 字节 index.html，引用 tingyu-web.js"
 
       # 产物改名 + 放进镜像构建上下文：与 Go 版命令行完全一致（docker/tingyu-linux-amd64）。
       - name: stage binary

@@ -28,6 +28,9 @@ pub const LOCK_NAME: &str = ".lock";
 const META_OFFSET: u64 = 0;
 
 /// 锁的锚点：EOF 之后 64 KiB —— 与元数据不重叠，读内容不会被锁挡住。
+/// 只有 Windows 分支（`LockFileEx`）需要指定偏移；Unix 用 `flock` 锁整文件，
+/// 所以这里加 `cfg` 免得 Linux release 构建报 `constant is never used`。
+#[cfg(windows)]
 const LOCK_OFFSET: u64 = 64 * 1024;
 
 /// 锁文件里记录的持有者信息。
