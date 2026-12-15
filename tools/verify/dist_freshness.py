@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """dist 包完整性闸门（内容判据，不用 mtime 判 FAIL）。
 
-背景（t77 实测，见 docs/rust-e2e-acceptance.md §10.11 ⑥）：
+背景（t77 实测，见 docs/acceptance.md §10.11 ⑥）：
 `trunk build` 用 CopyFile 把 `target/wasm-bindgen/.../tingyu-web_bg.wasm` 复制到 dist，
 **保留源文件 mtime**；且 `cargo clean -p tingyu-web` 只清 host target，wasm32 产物仍然
 Fresh、不会重跑 bindgen。于是「重建后 dist 的 mtime 比源码旧」是**假象**——t77 重建出的

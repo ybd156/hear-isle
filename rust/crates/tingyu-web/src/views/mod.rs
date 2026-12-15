@@ -8,6 +8,7 @@ pub mod library;
 pub mod login;
 pub mod logs;
 pub mod online;
+pub mod playlists;
 pub mod playlist;
 pub mod scrape;
 pub mod search;

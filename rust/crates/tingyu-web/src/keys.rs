@@ -14,6 +14,17 @@ pub fn init(s: Store) {
         if ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
             return;
         }
+        if state::try_store().is_none() {
+            return;
+        }
+        // Esc 先处理：浮层（对话框 / 歌单选择 / 队列 / 歌词）统一走 Store::close_sheet，
+        // 不走「输入框里就不响应」那条捷径——在搜索框里按 Esc 也该能关掉浮层。
+        if ev.key() == "Escape" {
+            if s.close_sheet() {
+                ev.prevent_default();
+            }
+            return;
+        }
         if let Some(t) = ev.target() {
             if let Ok(el) = t.dyn_into::<web_sys::HtmlElement>() {
                 let tag = el.tag_name();
@@ -21,9 +32,6 @@ pub fn init(s: Store) {
                     return;
                 }
             }
-        }
-        if state::try_store().is_none() {
-            return;
         }
         match ev.key().as_str() {
             " " => {

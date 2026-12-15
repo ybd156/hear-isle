@@ -205,6 +205,8 @@ pub async fn system_restart(
                     "[exit] 重启完成交接：新进程 pid={pid} 已拉起，本进程 pid={} 退出（exit(0)）",
                     std::process::id()
                 );
+                // 交接退出同样不跑 Drop：先放数据目录锁，新进程才能接手。
+                crate::instlock::release_current();
                 std::process::exit(0);
             });
             Ok(ok(json!({ "restarting": true, "pid": pid })))

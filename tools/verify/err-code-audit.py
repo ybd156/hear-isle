@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """t52 错误码语义审计：真机取证。
 
-只做取证，不做判定（判定写进 docs/rust-e2e-acceptance.md §10.9）。
+只做取证，不做判定（判定写进 docs/acceptance.md §10.9）。
 用法：
     python tools/verify/err-code-audit.py --base http://127.0.0.1:PORT
 

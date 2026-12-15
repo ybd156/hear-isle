@@ -7,6 +7,7 @@ use crate::api::{self, Album, Artist, FolderResp, RootItem, Track};
 use crate::components::cards::{AlbumCard, ArtistCard};
 use crate::components::icons::Icon;
 use crate::components::pager::Pager;
+use crate::components::state_view::{self, StateView};
 use crate::components::tracklist::TrackTable;
 use crate::logic::library;
 use crate::state::store;
@@ -38,6 +39,9 @@ pub fn Albums(#[prop(default = false)] recent: bool) -> impl IntoView {
     let s = store();
     let q = RwSignal::new(String::new());
     let albums = RwSignal::new(Vec::<Album>::new());
+    // t112：服务端 /api/albums 返回 {items,total}，「共 N 张」要用 total，
+    // 不能拿本页条数冒充（客户端没有分页裁剪时两者相等，但语义不同）。
+    let srv_total = RwSignal::new(0i64);
     let err = RwSignal::new(String::new());
     let loading = RwSignal::new(true);
 
@@ -64,8 +68,11 @@ pub fn Albums(#[prop(default = false)] recent: bool) -> impl IntoView {
                     format!("?{q}")
                 }
             };
-            match library::albums(query.trim()).await {
-                Ok(v) => albums.set(v),
+            match api::albums(query.trim()).await {
+                Ok(l) => {
+                    srv_total.set(l.total);
+                    albums.set(l.items);
+                }
                 Err(e) => err.set(e),
             }
             loading.set(false);
@@ -79,6 +86,10 @@ pub fn Albums(#[prop(default = false)] recent: bool) -> impl IntoView {
             .map(|a| view! { <AlbumCard album=a /> })
             .collect_view()
     };
+    // t109：与曲目页同一套五态判定（错误/离线/空互斥，重试 = 重拉本页）
+    let count = Signal::derive(move || albums.get().len());
+    let retry = Callback::new(move |_| s.reload.update(|n| *n += 1));
+    let vs = state_view::derive_state(loading, err, count, "没有找到专辑", retry);
 
     view! {
         <div class="ty-page">
@@ -94,17 +105,15 @@ pub fn Albums(#[prop(default = false)] recent: bool) -> impl IntoView {
                     />
                 </div>
                 <span class="dim">
-                    {move || format!("共 {} 张", albums.get().len())}
+                    {move || {
+                        let n = srv_total.get();
+                        let m = albums.get().len();
+                        if n > 0 { format!("共 {n} 张 · 已加载 {m} 张") } else { format!("已加载 {m} 张") }
+                    }}
                 </span>
             </div>
-            <ErrLine err=err />
-            <Show when=move || loading.get() fallback=|| ()>
-                <Spinner />
-            </Show>
-            <Show
-                when=move || !albums.get().is_empty()
-                fallback=|| view! { <Empty text="没有找到专辑" /> }
-            >
+            <StateView state=vs rows=6 />
+            <Show when=move || vs.get().is_ready() fallback=|| ()>
                 <div class="grid-cards">{cards}</div>
             </Show>
         </div>
@@ -244,6 +253,8 @@ pub fn Tracks() -> impl IntoView {
     let q = RwSignal::new(String::new());
     let page = RwSignal::new(0usize);
     let tracks = RwSignal::new(Vec::<Track>::new());
+    // t112：「共 N 条」取服务端 total（/api/tracks → {items,total}）
+    let srv_total = RwSignal::new(0i64);
     let err = RwSignal::new(String::new());
     let loading = RwSignal::new(true);
 
@@ -252,8 +263,11 @@ pub fn Tracks() -> impl IntoView {
         let query = q.get();
         loading.set(true);
         spawn_local(async move {
-            match library::tracks(query.trim()).await {
-                Ok(v) => tracks.set(v),
+            match api::tracks(query.trim()).await {
+                Ok(l) => {
+                    srv_total.set(l.total);
+                    tracks.set(l.items);
+                }
                 Err(e) => err.set(e),
             }
             loading.set(false);
@@ -271,6 +285,16 @@ pub fn Tracks() -> impl IntoView {
     });
 
     let total = Signal::derive(move || tracks.get().len());
+    // t109：加载/错误/离线/空 走互斥的 StateView，重试 = 重新触发本页 Effect
+    let retry = Callback::new(move |_| s.reload.update(|n| *n += 1));
+    let vs = state_view::derive_state(loading, err, total, "没有曲目", retry);
+
+    // t110：多选 → 刮削。选中结果通过 hash query（`#/scrape?ids=a,b,c`）交给刮削页，
+    // 沿用那边自己的 POST /api/scrape；这里不另造请求，也不引全局共享状态。
+    let sel_on = RwSignal::new(false);
+    let sel = RwSignal::new(std::collections::HashSet::<String>::new());
+    let sel_n = Signal::derive(move || sel.get().len());
+    let pick_ctl = crate::components::tracklist::PickCtl { on: sel_on, picked: sel };
 
     view! {
         <div class="ty-page">
@@ -292,16 +316,64 @@ pub fn Tracks() -> impl IntoView {
                     <Icon name="i-sparkle" />
                     "重新扫描"
                 </button>
+                <span class="dim small">
+                    {move || {
+                        let n = srv_total.get();
+                        let m = tracks.get().len();
+                        if n > 0 {
+                            format!("共 {n} 条 · 已加载 {m} 条")
+                        } else {
+                            format!("已加载 {m} 条")
+                        }
+                    }}
+                </span>
+                <button
+                    class="ty-btn ghost"
+                    aria-pressed=move || if sel_on.get() { "true" } else { "false" }
+                    on:click=move |_| {
+                        let next = !sel_on.get_untracked();
+                        sel_on.set(next);
+                        if !next {
+                            sel.set(Default::default());
+                        }
+                    }
+                >
+                    <Icon name="i-check" />
+                    {move || if sel_on.get() { "退出多选" } else { "多选" }}
+                </button>
+                <Show when=move || sel_on.get() fallback=|| ()>
+                    <button
+                        class="ty-btn ghost"
+                        on:click=move |_| {
+                            let ids: std::collections::HashSet<String> =
+                                shown.get_untracked().into_iter().map(|t| t.id).collect();
+                            sel.set(ids);
+                        }
+                    >
+                        "全选本页"
+                    </button>
+                </Show>
+                <Show when=move || sel_on.get() && (sel_n.get() > 0) fallback=|| ()>
+                    <button
+                        class="ty-btn"
+                        on:click=move |_| {
+                            let mut ids: Vec<String> = sel.get_untracked().into_iter().collect();
+                            ids.sort();
+                            if ids.is_empty() {
+                                return;
+                            }
+                            sel_on.set(false);
+                            sel.set(Default::default());
+                            navigate(&format!("#/scrape?ids={}", ids.join(",")));
+                        }
+                    >
+                        {move || format!("刮削 {} 首", sel_n.get())}
+                    </button>
+                </Show>
             </div>
-            <ErrLine err=err />
-            <Show when=move || loading.get() fallback=|| ()>
-                <Spinner />
-            </Show>
-            <Show
-                when=move || !tracks.get().is_empty()
-                fallback=|| view! { <Empty text="没有曲目" /> }
-            >
-                <TrackTable tracks=shown removable=true remove_label="删除" />
+            <StateView state=vs rows=8 />
+            <Show when=move || vs.get().is_ready() fallback=|| ()>
+                <TrackTable tracks=shown removable=true remove_label="删除" pick=Some(pick_ctl) />
                 <Pager page=page total=total per=100 />
             </Show>
         </div>

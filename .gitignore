@@ -13,12 +13,12 @@ dist/
 deploy-tingyu/tingyu-linux-amd64
 deploy-tingyu/tingyu-linux-arm64
 
-# ---- Rust 主镜像（deploy/Dockerfile）----
-# 二进制是 CI / 本机 cargo build 现场生成的（deploy/Dockerfile 的 COPY 来源），不进库
-deploy/tingyu-linux-amd64
-deploy/tingyu-linux-amd64.sha256
-# 本地部署变量，含明文口令；模板见 deploy/.env.example
-deploy/.env
+# ---- Rust 主镜像（docker/Dockerfile）----
+# 二进制是 CI / 本机 cargo build 现场生成的（docker/Dockerfile 的 COPY 来源），不进库
+docker/tingyu-linux-amd64
+docker/tingyu-linux-amd64.sha256
+# 本地部署变量，含明文口令；模板见 docker/.env.example
+docker/.env
 
 # ---- 运行时数据（183MB，含口令密文与密钥，绝不能进库）----
 tingyu/data-real/
@@ -92,3 +92,6 @@ archive/
 
 # 验收/调试临时目录（含凭据与 token，绝不入库）
 .tmp-*/
+
+# e2e/性能脚本的临时运行目录（含 data 与日志）
+.t*-run/

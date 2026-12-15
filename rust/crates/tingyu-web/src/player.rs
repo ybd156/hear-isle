@@ -18,18 +18,36 @@ thread_local! {
     static LAST_REPORTED: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
+/// 取得全站唯一的 `<audio>`：先复用 `index.html` 里已写好的 `<audio id="audio">`，
+/// 只有页面上确实没有时才创建并挂到 body。
+///
+/// 之前这里是「无条件 `create_element` + `append_child`」，而 index.html 已经带了
+/// 一个静态 `<audio id="audio">`，于是页面上出现两个同 id 元素：静态那个没有监听器
+/// （不播、事件不触发），动态那个才真正播放 —— 一旦有代码用
+/// `get_element_by_id("audio")` 取元素，拿到的会是死的那个。所以这里必须是
+/// 「找现有 → 没有才建」，保证 DOM 里始终只有一份。
 fn make_audio() -> HtmlAudioElement {
-    let a = crate::util::doc()
-        .create_element("audio")
-        .expect("createElement(audio)")
-        .dyn_into::<HtmlAudioElement>()
-        .expect("HtmlAudioElement");
+    let existing = crate::util::doc()
+        .get_element_by_id(AUDIO_ID)
+        .and_then(|el| el.dyn_into::<HtmlAudioElement>().ok());
+    let a = match existing {
+        Some(a) => a,
+        None => {
+            let a = crate::util::doc()
+                .create_element("audio")
+                .expect("createElement(audio)")
+                .dyn_into::<HtmlAudioElement>()
+                .expect("HtmlAudioElement");
+            if let Some(body) = crate::util::doc().body() {
+                let _ = body.append_child(&a);
+            }
+            a
+        }
+    };
+    // 属性对两种情况都补齐（静态标签里没写 playsinline，iOS 需要它才能内联播放）。
     let _ = a.set_attribute("id", AUDIO_ID);
     let _ = a.set_attribute("preload", "metadata");
     let _ = a.set_attribute("playsinline", "");
-    if let Some(body) = crate::util::doc().body() {
-        let _ = body.append_child(&a);
-    }
     a
 }
 

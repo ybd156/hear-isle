@@ -14,6 +14,11 @@ pub fn Login() -> impl IntoView {
     let pw = RwSignal::new(String::new());
     let busy = RwSignal::new(false);
     let err = RwSignal::new(String::new());
+    // 与侧栏同一处理：主题按钮要能读出当前值（读屏用 aria-label）
+    let theme_label = RwSignal::new(theme::label());
+
+    // 深链：进登录页前记住原本要去的路由，登录成功后回跳（见 util::take_login_target）。
+    crate::util::remember_login_target();
 
     let submit = move || {
         let u = user.get();
@@ -39,9 +44,10 @@ pub fn Login() -> impl IntoView {
                     </div>
                     <button
                         class="icon-btn"
-                        title="切换主题"
+                        title=move || format!("{}（点击切换）", theme_label.get())
+                        aria-label=move || theme_label.get()
                         on:click=move |_| {
-                            theme::cycle();
+                            theme_label.set(theme::cycle());
                         }
                     >
                         <Icon name="i-theme-auto" />

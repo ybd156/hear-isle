@@ -11,6 +11,60 @@ pub fn doc() -> web_sys::Document {
     win().document().expect("没有 document")
 }
 
+// ------------------------------------------------------------ 错误归类
+
+/// 失败分类：连不上 vs 服务端返回。
+///
+/// 只看 `navigator.onLine` 不可靠 —— 服务进程挂了它仍然是 true，
+/// 所以以错误串为主判据，`onLine === false` 只在完全没有错误串信息时兜底。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailKind {
+    /// 断网 / DNS / 连接被拒 / fetch 本身失败 → 文案「网络不可用，检查连接后重试」
+    Offline,
+    /// HTTP 4xx/5xx（服务端明确回了话）→ 直接展示服务端 message
+    Server,
+}
+
+impl FailKind {
+    pub fn is_offline(self) -> bool {
+        matches!(self, FailKind::Offline)
+    }
+}
+
+/// 三个列表页共用的唯一错误分类入口（别每页各判一次）。
+pub fn classify_error(msg: &str) -> FailKind {
+    let m = msg.to_ascii_lowercase();
+    let looks_like_network = m.contains("failed to fetch")
+        || m.contains("networkerror")
+        || m.contains("network error")
+        || m.contains("load failed")
+        || m.contains("net::err")
+        || m.contains("connection refused")
+        || m.contains("connection reset")
+        || m.contains("dns")
+        || m.contains("network is unreachable");
+    if looks_like_network {
+        return FailKind::Offline;
+    }
+    // 服务端一定回了状态码（api.rs 的 exec 会把 message 带上），这类归 Server。
+    if m.contains("http ") || m.starts_with('{') {
+        return FailKind::Server;
+    }
+    if browser_offline() {
+        return FailKind::Offline;
+    }
+    FailKind::Server
+}
+
+/// 读 `navigator.onLine`：走 Reflect，避免为一个布尔值给 web-sys 加 feature。
+fn browser_offline() -> bool {
+    let nav = js_sys::Reflect::get(&js_sys::global(), &"navigator".into()).ok();
+    let online = nav
+        .and_then(|n| js_sys::Reflect::get(&n, &"onLine".into()).ok())
+        .and_then(|v| v.as_bool());
+    matches!(online, Some(false))
+}
+
 // ------------------------------------------------------------ localStorage
 
 fn store() -> Option<web_sys::Storage> {
@@ -31,6 +85,47 @@ pub fn ls_del(k: &str) {
     if let Some(s) = store() {
         let _ = s.remove_item(k);
     }
+}
+
+// ------------------------------------------------------------ sessionStorage
+
+fn sstore() -> Option<web_sys::Storage> {
+    win().session_storage().ok().flatten()
+}
+
+pub fn ss_get(k: &str) -> Option<String> {
+    sstore()?.get_item(k).ok().flatten()
+}
+
+pub fn ss_set(k: &str, v: &str) {
+    if let Some(s) = sstore() {
+        let _ = s.set_item(k, v);
+    }
+}
+
+pub fn ss_del(k: &str) {
+    if let Some(s) = sstore() {
+        let _ = s.remove_item(k);
+    }
+}
+
+/// 深链登录回跳的目标（sessionStorage 键）。登录页挂载时写入，登录成功后取走。
+pub const LOGIN_TARGET_KEY: &str = "ty_login_target";
+
+/// 进登录页前记住「原本想去哪」：只接受真实路由，跳过空 hash 与 `#/login` 自身（防循环）。
+pub fn remember_login_target() {
+    let h = current_hash();
+    if h.is_empty() || h == "#/" || h == "#" || h == "#/login" {
+        return;
+    }
+    ss_set(LOGIN_TARGET_KEY, &h);
+}
+
+/// 取走登录目标（一次性）：没有、或已被登录页自身覆盖成 `#/login` 时返回 None。
+pub fn take_login_target() -> Option<String> {
+    let v = ss_get(LOGIN_TARGET_KEY);
+    ss_del(LOGIN_TARGET_KEY);
+    v.filter(|h| !h.is_empty() && h != "#" && h != "#/" && h != "#/login")
 }
 
 // ------------------------------------------------------------ 字符串

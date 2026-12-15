@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """事件处理器纯净性静态闸门（t67）。
 
-背景（docs/ui-walkthrough.md §9 / §9.1）
+背景（docs/ui.md §9 / §9.1）
 ----------------------------------------
 t53/t65 的「收藏偶发不触发」最终被证明是**诊断探针自伤**：为了观测点击，在
 `components/tracklist.rs` 的收藏按钮上加了 `on:mousedown` / `on:mouseup` / `on:click`

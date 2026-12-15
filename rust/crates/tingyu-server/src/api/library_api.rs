@@ -530,6 +530,9 @@ pub async fn restart(
                 "[exit] 按 /api/restart 请求退出（设计如此：exit(0)，由外部守护/新进程接管）pid={}",
                 std::process::id()
             );
+            // 重启/退出都会 `process::exit`（不跑 Drop）：数据目录锁必须显式放掉，
+            // 否则下一个进程要被自己的上一代挡住。
+            crate::instlock::release_current();
             std::process::exit(0);
         }
     });

@@ -7,18 +7,23 @@ pub const FONT_KEY: &str = "ty_fontsize";
 pub const ACCENT_KEY: &str = "ty_accent";
 pub const DENSITY_KEY: &str = "ty_density";
 
-/// 强调色四档（与 `theme.js` 的 ACCENT_KEYS 一致）。
+/// 强调色五档冷色（键名必须与 tokens.css 的 `html[data-accent="…"]` 逐字一致；
+/// 旧键 purple/orange 已下线，读到会回落到默认 blue）。
 pub const ACCENTS: &[(&str, &str)] = &[
-    ("cyan", "青"),
     ("blue", "蓝"),
-    ("purple", "紫"),
-    ("orange", "橙"),
+    ("cyan", "青"),
+    ("indigo", "靛"),
+    ("teal", "青绿"),
+    ("slate", "石墨"),
 ];
+
+/// 默认强调色键（冷色版不再用 cyan：CSS 默认 `--accent` 就是蓝）。
+pub const ACCENT_DEFAULT: &str = "blue";
 
 pub fn accent() -> String {
     ls_get(ACCENT_KEY)
         .filter(|v| ACCENTS.iter().any(|(k, _)| k == v))
-        .unwrap_or_else(|| "cyan".into())
+        .unwrap_or_else(|| ACCENT_DEFAULT.into())
 }
 
 /// 强调色只切 `html[data-accent]`，色值全部由 CSS 提供。
@@ -26,7 +31,7 @@ pub fn set_accent(key: &str) {
     let k = if ACCENTS.iter().any(|(c, _)| *c == key) {
         key
     } else {
-        "cyan"
+        ACCENT_DEFAULT
     };
     ls_set(ACCENT_KEY, k);
     if let Some(html) = crate::util::doc().document_element() {
@@ -104,10 +109,15 @@ pub fn cycle() -> &'static str {
         _ => "auto",
     };
     set(next);
-    match next {
-        "auto" => "外观：跟随系统",
+    label()
+}
+
+/// 当前主题的人话名字（按钮文案与 aria-label 共用，读屏用户也能听到当前值）
+pub fn label() -> &'static str {
+    match current().as_str() {
         "dark" => "外观：深色",
-        _ => "外观：浅色",
+        "light" => "外观：浅色",
+        _ => "外观：跟随系统",
     }
 }
 

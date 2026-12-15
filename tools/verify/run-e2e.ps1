@@ -429,6 +429,8 @@ try {
             '--log', $outLog,
             # 断言矩阵按构建类型套不同性能预算（debug/release），需要知道被测 exe。
             '--exe', $Exe,
+            # 单实例锁断言（t95）要拿同一个 -data 起第二个实例，证「换端口也绕不过锁」。
+            '--data-dir', $dataDir,
             '--json-out', $resultJson
         )
         if ($Authz) { $pyArgs += '--authz' }
@@ -482,7 +484,7 @@ try {
             }
         }
         # ------------------------------------------------------------ 真鼠标 UI 回归（默认关）
-        # t67：把 docs/ui-walkthrough.md §9.1 第 2 条固化成机器闸门。需要 Chrome + 真鼠标，
+        # t67：把 docs/ui.md §9.1 第 2 条固化成机器闸门。需要 Chrome + 真鼠标，
         # 因此默认不跑；跑起来时它的结论单独一行（UIPROBE_RESULT），不并进 e2e 的 TOTAL：
         # 判据是「点击→请求/aria/console」三件事，和 HTTP 断言不是一回事。
         if ($UiProbe) {

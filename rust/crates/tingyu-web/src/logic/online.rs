@@ -101,7 +101,7 @@ pub async fn playlist_link(
                 (fallback_source.to_string(), id.to_string())
             } else {
                 return Err(
-                    "认不出这个歌单链接：请粘贴完整链接，或先在左侧选中一个音源再填歌单 ID".to_string(),
+                    "认不出这个歌单链接：请粘贴完整链接，或先在左侧选中一个源再填歌单 ID".to_string(),
                 );
             }
         }

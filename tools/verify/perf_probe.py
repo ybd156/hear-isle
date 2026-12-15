@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """听屿 Rust 服务端性能探针（纯标准库，无第三方依赖）。
 
-用途：一条命令复算 docs/performance-baseline.md 里的核心数字。
+用途：一条命令复算 docs/performance.md 里的核心数字。
 
     python tools/verify/perf_probe.py \
         --bin D:/AItool/rust/target-perf/release/tingyu.exe --label release

@@ -66,7 +66,7 @@ impl PlayMode {
     pub fn label(self) -> &'static str {
         match self {
             PlayMode::Loop => "列表循环",
-            PlayMode::One => "单曲循环",
+            PlayMode::One => "曲目循环",
             PlayMode::Shuffle => "随机播放",
         }
     }
@@ -230,6 +230,33 @@ impl Store {
                 Err(e) => me.toast(e),
             }
         });
+    }
+
+    /// `Esc` 的关闭顺序：按「最上层优先」逐层收，一次只关一层。
+    /// 对话框 > 输入框 > 歌单选择 > 播放队列抽屉 > 歌词抽屉。
+    /// 返回 true 表示确实关掉了东西（调用方据此 preventDefault）。
+    pub fn close_sheet(&self) -> bool {
+        if self.confirm.get_untracked().is_some() {
+            self.confirm.set(None);
+            return true;
+        }
+        if self.prompt.get_untracked().is_some() {
+            self.prompt.set(None);
+            return true;
+        }
+        if self.pl_pick.get_untracked().is_some() {
+            self.pl_pick.set(None);
+            return true;
+        }
+        if self.queue_open.get_untracked() {
+            self.queue_open.set(false);
+            return true;
+        }
+        if self.lyrics_open.get_untracked() {
+            self.lyrics_open.set(false);
+            return true;
+        }
+        false
     }
 
     pub fn logout(&self, expired: bool) {

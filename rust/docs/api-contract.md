@@ -3,9 +3,9 @@
 > **真源：本文档**。Rust 实现以本文为验收基准——改对外 API 先改这里，再改代码；两边不一致时以本文的
 > 信封/状态码/字段名为准。
 > 生成方式：最初由正则扫描 Go 时代 `tingyu/api.go` 的 `mux.HandleFunc("METHOD /path", ...)` 注册
-> （含 4 条 `mux.Handle`）与 `api-routes.csv` 的响应体列合并而成。**文中 `tingyu/api.go:行号` 是历史锚点**，
+> （含 4 条 `mux.Handle`）与 `docs/reference/api-routes.csv` 的响应体列合并而成。**文中 `tingyu/api.go:行号` 是历史锚点**，
 > 原文见 `3bfb1a0`（归档复算命令见 `docs/README.md`），不是当前代码；
-> `api-routes.csv` 同为归档快照。
+> `docs/reference/api-routes.csv` 同为归档快照。
 
 ## 0. 条目数
 
@@ -57,7 +57,7 @@
 
 ## 4. 路由总表
 
-`契约` 列取自 `api-routes.csv`（Go 侧逐 handler 整理的响应体/错误串）；空表示该路由只登记了 handler 名。
+`契约` 列取自 `docs/reference/api-routes.csv`（Go 侧逐 handler 整理的响应体/错误串）；空表示该路由只登记了 handler 名。
 
 | # | Method | Path | 鉴权 | Go handler | api.go 行 | 契约 |
 | --- | --- | --- | --- | --- | --- | --- |

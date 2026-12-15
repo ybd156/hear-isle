@@ -10,6 +10,7 @@ mod config;
 mod domain;
 mod envelope;
 mod guard;
+mod instlock;
 mod logfile;
 mod state;
 mod sha256;
@@ -121,8 +122,9 @@ fn install_panic_hook(log: Option<crate::logfile::SharedLog>) {
 /// 绑定失败的运维提示（纯函数，单测断言它把「可能已有实例在跑」说清楚）。
 fn bind_failure_hint(addr: &str) -> String {
     format!(
-        "监听 {addr} 失败；若该地址已被占用，通常意味着已经有一个听屿实例在跑\
-         （本版没有单实例锁，端口是唯一的互斥手段），或 -addr/监听配置与另一个服务撞车"
+        "监听 {addr} 失败；若该地址已被占用，通常是端口被别的听屿实例占着\
+         （同一个 -data 的实例会先被数据目录锁挡住，看到的是「数据目录已被另一个实例占用」那条），\
+         或 -addr/监听配置与另一个服务（不是听屿）撞车"
     )
 }
 
@@ -150,6 +152,9 @@ fn fatal(
         }
         eprint!("{line}");
     }
+    // `process::exit` 不跑 Drop，数据目录的单实例锁必须在这里显式放掉，
+    // 否则每次「端口/目录占用」都会留下一份 `.lock`。
+    crate::instlock::release_current();
     std::process::exit(2);
 }
 
@@ -182,6 +187,20 @@ async fn main() {
     } else {
         tracing::info!("[boot] 未配置日志文件（SY_LOG_FILE / -log）：只有 stderr，退出原因不会留在文件里");
     }
+
+    // 单实例锁（t95）：必须在 `AppState::boot` 之前拿到 —— boot 会打开数据库、
+    // 建封面索引、启动扫描。端口只保证「不撞 listening」，换 `-addr` 就能绕过；
+    // 同一份 data 目录被两个进程同时写会互相覆盖（library.json 后写者赢、
+    // 封面索引各算各的、下载队列双跑）。
+    // 锁是 OS 级独占锁：进程被外部 Kill 时由内核释放，所以崩溃后可以直接重启。
+    if let Err(e) = crate::instlock::acquire(&cfg.data_dir, &cfg.listen_addr()) {
+        let (reason, detail) = e.into_message(&cfg.data_dir);
+        fatal(reason, &detail, log.as_ref(), traced);
+    }
+    tracing::info!(
+        "[boot] 已取得数据目录独占锁 {}（单实例运行）",
+        crate::instlock::LOCK_NAME
+    );
 
     let state = match AppState::boot(cfg.clone()).await {
         Ok(s) => Arc::new(s),
@@ -233,6 +252,8 @@ async fn main() {
         state.restart_requested()
     );
     state.db.save();
+    // 正常收尾：先放锁再退出，让下一个进程能立刻起来。
+    crate::instlock::release_current();
 }
 
 /// 生产与单测**共用**的 `TraceLayer` 配置。
@@ -285,6 +306,12 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/", get(web::index))
         .route("/*path", get(web::asset))
         .fallback(web::not_found)
+        // 出口安全头兜底（t102）：**所有**响应（原生/飞牛/Subsonic/静态/两处兜底 404）
+            // 统一补 `X-Content-Type-Options: nosniff`：已存在的不覆盖，没有例外——
+            // `audio/*` 的 206 流也补（Subsonic 流式出口本来就带，不该按入口分叉）。
+        // 为什么挂在最外层而不是各 handler：见 `api::security_headers` 模块文档——
+        // 逐 handler 加必然漏分支（t97 审出的就是「正常 JSON 无头、错误 text/plain 有头」）。
+        .layer(axum::middleware::from_fn(api::security_headers::nosniff))
         // `on_failure` 默认是 ERROR 级，而且它由「服务/响应体内部报错」触发——
         // 上游超时也会从这里漏出一条 `response failed classification=504`。
         // 显式压到 WARN，才能让 ERROR 只对应 `log_response` 里那类「我们自己坏了」。
@@ -307,6 +334,8 @@ fn build_router(state: Arc<AppState>) -> Router {
         .nest(&state.cfg.base_path, app)
         .merge(redirect_root)
         .fallback(web::not_found)
+        // 反代子路径部署时，redirect_root 与外层 fallback 在 nest 之外，单独再包一层。
+        .layer(axum::middleware::from_fn(api::security_headers::nosniff))
         .with_state(state)
 }
 
@@ -756,6 +785,15 @@ mod exit_tests {
         let h = bind_failure_hint("0.0.0.0:52100");
         assert!(h.contains("0.0.0.0:52100"), "要带上具体地址：{h}");
         assert!(h.contains("实例"), "必须点名「可能已有实例在跑」：{h}");
-        assert!(h.contains("端口"), "要说明端口是唯一互斥手段：{h}");
+        assert!(h.contains("端口"), "要说明端口被占这一常见成因：{h}");
+        // t95 之后单实例互斥由数据目录锁负责，端口不再是唯一手段 —— 文案不能再那样说。
+        assert!(
+            !h.contains("没有单实例锁"),
+            "已实现数据目录锁，不能再声称「没有单实例锁」：{h}"
+        );
+        assert!(
+            h.contains("数据目录锁"),
+            "要指路到数据目录占用那条错误：{h}"
+        );
     }
 }

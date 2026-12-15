@@ -20,7 +20,10 @@ pub fn ArtistPage(#[prop(into)] id: String) -> impl IntoView {
     let loading = RwSignal::new(true);
     let tracks = RwSignal::new(Vec::new());
     let id_sv = StoredValue::new(id.clone());
-    let id_play = id.clone();
+    // Show 的 children 必须可重复渲染（Fn），id 放 StoredValue 里按需取值（避免 E0525）。
+    let id_play = StoredValue::new(id.clone());
+    // 404 / 数据缺失时：只渲染空态 + 返回，不渲染任何可执行按钮。
+    let has_detail = move || detail.get().is_some();
 
     Effect::new(move |_| {
         let _ = s.reload.get();
@@ -78,15 +81,25 @@ pub fn ArtistPage(#[prop(into)] id: String) -> impl IntoView {
                     <p class="eyebrow">"艺术家"</p>
                     <h1>{name}</h1>
                     <p class="dim">{sub}</p>
-                    <div class="ty-actions">
-                        <button class="ty-btn" on:click=move |_| library::play_artist(s, id_play.clone())>
-                            <Icon name="i-play" />
-                            "播放全部"
-                        </button>
-                    </div>
+                    <Show when=has_detail fallback=|| ()>
+                        <div class="ty-actions">
+                            <button class="ty-btn" on:click=move |_| library::play_artist(s, id_play.get_value())>
+                                <Icon name="i-play" />
+                                "播放全部"
+                            </button>
+                        </div>
+                    </Show>
                 </div>
             </div>
-            <ErrLine err=err />
+            <Show
+                when=move || !loading.get() && !has_detail() && !err.get().is_empty()
+                fallback=move || view! { <ErrLine err=err /> }
+            >
+                <div class="empty">
+                    <p class="hint">{move || err.get()}</p>
+                    <a class="ty-btn ghost" href="#/artists">"返回艺术家列表"</a>
+                </div>
+            </Show>
             <Show when=move || loading.get() fallback=|| ()>
                 <Spinner />
             </Show>
