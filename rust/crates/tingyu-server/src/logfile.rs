@@ -50,10 +50,6 @@ impl LogFile {
         Ok(lf)
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     /// `<name>.<n>`
     fn rotated(&self, n: usize) -> PathBuf {
         PathBuf::from(format!("{}.{n}", self.path.display()))
@@ -108,13 +104,6 @@ pub struct SharedLog(Arc<Mutex<LogFile>>);
 impl SharedLog {
     pub fn new(lf: LogFile) -> Self {
         Self(Arc::new(Mutex::new(lf)))
-    }
-
-    pub fn path(&self) -> PathBuf {
-        self.0
-            .lock()
-            .map(|g| g.path().to_path_buf())
-            .unwrap_or_default()
     }
 
     /// 绕过 `tracing` 直接写一段字节。

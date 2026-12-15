@@ -11,7 +11,6 @@ use serde_json::{json, Value};
 
 use super::{admin, auth, json_body, St};
 use crate::domain::library::TrackQuery;
-use crate::domain::Page;
 use crate::envelope::{ok, ApiError};
 
 fn track_query(q: &HashMap<String, String>) -> TrackQuery {
@@ -641,14 +640,4 @@ async fn delete_tracks(
         }
     }
     v
-}
-
-/// compat 层复用：按 query 组 TrackQuery。
-pub fn track_query_from(q: &HashMap<String, String>) -> TrackQuery {
-    track_query(q)
-}
-
-/// compat 层复用：分页对象直接给出去。
-pub fn page_value<T: serde::Serialize>(p: Page<T>) -> Value {
-    serde_json::to_value(p).unwrap_or_else(|_| json!({"total": 0, "items": []}))
 }

@@ -5,7 +5,7 @@
 //! domain 层已经算好，要么在这里做一次 O(1) 读取。
 
 use serde_json::{json, Value};
-use tingyu_core::{Album, Artist, Playlist, Track};
+use tingyu_core::{Album, Artist, Track};
 
 use crate::domain::Genre;
 use crate::state::AppState;
@@ -242,17 +242,6 @@ impl<'a> View<'a> {
             "coverId": cover_id("artist", &a.id, !a.cover_key.is_empty()),
             "trackCount": track_count,
             "albumCount": album_count,
-        })
-    }
-
-    pub fn playlist(&self, p: &Playlist) -> Value {
-        json!({
-            "guid": p.id,
-            "name": p.name,
-            "coverId": cover_id("playlist", &p.id, !p.cover.trim().is_empty()),
-            "trackCount": p.track_ids.len(),
-            "createdAt": p.created_at.saturating_mul(1000),
-            "updatedAt": p.updated_at.saturating_mul(1000),
         })
     }
 

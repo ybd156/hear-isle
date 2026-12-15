@@ -117,6 +117,8 @@ pub struct LockHandle {
 }
 
 impl LockHandle {
+    /// 单测要断言「锁文件就是 `<data>/.lock`」；运行期没人读，故仅测试构建保留。
+    #[cfg(test)]
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -248,7 +250,8 @@ fn read_owner_from(file: &mut File) -> Option<Owner> {
     Some(Owner::parse(&buf))
 }
 
-/// 读锁文件的持有者信息（只读；占用排查与单测用）。
+/// 读锁文件的持有者信息（只读；单测用，运行期的占用提示走 `acquire` 内部的句柄）。
+#[cfg(test)]
 pub fn read_owner(dir: &Path) -> Option<Owner> {
     let path = dir.join(LOCK_NAME);
     let mut f = File::open(path).ok()?;

@@ -81,38 +81,6 @@ pub fn stored(data_dir: &Path, name: &str) -> Option<String> {
     load(data_dir).users.get(name.trim()).cloned()
 }
 
-/// 用户被删/改密时清掉旁挂摘要。
-pub fn forget(data_dir: &Path, name: &str) {
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut f = load(data_dir);
-    if f.users.remove(name.trim()).is_some() {
-        store(data_dir, &f);
-    }
-}
-
-/// 校验飞牛登录提交的 `password` 字段。
-///
-/// - 64 位 hex：按 sha256 摘要比对；
-/// - 其它：当成明文走本体口令校验，成功后把摘要记下来（下次飞牛登录就能直接用）。
-pub fn verify(data_dir: &Path, user: &tingyu_core::User, submitted: &str) -> bool {
-    let sub = submitted.trim();
-    if sub.is_empty() {
-        return false;
-    }
-    if is_hex64(sub) {
-        let Some(saved) = stored(data_dir, &user.name) else {
-            return false;
-        };
-        let got = sub.to_ascii_lowercase();
-        return password::ct_eq(saved.as_bytes(), got.as_bytes());
-    }
-    if password::verify(&user.salt, &user.hash, sub) {
-        remember(data_dir, &user.name, sub);
-        return true;
-    }
-    false
-}
-
 /// `verify()` 的异步版：明文分支会跑一次完整 PBKDF2（release ~90ms、
 /// debug ~4s），必须在阻塞线程池里跑，否则并发登录会饿死同进程的其它请求。
 /// 64 位 hex 的摘要比对是常数时间比较，仍在当前线程，不额外切线程。

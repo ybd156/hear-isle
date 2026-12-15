@@ -13,7 +13,7 @@ use serde_json::json;
 use tingyu_core::online::link::{host_matches, split_url, DirectPolicy};
 
 use super::{admin, auth, json_body, St};
-use crate::domain::playback::{StreamOpts, TranscodeSession};
+use crate::domain::playback::StreamOpts;
 use crate::domain::sharing::{parse_multipart, UploadedFile};
 use crate::envelope::{ok, ApiError};
 
@@ -365,10 +365,6 @@ fn proxy_status(upstream: reqwest::StatusCode) -> StatusCode {
 
 /// 拉取 + 转成响应（不含鉴权与主机策略，便于单测直接打；线上入口是 [`proxy_image`]，
 /// 它一定会先过白名单 + IP 黑名单再调这里）。
-async fn proxy_fetch(url: &str) -> Result<Response, ApiError> {
-    proxy_fetch_pinned(url, None).await
-}
-
 /// 同上，可把「主机名 → 已判定为公网的 SocketAddr」钉死（防 DNS rebinding）。
 async fn proxy_fetch_pinned(
     url: &str,
@@ -726,10 +722,6 @@ pub async fn transcode_quit(
 }
 
 /// compat 层用：直接拿会话列表。
-pub fn sessions(st: &crate::state::AppState) -> Vec<TranscodeSession> {
-    st.play.sessions()
-}
-
 // ── 漫游 ─────────────────────────────────────────────────────────────────
 
 #[derive(Deserialize, Default)]
@@ -1367,4 +1359,9 @@ mod tests {
             );
         }
     }
+}
+/// 测试用的薄包装：`proxy_fetch_pinned` 的「无 pin」形态。
+#[cfg(test)]
+async fn proxy_fetch(url: &str) -> Result<Response, ApiError> {
+    proxy_fetch_pinned(url, None).await
 }

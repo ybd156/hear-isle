@@ -19,6 +19,11 @@ pub type BoxFuture<'a, T> =
 pub type BackendFuture<'a> = BoxFuture<'a, Result<Value, String>>;
 
 /// 在线源后端接口。t3 实现它，HTTP 层只调这些方法。
+///
+/// 这些 default 实现是「后端未配置」的兜底，真正的调用统一经 `call(op)` 分派，
+/// 所以本 crate 内并非每个方法都有直接调用点（t117 正在把 HTTP 层收敛成门面）。
+/// 删掉它们会丢掉契约与兜底语义，故整 trait 允许 dead_code。
+#[allow(dead_code)]
 pub trait OnlineBackend: Send + Sync {
     fn name(&self) -> &'static str {
         "unconfigured"
@@ -82,6 +87,8 @@ pub struct Online {
     pub source_limit: usize,
 }
 
+// 门面方法：HTTP 层当前统一走 `call(op)`，其中几条暂无直接调用点（t117 接线中）。
+#[allow(dead_code)]
 impl Online {
     pub fn new(source_timeout: Duration, source_limit: usize) -> Self {
         Self {

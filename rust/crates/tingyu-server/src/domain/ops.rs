@@ -11,8 +11,6 @@ use serde_json::{json, Map, Value};
 use tingyu_core::scan::Scanner;
 use tingyu_core::{Db, ScanState, Settings};
 
-use super::library::Library;
-
 /// 曲库根信息（对外字段固定）。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,28 +59,16 @@ pub struct EventIn {
 pub struct Ops {
     db: Arc<Db>,
     scanner: Arc<Scanner>,
-    lib: Library,
     events_path: PathBuf,
-    covers_dir: PathBuf,
 }
 
 impl Ops {
     pub fn new(db: Arc<Db>, scanner: Arc<Scanner>, data_dir: &Path) -> Self {
         Self {
-            lib: Library::new(db.clone()),
             db,
             scanner,
             events_path: data_dir.join("events.jsonl"),
-            covers_dir: data_dir.join("covers"),
         }
-    }
-
-    pub fn library(&self) -> &Library {
-        &self.lib
-    }
-
-    pub fn covers_dir(&self) -> &Path {
-        &self.covers_dir
     }
 
     // ── 统计 ───────────────────────────────────────────────────────────────

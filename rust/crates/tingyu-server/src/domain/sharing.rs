@@ -160,14 +160,12 @@ pub struct UploadedFile {
 #[derive(Clone)]
 pub struct Uploader {
     db: Arc<Db>,
-    lib: Library,
     fallback_dir: PathBuf,
 }
 
 impl Uploader {
     pub fn new(db: Arc<Db>, fallback_dir: PathBuf) -> Self {
         Self {
-            lib: Library::new(db.clone()),
             db,
             fallback_dir,
         }
@@ -452,10 +450,6 @@ pub struct Trash {
 impl Trash {
     pub fn new(dir: PathBuf) -> Self {
         Self { dir }
-    }
-
-    pub fn dir(&self) -> &Path {
-        &self.dir
     }
 
     /// 把文件搬进回收站（`<trash>/<批次>/<原名>`），保留批次便于整批恢复。

@@ -139,7 +139,6 @@ impl AppState {
             let deps = crate::domain::core_backend::ScrapeDeps::new(
                 db.clone(),
                 covers.clone(),
-                cfg.covers_dir(),
                 cfg.lyrics_dir(),
             );
             online.install(std::sync::Arc::new(

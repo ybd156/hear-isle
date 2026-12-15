@@ -69,8 +69,6 @@ pub struct ScrapeDeps {
     /// **不要在 `CoreBackend::new` 里缓存快照**：`reload_covers_at()` 会整体换掉里面
     /// 的 `Arc<CoverStore>`，缓存住就永远指向旧目录；每个调用点现取（`cover_store()`）。
     pub covers: Arc<RwLock<Arc<CoverStore>>>,
-    /// 封面目录。只用于展示/诊断，**读盘一律走 `covers`**。
-    pub covers_dir: PathBuf,
     pub lyrics_dir: PathBuf,
 }
 
@@ -78,13 +76,11 @@ impl ScrapeDeps {
     pub fn new(
         db: Arc<Db>,
         covers: Arc<RwLock<Arc<CoverStore>>>,
-        covers_dir: impl Into<PathBuf>,
         lyrics_dir: impl Into<PathBuf>,
     ) -> Self {
         Self {
             db,
             covers,
-            covers_dir: covers_dir.into(),
             lyrics_dir: lyrics_dir.into(),
         }
     }
@@ -2265,7 +2261,7 @@ pub(super) struct ScrapeVerdict {
     pub detail: String,
 }
 
-pub(super) fn scrape_verdict(
+fn scrape_verdict(
     want_cand: bool,
     cands: &ScrapeCands,
     matched: bool,
@@ -3397,14 +3393,6 @@ fn req_usize(req: &Value, key: &str, default: usize, max: usize) -> usize {
     raw.unwrap_or(default).clamp(1, max)
 }
 
-/// 取字符串参数（trim 后为空也当缺失）。
-fn req_str<'a>(req: &'a Value, key: &str) -> &'a str {
-    req.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-}
-
 /// 曲目是否已有**在盘**的封面：`cover_key` 非空且 `covers/` 里那张图还在。
 ///
 /// 只认文件：`CoverStore` 的索引是扫目录建出来的，key 在而文件没了就是「图丢了」，
@@ -3769,7 +3757,6 @@ mod import_tests {
             backend = backend.with_deps(ScrapeDeps::new(
                 db.clone(),
                 super::tests_scrape::shared_covers(dir.join("covers")),
-                dir.join("covers"),
                 dir.join("lyrics"),
             ));
             Some(db)
@@ -4743,7 +4730,6 @@ mod backfill_tests {
         let deps = ScrapeDeps::new(
             db,
             super::tests_scrape::shared_covers(dir.join("covers")),
-            dir.join("covers"),
             dir.join("lyrics"),
         );
         (deps, dir)
@@ -5126,7 +5112,6 @@ mod backfill_tests {
         let deps = ScrapeDeps::new(
             st.db.clone(),
             st.covers.clone(),
-            st.covers_dir(),
             st.cfg.lyrics_dir(),
         );
         let be = CoreBackend::new(core).with_deps(deps);

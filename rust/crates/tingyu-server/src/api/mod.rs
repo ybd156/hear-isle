@@ -18,7 +18,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::Query;
 use axum::http::{HeaderMap, Method};
 use axum::response::Response;
 use axum::routing::{any, delete, get, post, put};
@@ -29,7 +28,6 @@ use crate::envelope::{check_body_limit, ApiError};
 use crate::state::AppState;
 
 pub type St = Arc<AppState>;
-pub type Q = Query<HashMap<String, String>>;
 
 /// 组装 `/api/*` 全部路由（117 条，5 条纯重复别名不实现）。
 pub fn router() -> Router<St> {
@@ -292,11 +290,6 @@ pub fn admin(
     Ok(ctx)
 }
 
-pub fn read_body(body: &Bytes, max: usize) -> Result<Vec<u8>, ApiError> {
-    check_body_limit(body, max)?;
-    Ok(body.to_vec())
-}
-
 pub fn json_body<T: serde::de::DeserializeOwned>(
     body: &Bytes,
     max: usize,
@@ -306,23 +299,9 @@ pub fn json_body<T: serde::de::DeserializeOwned>(
     crate::envelope::parse_body(body.as_ref(), bad_msg)
 }
 
-/// 统一把 `Result<_, String>` 映射成 400。
-pub fn bad_request_from(e: String) -> ApiError {
-    ApiError::bad_request(e)
-}
-
-pub fn ok_json<T: serde::Serialize>(v: T) -> Response {
-    crate::envelope::ok(v)
-}
-
 /// 成功信封的短名字（各 handler 里大量使用）。
 pub fn ok<T: serde::Serialize>(v: T) -> Response {
     crate::envelope::ok(v)
-}
-
-/// 取路径参数（axum 0.7 的 `Path` 用元组或单值都行）。
-pub fn path_param(p: &str) -> String {
-    p.trim().to_string()
 }
 
 // ── 官方顶层 `/api/v1/*` 的两条小事 ────────────────────────────────────────

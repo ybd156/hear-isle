@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, Method, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, Method};
+use axum::response::Response;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -184,6 +184,9 @@ struct TracksBody {
     /// 另有 `track`（`:1720`）这一别名。只发一条时客户端通常不带数组。
     #[serde(default, alias = "trackId", alias = "track")]
     single_track_id: String,
+    // Go `handlePlaylistAdd` 也接受 `index`（插到指定位置）。Rust 侧按 Go 语义
+    // 一律追加（与 Go 默认行为一致），字段保留是为了**协议对齐**：客户端照发不报错。
+    #[allow(dead_code)]
     #[serde(default)]
     index: Option<i64>,
 }
@@ -428,9 +431,9 @@ pub async fn create_share(
 
 pub async fn get_share(
     State(st): State<St>,
-    headers: HeaderMap,
-    method: Method,
-    Query(q): Query<HashMap<String, String>>,
+    _headers: HeaderMap,
+    _method: Method,
+    Query(_q): Query<HashMap<String, String>>,
     Path(token): Path<String>,
 ) -> Result<Response, ApiError> {
     let Some(s) = st.shares.get(token.trim()) else {
@@ -698,17 +701,6 @@ pub async fn list_downloads(
     })))
 }
 
-pub async fn clear_downloads(
-    State(st): State<St>,
-    headers: HeaderMap,
-    method: Method,
-    Query(q): Query<HashMap<String, String>>,
-) -> Result<Response, ApiError> {
-    admin(&st, &headers, &method, &q)?;
-    let removed = st.downloads.clear();
-    Ok(ok(json!({"ok": true, "removed": removed})))
-}
-
 // ── 事件上报 ─────────────────────────────────────────────────────────────
 
 pub async fn report_events(
@@ -731,11 +723,6 @@ pub async fn report_events(
     };
     let n = st.ops.record_events(&b.events);
     Ok(ok(json!({"ok": true, "accepted": n})))
-}
-
-/// compat 层复用：分页参数。
-pub fn page_of(q: &HashMap<String, String>, default: usize) -> (usize, usize) {
-    crate::util::page_params(q, default)
 }
 
 // ── 下载记录删除 / 回收站清理 / 备份（Go 的规范路径） ─────────────────────

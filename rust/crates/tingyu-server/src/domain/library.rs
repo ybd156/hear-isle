@@ -54,15 +54,6 @@ impl TrackQuery {
             ..Default::default()
         }
     }
-    pub fn with_sort(mut self, sort: impl Into<String>) -> Self {
-        self.sort = sort.into();
-        self
-    }
-    pub fn page(mut self, limit: usize, offset: usize) -> Self {
-        self.limit = limit;
-        self.offset = offset;
-        self
-    }
 }
 
 #[derive(Clone)]
@@ -75,6 +66,8 @@ impl Library {
         Self { db }
     }
 
+    /// 测试里要直接摸底层库（构造 fixture / 对照实现）。
+    #[cfg(test)]
     pub fn db(&self) -> &Arc<Db> {
         &self.db
     }
@@ -326,16 +319,6 @@ impl Library {
         out
     }
 
-    pub fn genre_tracks(&self, genre: &str, limit: usize, offset: usize) -> Page<Track> {
-        let q = TrackQuery {
-            genre: Some(genre.to_string()),
-            limit,
-            offset,
-            ..Default::default()
-        };
-        self.tracks(&q)
-    }
-
     // ── 搜索 ───────────────────────────────────────────────────────────────
 
     /// 原生 `/api/search` 语义：tracks 截断 100，albums/artists 全量匹配。
@@ -451,17 +434,6 @@ impl Library {
         }
     }
 
-    /// 删除曲目时的同组文件（同路径、同大小之外的其它格式）——给批量删除用。
-    pub fn group_members(&self, track_id: &str) -> Vec<Track> {
-        let Some(t) = self.db.track(track_id) else {
-            return Vec::new();
-        };
-        self.db
-            .tracks()
-            .into_iter()
-            .filter(|o| o.id != t.id && o.path == t.path)
-            .collect()
-    }
 }
 
 /// 曲目是否命中关键词（title/artist/album 的小写包含）。

@@ -188,11 +188,15 @@ fn main() {
         .iter()
         .filter_map(|(_, p)| fs::metadata(p).ok().map(|m| m.len()))
         .sum();
-    println!(
-        "cargo:warning=web dist 命中：内嵌 {} 个文件 / {:.1} MB（{}）",
-        files.len(),
-        total as f64 / (1024.0 * 1024.0),
-        dist.display()
-    );
+    // 命中是正常路径：不刷 cargo:warning（那会让每次干净构建都多一条警告，
+    // 掩盖真正的警告）。需要看命中详情时设 `TINGYU_BUILD_VERBOSE=1`。
+    if std::env::var_os("TINGYU_BUILD_VERBOSE").is_some() {
+        println!(
+            "cargo:warning=web dist 命中：内嵌 {} 个文件 / {:.1} MB（{}）",
+            files.len(),
+            total as f64 / (1024.0 * 1024.0),
+            dist.display()
+        );
+    }
     println!("cargo:rustc-cfg=has_web_dist");
 }

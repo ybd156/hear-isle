@@ -108,20 +108,6 @@ pub fn q_escape(s: &str) -> String {
     out
 }
 
-/// Go `url.PathEscape`（路径段用，空格变 `%20`）。
-pub fn p_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    out
-}
-
 /// Go `sanitizeFilename`：引号与反斜杠直接删，斜杠换连字符，换行删掉。
 pub fn sanitize_filename(s: &str) -> String {
     s.chars()
@@ -280,12 +266,6 @@ pub fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
 pub fn stamp_compact(secs: i64) -> String {
     let (y, mo, d, h, mi, s) = civil_from_unix(secs);
     format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}")
-}
-
-/// `YYYY-MM-DD`（上传目录名用）。
-pub fn date_dir(secs: i64) -> String {
-    let (y, mo, d, _, _, _) = civil_from_unix(secs);
-    format!("{y:04}-{mo:02}-{d:02}")
 }
 
 /// HTML 转义（分享页）。

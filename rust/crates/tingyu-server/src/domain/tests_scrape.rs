@@ -44,7 +44,6 @@ fn deps_with_track(track: Track) -> (ScrapeDeps, String) {
     let deps = ScrapeDeps::new(
         db,
         shared_covers(dir.join("covers")),
-        dir.join("covers"),
         dir.join("lyrics"),
     );
     (deps, track.id)
@@ -290,7 +289,6 @@ fn lyric_file_is_written_atomically() {
     assert!(lyric_on_disk(&track("t1"), &ScrapeDeps::new(
         Arc::new(Db::open(temp_dir("db2")).unwrap()),
         shared_covers(dir.join("covers")),
-        dir.join("covers"),
         dir.clone()
     )));
 }

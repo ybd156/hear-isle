@@ -30,12 +30,6 @@ impl<T> Page<T> {
     pub fn new(total: usize, items: Vec<T>) -> Self {
         Self { total, items }
     }
-    pub fn empty() -> Self {
-        Self {
-            total: 0,
-            items: Vec::new(),
-        }
-    }
 }
 
 /// 切片分页：`limit == usize::MAX` 表示全量。
@@ -94,9 +88,4 @@ pub struct Genre {
     pub name: String,
     pub track_count: usize,
     pub album_count: usize,
-}
-
-/// 小写化辅助：所有「包含匹配」都用它，避免每次写 `to_lowercase()`。
-pub fn lower(s: &str) -> String {
-    s.to_lowercase()
 }

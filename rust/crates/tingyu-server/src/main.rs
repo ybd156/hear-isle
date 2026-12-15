@@ -23,7 +23,6 @@ use std::time::Duration;
 use axum::routing::get;
 use axum::Router;
 
-use crate::config::Config;
 use crate::state::AppState;
 
 /// 初始化日志。
