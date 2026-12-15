@@ -26,6 +26,15 @@ thread_local! {
     static PLAN: RefCell<Option<(i32, String)>> = const { RefCell::new(None) };
     /// 已经为哪首歌做过预取（同一首只做一次）。
     static PREFETCHED: RefCell<String> = const { RefCell::new(String::new()) };
+    /// 下一首的整份音频（`fetch` 下来的 Blob 的 objectURL）以及它对应的曲目 id。
+    ///
+    /// 为什么不再用「第二个 `<audio>` 去下载」：实测（t142，200KB/s 限速）用元素预取时，
+    /// 预取元素缓冲完就被挂起（CDP `Media` 域：`kSuspended`），等 ended 交接、`play()`
+    /// 把它 resume 时，Chrome 会**整份重新取一遍**（`kResuming`→`kPlaying` 之间没有新的
+    /// `kLoad`，Network 侧却多出一条同 URL、同长度的请求，initiator=other）。
+    /// 结果是 2 首 240KB 的曲子下成 480KB。改用 Blob：一次 `fetch` 拿到内存，交接时
+    /// `src` 指向 `blob:` URL，媒体管线直接从内存读，不会再走网络。
+    static PREFETCH_BLOB: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
 }
 
 /// 取得全站唯一的 `<audio>`：先复用 `index.html` 里已写好的 `<audio id="audio">`，
@@ -280,7 +289,8 @@ fn on_ended(s: Store) {
             if prepared == want {
                 // 备的就是要播的：一律交接。哪怕还没缓冲满，也比让老元素
                 // 重新发一次同曲请求更快（且不会产生重复下载）。
-                dbg_count(if ready_to_take(&aux) {
+                // Blob 在内存里也算「备好了」：它不需要元素先攒 buffered
+                dbg_count(if blob_ready(&want) || ready_to_take(&aux) {
                     "pf_swap"
                 } else {
                     "pf_swap_partial"
@@ -352,11 +362,18 @@ fn swap_to_prefetched(s: Store, aux: HtmlAudioElement, ni: i32) {
     } else {
         s.volume.get_untracked()
     });
-    // 只在真的「不在 0」时才回零：对刚预取好的元素无脑 `currentTime = 0`
-    // 会触发一次 seek，Chrome 会把这次 seek 当成「需要从头取数据」，
-    // 于是刚下完的整首被重下一遍（限速下尤其明显：2 首 240KB 变 480KB）。
-    if aux.current_time() > 0.05 {
-        let _ = aux.set_current_time(0.0);
+    // 有 Blob 就改成从内存喂（`src = blob:`）：媒体管线不再发网络请求，
+    // 也就不会出现「挂起后被整份重取」（见 `PREFETCH_BLOB` 的注释）。
+    if let Some(u) = PREFETCH_BLOB.with(|c| c.borrow().as_ref().map(|(_, u)| u.clone())) {
+        aux.set_src(&u);
+        let _ = aux.load();
+        dbg_count("pf_blob_use");
+    } else if let Some(t) = s.current() {
+        // Blob 还没到（整份 fetch 慢于本曲结束）：退回让元素自己取流，
+        // 否则新元素 src 是空的，swap 完就是「静音但显示在播」。
+        aux.set_src(&stream_url(&t.id));
+        let _ = aux.load();
+        dbg_count("pf_fallback");
     }
     let _ = aux.play();
     s.playing.set(true);
@@ -396,6 +413,10 @@ fn clear_prefetch_state_only() {
 fn clear_prefetch() {
     clear_prefetch_state_only();
     PREFETCHED.with(|c| c.borrow_mut().clear());
+    // 丢掉还没用上的 Blob（它的 objectURL 也要一起释放，否则内存泄漏）
+    if let Some((_, u)) = PREFETCH_BLOB.with(|c| c.borrow_mut().take()) {
+        revoke_object_url(&u);
+    }
     if let Some(aux) = AUX.with(|c| c.borrow().clone()) {
         let _ = aux.pause();
         let _ = aux.remove_attribute("src");
@@ -423,6 +444,104 @@ fn save_data() -> bool {
         .ok()
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
+}
+
+/// 预取「下一首」的整份音频到一个 Blob（见 `PREFETCH_BLOB` 的说明）。
+///
+/// 全程走 JS（`fetch` → `response.blob()` → `URL.createObjectURL`），
+/// 这样不用给 `web-sys` 加 `Blob` / `Url` feature。
+fn start_blob_prefetch(id: String) {
+    let Some(win) = web_sys::window() else { return };
+    let url = stream_url(&id);
+    let fetched = (|| -> Option<js_sys::Promise> {
+        let f = js_sys::Reflect::get(win.as_ref(), &JsValue::from_str("fetch")).ok()?;
+        let f = f.dyn_into::<js_sys::Function>().ok()?;
+        f.call1(win.as_ref(), &JsValue::from_str(&url))
+            .ok()?
+            .dyn_into::<js_sys::Promise>()
+            .ok()
+    })();
+    let Some(fetched) = fetched else { return };
+    let want = id.clone();
+    leptos::task::spawn_local(async move {
+        let Ok(resp) = wasm_bindgen_futures::JsFuture::from(fetched).await else {
+            return;
+        };
+        let ok = js_sys::Reflect::get(&resp, &JsValue::from_str("ok"))
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !ok {
+            return;
+        }
+        let blob = (|| -> Option<js_sys::Promise> {
+            let f = js_sys::Reflect::get(&resp, &JsValue::from_str("blob")).ok()?;
+            let f = f.dyn_into::<js_sys::Function>().ok()?;
+            f.call0(&resp).ok()?.dyn_into::<js_sys::Promise>().ok()
+        })();
+        let Some(blob) = blob else { return };
+        let Ok(blob) = wasm_bindgen_futures::JsFuture::from(blob).await else {
+            return;
+        };
+        // 太大的曲子不占内存（32 MiB 上限）：退回「不预取」，比多下一倍流量强
+        let size = js_sys::Reflect::get(&blob, &JsValue::from_str("size"))
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        if size > 32.0 * 1024.0 * 1024.0 {
+            dbg_count("pf_blob_too_big");
+            return;
+        }
+        let Some(w) = web_sys::window() else { return };
+        let made = (|| -> Option<String> {
+            let ctor = js_sys::Reflect::get(w.as_ref(), &JsValue::from_str("URL")).ok()?;
+            let f = js_sys::Reflect::get(&ctor, &JsValue::from_str("createObjectURL")).ok()?;
+            let f = f.dyn_into::<js_sys::Function>().ok()?;
+            f.call1(&ctor, &blob).ok()?.as_string()
+        })();
+        let Some(obj) = made else { return };
+        // 交接前计划可能已经变了：不是「要播的那首」就丢掉，别占内存
+        let wanted = PLAN.with(|c| {
+            c.borrow()
+                .as_ref()
+                .map(|(_, id)| id.as_str() == want.as_str())
+                .unwrap_or(false)
+        });
+        if !wanted {
+            revoke_object_url(&obj);
+            return;
+        }
+        PREFETCH_BLOB.with(|c| {
+            if let Some((_, old)) = c.borrow_mut().replace((want, obj)) {
+                revoke_object_url(&old);
+            }
+        });
+        dbg_count("pf_blob");
+    });
+}
+
+fn revoke_object_url(u: &str) {
+    let Some(win) = web_sys::window() else { return };
+    // 可观测：`pf_blob_revoke` 每次释放 +1（自测脚本读 window 上的计数），
+    // 没这个数就看不出「Blob 到底有没有被放掉」——泄漏整首音频比多下一次更糟。
+    dbg_count("pf_blob_revoke");
+    let _ = (|| -> Option<()> {
+        let ctor = js_sys::Reflect::get(win.as_ref(), &JsValue::from_str("URL")).ok()?;
+        let f = js_sys::Reflect::get(&ctor, &JsValue::from_str("revokeObjectURL")).ok()?;
+        let f = f.dyn_into::<js_sys::Function>().ok()?;
+        f.call1(&ctor, &JsValue::from_str(u)).ok()?;
+        Some(())
+    })();
+}
+
+/// 预取的下一首是不是已经整份在内存里（可以立刻出声）。
+fn blob_ready(id: &str) -> bool {
+    PREFETCH_BLOB.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map(|(i, _)| i.as_str() == id)
+            .unwrap_or(false)
+    })
 }
 
 /// 自测用的轻量计数：只往 `window` 上累加数字，纯观测、不参与业务逻辑。
@@ -471,19 +590,20 @@ fn maybe_prefetch(s: Store, pos: f64) {
         return;
     };
     let Some(aux) = aux_audio(s) else { return };
-    if AUX_TRACK.with(|c| c.borrow().as_str() == next.id.as_str()) && aux.ready_state() >= 2 {
+    // 已经备过同一首（Blob 已在内存）：只记计划，不重复下载
+    if AUX_TRACK.with(|c| c.borrow().as_str() == next.id.as_str()) && blob_ready(&next.id) {
         PLAN.with(|c| *c.borrow_mut() = Some((ni, next.id.clone())));
         PREFETCHED.with(|c| *c.borrow_mut() = cur.id.clone());
         return;
     }
+    // 用 `fetch` 把整首拉进 Blob，而不是让备用元素自己下载：
+    // 备用元素缓冲完会被挂起，交接时 Chrome 会整份重取一次（见 `PREFETCH_BLOB`）。
     aux.set_volume(if s.muted.get_untracked() {
         0.0
     } else {
         s.volume.get_untracked()
     });
-    let _ = aux.set_attribute("preload", "auto");
-    aux.set_src(&stream_url(&next.id));
-    let _ = aux.load();
+    start_blob_prefetch(next.id.clone());
     dbg_count("pf_start");
     AUX_TRACK.with(|c| *c.borrow_mut() = next.id.clone());
     PLAN.with(|c| *c.borrow_mut() = Some((ni, next.id.clone())));
