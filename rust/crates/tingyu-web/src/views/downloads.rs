@@ -22,10 +22,13 @@ pub fn Downloads() -> impl IntoView {
         failed: 0,
         records: 0,
         tasks: 0,
+        paused: 0,
     });
     let tasks = RwSignal::new(Vec::<serde_json::Value>::new());
     let err = RwSignal::new(String::new());
     let loading = RwSignal::new(true);
+    // t130：全局暂停开关（服务端顶层 `paused`）。
+    let paused = RwSignal::new(false);
 
     let reload = move || {
         loading.set(true);
@@ -35,6 +38,7 @@ pub fn Downloads() -> impl IntoView {
                     counts.set(v.counts);
                     tasks.set(v.tasks);
                     items.set(v.items);
+                    paused.set(v.paused);
                 }
                 Err(e) => err.set(e),
             }
@@ -58,7 +62,9 @@ pub fn Downloads() -> impl IntoView {
     spawn_local({
         let stop = Arc::clone(&stop);
         async move {
-            let running = |c: &api::DownloadCounts| c.pending + c.running;
+            // 「还有活」= 排队 + 下载中 + 被全局暂停挂起的。只有三类都归零才停轮询，
+            // 否则暂停期间界面会停在旧数字上（t130 的 paused 也算活动）。
+            let running = |c: &api::DownloadCounts| c.pending + c.running + c.paused;
             let mut fails: u32 = 0;
             // 首屏那次 reload 是异步的，先等它落地再判断「有没有活动任务」，
             // 否则读到全 0 就退出，等于永远不轮询。
@@ -72,10 +78,15 @@ pub fn Downloads() -> impl IntoView {
                 return;
             }
             loop {
-                let wait = match fails {
-                    0 => 2_000,
-                    1 => 4_000,
-                    _ => 10_000,
+                // 全局暂停时队列几乎不动，用 5s 慢轮询代替 2s，避免空转。
+                let wait = if paused.get_untracked() {
+                    5_000
+                } else {
+                    match fails {
+                        0 => 2_000,
+                        1 => 4_000,
+                        _ => 10_000,
+                    }
                 };
                 gloo_timers::future::TimeoutFuture::new(wait).await;
                 if stop.load(Ordering::Relaxed)
@@ -90,6 +101,7 @@ pub fn Downloads() -> impl IntoView {
                         counts.set(v.counts);
                         tasks.set(v.tasks);
                         items.set(v.items);
+                        paused.set(v.paused);
                         if still == 0 {
                             return; // 全部终态：停轮询
                         }
@@ -182,10 +194,15 @@ pub fn Downloads() -> impl IntoView {
                     0i64,
                 )));
                 let save_sv = StoredValue::new(save);
-                let can_cancel = state == "running" || state == "queued" || state == "pending";
+                let can_cancel = state == "running"
+                    || state == "queued"
+                    || state == "pending"
+                    || state == "paused";
                 let state_label = match state.as_str() {
                     "queued" | "pending" => "排队中",
                     "running" => "下载中",
+                    // t130：被全局暂停挂起的行，文字必须自解释（不能只靠颜色）。
+                    "paused" => "已暂停（全局）",
                     "done" => "已完成",
                     "failed" => "失败",
                     "cancelled" => "已取消",
@@ -356,7 +373,95 @@ pub fn Downloads() -> impl IntoView {
                     <span class="num">{move || counts.get().failed}</span>
                     <span class="lbl">"失败"</span>
                 </div>
+                <div class="ty-stat">
+                    <span class="num">{move || counts.get().paused}</span>
+                    <span class="lbl">"已暂停"</span>
+                </div>
                 <div class="ty-actions">
+                    // t130：全局暂停 / 继续。按钮文案按当前状态给，不让人猜。
+                    <button
+                        class="ty-btn ghost"
+                        aria-pressed=move || if paused.get() { "true" } else { "false" }
+                        title=move || {
+                            if paused.get() { "继续全部下载" } else { "暂停全部下载（在跑的任务会被挂起，可续传）" }
+                        }
+                        on:click=move |_| {
+                            let now = !paused.get_untracked();
+                            spawn_local(async move {
+                                let r = if now {
+                                    api::downloads_pause().await
+                                } else {
+                                    api::downloads_resume().await
+                                };
+                                match r {
+                                    Ok(_) => s.toast(if now {
+                                        "已暂停全部下载"
+                                    } else {
+                                        "已继续全部下载"
+                                    }),
+                                    Err(e) => s.toast(e),
+                                }
+                                reload();
+                            });
+                        }
+                    >
+                        <span class:hidden=move || paused.get()>
+                            <Icon name="i-pause" />
+                        </span>
+                        <span class:hidden=move || !paused.get()>
+                            <Icon name="i-play" />
+                        </span>
+                        {move || if paused.get() { "全部继续" } else { "全部暂停" }}
+                    </button>
+                    <label class="dl-opt">
+                        <span class="dim small">"并发"</span>
+                        <select
+                            class="ty-select"
+                            title="同时下载的任务数（1–8）"
+                            on:change=move |ev| {
+                                let v: i64 = event_target_value(&ev).parse().unwrap_or(3).clamp(1, 8);
+                                crate::logic::settings::save(
+                                    s,
+                                    serde_json::json!({ "downloadConcurrency": v }),
+                                );
+                            }
+                        >
+                            {(1..=8)
+                                .map(|n| {
+                                    view! {
+                                        <option
+                                            value=n.to_string()
+                                            selected=move || s.settings.get().download_concurrency == n
+                                        >
+                                            {n.to_string()}
+                                        </option>
+                                    }
+                                })
+                                .collect_view()}
+                        </select>
+                    </label>
+                    <label class="dl-opt">
+                        <span class="dim small">"限速 KB/s"</span>
+                        <input
+                            class="ty-input num"
+                            type="number"
+                            min="0"
+                            max="1048576"
+                            step="64"
+                            title="0 = 不限速"
+                            prop:value=move || s.settings.get().download_rate_kbps.to_string()
+                            on:change=move |ev| {
+                                let raw = event_target_value(&ev);
+                                match raw.trim().parse::<i64>() {
+                                    Ok(v) if (0..=1_048_576).contains(&v) => crate::logic::settings::save(
+                                        s,
+                                        serde_json::json!({ "downloadRateKbps": v }),
+                                    ),
+                                    _ => s.toast("限速只能是 0–1048576 KB/s（0 = 不限）"),
+                                }
+                            }
+                        />
+                    </label>
                     <button class="ty-btn ghost" on:click=move |_| reload()>
                         <Icon name="i-swap" />
                         "刷新"

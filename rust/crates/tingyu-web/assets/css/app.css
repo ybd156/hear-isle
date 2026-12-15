@@ -1459,3 +1459,35 @@
 }
 .metric .lbl { font-size: var(--fs-caption); color: var(--content-secondary); }
 .metric .num { font-size: var(--fs-body); font-variant-numeric: tabular-nums; }
+
+/* t135：下载并发/限速、数据小节里的一行多控件 */
+.dl-opt {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-3);
+    flex-wrap: wrap;
+    font-size: var(--fs-label);
+    color: var(--content-secondary);
+}
+.dl-opt label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+.dl-opt select,
+.dl-opt input[type='number'] {
+    min-width: 72px;
+}
+.ty-card input[type='file'] {
+    max-width: 100%;
+    font-size: var(--fs-label);
+    color: var(--content-secondary);
+}
+@media (max-width: 520px) {
+    .dl-opt {
+        width: 100%;
+    }
+    .dl-opt label {
+        min-height: 44px;
+    }
+}

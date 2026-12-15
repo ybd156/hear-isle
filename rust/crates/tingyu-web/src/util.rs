@@ -388,6 +388,64 @@ pub fn copy_text(t: &str) {
 
 // ------------------------------------------------------- 诊断（click 派发）
 
+/// 让浏览器把一段文本当文件下载（t131 曲库导出用）。
+///
+/// 没引入 web-sys 的 `Blob`/`Url` feature：整段交给一次 JS 函数完成 —— 文本先放到
+/// `window.__ty_dl_text`，函数内建 Blob、造 `a[download]`、click、再 revoke。
+/// Rust 侧零 DOM 类型转换，也就不踩 `tools/verify/probe_purity_check.py` 的 handler 判据。
+pub fn download_text_file(name: &str, text: &str) {
+    let w = win();
+    let wv: &wasm_bindgen::JsValue = w.as_ref();
+    let _ = js_sys::Reflect::set(wv, &"__ty_dl_text".into(), &wasm_bindgen::JsValue::from_str(text));
+    let _ = js_sys::Reflect::set(wv, &"__ty_dl_name".into(), &wasm_bindgen::JsValue::from_str(name));
+    let f = js_sys::Function::new_no_args(
+        "const t=window.__ty_dl_text||'';const n=window.__ty_dl_name||'export.json';\
+         const b=new Blob([t],{type:'application/json'});const u=URL.createObjectURL(b);\
+         const a=document.createElement('a');a.href=u;a.download=n;a.style.display='none';\
+         document.body.appendChild(a);a.click();\
+         setTimeout(()=>{a.remove();URL.revokeObjectURL(u);},0);",
+    );
+    let _ = f.call0(&wasm_bindgen::JsValue::NULL);
+    // js-sys 0.3.107 的 `Reflect::delete_property` 只认 `&Object`（`get`/`set` 仍认 `&JsValue`）
+    let wobj = js_sys::Object::from(wasm_bindgen::JsValue::from(w.clone()));
+    let _ = js_sys::Reflect::delete_property(&wobj, &"__ty_dl_text".into());
+    let _ = js_sys::Reflect::delete_property(&wobj, &"__ty_dl_name".into());
+}
+
+/// 读 `<input type="file">` 选中的第一个文件为文本（t131 曲库导入用）。
+///
+/// 同样不引 `File`/`FileList` feature：走 `files[0].text()` 这个返回 Promise 的现代
+/// API，再用 `JsFuture` 等它。
+pub async fn read_input_file_text(input: &HtmlInputElement) -> Result<String, String> {
+    let files = js_sys::Reflect::get(input.as_ref(), &"files".into())
+        .map_err(|_| "读不到文件列表".to_string())?;
+    let file = js_sys::Reflect::get(&files, &0.into()).unwrap_or(wasm_bindgen::JsValue::UNDEFINED);
+    if file.is_undefined() || file.is_null() {
+        return Err("没有选择文件".to_string());
+    }
+    let text_fn = js_sys::Reflect::get(&file, &"text".into())
+        .map_err(|_| "这个浏览器不支持读取文件".to_string())?;
+    let f: js_sys::Function = text_fn
+        .dyn_into()
+        .map_err(|_| "这个浏览器不支持读取文件".to_string())?;
+    let p = f.call0(&file).map_err(|_| "读取文件失败".to_string())?;
+    let v = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(p))
+        .await
+        .map_err(|_| "读取文件失败".to_string())?;
+    v.as_string().ok_or_else(|| "文件内容不是文本".to_string())
+}
+
+/// `YYYYMMDD`（本地时区），用于导出文件名。
+pub fn today_stamp() -> String {
+    let d = js_sys::Date::new_0();
+    format!(
+        "{:04}{:02}{:02}",
+        d.get_full_year(),
+        d.get_month() + 1,
+        d.get_date()
+    )
+}
+
 // 注意：**不要在事件处理器（尤其是 Leptos 的 `on:click` 闭包）里加「读 DOM 字符串」的
 // 临时探针**。本仓 wasm-bindgen 0.2.130 + debug 构建下，t53/t65 排查期间这类探针
 // （`element.tag_name()` / `element.get_attribute(..)` / `closest(..)`，即使是常量消息

@@ -337,6 +337,12 @@ pub struct Settings {
     pub lyric_enrich_off: bool,
     #[serde(rename = "scrapeFields")]
     pub scrape_fields: Vec<String>,
+    /// t130：下载并发上限（1..=8，服务端 `downloadConcurrency`）。
+    #[serde(rename = "downloadConcurrency")]
+    pub download_concurrency: i64,
+    /// t130：下载限速 KB/s（0 = 不限，服务端 `downloadRateKbps`）。
+    #[serde(rename = "downloadRateKbps")]
+    pub download_rate_kbps: i64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -918,6 +924,8 @@ pub struct DownloadsResp {
     pub items: Vec<Download>,
     pub counts: DownloadCounts,
     pub tasks: Vec<Value>,
+    /// t130 起的全局暂停开关（顶层镜像 `counts.paused` 的布尔态）。
+    pub paused: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -929,6 +937,8 @@ pub struct DownloadCounts {
     pub failed: i64,
     pub records: i64,
     pub tasks: i64,
+    /// t130：被全局暂停挂起的任务数（已在跑的不计入）。
+    pub paused: i64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -2070,6 +2080,37 @@ pub async fn downloads_batch_delete(ids: &[String], with_file: bool) -> Result<V
 pub async fn downloads_clear(with_file: bool) -> Result<Value, String> {
     let q = if with_file { "?file=1" } else { "" };
     del(&format!("/api/downloads{q}")).await
+}
+
+/// t130：全局暂停下载队列（幂等，服务端回 `{changed,paused}`）。
+pub async fn downloads_pause() -> Result<Value, String> {
+    post_empty("/api/downloads/pause").await
+}
+
+/// t130：全局继续下载队列。
+pub async fn downloads_resume() -> Result<Value, String> {
+    post_empty("/api/downloads/resume").await
+}
+
+/// t131：取整库导出 JSON 的**文本**。
+///
+/// 刻意不用 `<a download href="/api/library/export?token=…">`：那样 token 会落进
+/// 浏览器历史、`Referer` 头和服务端访问日志。这里带 Authorization 头取文本，
+/// 再由前端拼 Blob 触发保存。
+pub async fn library_export_text() -> Result<String, String> {
+    get_text("/api/library/export").await
+}
+
+/// t131：导入整库 JSON（`mode` = merge|replace；replace 必须 `confirm=true`）。
+pub async fn library_import(body: &str, mode: &str, confirm: bool) -> Result<Value, String> {
+    post_json(
+        &format!(
+            "/api/library/import?mode={mode}&confirm={}",
+            if confirm { "true" } else { "false" }
+        ),
+        body,
+    )
+    .await
 }
 
 pub async fn scrape(
