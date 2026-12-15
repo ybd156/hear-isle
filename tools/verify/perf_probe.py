@@ -1078,7 +1078,11 @@ class Probe:
             smp.start()
             busy = load_test(srv.port, "/api/tracks?limit=50", qps=50, duration=6.0, token=token)
             rss_peak, cpu_peak = smp.stop()
-            self.wait_scan(srv, timeout=900, prev_started=int(prev.get("startedAt") or 0))
+            # 扫描在 t100 之后只要 0.5~1.7s，6 s 压测期间就已经跑完 →
+            # require_move=True 会一直等「再看到一次 running=True」，白等到 900 s 超时。
+            # 这里用 require_move=False：只要求「这一轮已经结束」，不要求必须再观测到翻转。
+            self.wait_scan(srv, timeout=900, prev_started=int(prev.get("startedAt") or 0),
+                           require_move=False)
             self.record("scan5000.contention", "contention", busy,
                         note=f"基线 p50={base['p50_ms']}ms p95={base['p95_ms']}ms；"
                              f"全扫期间 50qps 打 /api/tracks；force 扫描已启动={started_ok}",
@@ -1104,6 +1108,8 @@ class Probe:
         stub_port = free_port()
         stop_stub = threading.Event()
         payload = (b"\xff\xf3\x00\x00" + os.urandom(1024 * 1024))  # 1MB
+        payload_big = (b"\xff\xf3\x00\x00" + os.urandom(8 * 1024 * 1024))  # 8MB（判别流式用）
+        payloads = {"small": payload, "big": payload_big}
 
         def stub() -> None:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1118,7 +1124,7 @@ class Probe:
                     continue
                 except OSError:
                     break
-                threading.Thread(target=self._stub_conn, args=(c, payload), daemon=True).start()
+                threading.Thread(target=self._stub_conn, args=(c, payloads), daemon=True).start()
             s.close()
 
         th = threading.Thread(target=stub, daemon=True)
@@ -1210,6 +1216,54 @@ class Probe:
             thr = 1.0 / (summarize([pv["p50_ms"] / 1000.0])["p50"]) if pv["p50_ms"] else 0
             self.record("online.preview.1mb", "online", pv,
                         note=f"本地 stub 1MB；缓冲式代理，首字节≈全量；吞吐≈{thr:.1f} req/s")
+
+            # 4.3a preview 的「首字节」与「全量」分开计，并用「1 MB vs 8 MB」判别流式与否：
+            #   ttfb 与大小无关 → 真流式；ttfb ∝ 大小 → 缓冲式代理（整包收完才吐首字节）。
+            def ttfb_probe(path: str, hdrs: Dict[str, str],
+                           n: int) -> Tuple[Dict[str, float], Dict[str, float], List[int]]:
+                tt: List[float] = []
+                to: List[float] = []
+                sz: List[int] = []
+                for _ in range(n):
+                    c = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=120)
+                    h = {"Authorization": "Bearer " + srv.clerk.token}
+                    h.update(hdrs)
+                    try:
+                        t0 = time.perf_counter()
+                        c.request("GET", path, headers=h)
+                        resp = c.getresponse()
+                        firstb = resp.read(1)
+                        t1 = time.perf_counter()
+                        sz.append(len(firstb) + len(resp.read()))
+                    finally:
+                        c.close()
+                    tt.append(t1 - t0)
+                    to.append(time.perf_counter() - t0)
+                return summarize(tt), summarize(to), sz
+
+            prev_base = f"/api/online/preview?url=http://127.0.0.1:{stub_port}"
+            for case, sub, hdrs in (
+                ("online.preview.ttfb", "/small.mp3", {}),
+                ("online.preview.ttfb.range", "/small.mp3", {"Range": "bytes=0-1023"}),
+                ("online.preview.ttfb.8mb", "/big.mp3", {}),
+            ):
+                s_tt, s_to, sz = ttfb_probe(prev_base + sub, hdrs, max(5, self.args.online_n))
+                self.record(case, "online",
+                            {"p50_ms": ms(s_tt["p50"]), "p95_ms": ms(s_tt["p95"]),
+                             "min_ms": ms(s_tt["min"]), "max_ms": ms(s_tt["max"]),
+                             "n_ok": s_tt["n"],
+                             "value": (f"total_p50={ms(s_to['p50']):.2f}ms "
+                                       f"ttfb/total={s_tt['p50'] / s_to['p50']:.2f} "
+                                       f"bytes={sorted(set(sz))}")},
+                            note="首字节 vs 全量（1MB 与 8MB 对比即可判定流式/缓冲）")
+
+            # 4.3b 取链（只解析直链、不传输字节）：与 preview 的差即传输成本
+            rv = spot(srv.clerk,
+                      "/api/online/resolve?source=tx&id=1&name=perf&singer=stub"
+                      "&album=stub&duration=100",
+                      n=max(5, self.args.online_n))
+            self.record("online.resolve", "online", rv,
+                        note="只解析直链不传字节；与 preview 的差=传输成本")
             # 4.4 LX：status / scripts / search / play（假源 tx → 本地 stub 直链）
             r = spot(srv.clerk, "/api/lx/status", n=3)
             self.record("lx.status", "lx", r)
@@ -1284,12 +1338,14 @@ class Probe:
             stop_stub.set()
 
     @staticmethod
-    def _stub_conn(c: socket.socket, payload: bytes) -> None:
+    def _stub_conn(c: socket.socket, payloads: Dict[str, bytes]) -> None:
         try:
             c.settimeout(10)
             req = c.recv(4096)
             head = req.split(b"\r\n")
             method = head[0].split(b" ")[0] if head else b"GET"
+            # 路径里带 big 就给 8MB：让 preview 的 ttfb 能用「大小是否影响首字节」判别流式/缓冲
+            payload = payloads["big"] if b"/big" in head[0] else payloads["small"]
             body = b""
             if method != b"HEAD":
                 body = payload
