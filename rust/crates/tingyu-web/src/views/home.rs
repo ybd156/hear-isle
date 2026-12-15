@@ -239,7 +239,11 @@ pub fn Home() -> impl IntoView {
             .map(|id| match id {
                 "roam" => roam_card().into_any(),
                 "fav" => fav_card().into_any(),
-                _ => added_card().into_any(),
+                "added" => added_card().into_any(),
+                // t144：`recent`（最近播放）已经是首屏固定的那一段，这里不能再渲染一遍；
+                // 以前的 `_ =>` 兜底会把「最近添加」渲染两次（同一张卡出现两遍）。
+                // 未知 id 一律不渲染，旧配置也不该把同一张卡重复画出来。
+                _ => view! { <span></span> }.into_any(),
             })
             .collect_view()
     };

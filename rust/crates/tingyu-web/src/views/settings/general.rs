@@ -55,8 +55,8 @@ pub fn General() -> impl IntoView {
             <section class="ty-card">
                 <h2>"曲库扫描"</h2>
                 <div class="ty-field">
-                    <label>"自动扫描间隔"</label>
-                    <select
+                    <label for="st-general-1">"自动扫描间隔"</label>
+                    <select id="st-general-1"
                         class="ty-select"
                         prop:value=move || resp.get().map(|r| r.settings.scan_interval).unwrap_or_default()
                         on:change=move |ev| set("scanInterval", serde_json::json!(event_target_value(&ev)))
@@ -70,16 +70,16 @@ pub fn General() -> impl IntoView {
                     </select>
                 </div>
                 <div class="ty-field">
-                    <label>"扫描时去重（同路径多份只留一份）"</label>
-                    <input
+                    <label for="st-general-2">"扫描时去重（同路径多份只留一份）"</label>
+                    <input id="st-general-2"
                         type="checkbox"
                         prop:checked=move || resp.get().map(|r| r.settings.dedupe).unwrap_or(false)
                         on:change=move |ev| set("dedupe", serde_json::json!(event_target_checked(&ev)))
                     />
                 </div>
                 <div class="ty-field">
-                    <label>"文件名规则"</label>
-                    <input
+                    <label for="st-general-3">"文件名规则"</label>
+                    <input id="st-general-3"
                         type="text"
                         placeholder="{artist} - {title}"
                         prop:value=move || resp.get().map(|r| r.settings.filename_rule).unwrap_or_default()
@@ -91,8 +91,8 @@ pub fn General() -> impl IntoView {
             <section class="ty-card">
                 <h2>"转码"</h2>
                 <div class="ty-field">
-                    <label>"转码码率"</label>
-                    <select
+                    <label for="st-general-4">"转码码率"</label>
+                    <select id="st-general-4"
                         class="ty-select"
                         prop:value=move || resp.get().map(|r| r.settings.transcode_bitrate).unwrap_or_default()
                         on:change=move |ev| set("transcodeBitrate", serde_json::json!(event_target_value(&ev)))
@@ -104,8 +104,8 @@ pub fn General() -> impl IntoView {
                     </select>
                 </div>
                 <div class="ty-field">
-                    <label>"转码格式"</label>
-                    <select
+                    <label for="st-general-5">"转码格式"</label>
+                    <select id="st-general-5"
                         class="ty-select"
                         prop:value=move || resp.get().map(|r| r.settings.transcode_format).unwrap_or_default()
                         on:change=move |ev| set("transcodeFormat", serde_json::json!(event_target_value(&ev)))
@@ -120,8 +120,8 @@ pub fn General() -> impl IntoView {
             <section class="ty-card">
                 <h2>"删除与回收站"</h2>
                 <div class="ty-field">
-                    <label>"删除方式"</label>
-                    <select
+                    <label for="st-general-6">"删除方式"</label>
+                    <select id="st-general-6"
                         class="ty-select"
                         prop:value=move || resp.get().map(|r| r.settings.delete_mode).unwrap_or_default()
                         on:change=move |ev| set("deleteMode", serde_json::json!(event_target_value(&ev)))
@@ -131,48 +131,51 @@ pub fn General() -> impl IntoView {
                     </select>
                 </div>
                 <div class="ty-field">
-                    <label>"关闭回收站"</label>
-                    <input
+                    <label for="st-general-7">"关闭回收站"</label>
+                    <input id="st-general-7"
                         type="checkbox"
                         prop:checked=move || resp.get().map(|r| r.settings.trash_off).unwrap_or(false)
                         on:change=move |ev| set("trashOff", serde_json::json!(event_target_checked(&ev)))
                     />
                 </div>
                 <div class="ty-field">
-                    <label>"回收站保留天数"</label>
+                    <label for="st-general-trashDays">"回收站保留天数"</label>
                     <input
+                        id="st-general-trashDays"
                         type="number"
                         min="1"
+                        aria-invalid=move || if crate::views::settings::bad(s, "trashDays") { "true" } else { "false" }
                         prop:value=move || resp.get().map(|r| r.settings.trash_days.to_string()).unwrap_or_default()
                         on:change=move |ev| {
                             let n: i64 = event_target_value(&ev).parse().unwrap_or(30);
                             set("trashDays", serde_json::json!(n));
                         }
                     />
+                    <crate::views::settings::FieldErr key="trashDays" />
                 </div>
             </section>
 
             <section class="ty-card">
                 <h2>"自动补全"</h2>
                 <div class="ty-field">
-                    <label>"自动补全封面"</label>
-                    <input
+                    <label for="st-general-8">"自动补全封面"</label>
+                    <input id="st-general-8"
                         type="checkbox"
                         prop:checked=move || !resp.get().map(|r| r.settings.cover_enrich_off).unwrap_or(true)
                         on:change=move |ev| set("coverEnrichOff", serde_json::json!(!event_target_checked(&ev)))
                     />
                 </div>
                 <div class="ty-field">
-                    <label>"自动补全歌词"</label>
-                    <input
+                    <label for="st-general-9">"自动补全歌词"</label>
+                    <input id="st-general-9"
                         type="checkbox"
                         prop:checked=move || !resp.get().map(|r| r.settings.lyric_enrich_off).unwrap_or(true)
                         on:change=move |ev| set("lyricEnrichOff", serde_json::json!(!event_target_checked(&ev)))
                     />
                 </div>
                 <div class="ty-field">
-                    <label>"预览时自动保存"</label>
-                    <input
+                    <label for="st-general-10">"预览时自动保存"</label>
+                    <input id="st-general-10"
                         type="checkbox"
                         prop:checked=move || resp.get().map(|r| r.settings.autosave_preview).unwrap_or(false)
                         on:change=move |ev| set("autosavePreview", serde_json::json!(event_target_checked(&ev)))
@@ -189,8 +192,8 @@ pub fn General() -> impl IntoView {
                     <p class="ty-warn">"当前仍是弱密码，建议立即修改。"</p>
                 </Show>
                 <div class="ty-field">
-                    <label>"当前密码"</label>
-                    <input
+                    <label for="st-general-11">"当前密码"</label>
+                    <input id="st-general-11"
                         type="password"
                         autocomplete="current-password"
                         prop:value=move || old_pw.get()
@@ -198,8 +201,8 @@ pub fn General() -> impl IntoView {
                     />
                 </div>
                 <div class="ty-field">
-                    <label>"新密码"</label>
-                    <input
+                    <label for="st-general-12">"新密码"</label>
+                    <input id="st-general-12"
                         type="password"
                         autocomplete="new-password"
                         prop:value=move || new_pw.get()

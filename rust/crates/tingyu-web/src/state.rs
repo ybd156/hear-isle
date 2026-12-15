@@ -90,6 +90,9 @@ pub struct Store {
     pub mode: RwSignal<PlayMode>,
     pub favs: RwSignal<HashSet<String>>,
     pub settings: RwSignal<Settings>,
+    /// 设置保存失败时，把「哪个字段 → 服务端原话」挂在这里，字段内联显示
+    /// （`aria-invalid` + 文案）。成功保存后清空，所以不会长期留在界面上。
+    pub settings_err: RwSignal<Option<(String, String)>>,
     pub toast: RwSignal<Option<String>>,
     pub sidebar: RwSignal<bool>,
     pub lyrics_open: RwSignal<bool>,
@@ -135,6 +138,7 @@ impl Store {
             mode: RwSignal::new(PlayMode::Loop),
             favs: RwSignal::new(HashSet::new()),
             settings: RwSignal::new(Settings::default()),
+            settings_err: RwSignal::new(None),
             toast: RwSignal::new(None),
             sidebar: RwSignal::new(false),
             lyrics_open: RwSignal::new(false),

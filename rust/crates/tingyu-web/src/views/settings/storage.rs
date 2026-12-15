@@ -245,9 +245,13 @@ pub fn Storage() -> impl IntoView {
                 >
                     <div class="ty-list">{root_rows}</div>
                 </Show>
+                <p class="hint">
+                    "添加目录后服务端会立即扫描该目录（进度看「关于 → 扫描状态」）。\
+                     移除只删掉曲库记录，磁盘上的音频文件不动。"
+                </p>
                 <div class="ty-field">
-                    <label>"添加目录"</label>
-                    <input
+                    <label for="st-storage-1">"添加目录"</label>
+                    <input id="st-storage-1"
                         type="text"
                         placeholder="/music 或 D:\\Music"
                         prop:value=move || new_root.get()
@@ -277,7 +281,20 @@ pub fn Storage() -> impl IntoView {
                         <Icon name="i-plus" />
                         "添加"
                     </button>
-                    <button class="ty-btn ghost" on:click=move |_| crate::logic::library::rescan(s, true)>
+                    <button
+                        class="ty-btn ghost"
+                        on:click=move |_| {
+                            s.confirm(
+                                "强制重扫全部根目录",
+                                "会丢弃现有扫描结果，把每个根目录从头再读一遍（按文件重新入库）。\
+                                 音频文件不会被删除；收藏/歌单按曲目 ID 关联，重扫后仍指向原曲目。\
+                                 曲库大时可能要几分钟，期间播放不受影响。",
+                                "开始重扫",
+                                true,
+                                move || crate::logic::library::rescan(s, true),
+                            );
+                        }
+                    >
                         <Icon name="i-sparkle" />
                         "强制重扫"
                     </button>
@@ -367,8 +384,8 @@ pub fn Storage() -> impl IntoView {
                     </span>
                 </div>
                 <div class="ty-field">
-                    <label>"清理上限（MB）"</label>
-                    <input
+                    <label for="st-storage-2">"清理上限（MB）"</label>
+                    <input id="st-storage-2"
                         type="number"
                         min="0"
                         prop:value=move || max_mb.get()
@@ -376,8 +393,8 @@ pub fn Storage() -> impl IntoView {
                     />
                 </div>
                 <div class="ty-field">
-                    <label>"最小文件年龄（分钟）"</label>
-                    <input
+                    <label for="st-storage-3">"最小文件年龄（分钟）"</label>
+                    <input id="st-storage-3"
                         type="number"
                         min="0"
                         prop:value=move || min_age.get()
@@ -432,8 +449,8 @@ pub fn Storage() -> impl IntoView {
                     </button>
                 </div>
                 <div class="ty-field">
-                    <label>"导入 JSON 文件"</label>
-                    <input
+                    <label for="st-storage-4">"导入 JSON 文件"</label>
+                    <input id="st-storage-4"
                         type="file"
                         accept=".json,application/json"
                         node_ref=import_input

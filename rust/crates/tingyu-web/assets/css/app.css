@@ -1491,3 +1491,21 @@
         min-height: 44px;
     }
 }
+/* t144：设置页字段级错误与 tab 说明 */
+.tab-note {
+  margin: 0 0 var(--sp-3);
+  padding-left: 2px;
+  color: var(--content-secondary);
+}
+.field-err {
+  margin: var(--sp-1) 0 0;
+  color: var(--signal);
+  font-size: var(--fs-caption);
+  line-height: 1.4;
+}
+input[aria-invalid="true"],
+select[aria-invalid="true"],
+textarea[aria-invalid="true"] {
+  border-color: var(--signal) !important;
+  box-shadow: 0 0 0 3px var(--signal-wash);
+}

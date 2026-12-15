@@ -118,13 +118,17 @@ pub fn Network() -> impl IntoView {
                     }}
                 </p>
                 <div class="ty-field">
-                    <label>"监听地址"</label>
+                    <label for="st-network-listen">"监听地址"</label>
                     <input
+                        id="st-network-listen"
                         type="text"
                         placeholder="0.0.0.0:8080"
+                        aria-invalid=move || if crate::views::settings::bad(s, "netListen") { "true" } else { "false" }
                         prop:value=move || addr.get()
                         on:input=move |ev| addr.set(event_target_value(&ev))
                     />
+                    <crate::views::settings::FieldErr key="netListen" />
+                    <p class="hint">"格式 `主机:端口`，例如 `0.0.0.0:8080`。改完要重启服务才生效。"</p>
                 </div>
                 <div class="ty-actions">
                     <button
@@ -133,8 +137,15 @@ pub fn Network() -> impl IntoView {
                             let a = addr.get();
                             spawn_local(async move {
                                 match api::set_net_listen(&a).await {
-                                    Ok(_) => crate::state::toast("监听地址已保存"),
-                                    Err(e) => crate::state::toast_err(&e),
+                                    Ok(_) => {
+                                        s.settings_err.set(None);
+                                        crate::state::toast("监听地址已保存，重启服务后生效");
+                                    }
+                                    Err(e) => {
+                                        // 失败要看得见：字段内联 + 原话 toast，两处同一句话。
+                                        s.settings_err.set(Some(("netListen".to_string(), e.clone())));
+                                        crate::state::toast_err(&e);
+                                    }
                                 }
                             });
                             s.reload.update(|n| *n += 1);
@@ -187,8 +198,8 @@ pub fn Network() -> impl IntoView {
             <section class="ty-card">
                 <h2>"开机自启"</h2>
                 <div class="ty-field">
-                    <label>"随系统启动"</label>
-                    <input
+                    <label for="st-network-1">"随系统启动"</label>
+                    <input id="st-network-1"
                         type="checkbox"
                         prop:checked=move || auto.get().map(|a| a.enabled).unwrap_or(false)
                         disabled=move || !auto.get().map(|a| a.supported).unwrap_or(false)

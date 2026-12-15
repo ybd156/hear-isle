@@ -198,24 +198,24 @@ pub fn Users() -> impl IntoView {
                     <h2>"新建用户"</h2>
                 </div>
                 <div class="ty-field">
-                    <label>"用户名"</label>
-                    <input
+                    <label for="st-users-1">"用户名"</label>
+                    <input id="st-users-1"
                         type="text"
                         prop:value=move || new_user.get()
                         on:input=move |ev| new_user.set(event_target_value(&ev))
                     />
                 </div>
                 <div class="ty-field">
-                    <label>"初始密码"</label>
-                    <input
+                    <label for="st-users-2">"初始密码"</label>
+                    <input id="st-users-2"
                         type="password"
                         prop:value=move || new_pw.get()
                         on:input=move |ev| new_pw.set(event_target_value(&ev))
                     />
                 </div>
                 <div class="ty-field">
-                    <label>"设为管理员"</label>
-                    <input
+                    <label for="st-users-3">"设为管理员"</label>
+                    <input id="st-users-3"
                         type="checkbox"
                         prop:checked=move || new_admin.get()
                         on:change=move |ev| new_admin.set(event_target_checked(&ev))
@@ -254,8 +254,8 @@ pub fn Users() -> impl IntoView {
             <section class="ty-card">
                 <h2>"分享链接"</h2>
                 <div class="ty-field">
-                    <label>"类型"</label>
-                    <select
+                    <label for="st-users-4">"类型"</label>
+                    <select id="st-users-4"
                         class="ty-select"
                         prop:value=move || share_kind.get()
                         on:change=move |ev| share_kind.set(event_target_value(&ev))
@@ -266,8 +266,8 @@ pub fn Users() -> impl IntoView {
                     </select>
                 </div>
                 <div class="ty-field">
-                    <label>"目标 ID"</label>
-                    <input
+                    <label for="st-users-5">"目标 ID"</label>
+                    <input id="st-users-5"
                         type="text"
                         placeholder="专辑 / 歌单 ID"
                         prop:value=move || share_id.get()
@@ -275,8 +275,8 @@ pub fn Users() -> impl IntoView {
                     />
                 </div>
                 <div class="ty-field">
-                    <label>"有效期（小时，0 = 永久）"</label>
-                    <input
+                    <label for="st-users-6">"有效期（小时，0 = 永久）"</label>
+                    <input id="st-users-6"
                         type="number"
                         min="0"
                         prop:value=move || share_ttl.get()

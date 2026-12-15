@@ -130,7 +130,20 @@ pub fn About() -> impl IntoView {
                             <Icon name="i-sparkle" />
                             "增量扫描"
                         </button>
-                        <button class="ty-btn ghost" on:click=move |_| library::rescan(s, true)>
+                        <button
+                            class="ty-btn ghost"
+                            on:click=move |_| {
+                                s.confirm(
+                                    "全量重扫",
+                                    "会丢弃现有扫描结果，把每个根目录从头再读一遍（按文件重新入库）。\
+                                     音频文件不会被删除；收藏/歌单按曲目 ID 关联，重扫后仍指向原曲目。\
+                                     曲库大时可能要几分钟，期间播放不受影响。",
+                                    "开始重扫",
+                                    true,
+                                    move || library::rescan(s, true),
+                                );
+                            }
+                        >
                             <Icon name="i-swap" />
                             "全量重扫"
                         </button>
