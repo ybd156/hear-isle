@@ -84,6 +84,22 @@ jobs:
           fi
           trunk --version
 
+      # Trunk.toml 里 `offline = true`（本机网络拉 crates 很慢，本地一律离线），
+      # 于是 trunk 也不会去 GitHub 下载 wasm-bindgen —— 2026-12-15 的两次 run 就是死在
+      #   couldn't find application wasm-bindgen (version: 0.2.130), unable to download in offline mode
+      # 先自己装一份同版本 CLI（trunk 会优先用 PATH 里的），版本从 Cargo.lock 读，
+      # 免得 Cargo.lock 升了 wasm-bindgen 而这里写死旧版本又红一次。
+      - name: install wasm-bindgen-cli (offline trunk 需要 pre-installed 二进制)
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          VER=$(awk '/^name = "wasm-bindgen"$/{f=1} f && /^version = /{gsub(/["[:space:]]/,"",$3); print $3; exit}' Cargo.lock)
+          echo "Cargo.lock 里的 wasm-bindgen = ${VER}"
+          if ! command -v wasm-bindgen >/dev/null || [ "$(wasm-bindgen --version | awk '{print $2}')" != "$VER" ]; then
+            cargo install --locked wasm-bindgen-cli --version "$VER"
+          fi
+          wasm-bindgen --version
+
       # 前端产物 dist/ 被 .gitignore 忽略、不进 git，但 build.rs 会把它**编译期内嵌**进
       # 二进制（rust/crates/tingyu-server/build.rs:73-103）。不跑这一步，镜像里的二进制
       # 就只有 API、页面 503。所以这一步失败就让整个构建红掉，不许悄悄产出「没前端」的镜像。
