@@ -778,3 +778,71 @@ svg 封面（`media_api.rs:100` / `:182`）局部设置。要不要全站补 `X-
 
 「计数 == 1」比「存在」重要：t98 显式加过的出口若被中间件再追加一次，就是两份。
 e2e 里若脚本只能读字符串头，用「响应头里 `x-content-type-options` 只出现一次」等价断言。
+
+## 9. 第二轮复验（t92–t103 之后）
+
+复跑方式（本机、纯标准库、自起两/三个实例）：
+
+```
+$env:CARGO_TARGET_DIR='D:\AItool\rust\target-sec'; cargo build -p tingyu-server --offline
+python tools\verify\sec_probe.py --round2
+```
+
+末行即结论：
+
+```
+SEC2|checked=72|open=1|by-design=4|blocked=67
+CLEANUP=ok procs_left=0 dirs_removed=2
+```
+
+第一轮回归同时跑（`python tools\verify\sec_probe.py`）：`SEC|checked=147|open=3|blocked=140|skip=0`，
+3 条 open 是单实例锁被占用时 `/healthz` 返 503（**这是有意的互斥**）、`auth.token-channels`（四通道等价，见 §2.1 设计）、
+`cfg.root-to-c-root`（admin 把 root 改到 `C:\` 后目录列举返回整盘顶层——admin 自伤面，非越权）。
+
+| # | 攻击面 | 结论 | 证据（最小复现） | 对应修复 |
+|---|---|---|---|---|
+| 1 | **A1 SSRF 12 类写法**：self / 十进制 `2130706433` / 八进制 `0177.0.0.1` / `169.254.169.254` / `file://` / `gopher://` / `evil-kugou.com` / `kugou.com.evil.com` / `kugou.com@127.0.0.1` / `kugou.com:80@evil.com` / `http://[::1]` / `127.0.0.1.`（尾点） | **全挡住（两条防线分工）** | `GET /api/proxy/image?url=…`：`file://`、`gopher://` → `400 只支持 http:// 或 https:// 图片地址`（scheme 前置）；self / 十进制 / 八进制 / `169.254.169.254` / `[::1]` / `127.0.0.1.` → `400 目标地址指向内网/回环/链路本地地址`（DNS 解析后 IP 兜底）；`evil-kugou.com`、`kugou.com.evil.com` → 白名单不符（`DirectPolicy::check` 只认「相等或以 `.kugou.com` 结尾」）；`kugou.com@127.0.0.1`、`kugou.com:80@evil.com` → 取 **userinfo 之后**的 host 再判，落回前两类 | t92（`link.rs:191-225` `host_matches`）+ t97（`all_ips_public`） |
+| 2 | **A1 白名单父集被放开时**（`SY_ONLINE_DIRECT_ANY=1`） | **深防线仍然工作** | `preview?url=http://127.0.0.1:18893/healthz` → `400 目标地址指向内网/回环/链路本地地址，已按 SSRF 防护拒绝`；`169.254.169.254` 同 | t97（`guard_direct_url` + `all_ips_public`） |
+| 3 | **A1 302 → 内网** | **挡住** | `url=<stub>/redir-internal` 直链：预检在**连接前**按 DNS 解析结果拒绝（返回同一 400），不依赖「跟随后再拦」 | t97 |
+| 4 | **A2 SVG 上送**（`/svg`、`/svg-as-png` 伪装） | **挡住** | 两条都走 `pick_mime`+`looks_like_svg`；本轮因本地 stub 属内网被 IP 兜底先拒（400），语义层由单测兜住：`cargo test -p tingyu-server -- pick_mime nosniff host` → 13 passed | t99（`media_api.rs:144-198`） |
+| 5 | **A3 `?token=` 进日志** | **挡住** | 用哨兵 token 打 `GET /api/tracks?token=SECTKN…`，再 `GET /api/logs`：哨兵出现=False；落盘日志亦无 | t100 |
+| 6 | **A4 FNOS 管理端点 10 条**（track/delete、shared-library 五条、task/retry、search/index/rebuild、folder-view 两条） | **全挡住** | bob（普通账号）→ HTTP `403 code:403 需要管理员权限`；匿名 → `401`。注意兼容层错误也是 **HTTP 200**，语义在 body 的 `code`（别用 HTTP 码断言） | t95/t103 |
+| 7 | **A4 原生管理端点 8 条** | **全挡住** | bob 全 `403`；其中 `/api/config`、`/api/library/export` 对 bob 是 `404 接口不存在`（按「越权探测不给端点存在性」处理），admin 侧正常 | t95 |
+| 8 | **A5 出口 nosniff 八类** | **每类恰好 1 份** | `/api/tracks` 200、401、404、`/api/cover/<key>` 200、`/s/<token>` 200、fnos `track/list` 200、fnos `user/me` 401、subsonic `ping` 200 | t98 |
+| 9 | **B1 分享页 XSS**（title / 曲名 / 歌手 / 专辑 / 文件名） | **全转义** | title 塞 `</h1><script>alert(1)</script>` → 输出 `&lt;/h1&gt;`；曲名塞 `"><img src=x onerror=alert(9)>` → 转义；响应 `content-type: text/html; charset=utf-8` + `nosniff` | t93（`share.rs:39-41` `esc`） |
+| 10 | **B1 分享页 token 面** | **无信息差** | 四种形态（不存在 24hex、`zz`、300×`a`、合法但未分享的 24hex）→ 全 `(404,1806B)` 同页同长；token 形态核对为 12B 随机（24 hex） | t93（`share.rs:85-97`、`sharing.rs:396`） |
+| 11 | **B1 `javascript:` URI / 属性逃逸** | **无从落地** | 模板不渲染任何用户可控 URL（分享页只有曲目文字字段），`href` 全为站内常量 | t93 |
+| 12 | **B2 web-meta 绝对路径回显** | **挡住** | 匿名 `401`；bob `200` 且 body 无 `D:\`/`C:\` 绝对路径（`"root"` 字段已收敛） | t94（`web_meta.rs:215`） |
+| 13 | **B3 Range 越界/负数/多区间** | **全挡住** | `bytes=0-99` → `206 len=100 CR=0-99/4096`；`0-0` → `206 len=1`；`999999999999-` → `416 CR=bytes */4096`；`5-2` → `416`；`bytes=abc` / `0-1,3-4` → `200` 全量；**全程无 5xx** | t124（`online_api.rs:902-1130`） |
+| 14 | **B3 上游不认 Range 时 `bytes=-1`** | **退化为 200 全量**（可接受） | 上游恒 200 → 客户端得 `200 len=4096`（RFC 允许；不裁切不报错）；上游认 Range 时 → `206 CR=0-1/4096` | t124 |
+| 15 | **B6 FNOS HLS `file` 穿越** | **全挡住** | 匿名 → `401`；`..%2f..%2fwin.ini`、`%2e%2e%5cwin.ini`、`..` → `code:100001 文件名非法`；guid=`..%2f..%2fmusic`、`file=C:win.ini`、正常 `preset.m3u8` → `code:404 转码会话不存在`；ffmpeg 走独立 `.arg()`（无 shell） | `compat/fnos/hls.rs:249-285` |
+| 16 | **配置面导出/锁文件** | 见下 | `/api/library/export` → `404`（端点全仓未实现）；`.lock` 首 107B 含 `pid/started/addr/exe` | 见 §9.1 |
+
+### 9.1 本轮唯一 open：单实例锁可被预置硬链接劫持（低-中）
+
+复现（已在 `--round2` 内自动化，`r2.lock.hardlink`）：
+
+```
+mkdir %TEMP%\sec-lock\a
+echo victim > %TEMP%\sec-lock\victim.txt
+mklink /H %TEMP%\sec-lock\a\.lock %TEMP%\sec-lock\victim.txt
+tingyu.exe -data %TEMP%\sec-lock\a -port 18895     # 启动后 victim.txt 被改成 pid=… addr=… exe=…
+type %TEMP%\sec-lock\victim.txt
+```
+
+成因：`instlock.rs:173-181` 用 `OpenOptions…create(true).truncate(false)` 打开 `.lock`，会**跟随硬链接**；
+`:236 file.set_len(0)?` 先把目标截断成 0 再写入 pid/addr/exe。
+
+为什么定低-中：要求攻击者已能在**服务端数据目录**内建文件（本地/同机写权限），单独不可远程利用；
+但它把「点一下就跑」变成「可改写任意同卷可写文件」，与「已是本地写权限」的常见前提叠加后危害放大。
+
+建议（派单给维护者，一行改动量）：
+1. 打开后校验 `nNumberOfLinks > 1` 即拒（Windows `GetFileInformationByHandle`）；
+2. 或改用**不需要文件**的互斥（Windows `CreateMutexW("Global\\tingyu-<hash-of-data-dir>")` / Unix `flock` 于目录 fd）；
+3. 最少：`set_len(0)` 前 `symlink_metadata` 检 `is_symlink`，并把锁文件建在 `-data` 下的**新建**路径（`create_new` 失败即换名），不走 `create(true)`。
+
+by-design 记录（不改）：
+- `.lock` 含 pid/addr/exe 绝对路径：用于「端口占用/重复启动」给人看，属诊断面；若日后要收紧，只留 pid+addr。
+- `DIRECT_ANY` 下 preview 打自身 200、以及 302 被跟随（`online_api.rs:1229` 未设 redirect 策略）：
+  该开关本身是「内网直链」模式的人为放开，**默认配置下不可达**；若要更稳，给 preview 的 client 加
+  `redirect::Policy::custom` 且每跳都重跑 `guard_direct_url`（与 image 代理的 `Policy::none()` 对齐）。
