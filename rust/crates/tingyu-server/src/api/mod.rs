@@ -7,6 +7,7 @@ pub mod assets;
 pub mod auth_api;
 pub mod collections_api;
 pub mod library_api;
+pub mod library_io;
 pub mod media_api;
 pub mod online_api;
 pub mod security_headers;
@@ -70,8 +71,19 @@ pub fn router() -> Router<St> {
         .route("/api/track/:id/meta", put(media_api::update_track_meta))
         .route("/api/tracks/batch-delete", post(library_api::batch_delete))
         .route("/api/search", get(library_api::search))
-        .route("/api/folders", get(library_api::folders))
-        .route("/api/fs/dirs", get(library_api::fs_dirs))
+    .route("/api/folders", get(library_api::folders))
+    .route("/api/fs/dirs", get(library_api::fs_dirs))
+    // 曲库导出/导入（JSON 搬家工具；前端按钮由后续任务接）
+    .route("/api/library/export", get(library_io::export))
+    .route(
+        "/api/library/import",
+        // axum 的 `Bytes` 默认只收 2MB，正常的大库 JSON 会被它挡在 handler 外面
+        // （2MB 只能装 ~2000 首）。这里放到 32MB+64KB：32MB 以内由 handler 判并
+        // 返回带 `{code,message}` 信封的 413，超出这一档才落到 axum 自己的 413。
+        post(library_io::import).layer(axum::extract::DefaultBodyLimit::max(
+            library_io::MAX_IMPORT_BYTES + 64 * 1024,
+        )),
+    )
     // 注：Go 版没有 /api/genres（风格列表走 /api/library/facets 里的 genres 字段），
     // 这里不再单独暴露，避免与「对外 API 冻结」的约束漂移。
         .route(
@@ -159,6 +171,8 @@ pub fn router() -> Router<St> {
             get(collections_api::list_downloads).delete(collections_api::purge_downloads),
         )
         .route("/api/downloads/batch-delete", post(collections_api::batch_delete_downloads))
+        .route("/api/downloads/pause", post(collections_api::pause_downloads))
+        .route("/api/downloads/resume", post(collections_api::resume_downloads))
         .route("/api/downloads/task/:id", delete(collections_api::cancel_download_task))
         .route("/api/downloads/:id", delete(collections_api::delete_download))
         .route(

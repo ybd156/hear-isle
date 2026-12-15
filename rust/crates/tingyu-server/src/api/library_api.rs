@@ -466,7 +466,13 @@ pub async fn put_settings(
     let patch: HashMap<String, Value> = json_body(&body, 1 << 20, "参数错误")?;
     let patch: serde_json::Map<String, Value> = patch.into_iter().collect();
     match st.ops.update_settings(&patch) {
-        Ok(s) => Ok(ok(s)),
+        Ok(s) => {
+            // 设置写入成功后立刻作用到活着的队列：并发数与限速都不需要重启。
+            st.dl_queue
+                .set_concurrency(s.download_concurrency.clamp(1, 8) as usize);
+            st.dl_queue.set_rate_kbps(s.download_rate_kbps.max(0) as u32);
+            Ok(ok(s))
+        }
         Err(e) => Err(ApiError::bad_request(e)),
     }
 }

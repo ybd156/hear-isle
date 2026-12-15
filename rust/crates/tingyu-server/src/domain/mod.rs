@@ -12,8 +12,10 @@
 pub mod collections;
 pub mod core_backend;
 pub mod library;
+pub mod library_index;
 pub mod online;
 pub mod ops;
+pub mod pinyin;
 pub mod playback;
 pub mod sharing;
 

@@ -5,11 +5,13 @@
 //! 所以过滤与排序规则必须只有一份。
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use tingyu_core::{Album, Artist, Db, Track};
 
-use super::{paginate, FolderDir, FolderView, Genre, Page, ScoredTrack, SearchResult};
+use super::{FolderDir, FolderView, Genre, Page, ScoredTrack, SearchResult};
+use super::library_index::{self, ReadIndex};
+use super::pinyin::{self, TrackInitials};
 
 /// 曲目查询条件。字段全 `Option`，`None` 表示不限制。
 #[derive(Debug, Clone)]
@@ -59,17 +61,68 @@ impl TrackQuery {
 #[derive(Clone)]
 pub struct Library {
     db: Arc<Db>,
+    /// 曲目 id → 三个字段的拼音首字母。**只放内存**，不写 `library.json`
+    /// （避免 schema 变更 + 旧库导入兼容）。惰性建：首个首字母查询时整库补一遍，
+    /// 之后增量扫描新增的曲目按 id 补齐；删曲目留下的空条目只占内存，不另做回收。
+    initials: Arc<RwLock<HashMap<String, TrackInitials>>>,
+    /// albums / artists / search 的小写键与排序键缓存（见 [`library_index`]）。
+    /// 存 `Arc<ReadIndex>`：取用一次拿一份，重建时不和读者抢锁。
+    index: Arc<RwLock<Arc<ReadIndex>>>,
 }
 
 impl Library {
     pub fn new(db: Arc<Db>) -> Self {
-        Self { db }
+        Self {
+            db,
+            initials: Arc::new(RwLock::new(HashMap::new())),
+            index: Arc::new(RwLock::new(Arc::new(ReadIndex::default()))),
+        }
     }
 
     /// 测试里要直接摸底层库（构造 fixture / 对照实现）。
     #[cfg(test)]
     pub fn db(&self) -> &Arc<Db> {
         &self.db
+    }
+
+    // ── 读路径索引 ─────────────────────────────────────────────────────────
+
+    /// 取当前索引；代数不符就重建一次（5000 首约 1.2 ms，只在写之后付一次）。
+    ///
+    /// 并发重建是幂等的（后写者覆盖先写者，两份都自洽），所以不加「只有一个人建」
+    /// 的锁；写者只会让代数再 +1，下一个请求重建即可。
+    fn index(&self) -> Arc<ReadIndex> {
+        let cached = self
+            .index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if cached.generation == self.db.generation() {
+            return cached;
+        }
+        let built = Arc::new(self.db.with_index_inputs(ReadIndex::from_parts));
+        *self.index.write().unwrap_or_else(|e| e.into_inner()) = built.clone();
+        built
+    }
+
+    /// 在**一次读锁**内把索引与它对得上的数据一起交给闭包。
+    ///
+    /// 闭包拿到的四样来自同一把锁，所以「索引第 i 项 ↔ 曲目第 i 项」恒成立；
+    /// 若缓存代数与锁里的代数不符（重建与取数之间又插了一次写），就地按当前
+    /// 数据现场算一份 —— 等价于旧实现，只会慢，不会错位。
+    fn with_index<R>(
+        &self,
+        f: impl FnOnce(&ReadIndex, &[Track], &[Album], &[Artist]) -> R,
+    ) -> R {
+        let cached = self.index();
+        self.db
+            .with_index_inputs(|generation, tracks, albums, artists| {
+                if cached.fits(generation, tracks.len(), albums.len(), artists.len()) {
+                    return f(&cached, tracks, albums, artists);
+                }
+                let fresh = ReadIndex::from_parts(generation, tracks, albums, artists);
+                f(&fresh, tracks, albums, artists)
+            })
     }
 
     // ── 曲目 ───────────────────────────────────────────────────────────────
@@ -90,13 +143,20 @@ impl Library {
     /// `tracks_page_matches_reference_impl`（200 组组合 vs 改前实现的逐字复制）
     /// 与录制 fixture 两条闸门盯着；签名不变，别的调用点（playback / 兼容层）不受影响。
     pub fn tracks(&self, q: &TrackQuery) -> Page<Track> {
+        // 首字母查询先把索补齐（整库一次，之后只补新增）。普通查询一律不进来，
+        // 所以主路径（无 q / 中文 / 英文关键词）多付的只有这次分支判断。
+        // 这个判定**每请求只算一次**，不能放进 `matches` 的每曲目循环里。
+        let initials_mode = self.initials_mode(q);
+        if initials_mode {
+            self.ensure_initials_index();
+        }
         // 闭包里不能再去碰 `self.db`（会二次加读锁），所以整条链路都在闭包内完成。
         self.db.with_tracks(|all| {
             // 1) 筛出下标。`matches` 自身已含 include_hidden 的可见性规则，
             //    所以不必先走 `visible_tracks()` 那次整份 copy。
             let mut idx: Vec<usize> = Vec::with_capacity(all.len());
             for (i, t) in all.iter().enumerate() {
-                if self.matches(t, q) {
+                if self.matches_inner(t, q, initials_mode) {
                     idx.push(i);
                 }
             }
@@ -140,7 +200,24 @@ impl Library {
             .collect()
     }
 
+    /// 单曲目匹配（公开入口；内部批量路径用 `matches_inner` 预计算模式位）。
     pub fn matches(&self, t: &Track, q: &TrackQuery) -> bool {
+        let mode = self.initials_mode(q);
+        self.matches_inner(t, q, mode)
+    }
+
+    /// `q` 是否需要走首字母通道（全小写 ASCII 字母且 ≥2）—— 每请求算一次。
+    fn initials_mode(&self, q: &TrackQuery) -> bool {
+        match &q.q {
+            Some(needle) => {
+                let needle = needle.trim().to_lowercase();
+                pinyin::looks_like_initials(&needle)
+            }
+            None => false,
+        }
+    }
+
+    fn matches_inner(&self, t: &Track, q: &TrackQuery, initials_mode: bool) -> bool {
         if !q.include_hidden && t.hidden {
             return false;
         }
@@ -167,11 +244,68 @@ impl Library {
         }
         if let Some(needle) = &q.q {
             let needle = needle.trim().to_lowercase();
-            if !needle.is_empty() && !match_track(t, &needle) {
-                return false;
+            if !needle.is_empty() {
+                let ok = match_track(t, &needle)
+                    || (initials_mode && self.initials_hit(t, &needle).is_some());
+                if !ok {
+                    return false;
+                }
             }
         }
         true
+    }
+
+    /// 查缓存命中；未命中就先算一遍写回缓存（惰性增量，扫描进来的新曲目自动补）。
+    fn initials_hit(&self, t: &Track, needle: &str) -> Option<bool> {
+        {
+            let guard = self.initials.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = guard.get(&t.id) {
+                return i.hit(needle);
+            }
+        }
+        let computed = TrackInitials::of(t);
+        let hit = computed.hit(needle);
+        self.initials
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(t.id.clone(), computed);
+        hit
+    }
+
+    /// 给整库补首字母索引（已缓存的 id 跳过）。首个首字母查询会调一次，
+    /// 5000 首量级一次 3~5 ms，之后每条查询只剩 5000 次 map 查表。
+    pub fn ensure_initials_index(&self) {
+        if self.initials.read().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            // 冷启动：整库一遍。`with_tracks` 只给 `&Track`，不 clone 曲目。
+            self.db.with_tracks(|all| {
+                let mut guard = self.initials.write().unwrap_or_else(|e| e.into_inner());
+                guard.reserve(all.len());
+                for t in all.iter() {
+                    if !guard.contains_key(&t.id) {
+                        guard.insert(t.id.clone(), TrackInitials::of(t));
+                    }
+                }
+            });
+            return;
+        }
+        // 增量：只补新出现的 id（扫描新增的曲目）。
+        self.db.with_tracks(|all| {
+            let mut guard = self.initials.write().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= all.len() {
+                return;
+            }
+            for t in all.iter() {
+                if !guard.contains_key(&t.id) {
+                    guard.insert(t.id.clone(), TrackInitials::of(t));
+                }
+            }
+        });
+    }
+
+    /// 已建索引的曲目数（单测与性能报告用）。
+    #[allow(dead_code)]
+    pub fn initials_index_len(&self) -> usize {
+        self.initials.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     // ── 专辑 ───────────────────────────────────────────────────────────────
@@ -181,31 +315,32 @@ impl Library {
     }
 
     /// sort: name（默认）| artist | recent
+    ///
+    /// 改前：整份 `Db::albums()` clone → 比较器里 `to_lowercase()` → 对**每个**
+    /// 专辑跑 `tracks_of_album` 补封面 → 再切片。5000 首库 5.79 ms/请求。
+    /// 现在：排序只动下标（比较键是预计算的小写名），只 clone 当前页，
+    /// 封面兜底也只对当前页做（页内 JSON 与旧实现逐字节相同，见
+    /// `albums_artists_search_match_reference_impl`）。
     pub fn albums(&self, sort: &str, limit: usize, offset: usize) -> Page<Album> {
-        let mut items = self.db.albums();
-        match sort {
-            "artist" => items.sort_by(|a, b| {
-                a.artist
-                    .to_lowercase()
-                    .cmp(&b.artist.to_lowercase())
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            }),
-            "recent" => items.sort_by(|a, b| {
-                b.added_at
-                    .cmp(&a.added_at)
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            }),
-            _ => items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
-        }
-        for a in items.iter_mut() {
+        let mut page = self.with_index(|ix, _tracks, albums, _artists| {
+            let mut order: Vec<usize> = (0..albums.len()).collect();
+            library_index::sort_album_order(ix, albums, &mut order, sort);
+            let total = albums.len();
+            let (start, end) = page_bounds(total, limit, offset);
+            let items = order[start..end]
+                .iter()
+                .map(|&i| albums[i].clone())
+                .collect();
+            Page::new(total, items)
+        });
+        for a in page.items.iter_mut() {
             if a.cover.is_empty() {
                 if let Some(url) = self.album_online_cover(&a.id) {
                     a.cover = url;
                 }
             }
         }
-        let total = items.len();
-        Page::new(total, paginate(&items, limit, offset))
+        page
     }
 
     pub fn album_tracks(&self, album_id: &str) -> Vec<Track> {
@@ -241,22 +376,17 @@ impl Library {
     }
 
     pub fn artists(&self, sort: &str, limit: usize, offset: usize) -> Page<Artist> {
-        let mut items = self.db.artists();
-        match sort {
-            "album" | "albumCount" => items.sort_by(|a, b| {
-                b.album_count
-                    .cmp(&a.album_count)
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            }),
-            "track" | "trackCount" => items.sort_by(|a, b| {
-                b.track_count
-                    .cmp(&a.track_count)
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            }),
-            _ => items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
-        }
-        let total = items.len();
-        Page::new(total, paginate(&items, limit, offset))
+        self.with_index(|ix, _tracks, _albums, artists| {
+            let mut order: Vec<usize> = (0..artists.len()).collect();
+            library_index::sort_artist_order(ix, artists, &mut order, sort);
+            let total = artists.len();
+            let (start, end) = page_bounds(total, limit, offset);
+            let items = order[start..end]
+                .iter()
+                .map(|&i| artists[i].clone())
+                .collect();
+            Page::new(total, items)
+        })
     }
 
     pub fn artist_tracks(&self, artist_id: &str) -> Vec<Track> {
@@ -322,49 +452,74 @@ impl Library {
     // ── 搜索 ───────────────────────────────────────────────────────────────
 
     /// 原生 `/api/search` 语义：tracks 截断 100，albums/artists 全量匹配。
+    ///
+    /// 改前：`visible_tracks()` 整份 clone（5000 首 ≈ 5000×十几个 String），
+    /// 每首 3 次 `to_lowercase()`，命中的再算一遍 `score_track`；专辑/艺术家
+    /// 同样整份 clone 后逐条 `to_lowercase`。5000 首库 9.16 ms/请求。
+    /// 现在：命中与打分都读预计算小写键，只有**最终留下**的曲目被 clone。
     pub fn search(&self, query: &str, track_cap: usize) -> SearchResult {
         let needle = query.trim().to_lowercase();
         if needle.is_empty() {
             return SearchResult::default();
         }
-        let mut tracks: Vec<ScoredTrack> = self
-            .db
-            .visible_tracks()
-            .into_iter()
-            .filter(|t| match_track(t, &needle))
-            .map(|t| ScoredTrack {
-                score: score_track(&t, &needle),
-                track: t,
-            })
-            .collect();
-        tracks.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.track.title.to_lowercase().cmp(&b.track.title.to_lowercase()))
-        });
-        if track_cap > 0 {
-            tracks.truncate(track_cap);
+        // 首字母查询到这里也要能命中（`/api/search?q=zjl`）。
+        if pinyin::looks_like_initials(&needle) {
+            self.ensure_initials_index();
         }
-        let albums = self
-            .db
-            .albums()
-            .into_iter()
-            .filter(|a| {
-                a.name.to_lowercase().contains(&needle) || a.artist.to_lowercase().contains(&needle)
-            })
-            .collect();
-        let artists = self
-            .db
-            .artists()
-            .into_iter()
-            .filter(|a| a.name.to_lowercase().contains(&needle))
-            .collect();
-        SearchResult {
-            tracks,
-            albums,
-            artists,
-        }
+        let initials = pinyin::looks_like_initials(&needle);
+        self.with_index(|ix, tracks, albums, artists| {
+            // 1) 命中判定只读预计算键；先收「(分数, 下标)」，最后的条目才 clone。
+            let mut hits: Vec<(f64, usize)> = Vec::new();
+            for (i, t) in tracks.iter().enumerate() {
+                if t.hidden {
+                    continue; // 与 `visible_tracks()` 同一套可见性规则
+                }
+                let k = &ix.tracks[i];
+                if library_index::matches_keys(k, &needle) {
+                    hits.push((library_index::score_keys(k, &needle), i));
+                } else if initials {
+                    // 首字母命中给 70/30（模拟「标题前缀 > 标题包含」的档位，
+                    // 排在原字符串精确命中之后，但不至于垫底）。
+                    if let Some(strong) = self.initials_hit(t, &needle) {
+                        hits.push((if strong { 70.0 } else { 30.0 }, i));
+                    }
+                }
+            }
+            // 与旧实现同一比较器：分数降序 → 标题小写升序，`sort_by` 稳定，
+            // 所以并列元素保持原库顺序。
+            hits.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| ix.tracks[a.1].title.cmp(&ix.tracks[b.1].title))
+            });
+            if track_cap > 0 {
+                hits.truncate(track_cap);
+            }
+            let hits_out: Vec<ScoredTrack> = hits
+                .into_iter()
+                .map(|(score, i)| ScoredTrack {
+                    score,
+                    track: tracks[i].clone(),
+                })
+                .collect();
+            // 2) 聚合实体：先按下标筛，命中的才 clone。
+            let album_hits: Vec<Album> = (0..albums.len())
+                .filter(|&i| {
+                    let k = &ix.albums[i];
+                    k.name.contains(&needle) || k.artist.contains(&needle)
+                })
+                .map(|i| albums[i].clone())
+                .collect();
+            let artist_hits: Vec<Artist> = (0..artists.len())
+                .filter(|&i| ix.artists[i].name.contains(&needle))
+                .map(|i| artists[i].clone())
+                .collect();
+            SearchResult {
+                tracks: hits_out,
+                albums: album_hits,
+                artists: artist_hits,
+            }
+        })
     }
 
     // ── 文件夹视图 ─────────────────────────────────────────────────────────
@@ -444,6 +599,10 @@ pub fn match_track(t: &Track, needle_lower: &str) -> bool {
 }
 
 /// 粗略相关度：标题前缀 > 标题包含 > 艺术家 > 专辑。
+///
+/// 生产路径已经改走 `library_index::score_keys`（同一套分档常量）；
+/// 这里保留原实现，作为等价性测试的 oracle，别删。
+#[allow(dead_code)]
 pub fn score_track(t: &Track, needle_lower: &str) -> f64 {
     let title = t.title.to_lowercase();
     if title == *needle_lower {
@@ -524,7 +683,7 @@ fn sort_indices(idx: &mut [usize], all: &[Track], sort: &str) {
     }
 }
 
-/// 分页边界，与 [`paginate`] 逐步等价（`usize::MAX` 表示不分页）。
+/// 分页边界，与 `super::paginate` 逐步等价（`usize::MAX` 表示不分页）。
 fn page_bounds(len: usize, limit: usize, offset: usize) -> (usize, usize) {
     if offset >= len {
         return (0, 0);
@@ -569,6 +728,9 @@ pub fn dedupe_key(t: &Track) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // `paginate` 只在测试的对照实现里用；主模块的 `use super::{…}` 已不再导入它，
+    // 显式补一行（glob 与具名导入同名时以具名为准，不会重复报错）。
+    use crate::domain::paginate;
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
     use serde::{Deserialize, Serialize};
@@ -926,5 +1088,729 @@ mod tests {
         }
         assert!(bad.is_empty(), "与改前 fixture 不一致 {} 组：\n{}", bad.len(), bad.join("\n"));
         eprintln!("T101|fixture|tracks={n}|rows={}|diff=0", rows.len());
+    }
+
+    // ── t134 拼音首字母 ────────────────────────────────────────────────────
+
+    /// 三首中文 + 一首英文的小库（首字母用例的标准夹具）。
+    fn build_pinyin_lib(tag: &str) -> Library {
+        let dir = tmpdir(&format!("py-{tag}"));
+        let db = std::sync::Arc::new(Db::open(&dir).unwrap());
+        let rows = [
+            ("t-zhou", "七里香", "周杰伦", "七里香"),
+            ("t-zhang", "逆战", "张杰", "逆战"),
+            ("t-lin", "江南", "林俊杰", "江南"),
+            ("t-jay", "Jay", "Jay Chou", "Magic"),
+        ];
+        for (id, title, artist, album) in rows {
+            db.upsert_track(Track {
+                id: id.to_string(),
+                root: "D:/Music".to_string(),
+                rel_path: format!("{artist}/{title}.flac"),
+                path: format!("D:/Music/{artist}/{title}.flac"),
+                title: title.to_string(),
+                artist: artist.to_string(),
+                album: album.to_string(),
+                duration: 200,
+                bitrate: 320_000,
+                format: "flac".to_string(),
+                size: 1_000,
+                mtime: 1_700_000_000,
+                added_at: 1_700_000_000,
+                ..Default::default()
+            });
+        }
+        db.reindex();
+        Library::new(db)
+    }
+
+    fn titles_of(lib: &Library, q: &str) -> Vec<String> {
+        let page = lib.tracks(&TrackQuery {
+            q: Some(q.to_string()),
+            limit: usize::MAX,
+            ..Default::default()
+        });
+        page.items.into_iter().map(|t| t.title).collect()
+    }
+
+    /// `q=zjl` → 周杰伦，`q=zj` → 张杰 + 周杰伦，`q=jj` → 林俊杰。
+    #[test]
+    fn pinyin_initials_find_chinese_tracks() {
+        let lib = build_pinyin_lib("hit");
+        assert_eq!(titles_of(&lib, "zjl"), vec!["七里香"]);
+        assert_eq!(titles_of(&lib, "jj"), vec!["江南"]);
+        // `zj` 同时前缀命中「张杰」(zj) 与「周杰伦」(zjl)
+        let mut zj = titles_of(&lib, "zj");
+        zj.sort();
+        assert_eq!(zj, vec!["七里香", "逆战"]);
+        // 门槛：单字母不进首字母通道 —— `q=j` 只剩原字符串匹配，命中英文 `Jay`
+        assert_eq!(titles_of(&lib, "j"), vec!["Jay"]);
+        // 首字母索引懒建：一次查询后整库补齐
+        assert_eq!(lib.initials_index_len(), 4);
+    }
+
+    /// 英文曲名行为不变：`q=jay` 只命中真正的 `Jay`，不会误伤中文曲目。
+    #[test]
+    fn pinyin_initials_do_not_disturb_english_queries() {
+        let lib = build_pinyin_lib("en");
+        assert_eq!(titles_of(&lib, "jay"), vec!["Jay"]);
+        assert_eq!(titles_of(&lib, "zhoujielun"), Vec::<String>::new());
+        // 中文全名照旧命中（原字符串包含）
+        assert_eq!(titles_of(&lib, "周杰伦"), vec!["七里香"]);
+        // 首字母只走 starts_with/contains：`zjl` 不会再命中张杰
+        assert_eq!(titles_of(&lib, "zjl"), vec!["七里香"]);
+    }
+
+    /// `/api/search?q=…` 这条聚合搜索也要吃首字母，且排序不压过原字符串精确命中。
+    #[test]
+    fn pinyin_initials_are_used_by_search() {
+        let lib = build_pinyin_lib("search");
+        let res = lib.search("zjl", 100);
+        let names: Vec<&str> = res.tracks.iter().map(|s| s.track.artist.as_str()).collect();
+        assert_eq!(names, vec!["周杰伦"]);
+        // 原字符串精确命中优先：`江南` 标题 == 查询时 score=100
+        let res2 = lib.search("江南", 100);
+        assert_eq!(res2.tracks[0].track.title, "江南");
+        assert_eq!(res2.tracks[0].score, 100.0);
+    }
+
+    /// 性能对照（手动跑）：与 t101 同一口径 —— in-process 调 `Library::tracks`，
+    /// 5000 首库、`limit=50`、默认排序，300 次取 p50/p95（微秒）。
+    ///
+    /// `cargo test -p tingyu-server --offline t134_perf -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn t134_perf_tracks_p50_p95() {
+        let n = env_usize("T134_PERF_N", 5000);
+        let iters = env_usize("T134_PERF_ITERS", 300);
+        let lib = build_lib(n);
+        let q = TrackQuery {
+            limit: 50,
+            ..Default::default()
+        };
+        for _ in 0..20 {
+            std::hint::black_box(lib.tracks(&q));
+        }
+        let mut us: Vec<u128> = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = std::time::Instant::now();
+            let page = lib.tracks(&q);
+            std::hint::black_box(&page);
+            us.push(t0.elapsed().as_micros());
+        }
+        us.sort_unstable();
+        let pick = |p: f64| us[((us.len() as f64 * p) as usize).min(us.len() - 1)] as f64 / 1000.0;
+        eprintln!(
+            "T134|perf|n={n}|limit=50|iters={iters}|p50={:.3}ms|p95={:.3}ms",
+            pick(0.50),
+            pick(0.95)
+        );
+    }
+
+    /// 同一口径量一把「首字母查询」的代价（首查整库建索引 vs 热度后）。
+    #[test]
+    #[ignore]
+    fn t134_perf_initials_query() {
+        let n = env_usize("T134_PERF_N", 5000);
+        let lib = build_lib(n);
+        let q = TrackQuery {
+            q: Some("zjl".to_string()),
+            limit: 50,
+            ..Default::default()
+        };
+        let t0 = std::time::Instant::now();
+        std::hint::black_box(lib.tracks(&q));
+        let cold = t0.elapsed().as_micros() as f64 / 1000.0;
+        let mut us: Vec<u128> = Vec::with_capacity(100);
+        for _ in 0..100 {
+            let t1 = std::time::Instant::now();
+            std::hint::black_box(lib.tracks(&q));
+            us.push(t1.elapsed().as_micros());
+        }
+        us.sort_unstable();
+        let p50 = us[50] as f64 / 1000.0;
+        eprintln!(
+            "T134|perf-initials|n={n}|cold={cold:.3}ms|warm_p50={p50:.3}ms|indexed={}",
+            lib.initials_index_len()
+        );
+    }
+
+    // ── t140：albums / artists / search 的读路径索引 ─────────────────────────
+    //
+    // 双闸门（与 t101 同一套办法）：
+    // 1. 改前实现逐字复制成 oracle（`reference_albums` / `reference_artists` /
+    //    `reference_search`），按 seed 生成 200 组参数逐组 diff=0；
+    // 2. 真实 5000 首夹具上把首屏与末屏 JSON **逐字节**比对。
+    // 另加四条写路径的失效测试（upsert / reload / prune / set_settings）。
+    // （`paginate` 的导入由 t134 在 mod tests 顶部统一给出，这里不再重复。）
+
+    /// 改前 `Library::albums` 的逐字复制（整份 clone → 比较器里 lowercase →
+    /// 全库补封面 → 切片）。只做对照，别在生产路径调。
+    fn reference_albums(lib: &Library, sort: &str, limit: usize, offset: usize) -> Page<Album> {
+        let mut items = lib.db().albums();
+        match sort {
+            "artist" => items.sort_by(|a, b| {
+                a.artist
+                    .to_lowercase()
+                    .cmp(&b.artist.to_lowercase())
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            }),
+            "recent" => items.sort_by(|a, b| {
+                b.added_at
+                    .cmp(&a.added_at)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            }),
+            _ => items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+        }
+        for a in items.iter_mut() {
+            if a.cover.is_empty() {
+                if let Some(url) = lib.album_online_cover(&a.id) {
+                    a.cover = url;
+                }
+            }
+        }
+        let total = items.len();
+        Page::new(total, paginate(&items, limit, offset))
+    }
+
+    /// 改前 `Library::artists` 的逐字复制。
+    fn reference_artists(lib: &Library, sort: &str, limit: usize, offset: usize) -> Page<Artist> {
+        let mut items = lib.db().artists();
+        match sort {
+            "album" | "albumCount" => items.sort_by(|a, b| {
+                b.album_count
+                    .cmp(&a.album_count)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            }),
+            "track" | "trackCount" => items.sort_by(|a, b| {
+                b.track_count
+                    .cmp(&a.track_count)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            }),
+            _ => items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+        }
+        let total = items.len();
+        Page::new(total, paginate(&items, limit, offset))
+    }
+
+    /// 改前 `Library::search` 的逐字复制（整份 clone + 每首 3 次 `to_lowercase`）。
+    ///
+    /// 首字母通道照抄（`initials_hit`），所以 `q=zjl` 这类也能逐字节比。
+    fn reference_search(lib: &Library, query: &str, track_cap: usize) -> SearchResult {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return SearchResult::default();
+        }
+        if pinyin::looks_like_initials(&needle) {
+            lib.ensure_initials_index();
+        }
+        let mut tracks: Vec<ScoredTrack> = lib
+            .db()
+            .visible_tracks()
+            .into_iter()
+            .filter_map(|t| {
+                if match_track(&t, &needle) {
+                    return Some(ScoredTrack {
+                        score: score_track(&t, &needle),
+                        track: t,
+                    });
+                }
+                if pinyin::looks_like_initials(&needle) {
+                    if let Some(strong) = lib.initials_hit(&t, &needle) {
+                        return Some(ScoredTrack {
+                            score: if strong { 70.0 } else { 30.0 },
+                            track: t,
+                        });
+                    }
+                }
+                None
+            })
+            .collect();
+        tracks.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.track.title.to_lowercase().cmp(&b.track.title.to_lowercase()))
+        });
+        if track_cap > 0 {
+            tracks.truncate(track_cap);
+        }
+        let albums = lib
+            .db()
+            .albums()
+            .into_iter()
+            .filter(|a| {
+                a.name.to_lowercase().contains(&needle) || a.artist.to_lowercase().contains(&needle)
+            })
+            .collect();
+        let artists = lib
+            .db()
+            .artists()
+            .into_iter()
+            .filter(|a| a.name.to_lowercase().contains(&needle))
+            .collect();
+        SearchResult {
+            tracks,
+            albums,
+            artists,
+        }
+    }
+
+    fn json_of<T: Serialize>(v: &T) -> Vec<u8> {
+        serde_json::to_vec(v).expect("序列化失败")
+    }
+
+    /// 200 组 `(sort, limit, offset)`：limit/offset 覆盖 0 / 1 / MAX / 越界。
+    fn page_combos(total: usize, n: usize) -> Vec<(String, usize, usize)> {
+        let mut rng = StdRng::seed_from_u64(0x1401_2026);
+        let mut out = Vec::with_capacity(n);
+        for k in 0..n {
+            let limit = match k % 6 {
+                0 => 50,
+                1 => 500,
+                2 => usize::MAX,
+                3 => 0,
+                4 => 1,
+                _ => rng.gen_range(0..300),
+            };
+            let offset = match k % 5 {
+                0 => 0,
+                1 => rng.gen_range(0..300),
+                2 => total.saturating_sub(1),
+                3 => total,
+                _ => total + 7,
+            };
+            out.push((SORTS[k % SORTS.len()].to_string(), limit, offset));
+        }
+        out
+    }
+
+    /// 宽夹具：`artists × albums_per × tracks_per`，名字大小写混排、`added_at` 大量并列。
+    ///
+    /// `build_lib` 的艺术家只有 5 组、专辑只有 25 组（`artists[i % 6]` 决定了上限），
+    /// 拿它压 artists 分页等于只测了很小的一片；这里单独造一个宽的，
+    /// 让 `limit=1 / 50 / MAX`、`offset=total-1 / total / total+7` 真的跨过边界。
+    fn wide_lib(tag: &str, artists: usize, albums_per: usize, tracks_per: usize) -> Library {
+        let dir = tmpdir(&format!("t140-wide-{tag}"));
+        let db = std::sync::Arc::new(Db::open(&dir).unwrap());
+        let mut n = 0usize;
+        for a in 0..artists {
+            // 大小写混排：偶数行小写、奇数行原样，排序必须按小写比较。
+            let artist = if a % 2 == 0 {
+                format!("Artist {}", a / 2)
+            } else {
+                format!("artist {}", a / 2)
+            };
+            for b in 0..albums_per {
+                let album = if b % 2 == 0 {
+                    format!("Album {a}-{b}")
+                } else {
+                    format!("album {a}-{b}")
+                };
+                for t in 0..tracks_per {
+                    db.upsert_track(Track {
+                        id: format!("w{n}"),
+                        root: "D:/Music".to_string(),
+                        rel_path: format!("{artist}/{album}/{t}.flac"),
+                        path: format!("D:/Music/{artist}/{album}/{t}.flac"),
+                        // 标题保持唯一：宽夹具要的是「多专辑/多艺术家」，
+                        // 若撞上 store 的去重键会留下 hidden，专辑数就不受控了。
+                        title: format!("Track {a}-{b}-{t}"),
+                        artist: artist.clone(),
+                        album: album.clone(),
+                        genre: "Rock".to_string(),
+                        duration: 100 + (t as i32) * 3,
+                        bitrate: 320_000,
+                        format: "flac".to_string(),
+                        // 只取 3 个值：并列元素很多，稳定排序的并列分支才被测到。
+                        added_at: 1_700_000_000 + ((a + b) % 3) as i64,
+                        ..Default::default()
+                    });
+                    n += 1;
+                }
+            }
+        }
+        db.reindex();
+        eprintln!("T140|fixture|wide|tracks={n}|artists={artists}|albums={}", artists * albums_per);
+        Library::new(db)
+    }
+
+    /// 主闸门①：albums / artists 各 200 组 + search 125 组，逐组比 JSON 字节。
+    #[test]
+    fn albums_artists_search_match_reference_impl() {
+        let lib = build_lib(env_usize("T140_N", 900));
+        // 宽夹具专压 albums / artists 的分页与并列排序。
+        let wide = wide_lib("w", 40, 3, 4);
+        let n_albums = lib.db().albums().len();
+        let n_artists = lib.db().artists().len();
+        assert!(
+            n_albums > 20 && n_artists >= 5,
+            "夹具太小（albums={n_albums}, artists={n_artists}）"
+        );
+        let w_albums = wide.db().albums().len();
+        let w_artists = wide.db().artists().len();
+        // 注意：`Artist 0` 与 `artist 0` 会归到同一个艺术家（`norm_key` 全小写），
+        // 所以 40 行只产出 20 组艺术家 —— 大小写归并本身就是被测行为之一。
+        assert!(
+            w_albums > 100 && w_artists >= 20,
+            "宽夹具太小（albums={w_albums}, artists={w_artists}）"
+        );
+
+        let mut album_pages = 0;
+        for (tag, target, total) in [("real", &lib, n_albums), ("wide", &wide, w_albums)] {
+            for (k, (sort, limit, offset)) in page_combos(total, 200).iter().enumerate() {
+                let new = target.albums(sort, *limit, *offset);
+                let old = reference_albums(target, sort, *limit, *offset);
+                assert_eq!(
+                    json_of(&new),
+                    json_of(&old),
+                    "albums[{tag}] combo #{k}（sort={sort}, limit={limit}, offset={offset}）不一致"
+                );
+                if !new.items.is_empty() {
+                    album_pages += 1;
+                }
+            }
+        }
+
+        let mut artist_pages = 0;
+        for (tag, target, total) in [("real", &lib, n_artists), ("wide", &wide, w_artists)] {
+            for (k, (sort, limit, offset)) in page_combos(total, 200).iter().enumerate() {
+                let new = target.artists(sort, *limit, *offset);
+                let old = reference_artists(target, sort, *limit, *offset);
+                assert_eq!(
+                    json_of(&new),
+                    json_of(&old),
+                    "artists[{tag}] combo #{k}（sort={sort}, limit={limit}, offset={offset}）不一致"
+                );
+                if !new.items.is_empty() {
+                    artist_pages += 1;
+                }
+            }
+        }
+
+        // 搜索：空串 / 大小写 / 中文 / 标点 / 首字母 / 无命中。
+        let needles = [
+            "", " ", "night", "NIGHT", "Night", "夜", "夜曲", "nova", "Nova", "remix", "Remix",
+            "song (remix)", "SONG (remix)", "a", "Über", "über", "，", "(remix)", "zzz", "zjl",
+            "intro", "unknown-artist", "The_River", "_", "city lights",
+        ];
+        let caps = [0usize, 1, 5, 100, usize::MAX];
+        let mut searched = 0;
+        for (i, needle) in needles.iter().enumerate() {
+            for (j, cap) in caps.iter().enumerate() {
+                let new = lib.search(needle, *cap);
+                let old = reference_search(&lib, needle, *cap);
+                assert_eq!(
+                    json_of(&new),
+                    json_of(&old),
+                    "search 不一致（needle={needle:?}, cap={cap}，组合 {i}/{j}）"
+                );
+                if !new.tracks.is_empty() || !new.albums.is_empty() || !new.artists.is_empty() {
+                    searched += 1;
+                }
+            }
+        }
+        assert!(searched > 40, "搜索命中组合太少（{searched}），覆盖不足");
+        eprintln!(
+            "T140|oracle|tracks={}|albums={n_albums}|artists={n_artists}|wide_albums={w_albums}|wide_artists={w_artists}|album_pages={album_pages}/400|artist_pages={artist_pages}/400|search_combos={}|hits={searched}|diff=0",
+            lib.db().tracks().len(),
+            needles.len() * caps.len()
+        );
+    }
+
+    /// 主闸门②：真实 5000 首夹具上，首屏与末屏的 JSON 逐字节相同。
+    ///
+    /// 用 `wide_lib(50, 20, 5)` = 5000 首 / 1000 专辑 / 25 艺术家：
+    /// `build_lib` 的专辑名只有 7 种（受夹具数组限制），5000 首也只有 25 个专辑，
+    /// 拿它测分页测不到东西。
+    #[test]
+    fn albums_first_and_last_page_bytes_match_on_5000() {
+        let n = env_usize("T140_BIG_N", 5000);
+        let artists = env_usize("T140_BIG_ARTISTS", 50);
+        let albums_per = env_usize("T140_BIG_ALBUMS", 20);
+        let tracks_per = (n / (artists * albums_per)).max(1);
+        let lib = wide_lib("big", artists, albums_per, tracks_per);
+        let n_tracks = lib.db().tracks().len();
+        let total = lib.db().albums().len();
+        assert!(total > 100, "夹具专辑数只有 {total}，覆盖不够");
+        let cases: [(&str, usize, usize); 6] = [
+            ("name", 50, 0),
+            ("name", 50, total.saturating_sub(50)),
+            ("artist", 50, 0),
+            ("artist", 50, total.saturating_sub(50)),
+            ("recent", 50, 0),
+            ("recent", 50, total.saturating_sub(50)),
+        ];
+        for (sort, limit, offset) in cases {
+            let new = lib.albums(sort, limit, offset);
+            let old = reference_albums(&lib, sort, limit, offset);
+            assert_eq!(
+                json_of(&new),
+                json_of(&old),
+                "albums 逐字节不一致（sort={sort}, limit={limit}, offset={offset}）"
+            );
+        }
+        let at = lib.db().artists().len();
+        for sort in ["name", "albumCount", "trackCount"] {
+            for offset in [0usize, at.saturating_sub(50)] {
+                assert_eq!(
+                    json_of(&lib.artists(sort, 50, offset)),
+                    json_of(&reference_artists(&lib, sort, 50, offset)),
+                    "artists 逐字节不一致（sort={sort}, offset={offset}）"
+                );
+            }
+        }
+        eprintln!("T140|bytes|tracks={n_tracks}|albums={total}|artists={at}|pages=12|diff=0");
+    }
+
+    // ── 四条写路径的失效测试 ────────────────────────────────────────────────
+
+    fn tiny(tag: &str, n: usize) -> Library {
+        let dir = tmpdir(&format!("t140-{tag}"));
+        let db = std::sync::Arc::new(Db::open(&dir).unwrap());
+        for i in 0..n {
+            db.upsert_track(Track {
+                id: format!("t{i}"),
+                root: "D:/Music".to_string(),
+                rel_path: format!("A/{i}.flac"),
+                path: format!("D:/Music/A/{i}.flac"),
+                title: format!("歌 {i}"),
+                artist: "甲".to_string(),
+                album: "同名专辑".to_string(),
+                duration: 100,
+                bitrate: 320_000,
+                format: "flac".to_string(),
+                added_at: 1_700_000_000 + i as i64,
+                ..Default::default()
+            });
+        }
+        db.reindex();
+        Library::new(db)
+    }
+
+    fn album_count_of(lib: &Library, album: &str) -> i32 {
+        lib.albums("name", usize::MAX, 0)
+            .items
+            .into_iter()
+            .find(|a| a.name == album)
+            .map(|a| a.track_count)
+            .unwrap_or(0)
+    }
+
+    /// 写路径 1：`upsert_track` + `reindex` 之后，列表/专辑计数/搜索立刻变。
+    #[test]
+    fn index_refreshes_after_upsert_and_reindex() {
+        let lib = tiny("upsert", 3);
+        assert_eq!(album_count_of(&lib, "同名专辑"), 3);
+        assert!(lib.search("歌 9", 0).tracks.is_empty());
+
+        lib.db().upsert_track(Track {
+            id: "t-new".to_string(),
+            root: "D:/Music".to_string(),
+            rel_path: "B/9.flac".to_string(),
+            path: "D:/Music/B/9.flac".to_string(),
+            title: "歌 9".to_string(),
+            artist: "乙".to_string(),
+            album: "新专辑".to_string(),
+            duration: 100,
+            bitrate: 320_000,
+            format: "flac".to_string(),
+            added_at: 1_700_000_100,
+            ..Default::default()
+        });
+        lib.db().reindex();
+
+        assert_eq!(album_count_of(&lib, "新专辑"), 1, "新专辑没出现在 albums");
+        assert_eq!(album_count_of(&lib, "同名专辑"), 3);
+        let hit = lib.search("歌 9", 0);
+        assert_eq!(hit.tracks.len(), 1, "新曲目没进搜索");
+        assert_eq!(hit.tracks[0].track.id, "t-new");
+        // 注意 `/api/search` 的 artists 是**按艺术家名**命中的（不是按曲目），
+        // 所以这里用名字查，别用曲名 —— 用曲名断言是测试自己的坑。
+        assert_eq!(lib.artists("name", usize::MAX, 0).total, 2, "新艺术家没进 artists");
+        assert_eq!(lib.search("乙", 0).artists.len(), 1, "按艺术家名搜不到新艺术家");
+        assert_eq!(lib.search("乙", 0).tracks.len(), 1, "按艺术家名搜不到新曲目");
+    }
+
+    /// 写路径 2：`remove_track` 之后，列表与专辑计数立刻少一条（不能「删了还在」）。
+    #[test]
+    fn index_refreshes_after_remove_track() {
+        let lib = tiny("remove", 4);
+        assert_eq!(album_count_of(&lib, "同名专辑"), 4);
+        assert_eq!(lib.search("歌 2", 0).tracks.len(), 1);
+
+        assert!(lib.db().remove_track("t2"));
+        assert_eq!(album_count_of(&lib, "同名专辑"), 3, "删歌后专辑计数没变");
+        assert!(lib.search("歌 2", 0).tracks.is_empty(), "删歌后还能搜到");
+        assert_eq!(lib.artists("name", usize::MAX, 0).items[0].track_count, 3);
+        let ids: Vec<String> = lib
+            .tracks(&TrackQuery {
+                limit: usize::MAX,
+                ..Default::default()
+            })
+            .items
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert!(!ids.contains(&"t2".to_string()));
+    }
+
+    /// 写路径 3：`prune`（扫描收尾的 retain 删除）之后索引同步。
+    #[test]
+    fn index_refreshes_after_prune() {
+        let lib = tiny("prune", 5);
+        assert_eq!(album_count_of(&lib, "同名专辑"), 5);
+        let seen: std::collections::HashSet<String> = (0..2)
+            .map(|i| tingyu_core::store::track_key("D:/Music", &format!("A/{i}.flac")))
+            .collect();
+        assert_eq!(lib.db().prune(&seen), 3);
+        assert_eq!(album_count_of(&lib, "同名专辑"), 2, "prune 后专辑计数没变");
+        assert!(lib.search("歌 4", 0).tracks.is_empty(), "prune 后还能搜到");
+        assert_eq!(lib.search("歌", 0).tracks.len(), 2);
+    }
+
+    /// 写路径 4：`set_settings`（dedupe 切换 → hidden 重算）之后可见性与计数立刻变。
+    #[test]
+    fn index_refreshes_after_set_settings_hidden_change() {
+        let dir = tmpdir("t140-settings");
+        let db = std::sync::Arc::new(Db::open(&dir).unwrap());
+        assert!(db.settings().dedupe, "新库默认 dedupe=true");
+        for (id, bitrate, title) in [
+            ("hi", 320_000, "重复歌"),
+            ("lo", 128_000, "重复歌"),
+            ("other", 320_000, "别的歌"),
+        ] {
+            db.upsert_track(Track {
+                id: id.to_string(),
+                root: "D:/Music".to_string(),
+                rel_path: format!("A/{id}.flac"),
+                path: format!("D:/Music/A/{id}.flac"),
+                title: title.to_string(),
+                artist: "甲".to_string(),
+                album: "同名专辑".to_string(),
+                duration: 100,
+                bitrate,
+                format: "flac".to_string(),
+                added_at: 1_700_000_000,
+                ..Default::default()
+            });
+        }
+        db.reindex();
+        let lib = Library::new(db);
+        assert_eq!(
+            lib.search("重复歌", 0).tracks.len(),
+            1,
+            "dedupe=true 应只留一条"
+        );
+        assert_eq!(album_count_of(&lib, "同名专辑"), 2);
+
+        let mut s = lib.db().settings();
+        s.dedupe = false;
+        lib.db().set_settings(s);
+        assert_eq!(
+            lib.search("重复歌", 0).tracks.len(),
+            2,
+            "关掉 dedupe 后 hidden 没刷新"
+        );
+        assert_eq!(album_count_of(&lib, "同名专辑"), 3);
+
+        let mut s = lib.db().settings();
+        s.dedupe = true;
+        lib.db().set_settings(s);
+        assert_eq!(
+            lib.search("重复歌", 0).tracks.len(),
+            1,
+            "开回 dedupe 后 hidden 没刷新"
+        );
+        assert_eq!(album_count_of(&lib, "同名专辑"), 2);
+    }
+    fn p50_p95<F: FnMut()>(iters: usize, mut f: F) -> (f64, f64) {
+        for _ in 0..20 {
+            f();
+        }
+        let mut us: Vec<u128> = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = std::time::Instant::now();
+            f();
+            us.push(t0.elapsed().as_micros());
+        }
+        us.sort_unstable();
+        let pick = |p: f64| us[((us.len() as f64 * p) as usize).min(us.len() - 1)] as f64 / 1000.0;
+        (pick(0.50), pick(0.95))
+    }
+
+    /// t140 性能对照（手动跑，release）。
+    ///
+    /// ```powershell
+    /// cargo test -p tingyu-server --release --offline --bin tingyu t140_perf -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore]
+    fn t140_perf_albums_artists_search_tracks() {
+        let iters = env_usize("T140_PERF_ITERS", 300);
+        let lib = wide_lib("perf", 50, 20, 5); // 5000 首 / 1000 专辑 / 25 艺术家
+        let n = lib.db().tracks().len();
+        assert!(n >= 5000, "性能夹具只有 {n} 首");
+
+        let cases: [(&str, Box<dyn Fn(&Library) -> usize>, Box<dyn Fn(&Library) -> usize>); 4] = [
+            (
+                "albums.name50",
+                Box::new(|l| json_of(&l.albums("name", 50, 0)).len()),
+                Box::new(|l| json_of(&reference_albums(l, "name", 50, 0)).len()),
+            ),
+            (
+                "albums.recent50",
+                Box::new(|l| json_of(&l.albums("recent", 50, 0)).len()),
+                Box::new(|l| json_of(&reference_albums(l, "recent", 50, 0)).len()),
+            ),
+            (
+                "artists.name50",
+                Box::new(|l| json_of(&l.artists("name", 50, 0)).len()),
+                Box::new(|l| json_of(&reference_artists(l, "name", 50, 0)).len()),
+            ),
+            (
+                "search.track",
+                Box::new(|l| json_of(&l.search("track 1", 100)).len()),
+                Box::new(|l| json_of(&reference_search(l, "track 1", 100)).len()),
+            ),
+        ];
+        for (name, new_f, old_f) in cases {
+            let (np50, np95) = p50_p95(iters, || {
+                std::hint::black_box(new_f(&lib));
+            });
+            let (op50, op95) = p50_p95(iters, || {
+                std::hint::black_box(old_f(&lib));
+            });
+            eprintln!(
+                "T140|perf|case={name}|n={n}|iters={iters}|new_p50={np50:.3}|new_p95={np95:.3}|old_p50={op50:.3}|old_p95={op95:.3}|x={:.2}",
+                op50 / np50
+            );
+        }
+
+        // tracks500：把「整份 clone / 筛+排 / 页内 clone / 序列化」拆开量，
+        // 决定还值不值得动（任务要求：先量三段占比再动）。
+        let q = TrackQuery {
+            limit: 500,
+            ..Default::default()
+        };
+        let (clone_all, _) = p50_p95(iters, || {
+            std::hint::black_box(lib.db().tracks());
+        });
+        let (filter_sort, _) = p50_p95(iters, || {
+            let mut items = lib.db().visible_tracks();
+            items.retain(|t| lib.matches(t, &q));
+            sort_tracks(&mut items, &q.sort);
+            std::hint::black_box(&items);
+        });
+        let (new_page, _) = p50_p95(iters, || {
+            std::hint::black_box(lib.tracks(&q));
+        });
+        let page = lib.tracks(&q);
+        let (serde, _) = p50_p95(iters, || {
+            std::hint::black_box(json_of(&page));
+        });
+        eprintln!(
+            "T140|seg|tracks500|n={n}|clone_all={clone_all:.3}|filter_sort={filter_sort:.3}|new_page_total={new_page:.3}|page_serde={serde:.3}"
+        );
     }
 }
