@@ -394,14 +394,30 @@ impl Db {
         true
     }
 
-    /// 扫描收尾：删掉本轮没见到的曲目（不碰 Ignored 名单）。
+    /// 扫描收尾：删掉本轮没见到的**本地**曲目（不碰 Ignored 名单）。
+    ///
+    /// 在线虚拟曲目一律不参与裁剪：
+    /// - 对齐 Go `scan.go:438-455` 的 `if t.OnlineSource != "" { continue }`
+    ///   （"在线虚拟曲目没有本地文件，不在 seen 里属于正常现象，不能当文件被删清掉"）；
+    /// - 再兜一层 `path.is_empty()`：Go 早期落盘的在线曲目可能没写 `onlineSource`，
+    ///   只有空 `path`/`relPath`。这类曲目本来就不是「本地文件」，`track_key("","")`
+    ///   永远不在 seen 里，拿它判断「文件消失」必错。
+    ///
+    /// **事故（2026-12-15，NAS 192.168.150.100 `/opt/tingyu/data`）**：从备份恢复的
+    /// Go 时代 library.json 里有 22 条在线曲目（`path`/`relPath` 全空、id 形如
+    /// `on63687192abcf49`）。启动并扫描一次后 tracks 变成 0 —— 旧实现只看
+    /// `track_key(root, rel_path)` 是否在 seen 里，于是这 22 条每扫一次被删一次，
+    /// 歌单「同花顺进行曲」的 22 个 trackId 与历史 500 条全部悬空。回归测试：
+    /// `prune_keeps_online_tracks`。
     pub fn prune(&self, seen: &HashSet<String>) -> usize {
         let mut inner = self.write();
         let before = inner.data.tracks.len();
-        inner
-            .data
-            .tracks
-            .retain(|t| seen.contains(&track_key(&t.root, &t.rel_path)));
+        inner.data.tracks.retain(|t| {
+            if !t.online_source.is_empty() || t.path.is_empty() {
+                return true;
+            }
+            seen.contains(&track_key(&t.root, &t.rel_path))
+        });
         let removed = before - inner.data.tracks.len();
         if removed > 0 {
             reindex_locked(&mut inner);
@@ -1239,6 +1255,66 @@ mod tests {
         seen.insert(track_key("D:/Music", "A/One.flac"));
         assert_eq!(db.prune(&seen), 1);
         assert_eq!(db.tracks().len(), 1);
+    }
+
+    /// 在线虚拟曲目不许被 `prune` 当成本地文件消失删掉。
+    ///
+    /// **事故（2026-12-15，NAS 192.168.150.100 /opt/tingyu/data）**：从备份恢复的
+    /// Go 时代 library.json 里有 22 条在线曲目（`path`/`relPath` 均为空、id 形如
+    /// `on63687192abcf49`）。启动并扫描一次后 tracks 变成 0 —— 旧 `prune` 只看
+    /// `track_key(root, rel_path)` 是否在 seen 里，而 `track_key("","")` 永远不在，
+    /// 于是每扫一次删一次；歌单「同花顺进行曲」的 22 个 trackId 与历史 500 条
+    /// 全部悬空。对齐 Go `scan.go:438-455`（`if t.OnlineSource != "" { continue }`）。
+    #[test]
+    fn prune_keeps_online_tracks() {
+        let dir = tmpdir("prune-online");
+        let db = Db::open(&dir).unwrap();
+        // 2 条本地：one 被扫到，two 的本地文件确实没了 → 应当被删。
+        db.upsert_track(track("a", "X", "A", "One", 100));
+        db.upsert_track(track("b", "X", "A", "Two", 100));
+        // 3 条在线虚拟曲目：path / rel_path 全空，靠源站 source+id 生存。
+        let mut on_netease = track("on63687192abcf49", "DJ筱轩", "在线", "游京", 200);
+        on_netease.path.clear();
+        on_netease.rel_path.clear();
+        on_netease.online_source = "netease".into();
+        on_netease.online_id = "63687192".into();
+        db.upsert_track(on_netease);
+
+        // Go 早期版本落盘的在线曲目可能没写 onlineSource，只有空 path ——
+        // 同样不许当成本地文件删除（`track_key("","")` 不在 seen 是老 bug 的触发点）。
+        let mut on_legacy = track("on9ac1f0b7d2e34566", "某歌手", "在线", "某歌", 180);
+        on_legacy.path.clear();
+        on_legacy.rel_path.clear();
+        db.upsert_track(on_legacy);
+
+        let mut on_kuwo = track("onf0c3e5d7a1b24980", "酷我歌手", "在线", "另一首", 210);
+        on_kuwo.path.clear();
+        on_kuwo.rel_path.clear();
+        on_kuwo.online_source = "kuwo".into();
+        on_kuwo.online_id = "F001".into();
+        db.upsert_track(on_kuwo);
+        db.reindex();
+
+        let mut seen = HashSet::new();
+        seen.insert(track_key("D:/Music", "A/One.flac"));
+        assert_eq!(db.prune(&seen), 1, "只该删掉本地消失的那 1 条");
+
+        let mut ids: Vec<String> = db.tracks().iter().map(|t| t.id.clone()).collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec![
+                "a".to_string(),
+                "on63687192abcf49".to_string(),
+                "on9ac1f0b7d2e34566".to_string(),
+                "onf0c3e5d7a1b24980".to_string(),
+            ],
+            "在线曲目必须原样保留，悬空的歌单/历史才回得来"
+        );
+        // 索引也得跟着活着：歌单要按 id 反查得到。
+        assert!(db.track("on63687192abcf49").is_some());
+        assert!(db.track("on9ac1f0b7d2e34566").is_some());
+        assert!(db.track("b").is_none());
     }
 
     #[test]
