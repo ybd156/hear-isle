@@ -189,7 +189,7 @@ pub fn Storage() -> impl IntoView {
                         <span class="name">{t.name.clone()}</span>
                         <span class="dim small">{t.original.clone()}</span>
                         <span class="dim">{t.size_txt.clone()}</span>
-                        <span class="dim">{t.deleted_at.clone()}</span>
+                        <span class="dim">{crate::util::fmt_stamp(t.deleted_at)}</span>
                         <div class="ty-actions">
                             <button
                                 class="icon-btn"
@@ -223,7 +223,7 @@ pub fn Storage() -> impl IntoView {
                     <div class="ty-row">
                         <span class="name">{b.name.clone()}</span>
                         <span class="dim">{b.size_txt.clone()}</span>
-                        <span class="dim">{b.mod_time.clone()}</span>
+                        <span class="dim">{crate::util::fmt_stamp(b.created_at)}</span>
                     </div>
                 }
             })

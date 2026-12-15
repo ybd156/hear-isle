@@ -5,6 +5,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::api;
+use crate::components::cards::tags_of;
 use crate::components::highlight::highlight;
 use crate::components::icons::Icon;
 use crate::state::store;
@@ -60,9 +61,16 @@ pub fn Playlists() -> impl IntoView {
                     format!("{} · {} 首", p.owner, p.track_ids.len())
                 };
                 let name = highlight(&p.name, &t);
+                let tags = tags_of(&p.comment);
                 view! {
                     <a class="pl-hit" href=href>
                         <span class="pl-hit-name">{name}</span>
+                        <span class="pl-tags">
+                            {tags
+                                .iter()
+                                .map(|x| view! { <span class="tag">{x.clone()}</span> })
+                                .collect_view()}
+                        </span>
                         <span class="dim small">{sub}</span>
                     </a>
                 }

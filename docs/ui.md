@@ -269,3 +269,5 @@ RuntimeError: unreachable  ← __rust_abort ← __rust_start_panic ← panic_fmt
 | 改后 `me.favs.get_untracked()` | **0** | 10 条，全 200 | 每击翻转 |
 
 同类扫描口径（`src/**`，脚本按 `spawn_local` / `on:*=move |…|` / `Effect::new|Memo::new` 划区间后统计区间内裸 `.get()`，共 392 行）：**`spawn_local` 5 行 → 改 1 保留 4**（`api.rs:1635/1642/1663/1713` 的 `my_dead.get()` 是 `Rc<Cell<bool>>`，Cell 不是信号）；**`Effect`/`Memo` 内 31 行保留**（真响应式上下文，改了会丢依赖）；**事件闭包 27 行保留**（实测 `#/scrape`「全选 / 反选」`on:click` 读 `picked.get()`：chips 6→0 证明 handler 执行，警告 delta = 0）；**其余 329 行为 `view!` 响应式绑定，保留**。
+
+- **DTO 对齐前先 curl 真实响应**（t150）：`/api/trash.deletedAt`、`/api/shares.createdAt/expiresAt`、`/api/backup/list.createdAt` 都是秒级 i64；前端把时间戳写成 String 会让整页红条（`invalid type: integer …, expected a string`）。时间戳字段一律 i64 + `deserialize_with = "de_ts"`，字段名变更用 `#[serde(alias)]` 兼容新旧两版。

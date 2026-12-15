@@ -137,6 +137,12 @@ pub fn PlaylistCard(pl: Playlist) -> impl IntoView {
     let name = pl.name.clone();
     let name_title = name.clone();
     let meta = format!("{} 首", pl.track_ids.len());
+    // 标签直接来自歌单备注里的 hashtag（`#流行`、`#女声` 这样写）。
+    // 服务端还没有独立的 tags 字段，备注是最省事、也不改协议的位置。
+    let tags = tags_of(&pl.comment);
+    // `Vec` 不是 Copy：`when` 闭包会把它整个 move 走，后面的渲染就用不了了，
+    // 所以副本放进 StoredValue，`when` 只读，渲染时再取一次。
+    let tags_sv = StoredValue::new(tags);
 
     view! {
         <a class="card playlist-card" href=href>
@@ -150,6 +156,59 @@ pub fn PlaylistCard(pl: Playlist) -> impl IntoView {
             </div>
             <div class="t" title=name_title.clone()>{name}</div>
             <div class="s">{meta}</div>
+            <Show when=move || !tags_sv.get_value().is_empty() fallback=|| ()>
+                <div class="pl-tags">
+                    {tags_sv.get_value()
+                        .iter()
+                        .map(|t| view! { <span class="tag">{t.clone()}</span> })
+                        .collect_view()}
+                </div>
+            </Show>
         </a>
+    }
+}
+
+/// 从备注里抠 hashtag（最多 3 个）。逗号、空白、中文逗号、分号都当分隔符，
+/// 这样「#流行 #女声, #通勤」三种写法都能认。
+pub fn tags_of(comment: &str) -> Vec<String> {
+    comment
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '，' || c == ';' || c == '；')
+        .filter_map(|w| {
+            let w = w.trim();
+            let rest = w.strip_prefix('#')?;
+            if rest.is_empty() || rest.len() > 12 {
+                None
+            } else {
+                Some(rest.to_string())
+            }
+        })
+        .take(3)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tags_of;
+
+    #[test]
+    fn tags_basic() {
+        assert_eq!(tags_of("#流行 #女声"), vec!["流行", "女声"]);
+    }
+
+    #[test]
+    fn tags_separators() {
+        assert_eq!(tags_of("#流行, #女声，#通勤; #夜跑"), vec!["流行", "女声", "通勤"]);
+    }
+
+    #[test]
+    fn tags_ignore_noise() {
+        assert!(tags_of("没有标签的空备注").is_empty());
+        assert!(tags_of("# ").is_empty());
+        assert!(tags_of("").is_empty());
+    }
+
+    #[test]
+    fn tags_cap_three() {
+        assert_eq!(tags_of("#a #b #c #d #e").len(), 3);
     }
 }

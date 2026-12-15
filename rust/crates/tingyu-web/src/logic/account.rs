@@ -16,8 +16,11 @@ pub struct LoginResp {
 
 pub fn login(s: Store, user: String, pw: String) {
     let user = user.trim().to_string();
+    s.login_err.set(None);
     if user.is_empty() || pw.is_empty() {
-        s.toast("账号和密码都要填");
+        let msg = "请输入用户名和密码".to_string();
+        s.login_err.set(Some(msg.clone()));
+        s.toast(msg);
         return;
     }
     leptos::task::spawn_local(async move {
@@ -45,7 +48,10 @@ pub fn login(s: Store, user: String, pw: String) {
                     s.favs.set(f.into_iter().map(|t| t.id).collect());
                 }
             }
-            Err(e) => s.toast(e),
+            Err(e) => {
+                s.login_err.set(Some(e.clone()));
+                s.toast(e);
+            }
         }
     });
 }

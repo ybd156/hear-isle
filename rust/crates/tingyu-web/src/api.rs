@@ -570,9 +570,16 @@ pub struct AutostartState {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct LogsResp {
+    /// 老读法（服务端仍保留）
     pub lines: Vec<String>,
     pub enabled: bool,
     pub path: String,
+    /// t154 起的新字段：`configured=false` 表示根本没配日志文件（HTTP 仍是 200），
+    /// `enabled=true && configured=true` 才是正常有日志可渲染。
+    pub items: Vec<String>,
+    pub total: i64,
+    pub configured: bool,
+    pub note: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -694,6 +701,23 @@ pub struct LxStat {
     pub fail: i64,
 }
 
+/// 时间戳字段的宽松反序列化：服务端不同版本给 i64 秒、数字字符串或 null，
+/// 一律折成 i64 秒（解析不了就 0）。教训：DTO 对齐前先 curl 真实响应（见 docs/ui.md）。
+fn de_ts<'de, D>(d: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Value::deserialize(d).unwrap_or(Value::Null);
+    Ok(match v {
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .unwrap_or(0),
+        Value::String(s) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    })
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct TrashResp {
@@ -707,14 +731,19 @@ pub struct TrashResp {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct TrashItem {
+    /// 服务端 t149 补了 `id`；老版本只有 `batch`（形如 `20261215-111628`），
+    /// 用 alias 兼容两种形状，避免「服务端还没升级」时整页红条。
     pub id: String,
+    /// 原本文件路径：新版本叫 `original`，老版本叫 `path`。
     pub original: String,
     pub name: String,
     pub size: i64,
     #[serde(rename = "sizeTxt")]
     pub size_txt: String,
-    #[serde(rename = "deletedAt")]
-    pub deleted_at: String,
+    /// **秒级 i64**（真机 `deletedAt: 1797333397`）。这里曾经写成 `String`，
+    /// 直接导致 `invalid type: integer … expected a string` 把整个响应打挂 —— 时间戳一律 i64。
+    #[serde(rename = "deletedAt", deserialize_with = "de_ts")]
+    pub deleted_at: i64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -731,8 +760,9 @@ pub struct BackupItem {
     pub size: i64,
     #[serde(rename = "sizeTxt")]
     pub size_txt: String,
-    #[serde(rename = "modTime")]
-    pub mod_time: String,
+    /// 服务端 t149 统一成 `createdAt`（秒级 i64）；老版本给 `modTime`。
+    #[serde(rename = "createdAt", alias = "modTime", deserialize_with = "de_ts")]
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -763,16 +793,25 @@ pub struct CacheCover {
 #[serde(default)]
 pub struct ShareItem {
     pub token: String,
+    /// 服务端 `Share` 只给 `token/trackIds/playlistId/title/createdAt/expiresAt`，
+    /// 下面几个展示字段由前端从这些推出来（老接口才直接给）。
     pub kind: String,
     pub id: String,
     pub title: String,
     pub subtitle: String,
-    #[serde(rename = "createdAt")]
-    pub created_at: String,
-    #[serde(rename = "expiresAt")]
-    pub expires_at: String,
+    /// 服务端 `Share.created_at` / `expires_at` 是 **秒级 i64**（`domain/sharing.rs:328`），
+    /// 曾经写成 `String` 会在 `GET /api/shares` 整页红条 —— 与 `/api/trash` 同一类坑。
+    #[serde(rename = "createdAt", deserialize_with = "de_ts")]
+    pub created_at: i64,
+    /// 0 = 永久
+    #[serde(rename = "expiresAt", deserialize_with = "de_ts")]
+    pub expires_at: i64,
     pub hits: i64,
     pub url: String,
+    #[serde(rename = "trackIds")]
+    pub track_ids: Vec<String>,
+    #[serde(rename = "playlistId")]
+    pub playlist_id: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

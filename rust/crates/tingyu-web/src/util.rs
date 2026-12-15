@@ -193,6 +193,21 @@ pub fn fmt_date(ts: i64) -> String {
     )
 }
 
+/// 秒级时间戳 → `12-15 11:16`（列表里够用、不占宽）。0 / 负数显示 `—`。
+pub fn fmt_stamp(ts: i64) -> String {
+    if ts <= 0 {
+        return "—".to_string();
+    }
+    let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ts as f64 * 1000.0));
+    format!(
+        "{:02}-{:02} {:02}:{:02}",
+        d.get_month() + 1,
+        d.get_date(),
+        d.get_hours(),
+        d.get_minutes()
+    )
+}
+
 /// RFC3339 字符串 → `YYYY-MM-DD HH:MM`；解析不了就原样返回。
 pub fn fmt_when_iso(s: &str) -> String {
     if s.is_empty() {

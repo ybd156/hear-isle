@@ -93,6 +93,9 @@ pub struct Store {
     /// 设置保存失败时，把「哪个字段 → 服务端原话」挂在这里，字段内联显示
     /// （`aria-invalid` + 文案）。成功保存后清空，所以不会长期留在界面上。
     pub settings_err: RwSignal<Option<(String, String)>>,
+    /// 登录页行内错误（role=alert）：服务端 message 或本地校验文案。
+    /// 以前登录失败只走 toast，登录页被壳层遮住时用户看不到任何反馈。
+    pub login_err: RwSignal<Option<String>>,
     pub toast: RwSignal<Option<String>>,
     pub sidebar: RwSignal<bool>,
     pub lyrics_open: RwSignal<bool>,
@@ -139,6 +142,7 @@ impl Store {
             favs: RwSignal::new(HashSet::new()),
             settings: RwSignal::new(Settings::default()),
             settings_err: RwSignal::new(None),
+        login_err: RwSignal::new(None),
             toast: RwSignal::new(None),
             sidebar: RwSignal::new(false),
             lyrics_open: RwSignal::new(false),
