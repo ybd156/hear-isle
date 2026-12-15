@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 use super::online::{BackendFuture, BoxFuture, OnlineBackend};
 use tingyu_core::media::cover::CoverStore;
+use tingyu_core::media::tags_write;
 use tingyu_core::media::scrape::{
     self as core_scrape, ChangeAction, ScrapeCandidate, ScrapePlan, TrackSnapshot,
 };
@@ -50,6 +51,8 @@ pub(crate) struct ScrapeInput {
     pub fields: Vec<&'static str>,
     pub overwrite: bool,
     pub dry_run: bool,
+    /// 把结果写回音频文件标签（`writeFiles`，默认 `false` = 只改库）。
+    pub write_files: bool,
 }
 
 /// 刮削落库要碰的三样东西。
@@ -1634,6 +1637,8 @@ pub(crate) fn scrape_parse(req: &Value) -> Result<ScrapeInput, String> {
         fields,
         overwrite: v_bool(req, "overwrite"),
         dry_run: dry_run_flag(req),
+        // 与 dryRun 同口径：驼峰是主名，下划线是脚本化调用常见的写法。
+        write_files: v_bool(req, "writeFiles") || v_bool(req, "write_files"),
     })
 }
 
@@ -1660,6 +1665,49 @@ fn lyric_on_disk(track: &Track, deps: &ScrapeDeps) -> bool {
         return Path::new(path).is_file();
     }
     deps.lyrics_dir.join(format!("{}.lrc", track.id)).is_file()
+}
+
+/// 写回文件用的字段值：**写完库之后**再读一次库，保证文件里落的是「库的最终状态」，
+/// 而不是计划里那堆 `to`（封面/歌词不参与，文件里没有对应位置）。
+fn write_back_values(track: &Track, db: &Db, id: &str) -> tags_write::TagValues {
+    let t = db.track(id).unwrap_or_else(|| track.clone());
+    tags_write::TagValues {
+        title: t.title,
+        artist: t.artist,
+        album: t.album,
+        album_artist: t.album_artist,
+        genre: t.genre,
+        year: t.year,
+        track_no: t.track_no,
+        disc_no: t.disc_no,
+    }
+}
+
+/// 真正落文件：`fs::copy` 备份 + lofty 全量读写都是同步阻塞的，必须离开 async 线程。
+async fn write_back(path: &str, values: tags_write::TagValues) -> tags_write::WriteResult {
+    let p = PathBuf::from(path);
+    if !p.is_file() {
+        return tags_write::WriteResult {
+            ok: false,
+            error: "音频文件不存在".to_string(),
+            backup: String::new(),
+        };
+    }
+    if !tags_write::is_writable(&p) {
+        return tags_write::WriteResult {
+            ok: false,
+            error: format!("该格式暂不支持写回标签：{}", p.display()),
+            backup: String::new(),
+        };
+    }
+    match tokio::task::spawn_blocking(move || tags_write::write_tags(&p, &values)).await {
+        Ok(r) => r,
+        Err(e) => tags_write::WriteResult {
+            ok: false,
+            error: format!("写回任务失败：{e}"),
+            backup: String::new(),
+        },
+    }
 }
 
 /// 搜索结果条目 → 刮削候选。源层没给年份/曲风就不猜（Go 版同口径，如实报「源未提供」）。
@@ -1897,6 +1945,17 @@ impl CoreBackend {
         }
         let note = notes.join("；");
 
+        // 写回文件的成功数：`writeBack.ok=true` 的条目数（干跑/未开写回时恒 0）。
+        let written = items
+            .iter()
+            .filter(|it| {
+                it.get("writeBack")
+                    .and_then(|w| w.get("ok"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            })
+            .count();
+
         // 专辑/歌手墙从曲目重新归并；干跑一个字都不写。
         if !input.dry_run && changed > 0 {
             let _ = deps.db.reindex_and_save();
@@ -1904,7 +1963,9 @@ impl CoreBackend {
 
         Ok(json!({
             "dryRun": input.dry_run,
+            "writeFiles": input.write_files,
             "changed": changed,
+            "written": written,
             "touched": touched,
             "total": total,
             "fields": input.fields,
@@ -2056,6 +2117,18 @@ impl CoreBackend {
         });
         // `state` / `reason` / `reasonDetail` / `appliedCount`：响应自解释的稳定字段
         write_verdict(&mut item, &verdict, applied_count);
+
+        // 写回文件标签：只在「库里真的改过」且不是干跑时做 —— 内容没变还去重写
+        // 整个文件，既慢又平白多出一份 `.bak-*` 备份。
+        if input.write_files && !input.dry_run && writes > 0 {
+            let v = write_back_values(&track, deps.db.as_ref(), id);
+            let res = write_back(&track.path, v).await;
+            item["writeBack"] = json!({
+                "ok": res.ok,
+                "error": res.error,
+                "backup": res.backup,
+            });
+        }
         item
     }
 

@@ -53,6 +53,11 @@ pub struct ScrapeRequest {
     /// 「覆盖已有信息」才置真。`ScrapeRequest::new` 保持两参（默认不覆盖），
     /// 需要覆盖时用 [`ScrapeRequest::with_overwrite`]。
     pub overwrite: bool,
+    /// 写回文件标签（默认 `false` = 只改库，不动音频文件）。
+    ///
+    /// 这一层只管「计划」，真正落文件在 `media::tags_write`：这里保留开关，
+    /// 好让调用方（`/api/scrape`）把「要不要写文件」和「要不要覆盖已有值」分开表达。
+    pub write_files: bool,
 }
 
 impl ScrapeRequest {
@@ -61,12 +66,19 @@ impl ScrapeRequest {
             fields: sanitize_fields(fields),
             dry_run,
             overwrite: false,
+            write_files: false,
         }
     }
 
     /// 覆盖已有值（Go 版 `overwrite=true`）。
     pub fn with_overwrite(mut self, overwrite: bool) -> Self {
         self.overwrite = overwrite;
+        self
+    }
+
+    /// 把刮削结果写回音频文件标签（默认关闭）。
+    pub fn with_write_files(mut self, write_files: bool) -> Self {
+        self.write_files = write_files;
         self
     }
 }

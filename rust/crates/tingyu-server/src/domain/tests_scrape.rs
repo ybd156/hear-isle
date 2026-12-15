@@ -458,3 +458,87 @@ fn partial_and_error_states_stay_distinct() {
     assert_eq!(hard.state, "error");
     assert_ne!(hard.reason, partial.reason);
 }
+
+// ---------------------------------------------------------------- t132：标签写回
+
+/// 最小可用 mp3（4 个 MPEG-1 Layer III 帧，128kbps/44.1kHz）。
+fn tiny_mp3(dir: &PathBuf, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    let mut bytes = Vec::new();
+    for _ in 0..4 {
+        bytes.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x64]);
+        bytes.extend(std::iter::repeat(0u8).take(413));
+    }
+    std::fs::write(&path, &bytes).expect("写 mp3");
+    path
+}
+
+#[test]
+fn parse_accepts_write_files_both_spellings() {
+    let base = json!({"ids": ["a"], "fields": ["album"]});
+    assert!(!scrape_parse(&base).expect("应通过").write_files, "默认不写文件");
+    for key in ["writeFiles", "write_files"] {
+        let mut req = base.clone();
+        req[key] = json!(true);
+        assert!(scrape_parse(&req).expect("应通过").write_files, "{key} 要被认");
+    }
+}
+
+/// 写完库之后取值：文件里该落库的**最终**状态，不能拿写之前的快照。
+#[test]
+fn write_back_values_reads_the_db_after_the_write() {
+    let (deps, id) = deps_with_track(track("t-wb-values"));
+    let stale = deps.db.track(&id).expect("曲目在");
+    let mut fresh = deps.db.track(&id).expect("曲目在");
+    fresh.title = "晴天".into();
+    fresh.album = "叶惠美".into();
+    fresh.year = 2003;
+    deps.db.upsert_track(fresh);
+    let v = write_back_values(&stale, deps.db.as_ref(), &id);
+    assert_eq!(v.title, "晴天", "应取库里的新值，而不是传入的快照");
+    assert_eq!(v.album, "叶惠美");
+    assert_eq!(v.year, 2003);
+}
+
+#[tokio::test]
+async fn write_back_writes_tags_and_keeps_a_backup() {
+    let dir = temp_dir("t-wb-write");
+    let path = tiny_mp3(&dir, "a.mp3");
+    let values = tags_write::TagValues {
+        title: "稻香".into(),
+        artist: "周杰伦".into(),
+        year: 2008,
+        ..Default::default()
+    };
+    let out = write_back(&path.display().to_string(), values).await;
+    assert!(out.ok, "写回应成功：{}", out.error);
+    assert!(PathBuf::from(&out.backup).is_file(), "备份要留在盘上");
+    let got = tingyu_core::meta::parse_audio(&path, "mp3").expect("读回");
+    assert_eq!(got.title, "稻香");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 写回失败必须是「能看懂的一行」，而不是 panic 或静默。
+#[tokio::test]
+async fn write_back_reports_missing_and_unsupported_files() {
+    let dir = temp_dir("t-wb-miss");
+    let missing = write_back(&dir.join("nope.mp3").display().to_string(), tags_write::TagValues {
+        title: "x".into(),
+        ..Default::default()
+    })
+    .await;
+    assert!(!missing.ok);
+    assert!(missing.error.contains("不存在"), "{}", missing.error);
+
+    let txt = dir.join("note.txt");
+    std::fs::write(&txt, b"x").expect("写");
+    let unsupported = write_back(&txt.display().to_string(), tags_write::TagValues {
+        title: "x".into(),
+        ..Default::default()
+    })
+    .await;
+    assert!(!unsupported.ok);
+    assert!(unsupported.error.contains("不支持"), "{}", unsupported.error);
+    assert!(unsupported.backup.is_empty(), "不支持的格式不该留备份");
+    let _ = std::fs::remove_dir_all(dir);
+}
