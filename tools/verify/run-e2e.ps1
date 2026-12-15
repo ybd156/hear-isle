@@ -429,6 +429,8 @@ try {
             '--log', $outLog,
             # 断言矩阵按构建类型套不同性能预算（debug/release），需要知道被测 exe。
             '--exe', $Exe,
+            # 单实例锁断言（t95）要拿同一个 -data 起第二个实例，证「换端口也绕不过锁」。
+            '--data-dir', $dataDir,
             '--json-out', $resultJson
         )
         if ($Authz) { $pyArgs += '--authz' }

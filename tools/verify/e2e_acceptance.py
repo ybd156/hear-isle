@@ -573,6 +573,57 @@ def check_web_meta(ctx):
 
 
 # ---------------------------------------------------------------------------
+# 单实例锁（t95）
+# ---------------------------------------------------------------------------
+def check_single_instance(ctx):
+    """同一 `-data` 目录的第二个实例必须 exit 2 且留痕。
+
+    锁是 OS 级独占锁（Windows `LockFileEx` / Unix `flock`，见
+    `rust/crates/tingyu-server/src/instlock.rs`），拿不到就在 `[boot]` 阶段走 `fatal()`：
+    打 `ERROR [exit] 数据目录已被另一个听屿实例占用：…` 并以 **2** 退出。
+    所以这条断言只看两件事：`returncode == 2`、输出里有那行 `[exit]`。
+
+    端口随便给（用 `:1` 即可）：第二个实例在 **bind 之前**就死在锁上了，
+    这也是这条断言想证明的「除端口之外的真正互斥」——换端口绕不过去。
+    """
+    rep = ctx["rep"]
+    tag = "instlock"
+    name = "同 data 目录第二实例 exit=2 且留痕"
+    exe = ctx.get("exe_path") or ""
+    data_dir = ctx.get("data_dir") or ""
+    if not exe or not data_dir:
+        rep.add(tag, name, SKIP, "-", "缺 --exe 或 --data-dir，无法真起第二实例")
+        return
+    try:
+        proc = subprocess.Popen(
+            [exe, "-data", data_dir, "-addr", "127.0.0.1:1"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+    except Exception as e:  # noqa: BLE001
+        rep.add(tag, name, FAIL, "-", "起第二个实例失败：%s" % e)
+        return
+    try:
+        out = (proc.communicate(timeout=30)[0] or b"").decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out = (proc.communicate()[0] or b"").decode("utf-8", "replace")
+        rep.add(
+            tag,
+            name,
+            FAIL,
+            "-",
+            "第二个实例 30s 内没退出（锁没生效？）输出尾部：%s" % out[-300:].replace("\n", " "),
+        )
+        return
+    code = proc.returncode
+    hit = "[exit] 数据目录已被另一个听屿实例占用" in out
+    tail = (out.strip().splitlines() or ["(无输出)"])[-1]
+    detail = "exit=%d 命中[exit]=%s | %s" % (code, hit, tail[:260])
+    rep.add(tag, name, PASS if (code == 2 and hit) else FAIL, "-", detail)
+
+
+# ---------------------------------------------------------------------------
 # 原生 API
 # ---------------------------------------------------------------------------
 def check_native(ctx):
@@ -3232,6 +3283,7 @@ def mode_run(args):
         "dist_dir": getattr(args, "dist", "") or "",
         "web_src": getattr(args, "web_src", "") or "",
         "exe_path": getattr(args, "exe", "") or "",
+        "data_dir": getattr(args, "data_dir", "") or "",
         "skip_purity": bool(getattr(args, "skip_purity", False)),
         "purity_info": {},
     }
@@ -3249,6 +3301,7 @@ def mode_run(args):
     try:
         check_dist_gate(ctx)
         check_web_meta(ctx)
+        check_single_instance(ctx)
         check_native(ctx)
         check_login_perf(ctx)
         check_err_semantics(ctx)
@@ -3368,6 +3421,11 @@ def main(argv=None):
         "--exe",
         default="",
         help="被测可执行文件路径（用于区分 debug/release 性能预算，可省略）",
+    )
+    p2.add_argument(
+        "--data-dir",
+        default="",
+        help="被测实例的 -data 目录（单实例锁断言要拿它起第二个实例；run-e2e.ps1 会传）",
     )
     p2.add_argument("--timeout", type=float, default=25.0)
     p2.add_argument("--boot-timeout", type=float, default=45.0)

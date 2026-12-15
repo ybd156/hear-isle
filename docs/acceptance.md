@@ -1245,7 +1245,7 @@ t79 真机验证时出现过一次「跑在 62311 的服务端自行退出、Win
 
 | 日志行 | 含义 | 退出码 |
 |---|---|---|
-| `ERROR [exit] 数据目录已被另一个听屿实例占用：<data_dir>（pid=…，监听 …，启动于 …）` | 同一份数据目录已有实例（t95 起有 OS 级单实例锁：Windows `LockFileEx`、Unix `flock`，锁在 `<data_dir>/.lock` 的第 0 字节） | `2` |
+| `ERROR [exit] 数据目录已被另一个听屿实例占用：<data_dir>（pid=…，监听 …，启动于 …）` | 同一份数据目录已有实例（t95 起有 OS 级单实例锁：Windows `LockFileEx`、Unix `flock`；锁加在 `<data_dir>/.lock` **EOF 之后 64 KiB 处的 1 字节**，不动文件内容，所以第二个实例还能读出 pid/地址写进报错） | `2` |
 | `ERROR [exit] 监听 … 失败；若该地址已被占用，通常是端口被别的听屿实例占着…` | 端口被占用（不同数据目录、同端口，或与他人都不是听屿的服务撞车） | `2` |
 | `ERROR [exit] 启动失败（状态初始化）：…` | 数据目录/配置初始化失败 | `2` |
 | `WARN [exit] 按 /api/restart 请求退出…` / `INFO [exit] 进程正常收尾退出 pid=… restart=true` | 有人点了「重启」（有意的） | `0` |
