@@ -109,10 +109,15 @@ pub fn cycle() -> &'static str {
         _ => "auto",
     };
     set(next);
-    match next {
-        "auto" => "外观：跟随系统",
+    label()
+}
+
+/// 当前主题的人话名字（按钮文案与 aria-label 共用，读屏用户也能听到当前值）
+pub fn label() -> &'static str {
+    match current().as_str() {
         "dark" => "外观：深色",
-        _ => "外观：浅色",
+        "light" => "外观：浅色",
+        _ => "外观：跟随系统",
     }
 }
 

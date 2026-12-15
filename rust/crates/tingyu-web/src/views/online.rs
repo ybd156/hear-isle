@@ -394,7 +394,7 @@ pub fn Online() -> impl IntoView {
         retry_tick.update(|n| *n += 1);
     });
     // 「重试失败源」：do_search 是同步读 picked 生成 src 快照，这里临时收窄再还原，
-    // 用户的音源勾选不会被改掉。
+    // 用户的源勾选不会被改掉。
     let retry_failed = Callback::new(move |_| {
         retry_srcs.set(Some(
             stream_errs
@@ -459,7 +459,7 @@ pub fn Online() -> impl IntoView {
                 if done.get().is_some() {
                     return ViewState::Empty {
                         text: "没有搜到结果".to_string(),
-                        hint: Some("换个关键词，或在「音源」里添加更多源".to_string()),
+                        hint: Some("换个关键词，或在「源」里添加更多源".to_string()),
                     };
                 }
                 return ViewState::Empty {
@@ -496,7 +496,7 @@ pub fn Online() -> impl IntoView {
                     <Icon name="i-search" />
                     <input
                         type="search"
-                        placeholder="歌曲 / 歌手 / 专辑…"
+                        placeholder="曲目 / 艺术家 / 专辑…"
                         prop:value=move || kw.get()
                         on:input=move |ev| kw.set(event_target_value(&ev))
                         on:keydown=move |ev| {
@@ -612,7 +612,7 @@ pub fn Online() -> impl IntoView {
             <Show when=move || tab.get() == "charts" fallback=|| ()>
                 <Show
                     when=move || !charts.get().is_empty()
-                    fallback=|| view! { <Empty text="暂无榜单（先配置音源脚本）" /> }
+                    fallback=|| view! { <Empty text="暂无榜单（先配置源脚本）" /> }
                 >
                     <div class="ty-chart-grid">{chart_cards}</div>
                 </Show>

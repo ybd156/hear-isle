@@ -1,4 +1,4 @@
-//! 设置 · 音源：跨源策略 + LX 脚本管理。
+//! 设置 · 源：跨源策略 + LX 脚本管理。
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -113,7 +113,7 @@ pub fn Sources() -> impl IntoView {
                                         let id = id_del.clone();
                                         s.confirm(
                                             "删除脚本",
-                                            "删除后该脚本提供的音源将不可用。",
+                                            "删除后该脚本提供的源将不可用。",
                                             "删除",
                                             true,
                                             move || {
@@ -358,7 +358,7 @@ pub fn Sources() -> impl IntoView {
                     />
                 </div>
                 <div class="ty-field">
-                    <label>"优先音源"</label>
+                    <label>"优先源"</label>
                     <input
                         type="text"
                         placeholder="例如 netease,qq"
@@ -400,7 +400,7 @@ pub fn Sources() -> impl IntoView {
                     </select>
                 </div>
                 <div class="ty-field">
-                    <label>"只用 LX 脚本音源"</label>
+                    <label>"只用 LX 脚本源"</label>
                     <input
                         type="checkbox"
                         prop:checked=move || resp.get().map(|r| r.settings.lx_only).unwrap_or(false)
@@ -438,7 +438,7 @@ pub fn Sources() -> impl IntoView {
                 </div>
                 <Show
                     when=move || lx.get().map(|v| !v.scripts.is_empty()).unwrap_or(false)
-                    fallback=|| view! { <Empty text="还没有安装音源脚本" /> }
+                    fallback=|| view! { <Empty text="还没有安装源脚本" /> }
                 >
                     <div class="lx-list">{script_rows}</div>
                 </Show>

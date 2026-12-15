@@ -2,6 +2,8 @@
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crate::api::{self, Download};
 use crate::components::icons::Icon;
@@ -43,6 +45,66 @@ pub fn Downloads() -> impl IntoView {
     Effect::new(move |_| {
         let _ = s.reload.get();
         reload();
+    });
+
+    // t112：有「下载中/排队」任务时每 2s 自动拉一次，全部进入终态就停。
+    // 三条硬约束：①切走路由必须停（on_cleanup 置位）；②终态后不留永久定时器；
+    // ③连续失败退避 2s → 4s → 10s（网络断了别继续每 2s 打一次）。
+    let stop = Arc::new(AtomicBool::new(false));
+    leptos::prelude::on_cleanup({
+        let stop = Arc::clone(&stop);
+        move || stop.store(true, Ordering::Relaxed)
+    });
+    spawn_local({
+        let stop = Arc::clone(&stop);
+        async move {
+            let running = |c: &api::DownloadCounts| c.pending + c.running;
+            let mut fails: u32 = 0;
+            // 首屏那次 reload 是异步的，先等它落地再判断「有没有活动任务」，
+            // 否则读到全 0 就退出，等于永远不轮询。
+            gloo_timers::future::TimeoutFuture::new(600).await;
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            // 初次加载失败时队列状态未知（可能正有任务在跑），按退避重试几次再收手；
+            // 加载成功且没有活动任务才算「真的没事」，直接退出，不留定时器。
+            if running(&counts.get_untracked()) == 0 && err.get_untracked().is_empty() {
+                return;
+            }
+            loop {
+                let wait = match fails {
+                    0 => 2_000,
+                    1 => 4_000,
+                    _ => 10_000,
+                };
+                gloo_timers::future::TimeoutFuture::new(wait).await;
+                if stop.load(Ordering::Relaxed)
+                    || !crate::util::current_hash().starts_with("#/downloads")
+                {
+                    return;
+                }
+                match api::downloads(200).await {
+                    Ok(v) => {
+                        fails = 0;
+                        let still = running(&v.counts);
+                        counts.set(v.counts);
+                        tasks.set(v.tasks);
+                        items.set(v.items);
+                        if still == 0 {
+                            return; // 全部终态：停轮询
+                        }
+                    }
+                    // 轮询失败不打扰用户（首屏已有 ErrLine），只记退避档位；
+                    // 连败 3 次（2s + 4s + 10s）就收手，别一直打。
+                    Err(_) => {
+                        fails = fails.saturating_add(1);
+                        if fails >= 3 {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
     });
 
     let task_rows = move || {

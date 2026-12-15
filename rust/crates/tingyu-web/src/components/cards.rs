@@ -17,7 +17,7 @@ pub fn RailCard(album: Album) -> impl IntoView {
     let name_title = name.clone();
     let name_aria = name.clone();
     let sub = if album.artist.is_empty() {
-        "未知歌手".to_string()
+        "未知艺术家".to_string()
     } else {
         album.artist.clone()
     };
@@ -70,7 +70,7 @@ pub fn AlbumCard(album: Album) -> impl IntoView {
     let name_title = name.clone();
     let name_aria = name.clone();
     let artist = if album.artist.is_empty() {
-        "未知歌手".to_string()
+        "未知艺术家".to_string()
     } else {
         album.artist.clone()
     };

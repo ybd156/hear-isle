@@ -15,7 +15,7 @@ use crate::views::{Empty, ErrLine, PageHead, Spinner};
 const FIELDS: &[(&str, &str)] = &[
     ("cover", "封面"),
     ("album", "专辑"),
-    ("artist", "歌手"),
+    ("artist", "艺术家"),
     ("year", "年份"),
     ("genre", "曲风"),
     ("lyric", "歌词"),
@@ -123,12 +123,12 @@ fn row_note(it: &ScrapeItem) -> RowNote {
         "no-candidate" => RowNote {
             cls: "bad",
             label: "可换源",
-            text: with_detail("源里查不到这首歌：源搜索没有返回候选（可换源，或核对曲目名/歌手）"),
+            text: with_detail("源里查不到这首歌：源搜索没有返回候选（可换源，或核对曲目名/艺术家）"),
         },
         "no-match" => RowNote {
             cls: "bad",
             label: "可改曲名",
-            text: with_detail("有候选但都不像这首歌（可换源，或核对曲目名/歌手）"),
+            text: with_detail("有候选但都不像这首歌（可换源，或核对曲目名/艺术家）"),
         },
         "search-failed" => RowNote {
             cls: "",
@@ -260,7 +260,7 @@ pub fn Scrape() -> impl IntoView {
                         let sub = if candidate.is_empty() {
                             writer_join(&title, &it.artist)
                         } else {
-                            format!("{} · 音源 {}", writer_join(&title, &it.artist), candidate)
+                            format!("{} · 源 {}", writer_join(&title, &it.artist), candidate)
                         };
                         let right = if note.label.is_empty() {
                             view! { <span class="dim">{note.text}</span> }.into_any()
@@ -323,7 +323,7 @@ pub fn Scrape() -> impl IntoView {
 
     view! {
         <div class="ty-page">
-            <PageHead title="刮削" sub="从在线音源补齐曲目元数据" />
+            <PageHead title="刮削" sub="从在线源刮削曲目元数据" />
 
             // 空态引导：说明「范围」怎么来（留空 = 全库 / 粘贴曲目 ID），
             // 跑过一次后不再显示。
@@ -450,7 +450,7 @@ pub fn Scrape() -> impl IntoView {
             </Show>
 
             <p class="dim small">
-                "刮削依赖在线音源脚本，可在「设置 → 音源」里管理。"
+                "刮削依赖在线源脚本，可在「设置 → 源」里管理。"
                 <a class="link" href="#/settings/sources">"去设置"</a>
             </p>
             <input type="hidden" prop:value=move || s.admin.get().to_string() />

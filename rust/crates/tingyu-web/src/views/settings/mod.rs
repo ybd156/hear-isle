@@ -20,7 +20,7 @@ pub const GROUPS: &[(&str, &str, &str)] = &[
     ("general", "i-settings", "通用"),
     ("playback", "i-play", "播放"),
     ("appearance", "i-theme-auto", "界面"),
-    ("sources", "i-cloud", "音源"),
+    ("sources", "i-cloud", "源"),
     ("users", "i-artist", "用户与分享"),
     ("network", "i-share", "网络"),
     ("storage", "i-folder", "存储"),

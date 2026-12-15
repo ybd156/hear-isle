@@ -74,7 +74,7 @@ pub fn About() -> impl IntoView {
                     </span>
                 </div>
                 <div class="ty-row">
-                    <span class="name">"在线音源"</span>
+                    <span class="name">"在线源"</span>
                     <span class="dim">
                         {move || {
                             resp.get()

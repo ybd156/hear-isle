@@ -45,7 +45,7 @@ pub fn rename(s: Store, id: String, name: String) {
 pub fn remove(s: Store, id: String, name: String) {
     s.confirm(
         "删除歌单",
-        format!("确定删除歌单《{name}》？歌曲文件不会被删除。"),
+        format!("确定删除歌单《{name}》？曲目文件不会被删除。"),
         "删除",
         true,
         move || {

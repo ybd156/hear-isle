@@ -36,6 +36,9 @@ const NAV: &[(&str, &str, &str)] = &[
 #[component]
 pub fn App() -> impl IntoView {
     let s = store();
+    // t112：主题按钮要显示当前值；theme::current() 读的是 localStorage、不是信号，
+    // 所以点一次就把返回的人话写进这个本地信号，按钮文案才会跟着变。
+    let theme_label = RwSignal::new(theme::label());
     let key = move || nav_key(&s.route.get()).to_string();
     let logged = move || s.user.get().is_some();
 
@@ -86,12 +89,13 @@ pub fn App() -> impl IntoView {
                     <button
                         class="ty-nav-item as-btn"
                         on:click=move |_| {
-                            theme::cycle();
+                            theme_label.set(theme::cycle());
                         }
-                        title="切换主题"
+                        title=move || format!("{}（点击切换）", theme_label.get())
+                        aria-label=move || theme_label.get()
                     >
                         <Icon name="i-theme-auto" />
-                        <span>"主题"</span>
+                        <span>{move || theme_label.get()}</span>
                     </button>
                 </div>
             </aside>

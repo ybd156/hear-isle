@@ -66,7 +66,7 @@ impl PlayMode {
     pub fn label(self) -> &'static str {
         match self {
             PlayMode::Loop => "列表循环",
-            PlayMode::One => "单曲循环",
+            PlayMode::One => "曲目循环",
             PlayMode::Shuffle => "随机播放",
         }
     }

@@ -39,6 +39,9 @@ pub fn Albums(#[prop(default = false)] recent: bool) -> impl IntoView {
     let s = store();
     let q = RwSignal::new(String::new());
     let albums = RwSignal::new(Vec::<Album>::new());
+    // t112：服务端 /api/albums 返回 {items,total}，「共 N 张」要用 total，
+    // 不能拿本页条数冒充（客户端没有分页裁剪时两者相等，但语义不同）。
+    let srv_total = RwSignal::new(0i64);
     let err = RwSignal::new(String::new());
     let loading = RwSignal::new(true);
 
@@ -65,8 +68,11 @@ pub fn Albums(#[prop(default = false)] recent: bool) -> impl IntoView {
                     format!("?{q}")
                 }
             };
-            match library::albums(query.trim()).await {
-                Ok(v) => albums.set(v),
+            match api::albums(query.trim()).await {
+                Ok(l) => {
+                    srv_total.set(l.total);
+                    albums.set(l.items);
+                }
                 Err(e) => err.set(e),
             }
             loading.set(false);
@@ -99,7 +105,11 @@ pub fn Albums(#[prop(default = false)] recent: bool) -> impl IntoView {
                     />
                 </div>
                 <span class="dim">
-                    {move || format!("共 {} 张", albums.get().len())}
+                    {move || {
+                        let n = srv_total.get();
+                        let m = albums.get().len();
+                        if n > 0 { format!("共 {n} 张 · 已加载 {m} 张") } else { format!("已加载 {m} 张") }
+                    }}
                 </span>
             </div>
             <StateView state=vs rows=6 />
@@ -243,6 +253,8 @@ pub fn Tracks() -> impl IntoView {
     let q = RwSignal::new(String::new());
     let page = RwSignal::new(0usize);
     let tracks = RwSignal::new(Vec::<Track>::new());
+    // t112：「共 N 条」取服务端 total（/api/tracks → {items,total}）
+    let srv_total = RwSignal::new(0i64);
     let err = RwSignal::new(String::new());
     let loading = RwSignal::new(true);
 
@@ -251,8 +263,11 @@ pub fn Tracks() -> impl IntoView {
         let query = q.get();
         loading.set(true);
         spawn_local(async move {
-            match library::tracks(query.trim()).await {
-                Ok(v) => tracks.set(v),
+            match api::tracks(query.trim()).await {
+                Ok(l) => {
+                    srv_total.set(l.total);
+                    tracks.set(l.items);
+                }
                 Err(e) => err.set(e),
             }
             loading.set(false);
@@ -301,6 +316,17 @@ pub fn Tracks() -> impl IntoView {
                     <Icon name="i-sparkle" />
                     "重新扫描"
                 </button>
+                <span class="dim small">
+                    {move || {
+                        let n = srv_total.get();
+                        let m = tracks.get().len();
+                        if n > 0 {
+                            format!("共 {n} 条 · 已加载 {m} 条")
+                        } else {
+                            format!("已加载 {m} 条")
+                        }
+                    }}
+                </span>
                 <button
                     class="ty-btn ghost"
                     aria-pressed=move || if sel_on.get() { "true" } else { "false" }
