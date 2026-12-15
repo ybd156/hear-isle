@@ -200,7 +200,9 @@ impl Library {
             .collect()
     }
 
-    /// 单曲目匹配（公开入口；内部批量路径用 `matches_inner` 预计算模式位）。
+    /// 单曲目匹配。**只给测试用**：生产路径一律走 `tracks()`（批量预计算模式位、
+    /// 索引筛）或 `matches_inner`，没有任何 handler 逐条调用它。
+    #[cfg(test)]
     pub fn matches(&self, t: &Track, q: &TrackQuery) -> bool {
         let mode = self.initials_mode(q);
         self.matches_inner(t, q, mode)
