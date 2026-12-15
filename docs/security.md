@@ -379,6 +379,19 @@ AUTHZ|checked=28|gaps=0|skipped=1
 
 约束遵守：只打 `127.0.0.1` 自起实例与本机 stub；`win.ini` 只作为**穿越目标名**出现（未真正读取系统敏感内容，全部 404）；未压公网；收尾 `procs_left=0`、临时目录已删。
 
+### 9.1 单实例锁的硬链接劫持（t139 已修）
+
+sec 第二轮发现：`<data>/.lock` 若被预置成指向别的文件的**硬链接**（`mklink /H a\.lock victim.txt`），启动时会跟随链接打开，随后清空并写入 `pid=/started=/addr=/exe=` —— 等于把「锁文件」变成了任意文件的写句柄。符号链接同理（`create(true)` 会跟到目标）。
+
+修法（`rust/crates/tingyu-server/src/instlock.rs`，两层都查、任一命中即拒绝启动）：
+
+1. **按路径**：开文件前 `symlink_metadata`，是符号链接或非普通文件 → 拒（报出链接目标）；
+2. **按句柄**：打开后取链接数（Windows `GetFileInformationByHandle().nNumberOfLinks` / Unix `fstat().st_nlink`），`> 1` → 拒。硬链接在路径层面就是个普通文件，只有句柄级计数能发现「这份内容还有第二个名字」。
+
+拒绝是**明确失败**：`fatal()` 打一行 `ERROR [exit] 拒绝使用被劫持的锁文件：…`，进程以 `2` 退出，`victim` 文件一个字节都不改。回归测试 `hardlinked_lock_file_is_rejected_without_touching_the_victim` / `symlinked_lock_file_is_rejected`（建不了链接的环境 SKIP 并打印原因）。
+
+保留的既有行为：正常占用仍是 `exit=2` + `[exit] 数据目录已被另一个听屿实例占用：<dir>（pid=…，监听 …）`。
+
 ---
 
 # 附录：鉴权对照表（authz-parity）
