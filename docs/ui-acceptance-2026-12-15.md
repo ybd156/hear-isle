@@ -1,7 +1,8 @@
 # 听屿 · 一夜改动验收包（2026-12-15 早）
 
 > 给"睡了一夜、只想知道能不能用"的人。工程细节在 `docs/acceptance.md` 与各任务报告里，这里只讲**你明天打开会看到什么**。
-> 本轮二进制：`tingyu.exe` **29,645,312 B** / `2026-12-15 08:42:34`（内嵌 release 前端）。全量 e2e：`TOTAL=144 PASS=138 FAIL=0 SKIP=6` → **RESULT: PASS**。
+> 本轮二进制：`target\debug\tingyu.exe` **29,645,312 B** / `2026-12-15 08:42:34`（debug 构建 + release 前端）；**出货用的 `target\release\tingyu.exe` 8,607,232 B / 09:04:33**，同源同 dist，e2e 同样 `TOTAL=144 PASS=138 FAIL=0 SKIP=6` → **RESULT: PASS**。
+> 全量 e2e：`TOTAL=144 PASS=138 FAIL=0 SKIP=6` → **RESULT: PASS**。
 
 ## 一、首屏三行结论
 
@@ -88,3 +89,4 @@
 - **e2e**：`TOTAL=144 PASS=138 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0 (56.7s)` → `RESULT: PASS`；`web-meta` 组 `[PASS] 内嵌 dist == 磁盘 dist`（三行 sha 逐项相等）；`EXE_BYTES=29645312`、`EXE_MTIME=2026-12-15 08:42:34`、`GIT_DIRTY_COUNT=0`。
 - **purity**：`PURITY|files=52|handlers=178|hits=0`。
 - **体积对照（为什么 exe 从 119 MB 变 29 MB）**：release wasm **2,170,739 B** vs 昨夜 dev 包 **92,309,914 B** vs 上一版 release **2,162,430 B**——40× 差距来自 debug 符号与未优化代码，不是功能差异；这也是"确实换成了 release 前端"的物证。
+- **出货二进制（release profile）**：`target\release\tingyu.exe` **8,607,232 B @09:04:33**，内嵌同一份 dist（`web-meta` 三行 sha 同样逐项相等），`run-e2e.ps1 -SkipBuild -Exe …\release\tingyu.exe` → `TOTAL=144 PASS=138 FAIL=0 SKIP=6 (57.3s)`、`RESULT: PASS`。debug 29 MB / release 8.6 MB 的差别是调试信息与未优化代码，不是两套功能。
