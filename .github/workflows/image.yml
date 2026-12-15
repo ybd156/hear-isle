@@ -116,7 +116,9 @@ jobs:
         working-directory: rust
         run: |
           set -euo pipefail
-          cargo build --release --locked -p tingyu-server 2>&1 | tee /tmp/cargo-build.log
+          # --features lx-rquickjs：把进程内 JS 引擎编进去（LX 脚本默认走它，镜像里还要 node 兜底）。
+          # 这条开关改变了「auto 后端」的实际行为，所以镜像必须与它一致 —— 别在这里省掉。
+          cargo build --release --locked -p tingyu-server --features lx-rquickjs 2>&1 | tee /tmp/cargo-build.log
 
       # 二次确认 build.rs 真的把 dist 内嵌了（否则镜像会缺前端，且上面那步可能白跑）。
       # 注意：不能 grep cargo 输出里「web dist 命中」—— build.rs:191-195 明确写了「命中是正常路径，

@@ -87,12 +87,21 @@ FROM debian:bookworm-slim AS runtime-base
 # 只要根证书、时区、以及给 HEALTHCHECK 用的 wget。
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates tzdata wget; \
+    apt-get install -y --no-install-recommends ca-certificates tzdata wget libstdc++6; \
     rm -rf /var/lib/apt/lists/*; \
     groupadd --gid 10001 app; \
     useradd --uid 10001 --gid 10001 --home-dir /app --shell /usr/sbin/nologin app; \
     mkdir -p /app /data /music; \
     chown -R 10001:10001 /app /data /music
+
+# 洛雪（LX）第三方脚本是 JS。本二进制默认把 rquickjs 编进去（CI 传 --features lx-rquickjs），
+# auto 后端优先用进程内引擎；但脚本一旦用到引擎没实现的接口（crypto.aes / wasm 之类），
+# auto 会回落到 node 子进程 —— 所以镜像里仍然放一份 node 作为兜底，否则那些脚本只能报错。
+# 只拷 node 本体（~110 MB），不要 npm/corepack 那一堆。
+FROM node:22-bookworm-slim AS nodebin
+FROM runtime-base AS runtime-base-with-node
+COPY --from=nodebin /usr/local/bin/node /usr/local/bin/node
+RUN /usr/local/bin/node --version
 
 # SY_LIBRARY 只为兼容旧 compose/旧文档；Rust 侧实际生效的是 SY_MUSIC_DIR。
 ENV SY_DATA=/data \
@@ -110,14 +119,14 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
     CMD wget -qO- http://127.0.0.1:52100/healthz || exit 1
 
 # ── 出口 1：装载预先编译好的二进制（CI 默认走这条）────────────────────────────────
-FROM runtime-base AS runtime
+FROM runtime-base-with-node AS runtime
 ARG TINGYU_BIN=tingyu-linux-amd64
 COPY --chmod=0755 ${TINGYU_BIN} /usr/local/bin/tingyu
 USER app
 ENTRYPOINT ["/usr/local/bin/tingyu"]
 
 # ── 出口 2：源码多阶段构建的产物（`docker build -f docker/Dockerfile .`）────────────
-FROM runtime-base AS from-source
+FROM runtime-base-with-node AS from-source
 COPY --chmod=0755 --from=builder /src/target/release/tingyu /usr/local/bin/tingyu
 USER app
 ENTRYPOINT ["/usr/local/bin/tingyu"]
