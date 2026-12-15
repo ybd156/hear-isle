@@ -21,7 +21,6 @@ html[data-theme="light"] {
 
   --content: #0f1419;
   --content-secondary: #5a6472;
-  --ink-3: #6b7684;           /* 三级文字（比 secondary 再淡一档） */
   --muted: var(--content-secondary);
 
   /* ---- 强调色（默认档 = 蓝） ---- */
@@ -35,7 +34,7 @@ html[data-theme="light"] {
 
   /* ---- 语义色 ---- */
   --signal: #d70015;          /* 危险文字 */
-  --signal-fill: #ff3b30;     /* 危险实心 */
+  --signal-fill: #d70015;     /* 危险实心 */
   --signal-wash: rgba(215, 0, 21, 0.08);
   --signal-ink: #ffffff;
   --success: #1e8e3e;
@@ -237,7 +236,6 @@ html[data-theme="dark"] {
 
   --content: #f2f5f9;
   --content-secondary: #9aa5b4;
-  --ink-3: #8d99a8;
   --muted: var(--content-secondary);
 
   --accent: #4ca2ff;
@@ -249,7 +247,7 @@ html[data-theme="dark"] {
   --accent-ring: rgba(76, 162, 255, 0.6);
 
   --signal: #ff6b6b;
-  --signal-fill: #ff453a;
+  --signal-fill: #c62828;
   --signal-wash: rgba(255, 107, 107, 0.14);
   --signal-ink: #ffffff;
   --success: #30d158;

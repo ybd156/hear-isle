@@ -85,8 +85,47 @@
 ## 八、本轮数字（可复核）
 
 - **dist 三项**：`index.html` 14,099 B / sha256[:16] `6122F2E66EAF1576`；`tingyu-web.js` 52,656 B / `2B9CB899058F80D7`；`tingyu-web_bg.wasm` 2,170,739 B / `999A80AB4C453243`。
-- **web-meta**（`GET /api/system/web-meta`，Bearer token）：`embedded=true`、`source=dist`、`wasmSha=999a80ab4c453243…`、`indexSha=6122f2e66eaf1576…`、`jsSha=2b9cb899058f80d7…`、`files=14`、`bytes=2,433,981`；`GET /` 14,099 B、`GET /tingyu-web.js` 52,656 B，与磁盘一致。
+- **web-meta**（`GET /api/system/web-meta`，Bearer token）：`embedded=true`、`source=dist`、`wasmSha=999a80ab4c453243…`、`indexSha=6122f2e66eaf1576…`、`jsSha=2b9cb899058f80d7…`、`files=14`、`bytes=2,434,088`（CSS 修复后重编，+107 B；9 个 CSS 共 195,378 B）；`builtAt=2026-12-15T01:14:33Z`（=09:14:33）；`GET /` 14,099 B、`GET /tingyu-web.js` 52,656 B，与磁盘一致。
 - **e2e**：`TOTAL=144 PASS=138 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0 (56.7s)` → `RESULT: PASS`；`web-meta` 组 `[PASS] 内嵌 dist == 磁盘 dist`（三行 sha 逐项相等）；`EXE_BYTES=29645312`、`EXE_MTIME=2026-12-15 08:42:34`、`GIT_DIRTY_COUNT=0`。
 - **purity**：`PURITY|files=52|handlers=178|hits=0`。
 - **体积对照（为什么 exe 从 119 MB 变 29 MB）**：release wasm **2,170,739 B** vs 昨夜 dev 包 **92,309,914 B** vs 上一版 release **2,162,430 B**——40× 差距来自 debug 符号与未优化代码，不是功能差异；这也是"确实换成了 release 前端"的物证。
-- **出货二进制（release profile）**：`target\release\tingyu.exe` **8,607,232 B @09:04:33**，内嵌同一份 dist（`web-meta` 三行 sha 同样逐项相等），`run-e2e.ps1 -SkipBuild -Exe …\release\tingyu.exe` → `TOTAL=144 PASS=138 FAIL=0 SKIP=6 (57.3s)`、`RESULT: PASS`。debug 29 MB / release 8.6 MB 的差别是调试信息与未优化代码，不是两套功能。
+- **出货二进制（release profile）**：`target\release\tingyu.exe` **8,607,232 B @09:16:57**（CSS 修复后重编；字节数与前一版巧合相同，但用 `Select-String` 扫二进制可命中 `#c62828`/`--signal-fill`、命中 0 次 `--ink-3`，证明嵌的是新 CSS），内嵌同一份 dist（`web-meta` 三行 sha 同样逐项相等），`run-e2e.ps1 -SkipBuild -Exe …\release\tingyu.exe` → `TOTAL=144 PASS=138 FAIL=0 SKIP=6 (57.3s)`、`RESULT: PASS`。debug 29 MB / release 8.6 MB 的差别是调试信息与未优化代码，不是两套功能。
+
+## 九、对比度实测（WCAG 2.1，算出货 CSS 的值，不是截图取色）
+
+方法：直接解析 `dist/css/tokens.css`（就是被 `build.rs` 内嵌进 exe 的那份）里的 hex token，按 WCAG 2.1 相对亮度公式算比值；`components.css` 里 `.btn.danger` 已确认走 `background: var(--signal-fill)`。**没有用截图吸色**——截图像素会被显示器校色、压缩、圆角抗锯齿污染，取出来的是"我截的那张图的颜色"，不是"用户实际看到的颜色"。
+
+| 组合（前景 / 背景） | 浅色 | 深色 | ≥ 4.5:1 |
+|---|---:|---:|:--:|
+| 正文 `--content` / 页面 `--surface` | 16.80:1 | 17.58:1 | ✅ |
+| 正文 / 卡片 `--surface-raised` | 18.51:1 | 15.85:1 | ✅ |
+| 次要文字 `--content-secondary` / 页面 | 5.44:1 | 7.70:1 | ✅ |
+| 强调文字 `--accent` / 页面 | 4.58:1 | 7.25:1 | ✅ |
+| 危险文字 `--signal` / 页面 | 4.89:1 | 6.93:1 | ✅ |
+| 主按钮 白字 / `--accent-fill` | 5.57:1 | 5.04:1 | ✅ |
+| 危险按钮 白字 / `--signal-fill` | **5.38:1** | **5.62:1** | ✅ |
+
+复算（任何人可重跑，纯标准库、不依赖浏览器）：
+
+```powershell
+python - <<'PY'
+import re
+css=open(r"rust/crates/tingyu-web/dist/css/tokens.css",encoding="utf-8").read()
+def blk(m):
+    i=css.index(m); return {k: v.lower() for k,v in re.findall(r"(--[a-z][a-z0-9-]*)\s*:\s*#([0-9a-fA-F]{6})\b", css[i:css.index("}",i)])}
+L,D=blk(":root"),blk('[data-theme="dark"]')
+lum=lambda h:(lambda f:(0.2126*f(int(h[0:2],16)/255)+0.7152*f(int(h[2:4],16)/255)+0.0722*f(int(h[4:6],16)/255)))(lambda c:c/12.92 if c<=0.03928 else ((c+0.055)/1.055)**2.4)
+r=lambda a,b:(max(lum(a),lum(b))+0.05)/(min(lum(a),lum(b))+0.05)
+for n,fg,bg in [("正文","--content","--surface"),("次要","--content-secondary","--surface"),("强调","--accent","--surface"),("危险字","--signal","--surface"),("主按钮","--accent-ink","--accent-fill"),("危险按钮","--signal-ink","--signal-fill")]:
+    print(f"{n:6} 浅 {r(L[fg],L[bg]):.2f}:1   深 {r(D[fg],D[bg]):.2f}:1")
+PY
+```
+
+### 这一轮靠它抓出来并已修掉的两处
+
+| 问题 | 改前 | 改后 | 说明 |
+|---|---|---|---|
+| 危险按钮（`.btn.danger`）白字 | 浅 **3.55:1** / 深 **2.78:1** | 5.38:1 / 5.62:1 | 根因是**填色与字色混用了"文字红"**：`.btn.danger` 原本 `background: var(--signal)`，而深色档 `--signal` 是 `#ff6b6b`（浅红），白字上去只有 2.78:1。改成实心底专用 `--signal-fill`（浅 `#d70015` / 深 `#c62828`），`--signal` 继续只做文字红。这是真 bug（删除确认按钮在深色下看不清）。 |
+| `--ink-3`（三级文字） | 浅 **4.19:1** | 已删除该 token | 先按"低于 4.5 就该修"查，再 grep 发现**全仓 0 个消费者**（只在 tokens.css 定义过），属于改版遗留的死 token。删掉比给它调色更干净——留着它，下一个人会以为它是"被系统使用的第三级文字色"。 |
+
+> 顺带说明：HarmonyOS/其它浏览器缩放不影响这些比值（对比度是颜色属性，不随缩放变）；`prefers-contrast: more` 档（浅 21:1 / 深 9.66:1）在 t104 已实现，本表列的是默认档。

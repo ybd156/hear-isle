@@ -70,7 +70,9 @@ input[type="range"]:focus-visible { outline-offset: 4px; border-radius: var(--r-
    .set-danger 是容器类（views-settings.js:966/1007），其内按钮是 `btn small` / `btn ghost small`，
    不带 danger class，不受本规则影响。 */
 .btn.danger {
-  background: var(--signal);
+  /* 白字必须 ≥4.5:1：--signal 是「文字红」（浅 #d70015 / 深 #ff6b6b），
+     深色档的 #ff6b6b 配白字只有 2.78:1 —— 实心底用 --signal-fill（浅 5.38 / 深 5.62）。 */
+  background: var(--signal-fill);
   border-color: transparent;
   color: var(--signal-ink);
 }
