@@ -798,6 +798,77 @@ pub async fn healthz() -> Response {
     ok(json!({ "ok": true, "time": now_unix() }))
 }
 
+/// `GET /api/system/metrics` —— 进程运行指标（t127）。
+///
+/// **只读、需登录**（和 `/api/system/*` 同级）：里面有路径无关但足以判断"这台机器
+/// 在忙什么"的信息，不给未登录访问。
+///
+/// 每个数字的**采集时刻**要说清楚，否则看板会把不同时刻的值当同一张快照比：
+/// - `http.total` / `byStatus` 是**已经发出的响应**，本次请求自己还没落地
+///   （中间件在 body 写完之后才 +1），所以连打两次会看到 +1 的递增，而不是"和计数相等"。
+/// - `http.p95Ms` 是「进中间件 → 响应头就绪」的耗时，**不含音频 body 的流式传输**。
+/// - `plays24h` 是小时桶的滚动 24 小时，见 `store::Db::plays_last_24h`。
+/// - `lx.hostRunning` 现读（懒启动的宿主没起是正常的），300ms 拿不到就报 false
+///   —— 指标接口不该被一个卡住的子进程拖成 p99 长尾。
+pub async fn metrics(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let now = now_unix();
+    let (total, s2, s3, s4, s5, p95) = crate::metrics::http_snapshot();
+    let (searches, resolves, errors) = crate::metrics::online_snapshot();
+    let lib = st.db.stats();
+    let dl = st.dl_queue.stats();
+
+    let online = st.online.status();
+    let backend = online
+        .get("backend")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    // 与 `/api/lx/status` 同一读路径（`lx.scripts` 回执里的 `host.running`）；
+    // 超时不报错、按"没在跑"算，理由见上面注释。
+    let lx_running = match tokio::time::timeout(
+        Duration::from_millis(300),
+        st.online.call("lx.scripts", &json!({})),
+    )
+    .await
+    {
+        Ok(Ok(v)) => v
+            .get("host")
+            .and_then(|h| h.get("running"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        Ok(Err(_)) | Err(_) => false,
+    };
+
+    Ok(ok(json!({
+        "uptimeSec": (now - st.started_at).max(0),
+        "version": crate::config::VERSION,
+        "tracks": lib.tracks,
+        "albums": lib.albums,
+        "artists": lib.artists,
+        "plays24h": st.db.plays_last_24h(now),
+        "http": {
+            "total": total,
+            "byStatus": { "2xx": s2, "3xx": s3, "4xx": s4, "5xx": s5 },
+            "p95Ms": p95,
+        },
+        "online": { "searches": searches, "resolves": resolves, "errors": errors },
+        "downloads": {
+            "running": dl.running,
+            "pending": dl.queued,
+            "done": dl.done,
+            "failed": dl.failed,
+        },
+        "lx": { "backend": backend, "hostRunning": lx_running },
+        "mem": { "rssBytes": crate::metrics::rss_bytes() },
+    })))
+}
+
 /// 兼容层/前端都可能带 `?addr=`：这里只做参数存在性校验的占位实现，
 /// 避免 handler 签名各处不一致（Go 版没有这个查询参数）。
 pub fn _unused_addr(q: &HashMap<String, String>) -> String {

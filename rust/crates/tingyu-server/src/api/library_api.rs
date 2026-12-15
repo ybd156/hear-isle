@@ -628,6 +628,11 @@ async fn delete_tracks(
         }
         st.db.remove_track(id);
         st.coll.purge_track_refs(id);
+        // 播放统计跟着曲目走（t127）。这里用**不落盘**的 `forget_play_stat`：
+        // 删专辑会一次删几十首，逐首 `save_locked` 等于把整个 `library.json`
+        // 重写几十遍；循环末尾的 `reindex_and_save()` 一次落盘就够。
+        // 读接口仍会跳过查不到曲目的 id（双保险，见 `stats_api` 文件头）。
+        st.db.forget_play_stat(id);
         removed += 1;
     }
     st.db.reindex_and_save();

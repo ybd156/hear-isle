@@ -11,6 +11,7 @@ pub mod media_api;
 pub mod online_api;
 pub mod security_headers;
 pub mod share;
+pub mod stats_api;
 pub mod system_api;
 pub mod web_meta;
 
@@ -44,6 +45,11 @@ pub fn router() -> Router<St> {
         .route("/api/users/:name/pw", post(auth_api::reset_user_password))
         // ── 曲库读 ─────────────────────────────────────────────────────────
         .route("/api/stats", get(library_api::stats))
+        // t127：播放统计的读接口。`/api/stats` 是库统计（曲目数/扫描态），
+        // 这三条是**播放行为**统计，静态段不冲突（axum 里 `/api/stats` 与
+        // `/api/stats/recent` 是两条独立路由，不是通配）。
+        .route("/api/stats/recent", get(stats_api::recent))
+        .route("/api/stats/top", get(stats_api::top))
         .route("/api/albums", get(library_api::albums))
         .route("/api/album/:id", get(library_api::album).delete(library_api::delete_album))
         .route("/api/artists", get(library_api::artists))
@@ -231,6 +237,9 @@ pub fn router() -> Router<St> {
     .route("/api/system/restart", post(system_api::system_restart))
     // 「这枚二进制里的前端到底是哪一份」：只读、需登录，验收脚本用它替代 mtime 判定。
     .route("/api/system/web-meta", get(web_meta::web_meta))
+    // t127：运行指标（只读、需登录）。刻意**不**塞进 web-meta：那条是「这枚二进制
+    // 里的前端是哪一份」，验收脚本用它做哈希比对，掺进随请求变化的计数就毁了。
+    .route("/api/system/metrics", get(system_api::metrics))
         .route("/api/tools", get(system_api::tools))
         .route("/api/tools/install", post(system_api::tools_install))
         .route(

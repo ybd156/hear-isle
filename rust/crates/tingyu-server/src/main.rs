@@ -12,6 +12,7 @@ mod envelope;
 mod guard;
 mod instlock;
 mod logfile;
+mod metrics;
 mod state;
 mod sha256;
 mod util;
@@ -325,7 +326,11 @@ fn build_router(state: Arc<AppState>) -> Router {
         // 上游超时也会从这里漏出一条 `response failed classification=504`。
         // 显式压到 WARN，才能让 ERROR 只对应 `log_response` 里那类「我们自己坏了」。
         // 配置本体在 `http_trace_layer!`（与单测共用，见其文档里的「谁走 on_failure」）。
-        .layer(http_trace_layer!());
+        .layer(http_trace_layer!())
+        // 运行指标（t127）：**最外层**，所以看到的是别的层都跑完之后的最终状态码
+        // （压缩层把 200 变成"200+gzip"、安全头层补头都不影响它）。
+        // `record_http` 只做两次原子加，没有锁——它自己不能成为并发上限。
+        .layer(axum::middleware::from_fn(crate::metrics::record_http));
 
     // 反代子路径部署：把整棵树挂到前缀下。
     if state.cfg.base_path.is_empty() {
