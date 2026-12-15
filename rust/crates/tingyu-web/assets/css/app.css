@@ -1379,3 +1379,83 @@
     cursor: pointer;
 }
 .hx-del:hover { background: var(--signal-wash); color: var(--signal); }
+
+/* ── t129：睡眠定时菜单 + 首页统计卡 + 系统状态面板 ────────────────── */
+.sleep-wrap { position: relative; }
+.sleep-pop {
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 8px);
+    z-index: var(--z-pop, 40);
+    display: flex;
+    flex-direction: column;
+    min-width: 168px;
+    padding: 6px;
+    border-radius: var(--r-md);
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+    backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+    box-shadow: var(--hairline), var(--elev-2);
+}
+.sleep-h {
+    padding: 6px 10px 8px;
+    font-size: var(--fs-caption);
+    color: var(--content-secondary);
+    border-bottom: 1px solid var(--line);
+    margin-bottom: 4px;
+}
+.sleep-i {
+    display: block;
+    width: 100%;
+    padding: 9px 10px;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--content);
+    font-size: var(--fs-label);
+    text-align: left;
+    cursor: pointer;
+}
+.sleep-i:hover { background: var(--accent-wash); }
+.sleep-i.danger { color: var(--signal); }
+
+/* 统计卡：沿用 .card 的骨架，只补「次数」一行与 rail 里的固定宽度 */
+.stat-card { width: 148px; text-align: left; }
+.stat-card .meta { color: var(--accent); }
+.rail .stat-card .cover { position: relative; }
+.rail .stat-card .ph { position: absolute; inset: 0; }
+
+/* 系统状态面板 */
+.metrics-toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 10px 12px;
+    border: 0;
+    border-radius: var(--r-md);
+    background: var(--surface-raised);
+    box-shadow: var(--hairline);
+    color: var(--content);
+    font-size: var(--fs-label);
+    cursor: pointer;
+}
+.metrics-toggle .dim { margin-left: auto; }
+.metrics-toggle[aria-expanded="true"] .ico:last-child { transform: rotate(180deg); }
+.metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+    gap: 8px;
+    margin-top: 8px;
+}
+.metric {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 10px 12px;
+    border-radius: var(--r-md);
+    background: var(--surface-raised);
+    box-shadow: var(--hairline);
+}
+.metric .lbl { font-size: var(--fs-caption); color: var(--content-secondary); }
+.metric .num { font-size: var(--fs-body); font-variant-numeric: tabular-nums; }

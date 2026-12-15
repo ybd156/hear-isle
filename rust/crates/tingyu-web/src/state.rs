@@ -108,6 +108,11 @@ pub struct Store {
     pub pl_pick: RwSignal<Option<Vec<String>>>,
     /// 递增计数：任何需要整页重取的数据都靠它触发
     pub reload: RwSignal<u32>,
+    /// 睡眠定时器状态。**不持久化**（理由见 `sleep.rs` 文件头：跨会话的定时器会让人
+    /// 第二天打开页面莫名其妙暂停）。
+    pub sleep: RwSignal<crate::sleep::Kind>,
+    /// 播放条「睡眠定时」菜单是否展开
+    pub sleep_open: RwSignal<bool>,
 }
 
 impl Store {
@@ -144,6 +149,8 @@ impl Store {
             prompt: RwSignal::new(None),
             pl_pick: RwSignal::new(None),
             reload: RwSignal::new(0),
+            sleep: RwSignal::new(crate::sleep::Kind::Off),
+            sleep_open: RwSignal::new(false),
         }
     }
 

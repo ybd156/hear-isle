@@ -260,6 +260,13 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
 /// 播放自然结束：优先用预取好的元素直接交接，否则走原来的 `advance`。
 fn on_ended(s: Store) {
     dbg_count("pf_ended");
+    // 睡眠定时「本曲结束」：到这儿就停，**不**自动下一首。
+    // 先丢备用元素再 fire——否则交接逻辑正好在这一刻顶上，定时等于没设。
+    if crate::sleep::end_of_track(s) {
+        clear_prefetch();
+        crate::sleep::fire(s);
+        return;
+    }
     // 单曲循环不预取，也不交接
     if s.mode.get_untracked() == PlayMode::One {
         advance(s, true);
@@ -345,7 +352,12 @@ fn swap_to_prefetched(s: Store, aux: HtmlAudioElement, ni: i32) {
     } else {
         s.volume.get_untracked()
     });
-    let _ = aux.set_current_time(0.0);
+    // 只在真的「不在 0」时才回零：对刚预取好的元素无脑 `currentTime = 0`
+    // 会触发一次 seek，Chrome 会把这次 seek 当成「需要从头取数据」，
+    // 于是刚下完的整首被重下一遍（限速下尤其明显：2 首 240KB 变 480KB）。
+    if aux.current_time() > 0.05 {
+        let _ = aux.set_current_time(0.0);
+    }
     let _ = aux.play();
     s.playing.set(true);
     s.pos.set(0.0);
@@ -391,6 +403,12 @@ fn clear_prefetch() {
     }
 }
 
+/// 对外暴露的「丢备用元素」：睡眠定时一设上就调，
+/// 保证当前曲播完后没有别的元素能顶上。
+pub fn discard_prefetch() {
+    clear_prefetch();
+}
+
 /// `navigator.connection.saveData` 为真时不许预取（省流量模式）
 fn save_data() -> bool {
     let Some(win) = web_sys::window() else { return false };
@@ -430,6 +448,11 @@ fn dbg_count(k: &str) {
 /// - 列表循环：末尾时预取第 0 首
 fn maybe_prefetch(s: Store, pos: f64) {
     dbg_count("pf_calls");
+    // 睡眠定时生效期间不预取：定了「本曲结束就停」还提前下载下一首，
+    // 既浪费流量，也让「停止」变得不可信（备用元素一接上就继续出声）。
+    if crate::sleep::armed(s) {
+        return;
+    }
     // SAFETY: 计数器定义在文件下方（dbg_count），这里只做自测观测
     let Some(cur) = s.current() else { return };
     if s.queue.get_untracked().len() < 2 || s.mode.get_untracked() == PlayMode::One || save_data() {

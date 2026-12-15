@@ -1098,7 +1098,115 @@ pub async fn tracks(query: &str) -> Result<List<Track>, String> {
 }
 
 pub async fn track(id: &str) -> Result<Track, String> {
-    get(&format!("/api/track/{}", crate::util::enc(id))).await
+    // `/api/track/:id` 的 data 是 `{ track, lyric }`，不是裸 Track。直接按 Track 反序列化
+    // 会因为每个字段都有 default 而「成功」返回一个空 id 的曲目（persist.rs 踩过这个坑）。
+    let w: TrackWrap = get(&format!("/api/track/{}", crate::util::enc(id))).await?;
+    if w.track.id.is_empty() {
+        return Err("曲目不存在".to_string());
+    }
+    Ok(w.track)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct TrackWrap {
+    track: Track,
+}
+
+/// 播放统计行（`/api/stats/recent|top` 的 `items[]`）。字段名与 t127 的接口逐字对齐。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct StatItem {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    /// 已是可直接用的地址（`/api/cover/…` 或图片代理），空串表示无封面
+    pub cover: String,
+    #[serde(rename = "lastPlayedAt")]
+    pub last_played_at: i64,
+    pub plays: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct StatItems {
+    items: Vec<StatItem>,
+}
+
+/// 最近播放（`lastPlayedAt` 降序），limit 由服务端夹在 200 以内。
+pub async fn stats_recent(limit: usize) -> Result<Vec<StatItem>, String> {
+    let v: StatItems = get(&format!("/api/stats/recent?limit={limit}")).await?;
+    Ok(v.items)
+}
+
+/// 最常听。`window` = `30d` 或 `all`（服务端语义：先按近 30 天筛，再按累计次数排）。
+pub async fn stats_top(limit: usize, window: &str) -> Result<Vec<StatItem>, String> {
+    let v: StatItems = get(&format!("/api/stats/top?limit={limit}&window={window}")).await?;
+    Ok(v.items)
+}
+
+/// `/api/system/metrics` 的进程指标（t127）。全部 `serde(default)`：服务端加字段
+/// 不该让首页白屏，减字段也不该。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Metrics {
+    #[serde(rename = "uptimeSec")]
+    pub uptime_sec: i64,
+    pub version: String,
+    pub tracks: i64,
+    pub albums: i64,
+    pub artists: i64,
+    #[serde(rename = "plays24h")]
+    pub plays24h: i64,
+    pub http: HttpMetrics,
+    pub online: OnlineMetrics,
+    pub downloads: DownloadMetrics,
+    pub lx: LxMetrics,
+    pub mem: MemMetrics,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct HttpMetrics {
+    pub total: i64,
+    #[serde(rename = "p95Ms")]
+    pub p95_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct OnlineMetrics {
+    pub searches: i64,
+    pub resolves: i64,
+    pub errors: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct DownloadMetrics {
+    pub running: i64,
+    pub pending: i64,
+    pub done: i64,
+    pub failed: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct LxMetrics {
+    pub backend: String,
+    #[serde(rename = "hostRunning")]
+    pub host_running: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct MemMetrics {
+    #[serde(rename = "rssBytes")]
+    pub rss_bytes: i64,
+}
+
+pub async fn metrics() -> Result<Metrics, String> {
+    get("/api/system/metrics").await
 }
 
 pub async fn favorites() -> Result<List<Track>, String> {

@@ -106,6 +106,35 @@ pub fn clear() {
     LAST_SHAPE.with(|c| c.set((usize::MAX, i32::MIN)));
 }
 
+/// 只读上次落盘的队列 id（**不恢复、不改任何信号**）。首页「继续听」用它。
+///
+/// 与 `restore` 的区别：`restore` 会把队列灌进 `Store` 并让 `<audio>` 挂上去；
+/// 首页只是想把「上次听的那几首」摆出来，不能顺手改掉用户当前的播放状态。
+pub fn saved_ids(limit: usize) -> Vec<String> {
+    let Some(txt) = ls_get(KEY) else { return Vec::new() };
+    let Ok(v) = serde_json::from_str::<Saved>(&txt) else { return Vec::new() };
+    v.queue.into_iter().filter(|id| !id.is_empty()).take(limit).collect()
+}
+
+/// 首页「继续听」：把上次队列的前 `limit` 首取回来（已删除的自动跳过）。
+///
+/// 走 `GET /api/track/:id` 逐个取，和 `restore` 同一套容错——宁可少几首，
+/// 也不要往界面上塞空 id 的幽灵曲目。
+pub async fn saved_tracks(limit: usize) -> Vec<Track> {
+    let ids = saved_ids(limit);
+    let mut out = Vec::new();
+    for id in ids {
+        match api::get_json::<TrackResp>(&format!("/api/track/{}", enc(&id))).await {
+            Ok(r) if !r.track.id.is_empty() => out.push(r.track),
+            _ => {}
+        }
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
 /// 启动时恢复。**只复位界面，不自动播放。**
 pub fn restore(s: Store) {
     let Some(txt) = ls_get(KEY) else { return };
