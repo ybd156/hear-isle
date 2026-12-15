@@ -9,6 +9,7 @@ pub mod lyrics;
 pub mod motion;
 pub mod perf;
 pub mod player;
+pub mod persist;
 pub mod prefs;
 pub mod router;
 pub mod source;

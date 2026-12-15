@@ -80,6 +80,9 @@ pub fn init(s: Store) {
         on(&a, "timeupdate", move || {
             s.pos.set(a2.current_time());
             crate::lyrics::tick(s);
+            // 进度节流落盘（每 5 秒最多一次），刷新/重启后能接着听
+            crate::persist::tick(s);
+            update_position_state(s);
         });
     }
     {
@@ -92,7 +95,11 @@ pub fn init(s: Store) {
         });
     }
     on(&a, "play", move || s.playing.set(true));
-    on(&a, "pause", move || s.playing.set(false));
+    on(&a, "pause", move || {
+        s.playing.set(false);
+        // 暂停是最可靠的落盘点（用户随时可能关页面）
+        crate::persist::save(s);
+    });
     on(&a, "playing", move || FAILS.with(|c| c.set(0)));
     on(&a, "ended", move || advance(s, true));
     {
@@ -122,6 +129,19 @@ pub fn init(s: Store) {
                 advance(me, true);
             }
         });
+    }
+    // 页面切到后台 / 被丢弃前也落一次：手机上最常见的退出方式
+    {
+        let d = crate::util::doc();
+        let target: &web_sys::EventTarget = d.as_ref();
+        let cb = Closure::<dyn FnMut()>::new(move || {
+            if crate::util::doc().hidden() {
+                crate::persist::save(s);
+            }
+        });
+        let _ =
+            target.add_event_listener_with_callback("visibilitychange", cb.as_ref().unchecked_ref());
+        cb.forget();
     }
     // 空间有限：Media Session 动作绑定
     bind_media_actions(s);
@@ -157,36 +177,135 @@ fn bind_media_actions(s: Store) {
     set("pause", Box::new(move || toggle(s)));
     set("nexttrack", Box::new(move || advance(s, false)));
     set("previoustrack", Box::new(move || back(s)));
+    set("seekbackward", Box::new(move || seek_rel(s, -10.0)));
+    set("seekforward", Box::new(move || seek_rel(s, 10.0)));
+    // seekto 带 `details.seekTime`：单独用带参闭包，别塞进无参的 `set`
+    let cb = Closure::<dyn FnMut(JsValue)>::new(move |d: JsValue| {
+        let ms = js_sys::Reflect::get(&d, &JsValue::from_str("seekTime"))
+            .ok()
+            .and_then(|v| v.as_f64());
+        if let Some(t) = ms {
+            // 注意：这里只调既有 store/player 方法，不做任何 DOM 类型转换
+            seek(s, t);
+        }
+    });
+    let f_obj: &js_sys::Function = cb.as_ref().unchecked_ref();
+    let _ = handler.call2(&ms, &JsValue::from_str("seekto"), f_obj);
+    cb.forget();
+}
+
+/// 把当前播放位置同步到系统媒体面板（锁屏进度条 / 车机）。
+/// 位置状态更新很便宜，但没必要每帧写：`timeupdate` 本来就是 ~4Hz，这里限到 1 秒。
+pub fn update_position_state(s: Store) {
+    thread_local! {
+        static LAST: std::cell::Cell<f64> = const { std::cell::Cell::new(-1e9) };
+    }
+    let Some(ms) = media_session() else { return };
+    let pos = s.pos.get_untracked();
+    let dur = s.dur.get_untracked();
+    if !(dur.is_finite() && dur > 0.0) {
+        return;
+    }
+    let last = LAST.with(|c| c.get());
+    if (pos - last).abs() < 1.0 {
+        return;
+    }
+    LAST.with(|c| c.set(pos));
+    let Ok(f) = js_sys::Reflect::get(&ms, &JsValue::from_str("setPositionState")) else {
+        return;
+    };
+    let Some(f) = f.dyn_ref::<js_sys::Function>() else {
+        return;
+    };
+    let o = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(
+        &o,
+        &JsValue::from_str("duration"),
+        &JsValue::from_f64(dur),
+    );
+    let _ = js_sys::Reflect::set(
+        &o,
+        &JsValue::from_str("playbackRate"),
+        &JsValue::from_f64(1.0),
+    );
+    let _ = js_sys::Reflect::set(
+        &o,
+        &JsValue::from_str("position"),
+        &JsValue::from_f64(pos.clamp(0.0, dur)),
+    );
+    let _ = f.call1(&ms, &o);
+}
+
+/// 恢复上次会话：把 `<audio>` 挂到当前曲、seek 回上次进度，但**保持暂停**。
+/// （`load_current` 会 `play()`，浏览器在无手势时本来也会拒绝，这里显式不播。）
+pub fn restore_current(s: Store, pos: f64) {
+    let Some(t) = s.current() else { return };
+    let Some(a) = audio() else { return };
+    a.set_src(&stream_url(&t.id));
+    let _ = a.load();
+    let _ = a.pause();
+    s.playing.set(false);
+    s.dur.set(t.duration as f64);
+    s.lyric_for.set(t.id.clone());
+    if pos > 0.0 {
+        // metadata 到位前 seek 会被丢掉，等 `loadedmetadata` 再跳
+        let a2 = a.clone();
+        on(&a, "loadedmetadata", move || {
+            let _ = a2.set_current_time(pos);
+        });
+    }
+    install_media_session(s);
 }
 
 /// 把当前曲目写进系统媒体面板（失败静默）
 pub fn install_media_session(s: Store) {
     let Some(t) = s.current() else { return };
     let Some(ms) = media_session() else { return };
-    let md = js_sys::Object::new();
     let artist = if t.artist.is_empty() {
         t.album_artist.clone()
     } else {
         t.artist.clone()
     };
-    let _ = js_sys::Reflect::set(&md, &JsValue::from_str("title"), &JsValue::from_str(&t.title));
-    let _ = js_sys::Reflect::set(&md, &JsValue::from_str("artist"), &JsValue::from_str(&artist));
-    let _ = js_sys::Reflect::set(&md, &JsValue::from_str("album"), &JsValue::from_str(&t.album));
+    // 注意：`navigator.mediaSession.metadata` 的类型是 `MediaMetadata`，**不能**塞普通
+    // 对象（赋值会被静默忽略，`metadata` 一直是 null，锁屏就不显示歌名）。
+    // 当前 web-sys 版本没导出 `MediaMetadata` 类型，所以直接 `new MediaMetadata({...})`。
+    let init = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&init, &JsValue::from_str("title"), &JsValue::from_str(&t.title));
+    let _ = js_sys::Reflect::set(&init, &JsValue::from_str("artist"), &JsValue::from_str(&artist));
+    let _ = js_sys::Reflect::set(&init, &JsValue::from_str("album"), &JsValue::from_str(&t.album));
     let cover = crate::util::track_cover(&t);
     if !cover.is_empty() {
         let art = js_sys::Object::new();
         let _ = js_sys::Reflect::set(&art, &JsValue::from_str("src"), &JsValue::from_str(&cover));
+        let _ = js_sys::Reflect::set(
+            &art,
+            &JsValue::from_str("sizes"),
+            &JsValue::from_str("512x512"),
+        );
         let arr = js_sys::Array::new();
         arr.push(&art);
-        let _ = js_sys::Reflect::set(&md, &JsValue::from_str("artwork"), &arr);
+        let _ = js_sys::Reflect::set(&init, &JsValue::from_str("artwork"), &arr);
     }
+    let Ok(ctor) = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("MediaMetadata"))
+        .map(|v| v.dyn_into::<js_sys::Function>())
+    else {
+        return;
+    };
+    let Ok(ctor) = ctor else { return };
+    let args = js_sys::Array::of1(&init.into());
+    let Ok(md) = js_sys::Reflect::construct(&ctor, &args) else {
+        return;
+    };
+    // 会话对象本身仍走 Reflect（web-sys 的 `MediaSession` 类型没在这个版本暴露出来），
+    // 但 `metadata` 必须是真 `MediaMetadata` 实例，否则赋值被静默丢弃。
     let _ = js_sys::Reflect::set(&ms, &JsValue::from_str("metadata"), &md);
     let state = if s.playing.get_untracked() {
         "playing"
     } else {
         "paused"
     };
-    let _ = js_sys::Reflect::set(&ms, &JsValue::from_str("playbackState"), &JsValue::from_str(state));
+    let _ =
+        js_sys::Reflect::set(&ms, &JsValue::from_str("playbackState"), &JsValue::from_str(state));
 }
 
 /// 载入队列当前位置并开始播放
@@ -202,6 +321,8 @@ pub fn load_current(s: Store) {
     s.lyric_for.set(t.id.clone());
     crate::lyrics::load(s, t.id.clone());
     install_media_session(s);
+    // 切歌了：立刻把「当前是哪首」落盘，别等 5 秒节流
+    crate::persist::save(s);
     report_history(s, &t);
 }
 

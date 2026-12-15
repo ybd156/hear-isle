@@ -268,7 +268,8 @@ impl Store {
         ls_del(TOKEN_KEY);
         self.user.set(None);
         self.admin.set(false);
-        self.admin.set(false);
+        // 换个人登录不该看到上一个人的队列
+        crate::persist::clear();
         self.queue.set(Vec::new());
         self.qindex.set(-1);
         self.playing.set(false);
@@ -377,6 +378,8 @@ pub fn bootstrap(s: Store) {
                     s.user.set(Some(me.user));
                     s.admin.set(me.admin);
                     s.auth_ready.set(true);
+                    // 登录态有效 → 把上次的队列/进度复位（不自动播放）
+                    crate::persist::restore(s);
                 }
                 Err(_) => {
                     api::set_token("");

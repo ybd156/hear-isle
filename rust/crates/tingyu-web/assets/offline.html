@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#F2F4F7" />
+<title>听屿 · 离线</title>
+<style>
+  :root { color-scheme: light dark; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    background: #F2F4F7;
+    color: #0F1419;
+    font: 15px/1.5 -apple-system, "SF Pro Text", "Segoe UI", "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    text-align: center;
+  }
+  .card {
+    max-width: 380px;
+    padding: 32px 28px;
+    border-radius: 18px;
+    background: #fff;
+    box-shadow: 0 1px 2px rgba(15, 20, 25, .06), 0 8px 24px rgba(15, 20, 25, .08);
+  }
+  .dot {
+    width: 56px; height: 56px; margin: 0 auto 18px;
+    border-radius: 16px;
+    background: linear-gradient(135deg, #0A84FF, #5AC8FA);
+    display: grid; place-items: center;
+    color: #fff; font-size: 26px; line-height: 1;
+  }
+  h1 { margin: 0 0 8px; font-size: 19px; font-weight: 600; letter-spacing: -.01em; }
+  p { margin: 0 0 6px; color: #5A6472; }
+  .hint { font-size: 12.5px; color: #8A94A3; margin-top: 14px; }
+  button {
+    margin-top: 20px;
+    padding: 10px 20px;
+    border: 0;
+    border-radius: 999px;
+    background: #0066CC;
+    color: #fff;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button:active { transform: scale(.97); }
+  @media (prefers-color-scheme: dark) {
+    body { background: #0B0F14; color: #F2F5F9; }
+    .card { background: #151B22; box-shadow: 0 1px 2px rgba(0,0,0,.4), 0 8px 24px rgba(0,0,0,.45); }
+    p { color: #9AA5B4; }
+    .hint { color: #77828F; }
+    button { background: #0A6ED1; }
+  }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="dot" aria-hidden="true">♪</div>
+    <h1>离线，无法连接服务端</h1>
+    <p>本机现在连不上听屿服务，界面和曲库都取不到。</p>
+    <p class="hint">接入网络后点下面按钮重试；如果服务端在局域网另一台机器上，先确认它开着。</p>
+    <button onclick="location.replace('/')">重试连接</button>
+  </div>
+</body>
+</html>

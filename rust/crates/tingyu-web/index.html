@@ -26,6 +26,10 @@
 <link data-trunk rel="copy-dir" href="assets/css" />
 <link data-trunk rel="copy-file" href="assets/favicon.svg" />
 <link data-trunk rel="copy-file" href="assets/manifest.json" />
+<link data-trunk rel="copy-file" href="assets/sw.js" />
+<link data-trunk rel="copy-file" href="assets/offline.html" />
+<link data-trunk rel="copy-file" href="assets/icon-192.png" />
+<link data-trunk rel="copy-file" href="assets/icon-512.png" />
 <link rel="stylesheet" href="/css/tokens.css" />
 <link rel="stylesheet" href="/css/themes.css" />
 <link rel="stylesheet" href="/css/base.css" />
@@ -89,5 +93,15 @@
   <symbol id="i-volume" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7"/><path d="M19.5 6a8.5 8.5 0 0 1 0 12"/></symbol>
   <symbol id="i-volume-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M17 9l5 6"/><path d="M22 9l-5 6"/></symbol></svg>
 <audio id="audio" preload="metadata"></audio>
+<!-- PWA：注册 service worker（只在安全上下文生效：localhost 或 https）。
+     注册失败不影响主流程：离线能力是加分项，不是播放的前提。 -->
+<script>
+(function () {
+  if (!('serviceWorker' in navigator)) return;
+  window.addEventListener('load', function () {
+    navigator.serviceWorker.register('/sw.js').catch(function () {});
+  });
+})();
+</script>
 </body>
 </html>
