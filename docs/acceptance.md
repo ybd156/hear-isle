@@ -2,7 +2,11 @@
 
 > 历史档案：本文的 Go 行号引用指向已移除的 Go 实现，原文见 3bfb1a0（归档复算命令见 docs/README.md）。
 
-> **最新（t136：LX 码率判据进默认断言，`tingyu.exe` 136,156,672 B / mtime 2026-12-15 11:19:05，`BUILD_TARGET_DIR=D:\AItool\rust\target`、`-SkipBuild`）**：
+> **最新（2026-12-15 15:29 出货件：`target\release\tingyu.exe` 9,766,912 B / sha256[:16] `52B0D0D8ABEB963B`，`BUILD_TARGET_DIR=D:\AItool\rust\target`、`-SkipBuild`）**：
+> `TOTAL=149 PASS=143 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（62.6s）→ **`RESULT: PASS`**；`web-meta` 组 `[PASS] 内嵌 dist == 磁盘 dist`（`index 14,499 / 18FE2F0B1CD2699B`、`js 54,799 / CE6BD94159BC2E7B`、`wasm 2,489,343 / 2B2364FB06BD8E4F`，`trunk build --release` 15:16:52）；`PURITY|files=55|handlers=207|hits=0`；`cargo test -p tingyu-server` **336 passed / 0 failed / 4 ignored**；`cargo build --release -p tingyu-server` **0 warning**。
+> 这一版包含白天追加的 t120–t144（鉴权外壳、占位图、歌词双行与偏移、搜索历史、移动端、睡眠定时、首页三段、下载中心全局控件、曲库导出/导入、设置页重排与内联错误、Blob 预取、`/api/tracks` 序列化 19.36→6.90ms 且响应体逐字节不变）。逐项见 `docs/ui-acceptance-2026-12-15.md` §十。
+>
+> **前一轮（t136：LX 码率判据进默认断言，`tingyu.exe` 136,156,672 B / mtime 2026-12-15 11:19:05，`BUILD_TARGET_DIR=D:\AItool\rust\target`、`-SkipBuild`）**：
 > `TOTAL=149 PASS=143 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（80.2s）→ **`RESULT: PASS`**；`web-meta` 组 `[PASS]`（wasm `df7cc31e49a3` / index `94314e0c8833` / js `0bf8897d2d37` 三行逐项相等）、`PURITY|files=52|handlers=178|hits=0`、`GIT_DIRTY_COUNT=15`。新增 `lx` 组 6 行（§3.13）：导入合成脚本→启用→宿主启动→`/api/lx/play` 越过查源→**命中码率判据**，实测 `message=取链失败：kbps-stub [kw] LX 直链码率 12kbps < 门槛 64kbps（整首 3600 秒，多半是试听片段；如需「能听就行」把 SY_PREVIEW_MIN_KBPS 设为 0）`——这是 t117 `preview_verdict` 第一次有**端点层**证据。同一改动的早一轮（`EXE_BYTES=131891200`、mtime 10:48:40、`RETRIED=1`）数字同为 `149/143/0/6`。
 >
 > **中途一次 FAIL 及其原因（t136 记录，别再误判）**：夹在中间的第三轮曾出现 `[FAIL] dist 内嵌 dist == 磁盘 dist（web-meta）`，三行 sha 全不一致（磁盘 `df7cc31e49a3/94314e0c8833/0bf8897d2d37` vs 内嵌 `6e7f209b06b7/7af21425ee66/4ebcf4e66666`）——那是**队友在跑期间重建了 dist**，而 exe 还是 10:48 那一版；`cargo build -p tingyu-server` 重嵌后同一条即 PASS。这条 FAIL 是闸门在正常工作，不是断言写错。
