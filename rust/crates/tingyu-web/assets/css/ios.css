@@ -544,3 +544,275 @@ td.num,
     transform: none;
   }
 }
+
+
+/* ==========================================================================
+   t125 · 移动端：触控命中区 / 播放条折行 / 设置单列 / 安全区
+   本文件最后加载，故这里的 @media 覆盖可以压过 app.css 的同权重规则。
+   原则：粗指针（触屏）才扩命中区，桌面端尺寸一个像素都不变。
+   ========================================================================== */
+
+/* ---- 1. 滚动容器与安全区 ------------------------------------------------ */
+/* 内层滚动容器自己吃掉过度滚动，避免 iOS 上「滚到底继续拖，整页跟着回弹」；
+   同时阻止滚动链传到 body —— 播放条是 fixed，body 滚动时会跟着地址栏抖动。 */
+.ty-main,
+.ty-rail,
+.drawer-body,
+.modal-body {
+  overscroll-behavior: contain;
+}
+
+/* 100dvh 在 iOS 15 以下不认，退回 100vh（地址栏可见时略矮，但不会溢出）。 */
+@supports not (height: 100dvh) {
+  .ty-shell,
+  .ty-rail,
+  .ty-login-page {
+    height: 100vh;
+    min-height: 100vh;
+  }
+}
+
+/* ---- 2. 粗指针：44×44 命中区（视觉尺寸不变） ----------------------------
+   用 ::after 向外扩一圈透明命中区：元素盒子/字号/间距都不动，只是鼠标（手指）
+   落在元素边缘 10px 外也算点到。最小 44×44 是 iOS HIG / Material 的共同下限。
+   已被 --hit 撑到 44 的（.icon-btn / .btn / .ty-nav-item）无需重复处理。 */
+@media (pointer: coarse) {
+  /* 结论：滚动容器会裁掉向外扩的 ::after 命中区（.ty-tabs / .drawer-body / .lx-*
+     都在 overflow:auto 里），所以这里直接抬元素自身的最小尺寸 —— 只影响触屏，
+     桌面端（pointer:fine）尺寸完全不变。 */
+  .ty-tab,
+  .ty-chip,
+  .seg-btn,
+  .ty-btn.small,
+  .lx-foot .btn,
+  .lx-foot .lx-off,
+  .hx-del,
+  .q-play {
+    min-height: 44px;
+  }
+
+  .hx-del,
+  .q-play {
+    min-width: 44px;
+  }
+
+  /* 歌词行整行可点：保证每行至少 44 高，避免相邻行挤在一起 */
+  .lx-line {
+    min-height: 44px;
+  }
+
+  /* 复选框：视觉仍是 18px 的方形，但元素盒 44×44（Chrome 把控件画在 content-box，
+     所以 padding 只扩命中区、不放大对勾）。 */
+  .ty-field input[type="checkbox"],
+  .set-toggle input[type="checkbox"] {
+    box-sizing: border-box;
+    width: 44px;
+    height: 44px;
+    padding: 13px;
+    justify-self: center;
+  }
+}
+/* ---- 3. 手机播放条：两行，整体 ≤ 视口 15% -------------------------------
+   ≤640 的旧规则把 --player-h 抬到 160px（844 高下占 19%），且把「控制 + 进度」
+   竖着叠在一起。这里改成两行：上行 曲名+进度（.pl-left / .pl-seek / .pl-right），
+   下行 主控（.pl-btns）。160 → 104（844 下 12.3%，加 safe-area 也不超过 15%）。 */
+@media (max-width: 640px) {
+  :root,
+  html[data-theme="light"],
+  html.dark,
+  html[data-theme="dark"] {
+    --player-h: 104px;
+    --player-inset: calc(var(--sp-1) + env(safe-area-inset-bottom));
+  }
+
+  .player {
+    /* 左格给固定比例：auto 会被「媒体文本可以 0 宽折叠」拖成封面宽度，曲名看不见 */
+    grid-template-columns: minmax(0, 42%) minmax(0, 1fr) auto;
+    grid-template-rows: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "left seek right"
+      "btns btns btns";
+    align-items: center;
+    align-content: stretch;
+    gap: 2px var(--sp-2);
+    height: var(--player-h);
+    padding: 6px var(--sp-3) calc(6px + env(safe-area-inset-bottom));
+  }
+
+  /* .pl-center 只是桌面端的「竖排容器」，手机端解散它，让 btns/seek 各占一格 */
+  .player .pl-center {
+    display: contents;
+  }
+
+  .player .pl-left { grid-area: left; }
+  .player .pl-right { grid-area: right; }
+  .player .pl-seek { grid-area: seek; }
+
+  .player .pl-btns {
+    grid-area: btns;
+    justify-self: center;
+    align-self: center;
+  }
+
+  /* 上行左侧收窄：封面 40，标题与副标题各一行（未播放时「未在播放」在副标题里，
+     不能整行隐藏，否则播放条只剩封面和时间）。 */
+  .player .pl-cover {
+    width: 40px;
+    height: 40px;
+  }
+
+  .player .pl-sub {
+    font-size: var(--fs-caption);
+  }
+
+  /* 上行三个格子抢宽度：收藏按钮省掉（曲库行里就能点）、左侧最多 46%、
+     进度条允许收缩（min-width:0），否则 390 宽下时间标签会互相压住。 */
+  .player .pl-left {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .player .pl-meta {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .player .pl-left .icon-btn {
+    display: none;
+  }
+
+  .player .pl-seek {
+    min-width: 96px;
+    overflow: hidden;
+  }
+
+  .player .pl-seek .range {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .player .pl-seek .t {
+    flex: none;
+    min-width: 30px;
+    white-space: nowrap;
+  }
+
+  .player .pl-right {
+    gap: 0;
+  }
+  /* 声部：静音按钮留着，音量滑块让位（窄屏拖动滑块极易误触） */
+  .player .pl-right .vol {
+    display: none;
+  }
+
+  /* 进度条细一点，两端时间标签用小号；命中高度交给 .range 的 min-height */
+  .player .pl-seek {
+    width: 100%;
+    gap: 6px;
+  }
+
+  .player .pl-seek .range {
+    min-height: 32px;
+  }
+
+  .player .pl-seek .t {
+    font-size: var(--fs-caption);
+  }
+
+  /* 抽屉/浮层让位新的播放条高度 */
+  .toast {
+    bottom: calc(var(--player-h) + var(--player-inset) + var(--sp-2));
+  }
+}
+
+/* ---- 4. 设置页：单列 + 分组标题吸顶 + 控件不换行 ------------------------ */
+@media (max-width: 820px) {
+  .ty-settings {
+    max-width: none;
+    gap: var(--sp-3);
+  }
+
+  .ty-settings .ty-card {
+    padding: var(--sp-3);
+  }
+
+  /* 单列：label 一行、控件右对齐在自己那一列，永远不换行 */
+  .ty-settings .ty-field {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: var(--sp-2);
+    min-height: 44px;
+  }
+
+  .ty-settings .ty-field > label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ty-settings .ty-row {
+    flex-wrap: nowrap;
+    gap: var(--sp-2);
+    min-height: 44px;
+  }
+
+  .ty-settings .ty-row .name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ty-settings .ty-row .dim,
+  .ty-settings .ty-row .dim.small {
+    flex: none;
+    white-space: nowrap;
+  }
+
+  .ty-settings .ty-actions {
+    flex: none;
+    flex-wrap: nowrap;
+  }
+
+  /* 分组标题吸顶：设置页每张 .ty-card 的 h2（页面里没有 .ty-sec-head）。
+     粘在卡片内部顶端，长卡片滚动时标题不丢。 */
+  .ty-settings .ty-card > h2 {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    margin: calc(var(--sp-3) * -1) calc(var(--sp-3) * -1) 0;
+    padding: var(--sp-2) var(--sp-3);
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+    backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+    border-bottom: 1px solid var(--hairline);
+  }
+
+  .ty-settings .ty-sec-head {
+    position: sticky;
+    top: calc(var(--topbar-h) * -1);
+    z-index: var(--z-sticky);
+    margin-inline: calc(var(--sp-3) * -1);
+    padding: var(--sp-2) var(--sp-3);
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+    backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+    border-bottom: 1px solid var(--hairline);
+  }
+
+  /* 设置页的 tab 条横向滚动，不换行、不压成两行 */
+  .ty-settings .ty-tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+
+  .ty-settings .ty-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .ty-settings .ty-tab {
+    flex: none;
+  }
+}
