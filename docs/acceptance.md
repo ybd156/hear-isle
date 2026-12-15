@@ -2,7 +2,12 @@
 
 > 历史档案：本文的 Go 行号引用指向已移除的 Go 实现，原文见 3bfb1a0（归档复算命令见 docs/README.md）。
 
-> **最新（t113：release 前端 + 重建 exe 的交付验收，`tingyu.exe` 29,645,312 B / mtime 2026-12-15 08:42:34，`BUILD_TARGET_DIR=D:\AItool\rust\target`、`-SkipBuild`）**：
+> **最新（t136：LX 码率判据进默认断言，`tingyu.exe` 136,156,672 B / mtime 2026-12-15 11:19:05，`BUILD_TARGET_DIR=D:\AItool\rust\target`、`-SkipBuild`）**：
+> `TOTAL=149 PASS=143 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（80.2s）→ **`RESULT: PASS`**；`web-meta` 组 `[PASS]`（wasm `df7cc31e49a3` / index `94314e0c8833` / js `0bf8897d2d37` 三行逐项相等）、`PURITY|files=52|handlers=178|hits=0`、`GIT_DIRTY_COUNT=15`。新增 `lx` 组 6 行（§3.13）：导入合成脚本→启用→宿主启动→`/api/lx/play` 越过查源→**命中码率判据**，实测 `message=取链失败：kbps-stub [kw] LX 直链码率 12kbps < 门槛 64kbps（整首 3600 秒，多半是试听片段；如需「能听就行」把 SY_PREVIEW_MIN_KBPS 设为 0）`——这是 t117 `preview_verdict` 第一次有**端点层**证据。同一改动的早一轮（`EXE_BYTES=131891200`、mtime 10:48:40、`RETRIED=1`）数字同为 `149/143/0/6`。
+>
+> **中途一次 FAIL 及其原因（t136 记录，别再误判）**：夹在中间的第三轮曾出现 `[FAIL] dist 内嵌 dist == 磁盘 dist（web-meta）`，三行 sha 全不一致（磁盘 `df7cc31e49a3/94314e0c8833/0bf8897d2d37` vs 内嵌 `6e7f209b06b7/7af21425ee66/4ebcf4e66666`）——那是**队友在跑期间重建了 dist**，而 exe 还是 10:48 那一版；`cargo build -p tingyu-server` 重嵌后同一条即 PASS。这条 FAIL 是闸门在正常工作，不是断言写错。
+>
+> **前一轮（t113：release 前端 + 重建 exe 的交付验收，`tingyu.exe` 29,645,312 B / mtime 2026-12-15 08:42:34，`BUILD_TARGET_DIR=D:\AItool\rust\target`、`-SkipBuild`）**：
 > `TOTAL=144 PASS=138 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（56.7s）→ **`RESULT: PASS`**；`web-meta` 组 `[PASS] 内嵌 dist == 磁盘 dist`（wasm `999a80ab4c45` / index `6122f2e66eaf` / js `2b9cb899058f` 三行逐项相等），`PURITY|files=52|handlers=178|hits=0`，`EXE_BYTES=29645312`、`EXE_MTIME=2026-12-15 08:42:34`、`GIT_DIRTY_COUNT=0`。
 > dist 三项：`index.html` 14,099 B / `6122F2E66EAF1576`、`tingyu-web.js` 52,656 B / `2B9CB899058F80D7`、`tingyu-web_bg.wasm` 2,170,739 B / `999A80AB4C453243`；`GET /` 与 `GET /tingyu-web.js` 的 content-length 与服务端 web-meta 一致。exe 由昨夜的 119,785,984 B（内嵌 ~92 MB dev 包）降到 29,645,312 B——这个体积落差就是"换成了 release 前端"的物证（release wasm 2,170,739 vs dev 92,309,914 vs 上一版 release 2,162,430）。
 > **同一轮之后的补丁轮（对比度修复，captain 亲自跑）**：真实缺陷只有深色档 **2.78:1**——`.btn.danger` 当时 `background: var(--signal)`，深色档 `--signal:#ff6b6b` 配白字不足；浅色档 `--signal:#d70015` 配白字 **5.38:1**，改前改后都达标、并未变差。上一版误记的 3.55 / 3.41 来自「白字压旧 `--signal-fill:#ff3b30/#ff453a`」，该 token 当时零消费者、**从未在该按钮上渲染过**。修法：把 `.btn.danger` 的实心底改指 `--signal-fill`（浅 `#d70015` → 5.38:1 不变、深 `#c62828` → 5.62:1），并删掉零消费者的 `--ink-3`；`trunk build --release` + `cargo build --release -p tingyu-server` 后 `target\release\tingyu.exe` **8,607,232 B @09:16:57**，`run-e2e.ps1 -SkipBuild -Exe …\release\tingyu.exe` → `TOTAL=144 PASS=138 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（58.2s）、`RESULT: PASS`，`PURITY|files=52|handlers=178|hits=0`、`cargo test -p tingyu-server` 287 passed（该构建时的数字；t124 落地后为 291）。同 exe 的 web-meta `bytes=2,434,088`、`builtAt=2026-12-15T01:14:33Z`。
@@ -105,7 +110,7 @@ pwsh -NoProfile -File tools\verify\run-e2e.ps1 -SkipBuild -CleanStale
 
 ---
 
-## 3. 断言矩阵与逐项结果（t11 快照 47 条 → t33 基线 65 条 → 收口 97 条 → t37/t47 复核 102 条 → t56 复验 115 条 → t66 121 条 → t78 包完整性闸门 129 条 → t81 纯净度并入默认 128 条 → t91 恒定行 129 条 → t97 SSRF 9 条 138 条 → t97 追加 SVG 4 条 142 条）
+## 3. 断言矩阵与逐项结果（t11 快照 47 条 → t33 基线 65 条 → 收口 97 条 → t37/t47 复核 102 条 → t56 复验 115 条 → t66 121 条 → t78 包完整性闸门 129 条 → t81 纯净度并入默认 128 条 → t91 恒定行 129 条 → t97 SSRF 9 条 138 条 → t97 追加 SVG 4 条 142 条 → t113 release 交付 144 条 → t136 LX 码率判据 6 条 149 条）
 
 标记：**PASS** 契约满足；**FAIL** 契约被违反；**SKIP** 环境/素材不具备（原因见第 4 节）。
 
@@ -381,6 +386,25 @@ if ($v.Count -ne 1 -or $v[0] -ne 'nosniff') { $fail += 1 }   # 计数必须 == 1
 一个字节都不该动（单测 `security_headers::tests::audio_streams_get_the_same_header` 已钉住）。
 
 ---
+
+### 3.13 LX 自定义源的码率判据（lx，6 行；t136 落地，t117 判据的端点层证据）
+
+> 背景：t117 把流量门槛写进了 `preview_verdict(kbps, duration_sec, floor_kbps)`（`rust/crates/tingyu-core/src/online/lx/mod.rs`），但当时只有函数级单测；本机 `lx/index.json` 为空，`POST /api/lx/play` 在**查源阶段**就返回 `400 {"code":400,"message":"kw 上没有启用的自定义源脚本"}`（文案在 `rust/crates/tingyu-core/src/online/lx/resolve.rs:136`），根本走不到码率判据。本节把这条链路补成默认断言。
+>
+> 全部打本机、**不走 `net_assert`**；脚本用 `tools/verify/fixtures/lx_kbps_stub.js`（只声明 `kw` 源，`musicUrl` 返回 `__STUB_BASE__/lx-low.mp3`，末尾 `lx.send(lx.EVENT_NAMES.inited, …)`；脚本名与说明**故意不含判据关键词**，防止断言被自己的 fixture 名字喂绿）。直链由 `SlowUpstream` 的 `/lx-low.mp3` 提供。
+
+| # | 断言 | 判据 | 实测（`-SkipBuild`；两轮一致：131,891,200 B @10:48:40 与 136,156,672 B @11:19:05） |
+| --- | --- | --- | --- |
+| 1 | LX 导入合成脚本（声明 `kw` 源） | `POST /api/lx/scripts {name,script}` → 200 且回 `data.script.id` | PASS：`id=c624a5fc1576` |
+| 2 | LX 在 `kw` 源上启用脚本 | `POST /api/lx/scripts/<id>/enable {source:"kw",enabled:true}` → 200 且 `data.enabled.kw==true` | PASS：`{"kg":false,"kw":true,"mg":false,"tx":false,"wy":false}` |
+| 3 | LX 宿主启动 | `POST /api/lx/host/start` → 200，随后轮询 `/api/lx/status` 的 `hostRunning` ≤10s | PASS：`start=200`、`hostRunning=True`、`hostBase=http://127.0.0.1:61472` |
+| 4 | `/api/lx/play` 越过「查源」阶段 | message **不再**含「没有启用的自定义源脚本」 | PASS：`400 取链失败：kbps-stub（c624a5fc1576） [kw] …` |
+| 5 | `/api/lx/play` 命中码率判据 | message 含 `kbps` 且（`< 门槛` 或 `试听片段`） | PASS：`LX 直链码率 12kbps < 门槛 64kbps（整首 3600 秒，多半是试听片段；如需「能听就行」把 SY_PREVIEW_MIN_KBPS 设为 0）` |
+| 6 | 收尾不留垃圾 | `DELETE /api/lx/scripts/<id>` 200 | PASS（`finally` 里执行，失败也删） |
+
+**为什么 fixture 是 5 MB / 声明 3600 秒**：`stream.rs` 的 `check_playable` 里**体积判据先于码率判据**——`min_bytes>0 && size < min_bytes` 会先说「直链只有 N KB，多半不是整首」（`:273`），只有体积过了才轮到 `kbps < min_kbps`（`:281`）。实测 8 KB 与 200 KB 都被体积判据拦下（`min_bytes` 在运行中的值显然是几百 KB 量级，尽管源码里默认 `0`、`with_limits` 全仓无调用点）；改成 5 MB + `duration=3600` 后 `bytes*8/(duration*1000) ≈ 11 kbps < 64`，两条判据同时满足，才落到码率那一支。**这条次序本身就是结论**：以后要给码率判据造证据，不能只调「小文件」，得同时让体积过门、时长够长。
+
+**SKIP 口径**：宿主起不来（第 3 条）或 message 仍停在查源阶段（第 4 条）时，第 5 条记 SKIP 并在 detail 写明「未命中说明探测/门槛分支没走到」；`RESULT` 不受影响，但**不许**把 SKIP 当通过。
 
 ## 4. SKIP 项（环境/素材原因，非缺陷）
 
