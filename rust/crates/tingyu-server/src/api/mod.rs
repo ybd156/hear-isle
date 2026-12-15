@@ -165,6 +165,8 @@ pub fn router() -> Router<St> {
             "/api/backup",
             get(collections_api::backup_list_admin).post(collections_api::backup_run),
         )
+        // 前端存储页的备份区（`api::backup_list()`），字段按 `BackupItem` 契约给。
+        .route("/api/backup/list", get(collections_api::backup_list_files))
         .route("/api/backup/restore", post(collections_api::backup_restore))
         .route(
             "/api/downloads",

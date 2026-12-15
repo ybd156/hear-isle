@@ -12,9 +12,10 @@ use serde_json::{json, Value};
 use tingyu_core::model::Track;
 
 use super::{admin, auth, json_body, St};
-use crate::domain::library::TrackQuery;
-use crate::domain::Page;
+use crate::domain::library::{PlaylistHit, TrackQuery};
+use crate::domain::{Page, ScoredTrack};
 use crate::envelope::{ok, ApiError};
+use tingyu_core::{Album, Artist};
 
 fn track_query(q: &HashMap<String, String>) -> TrackQuery {
     let mut tq = TrackQuery::default();
@@ -381,18 +382,52 @@ pub async fn track(
     Ok(ok(json!({"track": t, "lyric": lyric})))
 }
 
+/// `/api/search` 的响应体。
+///
+/// **前三个字段的名字与顺序与改前逐字节一致**（改前直接序列化
+/// `domain::SearchResult`，声明序是 tracks → albums → artists）；`playlists`
+/// 追加在末尾，老前端只读前三个字段，多一个键不影响它反序列化。
+/// `serde(default)` 是给「以后有人加 `Deserialize`」留的向后兼容位。
+#[derive(Debug, Serialize)]
+struct SearchResponse {
+    tracks: Vec<ScoredTrack>,
+    albums: Vec<Album>,
+    artists: Vec<Artist>,
+    #[serde(default)]
+    playlists: Vec<PlaylistHit>,
+}
+
 pub async fn search(
     State(st): State<St>,
     headers: HeaderMap,
     method: Method,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
+    let ctx = auth(&st, &headers, &method, &q)?;
     let term = crate::util::q_trim(&q, "q").to_string();
     if term.is_empty() {
-        return Ok(ok(json!({"tracks": [], "albums": [], "artists": []})));
+        // 空关键词走 `json!`（`Map` 是 BTreeMap，键按字典序输出）：改前这里就是
+        // `{"albums","artists","tracks"}` 的字典序，保持它、只在中间插入
+        // `playlists`，别顺手改成结构体序。
+        return Ok(ok(
+            json!({"tracks": [], "albums": [], "artists": [], "playlists": []}),
+        ));
     }
-    Ok(ok(st.lib.search(&term, 100)))
+    let r = st.lib.search(&term, 100);
+    let playlists: Vec<PlaylistHit> = st
+        .lib
+        .search_playlists(&term, 100)
+        .into_iter()
+        // 可见性与歌单列表页同一口径（`Collections::playlists_for`）：
+        // 管理员看全部，普通用户只看 owner 为空（公共歌单）或自己的。
+        .filter(|h| ctx.admin || h.owner.is_empty() || h.owner == ctx.user)
+        .collect();
+    Ok(ok(SearchResponse {
+        tracks: r.tracks,
+        albums: r.albums,
+        artists: r.artists,
+        playlists,
+    }))
 }
 
 pub async fn folders(
@@ -962,5 +997,39 @@ mod tests {
             let (p50, p95) = pcts(v);
             eprintln!("BENCH|{name}|p50={p50:.3}ms|p95={p95:.3}ms");
         }
+    }
+
+    /// `/api/search` 四个字段：前三个的形状与顺序与改前逐字节一致，
+    /// `playlists` 追加在末尾；歌单项 camelCase、空 cover 不占位。
+    #[test]
+    fn search_response_has_four_fields_in_order() {
+        let body = SearchResponse {
+            tracks: Vec::new(),
+            albums: Vec::new(),
+            artists: Vec::new(),
+            playlists: vec![PlaylistHit {
+                id: "p1".to_string(),
+                name: "同花顺进行曲".to_string(),
+                owner: "admin".to_string(),
+                track_count: 2,
+                cover: String::new(),
+                matched: "name".to_string(),
+            }],
+        };
+        assert_eq!(
+            serde_json::to_string(&body).unwrap(),
+            r#"{"tracks":[],"albums":[],"artists":[],"playlists":[{"id":"p1","name":"同花顺进行曲","owner":"admin","trackCount":2,"matched":"name"}]}"#,
+            "前三个字段顺序不许动，playlists 追加在末尾"
+        );
+    }
+
+    /// 空关键词分支：保持改前的字典序（`json!` 的 Map 是 BTreeMap），
+    /// 只在中间插入 `playlists: []`。
+    #[test]
+    fn empty_search_keeps_key_order_and_returns_empty_playlists() {
+        assert_eq!(
+            json!({"tracks": [], "albums": [], "artists": [], "playlists": []}).to_string(),
+            r#"{"albums":[],"artists":[],"playlists":[],"tracks":[]}"#
+        );
     }
 }

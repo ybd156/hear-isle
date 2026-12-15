@@ -592,6 +592,36 @@ pub async fn list_backups(
     Ok(ok(json!({"total": items.len(), "items": items})))
 }
 
+/// `GET /api/backup/list`（admin）—— 前端存储页的备份区（web 侧 `api::backup_list()`）。
+///
+/// 与上面 `/api/backups` 的区别**只在字段形状**：这里按前端 `BackupItem` 契约给
+/// `{name, size, sizeTxt, createdAt}`；`createdAt` 是**秒级 i64**（与 `/api/trash`
+/// 的 `deletedAt` 同口径，不改字符串）。目录跟「立即备份」（`Backup::create`）写的
+/// 是同一个 `<data>/backups`，所以刚打的包立刻就能看见（`.zip`；旧 Go 版留的
+/// `.tgz` 也列）。
+pub async fn backup_list_files(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    admin(&st, &headers, &method, &q)?;
+    let items: Vec<serde_json::Value> = st
+        .backup
+        .list_all()
+        .into_iter()
+        .map(|(name, size, at)| {
+            json!({
+                "name": name,
+                "size": size,
+                "sizeTxt": crate::util::human_bytes(size),
+                "createdAt": at,
+            })
+        })
+        .collect();
+    Ok(ok(json!({"total": items.len(), "items": items})))
+}
+
 pub async fn create_backup(
     State(st): State<St>,
     headers: HeaderMap,
