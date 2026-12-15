@@ -33,7 +33,11 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    # 用 22.04 而不是 24.04：镜像基础是 debian bookworm（glibc 2.36），
+    # 24.04 runner 编出来的二进制会带上 `GLIBC_2.39` 的 weak 符号依赖，
+    # 容器里每次启动都刷 `weak version 'GLIBC_2.39' not found`（2026-12-15 实测）。
+    # 22.04（glibc 2.35）编出来的才能干净跑在 bookworm 上。
+    runs-on: ubuntu-22.04
     permissions:
       contents: read
       packages: write

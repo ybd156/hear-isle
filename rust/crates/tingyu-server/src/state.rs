@@ -352,6 +352,16 @@ impl AppState {
         let existing = self.db.user(name);
         let must_set = self.cfg.reset_admin || existing.is_none();
         if !must_set {
+            // 已经存在管理员时，`SY_ADMIN_PASS` 是**不生效**的（口令以库里的哈希为准）。
+            // 这件事必须说出来：2026-12-15 上线首日，运维改了 .env 里的口令重启，
+            // 结果一直 401，日志里没有任何线索，只能去读源码才发现「只在首次创建时生效」。
+            if !self.cfg.admin_pass.trim().is_empty() && !self.cfg.reset_admin {
+                tracing::warn!(
+                    admin = name,
+                    "SY_ADMIN_PASS 已设置但管理员已存在，本次**不会**改口令；\
+                     要按 .env 重置口令请加 `-reset-admin` 启动一次（会同时让所有旧会话失效）"
+                );
+            }
             return Ok(());
         }
         let pass = if self.cfg.admin_pass.trim().is_empty() {

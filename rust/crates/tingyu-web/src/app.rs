@@ -75,6 +75,7 @@ pub fn App() -> impl IntoView {
     });
 
     view! {
+        <>
         // 未登录：整页只有登录卡（侧栏/顶栏/播放条一律不渲染）。
         <Show
             when=logged
@@ -146,9 +147,14 @@ pub fn App() -> impl IntoView {
             <LyricsDrawer />
             <QueueDrawer />
             <DialogHost />
-            <Toast />
         </div>
         </Show>
+
+        // Toast 必须放在 `<Show>` 外面：登录失败时要能弹「用户名或密码错误」，
+        // 而这个提示恰恰发生在未登录态（Show 的 fallback 里）—— 放里面等于永远不显示，
+        // 用户看到的就是「点了登录，什么都没发生」（2026-12-15 上线首日反馈）。
+        <Toast />
+        </>
     }
 }
 

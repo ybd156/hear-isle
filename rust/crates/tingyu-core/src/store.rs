@@ -1337,6 +1337,51 @@ mod tests {
         assert!(!has_broken(&dir), "不该把顶层 null 的库另存成 .broken-*");
     }
 
+    /// `settings` 是**对象**、但里面某个集合字段是 `null` —— 2026-12-15 NAS 首启事故的形状。
+    ///
+    /// Go 侧 `crossOrder` / `scrapeFields` 是 nil 切片时写成 `null` 而不是 `[]`；
+    /// `#[serde(default)]` 只覆盖「键缺失」，对显式 null 不生效，于是整份 library.json
+    /// 判成不可读：原文另存 `.broken-*`、退回空库，歌单/收藏/历史/设置一次性丢光。
+    #[test]
+    fn null_inside_settings_does_not_break_the_whole_library() {
+        let dir = tmpdir("tolerant-null-in-settings");
+        let json = r#"{
+          "version": 1,
+          "tracks": [
+            {"id":"t1","path":"/music/A/1.flac","root":"/music","relPath":"A/1.flac","title":"一","artist":"X","album":"A","duration":100,"format":"flac"}
+          ],
+          "playlists": [{"id":"p1","name":"我的歌单","trackIds":["t1"]}],
+          "history": [{"trackId":"t1","at":1790000000,"source":"web","user":"admin"}],
+          "settings": {
+            "scanInterval": "15m",
+            "crossOrder": null,
+            "scrapeFields": null,
+            "preferFormat": "flac"
+          }
+        }"#;
+        fs::write(dir.join(DB_FILE), json.as_bytes()).unwrap();
+
+        let db = Db::open(&dir).expect("settings 里的 null 集合字段不该让整库不可读");
+        assert_eq!(db.tracks().len(), 1, "曲目不能丢");
+        assert_eq!(db.playlists().len(), 1, "歌单不能丢");
+        let s = db.settings();
+        // null 先落成空集合，再由 sanitize_settings 补成默认顺序 / 默认字段集，
+        // 所以这里断言的是「空值被当成没填，走默认」而不是「保持空」。
+        assert_eq!(
+            s.cross_order,
+            crate::infra::settings_defaults::DEFAULT_CROSS_ORDER
+                .iter()
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>(),
+            "null 的 crossOrder 应按默认顺序填回"
+        );
+        // scrapeFields 的「空」是合法状态（空 = 按默认 6 项刮削，见 settings_defaults 的断言），
+        // 所以这里只要求它没把整库打挂，不要求被填成非空。
+        let _ = &s.scrape_fields;
+        assert_eq!(s.scan_interval, "15m", "同一对象里的其它字段要保住");
+        assert!(!has_broken(&dir), "不该把可读的库另存成 .broken-*");
+    }
+
     /// 一条「已下载到本地」的曲目：没有 online 字段，只有 path。
     fn local_track(id: &str, title: &str, artist: &str) -> Track {
         let mut t = track(id, artist, "下载", title, 180);
