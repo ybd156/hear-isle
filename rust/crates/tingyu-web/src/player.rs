@@ -16,6 +16,16 @@ pub const AUDIO_ID: &str = "audio";
 thread_local! {
     static AUDIO: RefCell<Option<HtmlAudioElement>> = const { RefCell::new(None) };
     static LAST_REPORTED: RefCell<String> = const { RefCell::new(String::new()) };
+    /// 预取用的第二个 `<audio>`（全站最多一个）。它**不参与**常规播放，
+    /// 只负责把「下一首」提前拉成 `readyState >= 3`，ended 时与主元素互换角色。
+    static AUX: RefCell<Option<HtmlAudioElement>> = const { RefCell::new(None) };
+    /// 预取元素里装的是哪首歌（切歌时用来确认「备的就是要播的」）。
+    static AUX_TRACK: RefCell<String> = const { RefCell::new(String::new()) };
+    /// 预取计划：ended 时直接照着它切，保证「预取的」与「要切的」是同一首
+    /// （shuffle 下尤其重要：不能在预取之后重新抽一次）。
+    static PLAN: RefCell<Option<(i32, String)>> = const { RefCell::new(None) };
+    /// 已经为哪首歌做过预取（同一首只做一次）。
+    static PREFETCHED: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 /// 取得全站唯一的 `<audio>`：先复用 `index.html` 里已写好的 `<audio id="audio">`，
@@ -60,6 +70,58 @@ pub fn audio() -> Option<HtmlAudioElement> {
     })
 }
 
+/// 交换「正在播」与「预取」两个槽位。`id="audio"` 跟着正在播的那个走，
+/// 这样任何按 id 取元素的老代码始终拿到出声的那个。
+fn swap_slots() {
+    let playing = AUDIO.with(|c| c.borrow().clone());
+    let spare = AUX.with(|c| c.borrow().clone());
+    AUDIO.with(|c| *c.borrow_mut() = spare);
+    AUX.with(|c| *c.borrow_mut() = playing.clone());
+    if let Some(p) = playing {
+        let _ = p.remove_attribute("id");
+    }
+    if let Some(cur) = AUDIO.with(|c| c.borrow().clone()) {
+        let _ = cur.set_attribute("id", AUDIO_ID);
+    }
+}
+
+/// 两个 `HtmlAudioElement` 是不是同一个 DOM 元素（`PartialEq` 在 web-sys 版本间不稳定，走 Object.is）
+fn same(a: &HtmlAudioElement, b: &HtmlAudioElement) -> bool {
+    let ja: JsValue = a.clone().into();
+    let jb: JsValue = b.clone().into();
+    js_sys::Object::is(&ja, &jb)
+}
+
+/// 事件处理器只认「当前出声」的那个元素：另一个在预取/静置时也会发事件，
+/// 不加这道闸门就会出现「备用元素的 timeupdate 把进度改回 0」这类串台。
+fn is_active(a: &HtmlAudioElement) -> bool {
+    audio().map(|cur| same(&cur, a)).unwrap_or(false)
+}
+
+/// 拿到（必要时创建）预取元素。它没有 `id`：`document.querySelectorAll('audio')`
+/// 会是 2，但 `#audio` 始终唯一，页面里没有任何 `get_element_by_id("audio")` 会拿到它。
+fn aux_audio(s: Store) -> Option<HtmlAudioElement> {
+    AUX.with(|c| {
+        if c.borrow().is_none() {
+            let a = crate::util::doc()
+                .create_element("audio")
+                .ok()?
+                .dyn_into::<HtmlAudioElement>()
+                .ok()?;
+            let _ = a.set_attribute("data-role", "prefetch");
+            let _ = a.set_attribute("preload", "auto");
+            let _ = a.set_attribute("playsinline", "");
+            if let Some(body) = crate::util::doc().body() {
+                let _ = body.append_child(&a);
+            }
+            a.set_volume(if s.muted.get_untracked() { 0.0 } else { s.volume.get_untracked() });
+            bind_events(&a, s);
+            *c.borrow_mut() = Some(a);
+        }
+        c.borrow().clone()
+    })
+}
+
 fn on(a: &HtmlAudioElement, ev: &str, f: impl FnMut() + 'static) {
     let cb = Closure::<dyn FnMut()>::new(f);
     let _ = a.add_event_listener_with_callback(ev, cb.as_ref().unchecked_ref());
@@ -74,62 +136,7 @@ thread_local! {
 pub fn init(s: Store) {
     let Some(a) = audio() else { return };
     a.set_volume(s.volume.get_untracked());
-
-    {
-        let a2 = a.clone();
-        on(&a, "timeupdate", move || {
-            s.pos.set(a2.current_time());
-            crate::lyrics::tick(s);
-            // 进度节流落盘（每 5 秒最多一次），刷新/重启后能接着听
-            crate::persist::tick(s);
-            update_position_state(s);
-        });
-    }
-    {
-        let a2 = a.clone();
-        on(&a, "durationchange", move || {
-            let d = a2.duration();
-            if d.is_finite() && d > 0.0 {
-                s.dur.set(d);
-            }
-        });
-    }
-    on(&a, "play", move || s.playing.set(true));
-    on(&a, "pause", move || {
-        s.playing.set(false);
-        // 暂停是最可靠的落盘点（用户随时可能关页面）
-        crate::persist::save(s);
-    });
-    on(&a, "playing", move || FAILS.with(|c| c.set(0)));
-    on(&a, "ended", move || advance(s, true));
-    {
-        let me = s;
-        let a2 = a.clone();
-        on(&a, "error", move || {
-            // 不静默跳歌：说清是哪个源的直链坏了；连续全坏就停下并解释。
-            let n = FAILS.with(|c| {
-                let n = c.get() + 1;
-                c.set(n);
-                n
-            });
-            let len = me.queue.get_untracked().len();
-            let src = me
-                .current()
-                .map(|t| crate::source::label(&t.online_source))
-                .unwrap_or_else(|| "本地库".to_string());
-            if len <= 1 || n >= len {
-                FAILS.with(|c| c.set(0));
-                me.toast(format!(
-                    "该曲目在当前网络环境下不可用（{src} 直链不可播），曲目已保留在队列中"
-                ));
-                let _ = a2.pause();
-                me.playing.set(false);
-            } else {
-                me.toast(format!("{src} 直链不可用，已跳到下一首（曲目保留在队列中）"));
-                advance(me, true);
-            }
-        });
-    }
+    bind_events(&a, s);
     // 页面切到后台 / 被丢弃前也落一次：手机上最常见的退出方式
     {
         let d = crate::util::doc();
@@ -146,6 +153,346 @@ pub fn init(s: Store) {
     // 空间有限：Media Session 动作绑定
     bind_media_actions(s);
 }
+
+/// 给一个 `<audio>` 挂全套播放事件。主元素与预取元素挂同一套，
+/// 由 `is_active` 决定谁真正驱动 UI。
+fn bind_events(a: &HtmlAudioElement, s: Store) {
+    {
+        let a2 = a.clone();
+        on(a, "timeupdate", move || {
+            if !is_active(&a2) {
+                return;
+            }
+            s.pos.set(a2.current_time());
+            crate::lyrics::tick(s);
+            // 进度节流落盘（每 5 秒最多一次），刷新/重启后能接着听
+            crate::persist::tick(s);
+            update_position_state(s);
+            maybe_prefetch(s, a2.current_time());
+        });
+    }
+    {
+        let a2 = a.clone();
+        on(a, "durationchange", move || {
+            if !is_active(&a2) {
+                return;
+            }
+            let d = a2.duration();
+            if d.is_finite() && d > 0.0 {
+                s.dur.set(d);
+            }
+        });
+    }
+    {
+        let a2 = a.clone();
+        on(a, "play", move || {
+            if !is_active(&a2) {
+                return;
+            }
+            s.playing.set(true);
+        });
+    }
+    {
+        let a2 = a.clone();
+        on(a, "pause", move || {
+            if !is_active(&a2) {
+                return;
+            }
+            s.playing.set(false);
+            // 暂停是最可靠的落盘点（用户随时可能关页面）
+            crate::persist::save(s);
+        });
+    }
+    {
+        let a2 = a.clone();
+        on(a, "playing", move || {
+            if !is_active(&a2) {
+                return;
+            }
+            FAILS.with(|c| c.set(0));
+        });
+    }
+    {
+        let a2 = a.clone();
+        on(a, "ended", move || {
+            if !is_active(&a2) {
+                return;
+            }
+            on_ended(s);
+        });
+    }
+    {
+        let me = s;
+        let a2 = a.clone();
+        on(a, "error", move || {
+            if !is_active(&a2) {
+                // 预取失败不影响当前播放，静默丢弃即可
+                clear_prefetch();
+                return;
+            }
+            // 不静默跳歌：说清是哪个源的直链坏了；连续全坏就停下并解释。
+            let n = FAILS.with(|c| {
+                let n = c.get() + 1;
+                c.set(n);
+                n
+            });
+            let len = me.queue.get_untracked().len();
+            let src = me
+                .current()
+                .map(|t| crate::source::label(&t.online_source))
+                .unwrap_or_else(|| "本地库".to_string());
+            clear_prefetch();
+            if len <= 1 || n >= len {
+                FAILS.with(|c| c.set(0));
+                me.toast(format!(
+                    "该曲目在当前网络环境下不可用（{src} 直链不可播），曲目已保留在队列中"
+                ));
+                let _ = a2.pause();
+                me.playing.set(false);
+            } else {
+                me.toast(format!("{src} 直链不可用，已跳到下一首（曲目保留在队列中）"));
+                advance(me, true);
+            }
+        });
+    }
+}
+
+/// 播放自然结束：优先用预取好的元素直接交接，否则走原来的 `advance`。
+fn on_ended(s: Store) {
+    dbg_count("pf_ended");
+    // 单曲循环不预取，也不交接
+    if s.mode.get_untracked() == PlayMode::One {
+        advance(s, true);
+        return;
+    }
+    let plan = PLAN.with(|c| c.borrow_mut().take());
+    if let Some((ni, want)) = plan {
+        let aux = AUX.with(|c| c.borrow().clone());
+        if let Some(aux) = aux {
+            let prepared = AUX_TRACK.with(|c| c.borrow().clone());
+            if prepared == want {
+                // 备的就是要播的：一律交接。哪怕还没缓冲满，也比让老元素
+                // 重新发一次同曲请求更快（且不会产生重复下载）。
+                dbg_count(if ready_to_take(&aux) {
+                    "pf_swap"
+                } else {
+                    "pf_swap_partial"
+                });
+                swap_to_prefetched(s, aux, ni);
+                return;
+            }
+            dbg_count("pf_mismatch");
+        }
+    } else {
+        dbg_count("pf_noplan");
+    }
+    clear_prefetch();
+    advance(s, true);
+}
+
+/// 预取元素是不是真的「攒够了」能立刻出声。
+/// 只判 `readyState >= 3` 不够：Chrome 会给非播放中的媒体降网络优先级，
+/// 拿到一小段缓冲就报 HAVE_FUTURE_DATA，真到 `play()` 又卡 1 秒多。
+fn ready_to_take(a: &HtmlAudioElement) -> bool {
+    if a.ready_state() < 3 {
+        return false;
+    }
+    let d = a.duration();
+    if !(d.is_finite() && d > 0.0) {
+        return a.ready_state() >= 4;
+    }
+    // web-sys 这一版没开 `TimeRanges` feature，直接反射读 `buffered`
+    let Ok(b) = js_sys::Reflect::get(a.as_ref(), &JsValue::from_str("buffered")) else {
+        return a.ready_state() >= 4;
+    };
+    let Some(len) = js_sys::Reflect::get(&b, &JsValue::from_str("length"))
+        .ok()
+        .and_then(|v| v.as_f64())
+    else {
+        return a.ready_state() >= 4;
+    };
+    if len < 1.0 {
+        return false;
+    }
+    let Ok(end_fn) = js_sys::Reflect::get(&b, &JsValue::from_str("end")) else {
+        return a.ready_state() >= 4;
+    };
+    let Some(end_fn) = end_fn.dyn_ref::<js_sys::Function>() else {
+        return a.ready_state() >= 4;
+    };
+    let end = end_fn
+        .call1(&b, &JsValue::from_f64(len - 1.0))
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    // 判据放宽到「能马上出声」：rs>=4 直接认；否则至少 2 秒可播缓冲。
+    // 更严的「整首缓冲完」在限速下经常等不到，错过交接反而退化成 2 秒以上的重取。
+    a.ready_state() >= 4 || end >= 2.0 || end >= d - 1.0
+}
+
+/// 把预取元素接上来当主播放器：两个元素互换角色，不做 src 重载。
+fn swap_to_prefetched(s: Store, aux: HtmlAudioElement, ni: i32) {
+    let old = audio();
+    // 立刻放掉老元素：它已经 ended，不会有第二份声音；拖到之后再 pause
+    // 反而实测更差（2.2s 级别的抖动）。
+    if let Some(old) = old.clone() {
+        let _ = old.pause();
+    }
+    s.qindex.set(ni);
+    swap_slots();
+    aux.set_volume(if s.muted.get_untracked() {
+        0.0
+    } else {
+        s.volume.get_untracked()
+    });
+    let _ = aux.set_current_time(0.0);
+    let _ = aux.play();
+    s.playing.set(true);
+    s.pos.set(0.0);
+    if let Some(t) = s.current() {
+        s.dur.set(t.duration as f64);
+        s.lyric_for.set(t.id.clone());
+        crate::lyrics::load(s, t.id.clone());
+        install_media_session(s);
+        report_history(s, &t);
+    }
+    crate::persist::save(s);
+    if let Some(old) = old {
+        // 老元素清干净，变成下一次预取的目标
+        let _ = old.remove_attribute("src");
+        let _ = old.load();
+        // 万一新元素播放被拦（iOS 无手势），400ms 后自愈
+        let aux2 = aux.clone();
+        leptos::task::spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(400).await;
+            if aux2.paused() {
+                let _ = aux2.play();
+            }
+        });
+    }
+    clear_prefetch_state_only();
+    maybe_prefetch(s, 0.0);
+}
+
+/// 清掉预取计划/记录（不动元素本身）
+fn clear_prefetch_state_only() {
+    PLAN.with(|c| *c.borrow_mut() = None);
+    AUX_TRACK.with(|c| c.borrow_mut().clear());
+}
+
+/// 丢弃预取：`removeAttribute('src'); load()`，立刻停止后台下载
+fn clear_prefetch() {
+    clear_prefetch_state_only();
+    PREFETCHED.with(|c| c.borrow_mut().clear());
+    if let Some(aux) = AUX.with(|c| c.borrow().clone()) {
+        let _ = aux.pause();
+        let _ = aux.remove_attribute("src");
+        let _ = aux.load();
+    }
+}
+
+/// `navigator.connection.saveData` 为真时不许预取（省流量模式）
+fn save_data() -> bool {
+    let Some(win) = web_sys::window() else { return false };
+    let nav = win.navigator();
+    let Ok(conn) = js_sys::Reflect::get(&nav, &JsValue::from_str("connection")) else {
+        return false;
+    };
+    if conn.is_undefined() || conn.is_null() {
+        return false;
+    }
+    js_sys::Reflect::get(&conn, &JsValue::from_str("saveData"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// 自测用的轻量计数：只往 `window` 上累加数字，纯观测、不参与业务逻辑。
+fn dbg_count(k: &str) {
+    let Some(win) = web_sys::window() else { return };
+    let cur = js_sys::Reflect::get(win.as_ref(), &JsValue::from_str(k))
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let _ = js_sys::Reflect::set(
+        win.as_ref(),
+        &JsValue::from_str(k),
+        &JsValue::from_f64(cur + 1.0),
+    );
+}
+
+/// 预取时机：**已播 20 秒**或**剩余 ≤ 30 秒**（先到者），且每首只做一次。
+///
+/// 四种边界：
+/// - 队列末尾且非循环：不预取（没有下一首）
+/// - 单曲循环：不预取（ended 只会 seek 回 0）
+/// - 随机播放：现在就抽定下一首并记进 `PLAN`，ended 时照它切（否则两次随机会不一致）
+/// - 列表循环：末尾时预取第 0 首
+fn maybe_prefetch(s: Store, pos: f64) {
+    dbg_count("pf_calls");
+    // SAFETY: 计数器定义在文件下方（dbg_count），这里只做自测观测
+    let Some(cur) = s.current() else { return };
+    if s.queue.get_untracked().len() < 2 || s.mode.get_untracked() == PlayMode::One || save_data() {
+        return;
+    }
+    let dur = s.dur.get_untracked();
+    let soon = pos >= 20.0 || (dur.is_finite() && dur > 0.0 && dur - pos <= 30.0);
+    if !soon {
+        return;
+    }
+    if PREFETCHED.with(|c| c.borrow().as_str() == cur.id.as_str()) {
+        return;
+    }
+    let Some(ni) = pick_next(s, true) else { return };
+    let Some(next) = s.queue.get_untracked().get(ni as usize).cloned() else {
+        return;
+    };
+    let Some(aux) = aux_audio(s) else { return };
+    if AUX_TRACK.with(|c| c.borrow().as_str() == next.id.as_str()) && aux.ready_state() >= 2 {
+        PLAN.with(|c| *c.borrow_mut() = Some((ni, next.id.clone())));
+        PREFETCHED.with(|c| *c.borrow_mut() = cur.id.clone());
+        return;
+    }
+    aux.set_volume(if s.muted.get_untracked() {
+        0.0
+    } else {
+        s.volume.get_untracked()
+    });
+    let _ = aux.set_attribute("preload", "auto");
+    aux.set_src(&stream_url(&next.id));
+    let _ = aux.load();
+    dbg_count("pf_start");
+    AUX_TRACK.with(|c| *c.borrow_mut() = next.id.clone());
+    PLAN.with(|c| *c.borrow_mut() = Some((ni, next.id.clone())));
+    PREFETCHED.with(|c| *c.borrow_mut() = cur.id.clone());
+}
+
+/// 与 `advance` 同一套选曲规则，抽出来给「预取」和「切歌」共用。
+fn pick_next(s: Store, auto: bool) -> Option<i32> {
+    let n = s.queue.get_untracked().len() as i32;
+    if n == 0 {
+        return None;
+    }
+    let mode = s.mode.get_untracked();
+    if auto && mode == PlayMode::One {
+        return None;
+    }
+    let i = s.qindex.get_untracked();
+    let ni = if mode == PlayMode::Shuffle && n > 1 {
+        let r = (js_sys::Math::random() * n as f64).floor() as i32;
+        if r == i {
+            (r + 1) % n
+        } else {
+            r
+        }
+    } else if i + 1 >= n {
+        0
+    } else {
+        i + 1
+    };
+    Some(ni)
+}
+
 
 /// 取 `navigator.mediaSession`；不支持时返回 None（用 Reflect，避开 web-sys 版本差异）
 fn media_session() -> Option<JsValue> {
@@ -311,6 +658,8 @@ pub fn install_media_session(s: Store) {
 /// 载入队列当前位置并开始播放
 pub fn load_current(s: Store) {
     let Some(t) = s.current() else { return };
+    // 手动换歌 / 点播放：预取的东西不再对应目标曲目，立刻丢弃（省一倍流量）
+    clear_prefetch();
     let Some(a) = audio() else { return };
     a.set_src(&stream_url(&t.id));
     let _ = a.load();
@@ -324,6 +673,8 @@ pub fn load_current(s: Store) {
     // 切歌了：立刻把「当前是哪首」落盘，别等 5 秒节流
     crate::persist::save(s);
     report_history(s, &t);
+    // 短曲目：一开始就满足「剩余 ≤30 秒」，这里直接预取
+    maybe_prefetch(s, 0.0);
 }
 
 fn report_history(s: Store, t: &Track) {
@@ -382,8 +733,17 @@ pub fn seek_rel(s: Store, d: f64) {
 }
 
 pub fn apply_volume(s: Store) {
+    let v = if s.muted.get_untracked() {
+        0.0
+    } else {
+        s.volume.get_untracked()
+    };
     if let Some(a) = audio() {
-        a.set_volume(if s.muted.get_untracked() { 0.0 } else { s.volume.get_untracked() });
+        a.set_volume(v);
+    }
+    // 预取元素也要跟着调，否则交接瞬间会「啪」一下变回旧音量
+    if let Some(aux) = AUX.with(|c| c.borrow().clone()) {
+        aux.set_volume(v);
     }
 }
 
@@ -416,37 +776,17 @@ pub fn back(s: Store) {
 
 /// `auto` = 由 ended 触发（单曲循环在这里生效）
 pub fn advance(s: Store, auto: bool) {
-    let n = s.queue.get_untracked().len() as i32;
-    if n == 0 {
+    if s.queue.get_untracked().is_empty() {
         return;
     }
-    let mode = s.mode.get_untracked();
-    if auto && mode == PlayMode::One {
+    if auto && s.mode.get_untracked() == PlayMode::One {
         seek(s, 0.0);
         if let Some(a) = audio() {
             let _ = a.play();
         }
         return;
     }
-    let i = s.qindex.get_untracked();
-    let ni = if mode == PlayMode::Shuffle && n > 1 {
-        let r = (js_sys::Math::random() * n as f64).floor() as i32;
-        if r == i {
-            (r + 1) % n
-        } else {
-            r
-        }
-    } else if i + 1 >= n {
-        if auto && mode == PlayMode::Loop {
-            0
-        } else if i + 1 >= n {
-            0
-        } else {
-            i + 1
-        }
-    } else {
-        i + 1
-    };
+    let Some(ni) = pick_next(s, auto) else { return };
     s.qindex.set(ni);
     load_current(s);
 }
@@ -484,6 +824,7 @@ pub fn remove_at(s: Store, idx: usize) {
 }
 
 pub fn clear_queue(s: Store) {
+    clear_prefetch();
     s.queue.set(Vec::new());
     s.qindex.set(-1);
     s.playing.set(false);
