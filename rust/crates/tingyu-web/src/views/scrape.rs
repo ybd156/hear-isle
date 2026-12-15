@@ -4,7 +4,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde_json::Value;
 
-use crate::api::{self, ScrapeItem, ScrapeResp};
+use crate::api::{self, Album, Artist, ScrapeItem, ScrapeResp, Track};
 use crate::components::icons::Icon;
 use crate::state::store;
 use crate::views::{Empty, ErrLine, PageHead, Spinner};
@@ -154,6 +154,51 @@ fn row_note(it: &ScrapeItem) -> RowNote {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Tracks,
+    Albums,
+    Artists,
+}
+
+impl Kind {
+    fn label(self) -> &'static str {
+        match self {
+            Kind::Tracks => "曲目",
+            Kind::Albums => "专辑",
+            Kind::Artists => "艺术家",
+        }
+    }
+}
+
+/// 列表一次拉多少条。与曲库页分页同量级，够一屏多选，又不至于把整库塞进 DOM。
+const PAGE_LIMIT: usize = 500;
+
+/// 列表里的一行：勾选框 + 标题 + 次要信息。
+fn pick_row(id: String, title: String, sub: String, sel: RwSignal<std::collections::HashSet<String>>) -> AnyView {
+    let id2 = id.clone();
+    let on = Signal::derive(move || sel.get().contains(&id2));
+    view! {
+        <label class="ty-row pick-row" class:on=on>
+            <input
+                type="checkbox"
+                class="pick-cb"
+                prop:checked=move || on.get()
+                on:change=move |_| {
+                    let mut set = sel.get();
+                    if !set.remove(&id) {
+                        set.insert(id.clone());
+                    }
+                    sel.set(set);
+                }
+            />
+            <span class="name">{title}</span>
+            <span class="dim small">{sub}</span>
+        </label>
+    }
+    .into_any()
+}
+
 #[component]
 pub fn Scrape() -> impl IntoView {
     let s = store();
@@ -183,8 +228,59 @@ pub fn Scrape() -> impl IntoView {
     let err = RwSignal::new(String::new());
     let loading = RwSignal::new(false);
 
+    // ── t151：三段 tab（曲目 / 专辑 / 艺术家）+ 列表多选 ──
+    let tab = RwSignal::new(Kind::Tracks);
+    let tracks_v = RwSignal::new(Vec::<Track>::new());
+    let albums_v = RwSignal::new(Vec::<Album>::new());
+    let artists_v = RwSignal::new(Vec::<Artist>::new());
+    let list_loading = RwSignal::new(false);
+    let list_err = RwSignal::new(String::new());
+    let sel_t = RwSignal::new(std::collections::HashSet::<String>::new());
+    let sel_a = RwSignal::new(std::collections::HashSet::<String>::new());
+    let sel_r = RwSignal::new(std::collections::HashSet::<String>::new());
+    let expanding = RwSignal::new(String::new());
+
+    let cur_sel = move || match tab.get() {
+        Kind::Tracks => sel_t,
+        Kind::Albums => sel_a,
+        Kind::Artists => sel_r,
+    };
+    let sel_n = Signal::derive(move || cur_sel().get().len());
+
+    // 换 tab 时按需拉一次列表（切回已加载过的 tab 不再重复请求）。
+    Effect::new(move |_| {
+        let k = tab.get();
+        let empty = match k {
+            Kind::Tracks => tracks_v.get_untracked().is_empty(),
+            Kind::Albums => albums_v.get_untracked().is_empty(),
+            Kind::Artists => artists_v.get_untracked().is_empty(),
+        };
+        if !empty {
+            return;
+        }
+        list_loading.set(true);
+        list_err.set(String::new());
+        spawn_local(async move {
+            match k {
+                Kind::Tracks => match api::tracks(&format!("?limit={PAGE_LIMIT}")).await {
+                    Ok(l) => tracks_v.set(l.items),
+                    Err(e) => list_err.set(e),
+                },
+                Kind::Albums => match api::albums("").await {
+                    Ok(l) => albums_v.set(l.items),
+                    Err(e) => list_err.set(e),
+                },
+                Kind::Artists => match api::artists().await {
+                    Ok(l) => artists_v.set(l.items),
+                    Err(e) => list_err.set(e),
+                },
+            }
+            list_loading.set(false);
+        });
+    });
+
     let run = move || {
-        let id_list: Vec<String> = ids
+        let mut id_list: Vec<String> = ids
             .get()
             .split(|c: char| c == ',' || c == '\n' || c == ' ')
             .map(|s| s.trim().to_string())
@@ -201,9 +297,48 @@ pub fn Scrape() -> impl IntoView {
         }
         let ow = overwrite.get();
         let dr = dry.get();
+        let k = tab.get();
+        let selected: Vec<String> = cur_sel().get_untracked().into_iter().collect();
         loading.set(true);
         err.set(String::new());
         spawn_local(async move {
+            let mut extra: Vec<String> = Vec::new();
+            match k {
+                Kind::Tracks => extra.extend(selected),
+                Kind::Albums | Kind::Artists => {
+                    // 展开放在前端做：服务端已有 `/api/tracks?albumId=|artistId=` 过滤，
+                    // 不必为此新增接口；请求体仍保持 {ids,fields,overwrite,dryRun} 原契约。
+                    // 代价是每个选中项一次列表请求，所以这里逐个展开并把进度显示出来。
+                    let total = selected.len();
+                    for (i, id) in selected.iter().enumerate() {
+                        expanding.set(format!("正在展开 {}/{total}…", i + 1));
+                        let q = match k {
+                            Kind::Albums => {
+                                format!("?albumId={}&limit={PAGE_LIMIT}", crate::util::enc(id))
+                            }
+                            _ => format!("?artistId={}&limit={PAGE_LIMIT}", crate::util::enc(id)),
+                        };
+                        match api::tracks(&q).await {
+                            Ok(l) => extra.extend(l.items.into_iter().map(|t| t.id)),
+                            Err(e) => {
+                                err.set(e);
+                                expanding.set(String::new());
+                                loading.set(false);
+                                return;
+                            }
+                        }
+                    }
+                    expanding.set(String::new());
+                }
+            }
+            id_list.extend(extra);
+            let mut seen = std::collections::HashSet::new();
+            id_list.retain(|x| seen.insert(x.clone()));
+            if id_list.is_empty() {
+                err.set("至少选中一首曲目（或在文本框里粘贴曲目 ID）".into());
+                loading.set(false);
+                return;
+            }
             match api::scrape(&id_list, &fields, ow, dr).await {
                 Ok(v) => resp.set(Some(v)),
                 Err(e) => err.set(e),
@@ -236,6 +371,72 @@ pub fn Scrape() -> impl IntoView {
                 }
             })
             .collect_view()
+    };
+
+    let tab_btn = move |k: Kind| {
+        let active = Signal::derive(move || tab.get() == k);
+        view! {
+            <button
+                class="ty-tab"
+                class:active=active
+                role="tab"
+                aria-selected=move || active.get().to_string()
+                on:click=move |_| tab.set(k)
+            >
+                {k.label()}
+            </button>
+        }
+    };
+
+    let list_rows = move || {
+        let sel = cur_sel();
+        match tab.get() {
+            Kind::Tracks => tracks_v
+                .get()
+                .into_iter()
+                .map(|t| {
+                    let title = if t.title.trim().is_empty() {
+                        t.rel_path.clone()
+                    } else {
+                        t.title.clone()
+                    };
+                    let sub = writer_join(&t.artist, &t.album);
+                    pick_row(t.id, title, sub, sel)
+                })
+                .collect_view()
+                .into_any(),
+            Kind::Albums => albums_v
+                .get()
+                .into_iter()
+                .map(|a| {
+                    let sub = format!(
+                        "{} · {} 首",
+                        if a.artist.is_empty() { "未知艺术家" } else { &a.artist },
+                        a.track_count
+                    );
+                    pick_row(a.id, a.name, sub, sel)
+                })
+                .collect_view()
+                .into_any(),
+            Kind::Artists => artists_v
+                .get()
+                .into_iter()
+                .map(|a| {
+                    let sub = format!("{} 张专辑 · {} 首", a.album_count, a.track_count);
+                    pick_row(a.id, a.name, sub, sel)
+                })
+                .collect_view()
+                .into_any(),
+        }
+    };
+
+    let sel_text = move || {
+        let n = sel_n.get();
+        match tab.get() {
+            Kind::Tracks => format!("已选 {n} 首"),
+            Kind::Albums => format!("已选 {n} 张专辑（开始时展开为其下曲目）"),
+            Kind::Artists => format!("已选 {n} 位艺术家（开始时展开为其下曲目）"),
+        }
     };
 
     let result_rows = move || {
@@ -325,20 +526,48 @@ pub fn Scrape() -> impl IntoView {
         <div class="ty-page">
             <PageHead title="刮削" sub="从在线源刮削曲目元数据" />
 
-            // 空态引导：说明「范围」怎么来（留空 = 全库 / 粘贴曲目 ID），
-            // 跑过一次后不再显示。
-            <Show
-                when=move || ids.get().trim().is_empty() && resp.get().is_none() && !loading.get()
-                fallback=|| ()
-            >
-                <section class="ty-sec">
-                    <div class="empty">
-                        <p class="hint">
-                            "还没指定范围：服务端要求至少一个曲目 ID（空列表会返回「没有选中曲目」）。到「曲目」「专辑」页选中条目后，把曲目 ID 粘到下面的文本框。"
-                        </p>
-                    </div>
-                </section>
-            </Show>
+            <section class="ty-sec">
+                <div class="ty-sec-head">
+                    <h2>"选择范围"</h2>
+                    <span class="dim small">{sel_text}</span>
+                </div>
+                <div class="ty-tabs" role="tablist">
+                    {tab_btn(Kind::Tracks)}
+                    {tab_btn(Kind::Albums)}
+                    {tab_btn(Kind::Artists)}
+                </div>
+                <div class="ty-actions">
+                    <button
+                        class="ty-btn ghost"
+                        on:click=move |_| {
+                            let sig = cur_sel();
+                            let ids: std::collections::HashSet<String> = match tab.get_untracked() {
+                                Kind::Tracks => tracks_v.get_untracked().into_iter().map(|t| t.id).collect(),
+                                Kind::Albums => albums_v.get_untracked().into_iter().map(|a| a.id).collect(),
+                                Kind::Artists => artists_v.get_untracked().into_iter().map(|a| a.id).collect(),
+                            };
+                            sig.set(ids);
+                        }
+                    >
+                        "全选本页"
+                    </button>
+                    <button
+                        class="ty-btn ghost"
+                        on:click=move |_| {
+                            cur_sel().set(Default::default());
+                        }
+                    >
+                        "清空选择"
+                    </button>
+                </div>
+                <Show when=move || list_loading.get() fallback=|| ()>
+                    <Spinner text="载入列表…" />
+                </Show>
+                <ErrLine err=list_err />
+                <Show when=move || !list_loading.get() fallback=|| ()>
+                    <div class="ty-list pick-list">{list_rows}</div>
+                </Show>
+            </section>
 
             <section class="ty-sec">
                 <div class="ty-sec-head">
@@ -363,7 +592,7 @@ pub fn Scrape() -> impl IntoView {
 
             <section class="ty-sec">
                 <div class="ty-sec-head">
-                    <h2>"范围"</h2>
+                    <h2>"补充曲目 ID（可选）"</h2>
                 </div>
                 <Show when=move || prefilled_n != 0 fallback=|| ()>
                     <p class="hint dim">
@@ -372,8 +601,8 @@ pub fn Scrape() -> impl IntoView {
                 </Show>
                 <textarea
                     class="ty-textarea"
-                    rows="4"
-                    placeholder="必填：粘贴曲目 ID（逗号 / 空格 / 换行分隔）"
+                    rows="3"
+                    placeholder="粘贴曲目 ID（逗号 / 空格 / 换行分隔）；与上面勾选的范围合并"
                     prop:value=move || ids.get()
                     on:input=move |ev| ids.set(event_target_value(&ev))
                 ></textarea>
@@ -404,6 +633,9 @@ pub fn Scrape() -> impl IntoView {
             <ErrLine err=err />
             <Show when=move || loading.get() fallback=|| ()>
                 <Spinner text="刮削中…" />
+                <Show when=move || !expanding.get().is_empty() fallback=|| ()>
+                    <p class="dim small">{move || expanding.get()}</p>
+                </Show>
             </Show>
 
             <Show when=move || resp.get().is_some() fallback=|| ()>

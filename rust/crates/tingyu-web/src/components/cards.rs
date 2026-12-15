@@ -5,6 +5,14 @@ use crate::components::icons::{BrandDot, Icon};
 use crate::state::store;
 use crate::util::{album_cover, artist_cover, enc, img_src};
 
+/// 卡片多选态（t151）：`on` 为真时卡片不再跳转，而是切换勾选。
+/// 与曲目表的 `PickCtl` 同一套语义，只是卡片只关心自己的 id。
+#[derive(Clone, Copy)]
+pub struct CardPick {
+    pub on: RwSignal<bool>,
+    pub picked: RwSignal<std::collections::HashSet<String>>,
+}
+
 /// 首页横滑卡片：方形封面 + 播放按钮
 #[component]
 pub fn RailCard(album: Album) -> impl IntoView {
@@ -61,7 +69,7 @@ pub fn RailCard(album: Album) -> impl IntoView {
 }
 
 #[component]
-pub fn AlbumCard(album: Album) -> impl IntoView {
+pub fn AlbumCard(album: Album, #[prop(optional)] pick: Option<CardPick>) -> impl IntoView {
     let cover = album_cover(&album);
     let has_cover = !cover.is_empty();
     let cover_img = cover.clone();
@@ -81,8 +89,59 @@ pub fn AlbumCard(album: Album) -> impl IntoView {
         format!("{} 首", album.track_count)
     };
 
+    // t151：多选态。选中时卡片描边 + 出现勾选框；点击卡片任意处切换勾选，
+    // 不再跳转专辑详情（避免误触离开多选）。
+    let id_flag = album.id.clone();
+    let id_toggle = album.id.clone();
+    let picking = Signal::derive(move || pick.map(|p| p.on.get()).unwrap_or(false));
+    let checked = Signal::derive(move || {
+        pick.map(|p| p.picked.get().contains(&id_flag))
+            .unwrap_or(false)
+    });
+    let toggle = Callback::new(move |_: ()| {
+        if let Some(p) = pick {
+            let mut set = p.picked.get();
+            if !set.remove(&id_toggle) {
+                set.insert(id_toggle.clone());
+            }
+            p.picked.set(set);
+        }
+    });
+    let on_card_click = move |ev: leptos::ev::MouseEvent| {
+        if !picking.get() {
+            return;
+        }
+        ev.prevent_default();
+        // 点在勾选框本身时由 input 的 change 处理，避免切换两次
+        let on_input = ev
+            .target()
+            .and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlInputElement>(t).ok())
+            .is_some();
+        if !on_input {
+            toggle.run(());
+        }
+    };
+    let pick_aria = format!("选择专辑《{name_aria}》");
+
     view! {
-        <a class="card album-card" href=href aria-label=format!("查看专辑《{name_aria}》")>
+        <a
+            class="card album-card"
+            class:picking=picking
+            class:on=checked
+            href=href
+            aria-label=format!("查看专辑《{name_aria}》")
+            aria-pressed=move || if picking.get() { Some(checked.get().to_string()) } else { None }
+            on:click=on_card_click
+        >
+            <Show when=move || picking.get()>
+                <input
+                    type="checkbox"
+                    class="pick-cb"
+                    aria-label=pick_aria.clone()
+                    prop:checked=move || checked.get()
+                    on:change=move |_| toggle.run(())
+                />
+            </Show>
             <div class="rail-cover">
                 <Show
                     when=move || has_cover
