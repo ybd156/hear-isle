@@ -912,30 +912,71 @@ fn range_start(raw: &str) -> Option<u64> {
     a.parse::<u64>().ok()
 }
 
-/// 丢掉流的前 `skip` 个字节（上游不认 Range 时用）。
-fn skip_prefix(
+/// 解析 `bytes=a-b` 的**尾偏移** `b`；`bytes=a-`（开到 EOF）/ 尾段 `bytes=-N` /
+/// 多区间 / 垃圾一律 `None`（交给「切到 EOF」的默认口径）。
+fn range_end(raw: &str) -> Option<u64> {
+    let spec = raw.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (a, b) = spec.split_once('-')?;
+    if a.trim().is_empty() {
+        return None;
+    }
+    let b = b.trim();
+    if b.is_empty() {
+        return None;
+    }
+    b.parse::<u64>().ok()
+}
+
+/// 上游不认 Range 时本地裁切：丢掉前 `skip` 字节，再最多吐 `take` 字节。
+///
+/// `take` 用尽后流自然结束 —— drop 掉的是 reqwest 的 `bytes_stream`，上游连接
+/// 随之中止，所以「只要 1KB 的 seek」不会把整首 5MB 拉完。
+fn slice_stream(
     inner: std::pin::Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>,
     skip: u64,
+    take: Option<u64>,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
-    futures::stream::unfold((inner, skip), |(mut s, mut left)| async move {
-        loop {
-            match s.next().await {
-                None => return None,
-                Some(Err(e)) => return Some((Err(e), (s, left))),
-                Some(Ok(chunk)) => {
-                    if left == 0 {
-                        return Some((Ok(chunk), (s, 0)));
+    futures::stream::unfold(
+        (inner, skip, take),
+        |(mut s, mut left, mut room)| async move {
+            loop {
+                if matches!(room, Some(0)) {
+                    return None;
+                }
+                match s.next().await {
+                    None => return None,
+                    Some(Err(e)) => return Some((Err(e), (s, left, room))),
+                    Some(Ok(chunk)) => {
+                        // 1) 先丢掉前缀
+                        let mut out = chunk;
+                        if left > 0 {
+                            let n = out.len() as u64;
+                            if n <= left {
+                                left -= n;
+                                continue;
+                            }
+                            out = out.slice(left as usize..);
+                            left = 0;
+                        }
+                        // 2) 再按余量截断 —— 两步都要做：同一块里既有前缀又有余量的情况
+                        //    （mock 一次给整段 body、真实上游给大块）最常见。
+                        if let Some(r) = room {
+                            if (r as usize) < out.len() {
+                                room = Some(0);
+                                out = out.slice(..r as usize);
+                                return Some((Ok(out), (s, left, room)));
+                            }
+                            room = Some(r - out.len() as u64);
+                        }
+                        return Some((Ok(out), (s, left, room)));
                     }
-                    let n = chunk.len() as u64;
-                    if n <= left {
-                        left -= n;
-                        continue;
-                    }
-                    return Some((Ok(chunk.slice(left as usize..)), (s, 0)));
                 }
             }
-        }
-    })
+        },
+    )
 }
 
 /// 把上游响应收尾成 `Response`：`head_only` 只回头，否则接上流。
@@ -943,7 +984,7 @@ fn finish_preview(
     b: axum::http::response::Builder,
     resp: reqwest::Response,
     head_only: bool,
-    skip: Option<u64>,
+    slice: Option<(u64, u64)>,
 ) -> Result<Response, PreviewFault> {
     if head_only {
         return b.body(Body::empty()).map_err(PreviewFault::internal);
@@ -953,8 +994,12 @@ fn finish_preview(
             resp.bytes_stream()
                 .map(|r| r.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))),
         );
-    let body = match skip {
-        Some(n) if n > 0 => Body::from_stream(skip_prefix(stream, n)),
+    let body = match slice {
+        Some((skip, end)) => Body::from_stream(slice_stream(
+            stream,
+            skip,
+            Some(end.saturating_sub(skip) + 1),
+        )),
         _ => Body::from_stream(stream),
     };
     b.body(body).map_err(PreviewFault::internal)
@@ -1048,27 +1093,35 @@ async fn preview_proxy(
     }
 
     let from = range.and_then(range_start).unwrap_or(0);
-    if from > 0 {
+    let want_end = range.and_then(range_end);
+    if from > 0 || want_end.is_some() {
         if let Some(total) = upstream_len {
-            if from >= total {
+            let last = total.saturating_sub(1);
+            // 起点在总长之外，或尾偏移小于起点 —— 都是不可满足的区间。
+            if (from > 0 && from >= total) || want_end.map(|e| e < from).unwrap_or(false) {
                 return Response::builder()
                     .status(StatusCode::RANGE_NOT_SATISFIABLE)
                     .header(header::CONTENT_RANGE, format!("bytes */{total}"))
                     .body(Body::empty())
                     .map_err(PreviewFault::internal);
             }
-            let len = total - from;
-            let b = Response::builder()
-                .status(StatusCode::PARTIAL_CONTENT)
-                .header(header::CONTENT_TYPE, &ctype)
-                .header(header::ACCEPT_RANGES, "bytes")
-                .header(header::CACHE_CONTROL, "no-store")
-                .header(
-                    header::CONTENT_RANGE,
-                    format!("bytes {from}-{}/{total}", total - 1),
-                )
-                .header(header::CONTENT_LENGTH, len.to_string());
-            return finish_preview(b, resp, head_only, Some(from));
+            // 上游回 200 说明它没理 Range：本地切。有尾偏移就精确切到尾，
+            // 否则切到 EOF（`bytes=100-` 的老口径不变）。
+            let end = want_end.map(|e| e.min(last)).unwrap_or(last);
+            if from > 0 || end < last {
+                let len = end - from + 1;
+                let b = Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_TYPE, &ctype)
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .header(
+                        header::CONTENT_RANGE,
+                        format!("bytes {from}-{end}/{total}"),
+                    )
+                    .header(header::CONTENT_LENGTH, len.to_string());
+                return finish_preview(b, resp, head_only, Some((from, end)));
+            }
         }
         // 拿不到总长度时宁可不切：给出错误的 Content-Range 比不切更糟。
     }
@@ -1661,17 +1714,6 @@ struct ProxyFault {
 }
 
 impl ProxyFault {
-    /// 本地造响应失败（很少见）：与上游故障区分开，仍按网关错误对外。
-    fn internal(e: impl std::fmt::Display) -> ProxyFault {
-        ProxyFault {
-            status: StatusCode::BAD_GATEWAY,
-            message: format!("试听响应构造失败：{e}"),
-            total: None,
-            retry_after: None,
-            accept_ranges: false,
-        }
-    }
-
     fn of(
         status: StatusCode,
         headers: &HeaderMap,
@@ -2184,6 +2226,19 @@ mod tests {
     }
 
     #[test]
+    fn range_end_parses_only_bounded_numeric_ends() {
+        assert_eq!(range_end("bytes=400-499"), Some(499));
+        assert_eq!(range_end(" bytes=100-499 "), Some(499));
+        assert_eq!(range_end("bytes=0-1023"), Some(1023));
+        // 开到 EOF / 尾段 / 多区间 / 垃圾：都不给尾偏移，走「切到 EOF」。
+        assert_eq!(range_end("bytes=400-"), None);
+        assert_eq!(range_end("bytes=-500"), None);
+        assert_eq!(range_end("bytes=0-10,20-30"), None);
+        assert_eq!(range_end("items=0-10"), None);
+        assert_eq!(range_end("bytes=0-abc"), None);
+    }
+
+    #[test]
     fn direct_url_guard_blocks_internal_targets() {
         // 空配置 = Go `onlineDirectAllowed` 的默认口径：只有内置源站域名，内网默认拒。
         let policy = tingyu_core::online::link::DirectPolicy::default();
@@ -2299,6 +2354,114 @@ mod tests {
         let got = axum::body::to_bytes(out.into_body(), 1 << 20).await.unwrap();
         assert_eq!(got.len(), 600);
         assert_eq!(&got[..], &body[400..]);
+    }
+
+    /// 上游不认 Range、而请求带**尾偏移**时，要精确切到 `b`，别把余下的几 MB 全吐出去。
+    #[tokio::test]
+    async fn preview_slices_exact_tail_when_upstream_ignores_range() {
+        let body: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let resp = raw_response(
+            "200 OK",
+            &[("Content-Type", "audio/mpeg"), ("Accept-Ranges", "none")],
+            &body,
+        );
+        let server = mock::MockServer::start(vec![resp]).await;
+        let client = reqwest::Client::new();
+        let out = preview_proxy(
+            &client,
+            &format!("{}/a.mp3", server.base()),
+            &[],
+            Some("bytes=400-499"),
+            false,
+        )
+        .await
+        .expect("上游不认 Range 时要本地精确切");
+        assert_eq!(out.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            out.headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 400-499/1000")
+        );
+        assert_eq!(
+            out.headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("100")
+        );
+        let got = axum::body::to_bytes(out.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(got.len(), 100);
+        assert_eq!(&got[..], &body[400..500]);
+    }
+
+    /// `bytes=0-N` 也要本地切（起点是 0 不等于「没有 Range」）。
+    #[tokio::test]
+    async fn preview_slices_from_zero_when_upstream_ignores_range() {
+        let body: Vec<u8> = (0..2000u32).map(|i| (i % 251) as u8).collect();
+        let resp = raw_response(
+            "200 OK",
+            &[("Content-Type", "audio/mpeg"), ("Accept-Ranges", "none")],
+            &body,
+        );
+        let server = mock::MockServer::start(vec![resp]).await;
+        let client = reqwest::Client::new();
+        let out = preview_proxy(
+            &client,
+            &format!("{}/a.mp3", server.base()),
+            &[],
+            Some("bytes=0-1023"),
+            false,
+        )
+        .await
+        .expect("bytes=0-N 也要切");
+        assert_eq!(out.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            out.headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 0-1023/2000")
+        );
+        assert_eq!(
+            out.headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("1024")
+        );
+        let got = axum::body::to_bytes(out.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(got.len(), 1024);
+        assert_eq!(&got[..], &body[..1024]);
+    }
+
+    /// 尾偏移越过 EOF 时按总长截断（RFC 9110 §14.1.2），不报错也不多吐。
+    #[tokio::test]
+    async fn preview_clamps_tail_past_eof_when_upstream_ignores_range() {
+        let body: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let resp = raw_response(
+            "200 OK",
+            &[("Content-Type", "audio/mpeg"), ("Accept-Ranges", "none")],
+            &body,
+        );
+        let server = mock::MockServer::start(vec![resp]).await;
+        let client = reqwest::Client::new();
+        let out = preview_proxy(
+            &client,
+            &format!("{}/a.mp3", server.base()),
+            &[],
+            Some("bytes=900-999999"),
+            false,
+        )
+        .await
+        .expect("尾偏移越界要截断");
+        assert_eq!(out.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            out.headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 900-999/1000")
+        );
+        let got = axum::body::to_bytes(out.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(got.len(), 100);
+        assert_eq!(&got[..], &body[900..]);
     }
 
     #[tokio::test]
