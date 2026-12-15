@@ -503,4 +503,75 @@ mod tests {
         drop(lock);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // ------------------------------------------------ 真·第二实例（子进程）
+
+    /// 子进程专用入口：父测试设 `TINGYU_T103_CHILD_DIR` 后把它拉起来。
+    ///
+    /// 走的是 `main` 用的同一条 `acquire()`，失败时用 `into_message()` 生成
+    /// 与 `fatal()` 相同的 (reason, detail) 并以 **退出码 2** 结束 —— 于是
+    /// 「第二实例会不会明确失败、失败有没有原因」被钉进自动化测试，
+    /// 而不是只靠一次手工真机记录。没设环境变量时它是个空测试（正常跑不受影响）。
+    #[test]
+    fn child_helper_exits_2_when_dir_is_held() {
+        let Ok(dir) = std::env::var("TINGYU_T103_CHILD_DIR") else {
+            return;
+        };
+        let path = Path::new(&dir);
+        match acquire(path, "127.0.0.1:9") {
+            Ok(()) => {
+                println!("CHILD_ACQUIRED");
+                release_current();
+                std::process::exit(0);
+            }
+            Err(e) => {
+                let (reason, detail) = e.into_message(path);
+                println!("CHILD_BUSY {reason}：{detail}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    /// 父进程握着锁 → 起一个**真子进程**去拿同一目录 → 必须非 0 退出且说清原因。
+    #[test]
+    fn second_instance_as_child_process_exits_nonzero_with_reason() {
+        let dir = tmp("child");
+        let held = lock_dir(&dir, "127.0.0.1:1000").expect("父进程应先拿到锁");
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "instlock::tests::child_helper_exits_2_when_dir_is_held",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("TINGYU_T103_CHILD_DIR", &dir)
+            .output()
+            .expect("应当能起子进程");
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "第二个实例必须以退出码 2 结束（与 fatal() 一致）：stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            stdout.contains("数据目录已被另一个听屿实例占用"),
+            "失败原因必须写清楚：{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("pid={}", std::process::id())),
+            "要报出占用者 pid（父进程就是持有者）：{stdout}"
+        );
+        assert!(
+            stdout.contains("127.0.0.1:1000"),
+            "要报出占用者监听地址：{stdout}"
+        );
+        assert!(!stdout.contains("CHILD_ACQUIRED"), "子进程不该拿到锁：{stdout}");
+
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
