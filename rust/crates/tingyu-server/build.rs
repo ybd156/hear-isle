@@ -119,7 +119,24 @@ fn main() {
         .parent()
         .map(|p| p.join("tingyu-web").join("dist"))
         .unwrap_or_else(|| PathBuf::from("tingyu-web/dist"));
+    // 先声明「要盯哪些路径」，再谈探测结果 —— 这一组必须在**所有分支**都发出。
+    //
+    // 为什么不能只依赖下面那句目录声明：`rerun-if-changed` 只在**发出它的那次运行**
+    // 里被 cargo 记进指纹；如果某个分支（比如缺 dist 的 early-return）少发，那次
+    // 运行之后 cargo 就不再盯 dist 了，于是「先无 dist、后有 dist」这种切换永远
+    // 不会触发重跑，二进制一直停在 `has_web_dist` 的旧状态。
+    // 同理，逐文件声明是为了让「只是某个产物被替换」也能精确触发（目录扫的是
+    // 递归 mtime，逐文件是同一批路径的显式版本，两者不冲突）。
     println!("cargo:rerun-if-changed={}", dist.display());
+    for name in [
+        "index.html",
+        "tingyu-web_bg.wasm",
+        "tingyu-web.js",
+        "manifest.json",
+        "favicon.svg",
+    ] {
+        println!("cargo:rerun-if-changed={}", dist.join(name).display());
+    }
 
     // 入口页是「这份 dist 是否可用」的判据：只有 wasm 没有 index.html 说明
     // trunk 跑到一半，同样按缺失处理。
@@ -138,6 +155,11 @@ fn main() {
         return;
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
+    // 清单里每个真被 `include_bytes!` 的文件都单独声明一次：断言「dist 变了必重嵌」
+    // 要盯的就是这批路径（上面那组固定名只是兜底，保证缺 dist 的分支也扫得到）。
+    for (_, abs) in &files {
+        println!("cargo:rerun-if-changed={}", abs.display());
+    }
 
     let mut body = String::from(
         "// 由 build.rs 生成：Leptos dist 的编译期内嵌清单，请勿手改。\n\
