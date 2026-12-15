@@ -620,6 +620,44 @@ pub async fn put_settings(
     }
 }
 
+/// 未配置文件日志时 `note` 的人话（本任务 t154 指定文案，前端可直接展示）。
+pub const LOGS_NOTE_UNCONFIGURED: &str = "未启用文件日志（设 SY_LOG 后重启）";
+/// 配了文件、但文件还没产生内容（首次写入后才出现）。
+pub const LOGS_NOTE_NOT_BORN: &str = "日志文件还没产生内容（首次写入后出现）";
+
+/// `/api/logs` 的统一响应体。
+///
+/// **为什么要兼容两套字段**：同一份 JSON 有两个读法，谁都不能弄坏。
+/// - 前端日志页 `LogsResp`（`rust/crates/tingyu-web/src/api.rs:1428`）读 `lines`/`enabled`/`path`；
+/// - t154 起的汇总读法读 `items`/`total`/`configured`/`note`（`items` 与 `lines` 同源同值）。
+///
+/// 代价是 `lines` 被复制一次（≤2000 行的字符串数组，单次约几十 KB）。刻意选复制而不是
+/// 让前端改字段：t150 正在改前端，服务端字段只加不减是两端唯一安全的顺序。
+fn logs_payload(
+    lines: Vec<String>,
+    enabled: bool,
+    configured: bool,
+    path: &str,
+    note: &str,
+) -> Value {
+    let total = lines.len();
+    json!({
+        "lines": lines.clone(),
+        "enabled": enabled,
+        "path": path,
+        "items": lines,
+        "total": total,
+        "configured": configured,
+        "note": note,
+    })
+}
+
+/// `GET /api/logs?lines=N`：tail 文件日志。
+///
+/// **未配置文件日志不是错误**：设置页把非 2xx 渲染成红色错误横幅（读的是 `Err(e)` 分支），
+/// 而「没开文件日志」只是配置状态 —— 所以这里回 **200 + 空列表 + `configured:false`**，
+/// 由界面按 `configured`/`note` 显示提示。配了文件但文件还没产生内容同理（`configured:true`）。
+/// 真正的读盘失败（权限/IO）仍是 400，那不是配置状态。
 pub async fn logs(
     State(st): State<St>,
     headers: HeaderMap,
@@ -629,11 +667,42 @@ pub async fn logs(
     admin(&st, &headers, &method, &q)?;
     let tail = crate::util::q_int_opt(&q, "lines").unwrap_or(200);
     let tail = tail.clamp(1, 2000) as usize;
-    let Some(log_path) = st.cfg.log_file.clone() else {
-        return Err(ApiError::bad_request("日志文件未配置"));
+    // ① 没配（或配了空串）：200 空列表，configured:false。
+    let Some(log_path) = st
+        .cfg
+        .log_file
+        .clone()
+        .filter(|p| !p.as_os_str().is_empty())
+    else {
+        return Ok(ok(logs_payload(
+            Vec::new(),
+            false,
+            false,
+            "",
+            LOGS_NOTE_UNCONFIGURED,
+        )));
     };
+    // ② 配了：正常 tail。文件还没产生时 `Ops::logs` 自己回 enabled=false + 空行。
     match st.ops.logs(&log_path, tail) {
-        Ok(v) => Ok(ok(v)),
+        Ok(v) => {
+            let path = v
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let enabled = v.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            let lines: Vec<String> = v
+                .get("lines")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|s| s.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let note = if enabled { "" } else { LOGS_NOTE_NOT_BORN };
+            Ok(ok(logs_payload(lines, enabled, true, &path, note)))
+        }
         Err(e) => Err(ApiError::bad_request(e)),
     }
 }
@@ -1031,5 +1100,123 @@ mod tests {
             json!({"tracks": [], "albums": [], "artists": [], "playlists": []}).to_string(),
             r#"{"albums":[],"artists":[],"playlists":[],"tracks":[]}"#
         );
+    }
+
+    // ── t154：`/api/logs` 未启用文件日志 = 200 空列表，不是错误横幅 ──────────
+
+    /// 起一个最小实例 + 登录，返回 `(router, token, data_dir)`。
+    ///
+    /// `log_file` 由调用方给：测的就是「配置了 / 没配置」两支。
+    async fn logs_harness(
+        tag: &str,
+        log_file: Option<std::path::PathBuf>,
+    ) -> (axum::Router, String, std::path::PathBuf) {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tingyu-logs-{tag}-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(4)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时数据目录");
+        let mut cfg = crate::config::Config::default();
+        cfg.data_dir = dir.clone();
+        cfg.admin_name = "admin".to_string();
+        cfg.admin_pass = "admin12345".to_string();
+        cfg.log_file = log_file;
+        let st = Arc::new(
+            crate::state::AppState::boot(cfg)
+                .await
+                .expect("boot 应成功"),
+        );
+        let app = crate::build_router(st.clone());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/auth/login")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"username":"admin","pw":"admin12345"}"#))
+            .expect("造登录请求");
+        let resp = app.clone().oneshot(req).await.expect("登录应有响应");
+        let bytes = resp.into_body().collect().await.expect("读 body").to_bytes();
+        let v: Value = serde_json::from_slice(&bytes).expect("登录回 JSON");
+        let token = v["data"]["token"]
+            .as_str()
+            .expect("登录应回 token")
+            .to_string();
+        (app, token, dir)
+    }
+
+    /// 打一次 `GET /api/logs?lines=400`（就是设置页日志面板的那次请求）。
+    async fn fetch_logs(app: axum::Router, token: &str) -> (u16, Value) {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let req = Request::builder()
+            .uri("/api/logs?lines=400")
+            .header("cookie", format!("ty_token={token}"))
+            .body(Body::empty())
+            .expect("造请求");
+        let resp = app.oneshot(req).await.expect("取响应");
+        let status = resp.status().as_u16();
+        let bytes = resp.into_body().collect().await.expect("读 body").to_bytes();
+        (status, serde_json::from_slice(&bytes).expect("日志接口回 JSON"))
+    }
+
+    #[tokio::test]
+    async fn logs_without_log_file_is_200_empty_not_error() {
+        let (app, token, dir) = logs_harness("unset", None).await;
+        let (status, v) = fetch_logs(app, &token).await;
+        let d = &v["data"];
+        assert_eq!(status, 200, "未配置日志文件不是错误，必须是 200：{v}");
+        assert_eq!(d["configured"], json!(false), "configured 必须是 false：{v}");
+        assert_eq!(d["items"], json!([]), "items 必须是空数组：{v}");
+        assert_eq!(d["total"], json!(0), "total 必须是 0：{v}");
+        // 旧字段一个不少（前端日志页读的是这三个）。
+        assert_eq!(d["lines"], json!([]), "lines 必须仍为空数组：{v}");
+        assert_eq!(d["enabled"], json!(false), "enabled 必须是 false：{v}");
+        assert_eq!(d["path"], json!(""), "path 必须为空串：{v}");
+        assert_eq!(
+            d["note"],
+            json!(LOGS_NOTE_UNCONFIGURED),
+            "note 必须是人话提示：{v}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn logs_with_configured_but_missing_file_is_200_configured_true() {
+        // 专门放在不存在的子目录：`boot` 若顺手建了文件，就在 boot 之后删掉，
+        // 确保测的正是「配了路径、但文件还没产生」这一支。
+        let probe = std::env::temp_dir().join(format!(
+            "tingyu-logs-probe-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(4)
+        ));
+        let path = probe.join("nested").join("tingyu.log");
+        let (app, token, dir) = logs_harness("configured", Some(path.clone())).await;
+        let _ = std::fs::remove_file(&path);
+        assert!(!path.is_file(), "前提：这一刻日志文件不存在");
+
+        let (status, v) = fetch_logs(app, &token).await;
+        let d = &v["data"];
+        assert_eq!(status, 200, "文件没产生也不是错误：{v}");
+        assert_eq!(d["configured"], json!(true), "configured 必须是 true：{v}");
+        assert_eq!(d["items"], json!([]), "items 必须是空数组：{v}");
+        assert_eq!(d["total"], json!(0), "total 必须是 0：{v}");
+        assert_eq!(d["enabled"], json!(false), "enabled 跟着文件状态走：{v}");
+        assert_eq!(
+            d["note"],
+            json!(LOGS_NOTE_NOT_BORN),
+            "note 必须说明文件还没产生：{v}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&probe);
     }
 }
