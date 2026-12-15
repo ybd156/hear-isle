@@ -32,6 +32,7 @@ pub fn login(s: Store, user: String, pw: String) {
                     r.user
                 }));
                 s.admin.set(r.admin);
+                s.auth_ready.set(true);
                 s.toast(if r.weak_pw {
                     "登录成功，建议尽快改密码"
                 } else {

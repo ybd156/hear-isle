@@ -1251,3 +1251,12 @@
     font-size: 0.8125rem;
     color: var(--muted);
 }
+
+/* ---- t120：管理入口门禁 / 未登录整页 / 播放条封面占位 ---- */
+/* 未登录时壳不渲染，登录页自己撑满视口并居中（原来它在 .ty-main 里蹭 padding） */
+.ty-login-page{min-height:100dvh;display:grid;place-items:center;padding:var(--sp-5);background:var(--surface);overflow:auto}
+/* 侧栏「管理」分组标题：只在管理员可见，刻意做得克制（小字 + 次级色） */
+.ty-nav-sep{margin:var(--sp-3) 0 var(--sp-1);padding:0 var(--sp-2);font-size:.6875rem;letter-spacing:.08em;color:var(--content-secondary)}
+/* 播放条封面占位：无封面 / 封面 404 时显示，纯 CSS 画的音符，不依赖外部图片 */
+.pl-cover{position:relative}
+.pl-cover-ph{position:absolute;inset:0;display:grid;place-items:center;background:linear-gradient(135deg,var(--surface-sunken),var(--accent-wash));color:var(--content-secondary);font-size:1.25rem;line-height:1}

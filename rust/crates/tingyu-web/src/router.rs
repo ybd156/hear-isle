@@ -35,6 +35,16 @@ impl Default for Route {
     }
 }
 
+/// 管理类页面：非管理员即便手敲 hash 也不许进（侧栏也不给入口）。
+/// 口径：凡是「改库 / 动磁盘 / 调在线源 / 看服务端日志」的页面都算管理，
+/// 纯播放与浏览（首页、专辑、艺术家、曲目、收藏、歌单、最近、在线搜索）不算。
+pub fn admin_only(r: &Route) -> bool {
+    matches!(
+        r,
+        Route::Folders { .. } | Route::Scrape | Route::Downloads | Route::Logs | Route::Settings(_)
+    )
+}
+
 fn rest_after<'a>(h: &'a str, prefix: &str) -> Option<&'a str> {
     h.strip_prefix(prefix)
 }

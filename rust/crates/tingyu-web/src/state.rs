@@ -76,6 +76,9 @@ impl PlayMode {
 pub struct Store {
     pub user: RwSignal<Option<String>>,
     pub admin: RwSignal<bool>,
+    /// `/api/auth/me` 的结论是否已经拿到。路由守卫要等它——否则 admin 深链
+    /// `#/settings` 会在 me 返回前被当成普通用户踢回首页。
+    pub auth_ready: RwSignal<bool>,
     pub route: RwSignal<Route>,
     pub queue: RwSignal<Vec<Track>>,
     pub qindex: RwSignal<i32>,
@@ -111,6 +114,7 @@ impl Store {
         Store {
             user: RwSignal::new(None),
             admin: RwSignal::new(false),
+            auth_ready: RwSignal::new(false),
             route: RwSignal::new(Route::Home),
             queue: RwSignal::new(Vec::new()),
             qindex: RwSignal::new(-1),
@@ -264,6 +268,7 @@ impl Store {
         ls_del(TOKEN_KEY);
         self.user.set(None);
         self.admin.set(false);
+        self.admin.set(false);
         self.queue.set(Vec::new());
         self.qindex.set(-1);
         self.playing.set(false);
@@ -371,10 +376,12 @@ pub fn bootstrap(s: Store) {
                 Ok(me) => {
                     s.user.set(Some(me.user));
                     s.admin.set(me.admin);
+                    s.auth_ready.set(true);
                 }
                 Err(_) => {
                     api::set_token("");
                     ls_del(TOKEN_KEY);
+                    s.auth_ready.set(true);
                 }
             }
         }
