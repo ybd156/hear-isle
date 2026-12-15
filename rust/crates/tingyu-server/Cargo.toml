@@ -30,6 +30,9 @@ reqwest.workspace = true
 # 备份归档：自己拼 zip（离线 registry 里没有 zip crate），读 deflate 用 flate2。
 flate2 = "1"
 crc32fast = "1"
+# 封面缩略图（t133）：只开 png/jpeg/webp 三个编解码；default-features=false
+# 关掉 avif/tiff/dds 等一大票解码器，编译时间与二进制体积都省一半以上。
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 # 流式响应体（音频 Range / 转码管道）。
 http-body-util = "0.1"
 tokio-util = { version = "0.7", features = ["io"] }
