@@ -1,7 +1,7 @@
 # 听屿 · 一夜改动验收包（2026-12-15 早）
 
 > 给"睡了一夜、只想知道能不能用"的人。工程细节在 `docs/acceptance.md` 与各任务报告里，这里只讲**你明天打开会看到什么**。
-> 本轮二进制：`target\debug\tingyu.exe` **29,645,312 B** / `2026-12-15 08:42:34`（debug 构建 + release 前端）；**出货用的 `target\release\tingyu.exe` 8,607,232 B / 09:04:33**，同源同 dist，e2e 同样 `TOTAL=144 PASS=138 FAIL=0 SKIP=6` → **RESULT: PASS**。
+> 本轮二进制：`target\debug\tingyu.exe` **29,645,312 B** / `2026-12-15 08:42:34`（debug 构建 + release 前端，t113 验收用的就是它）；**出货用的 `target\release\tingyu.exe` 8,607,232 B / 09:16:57**——对比度修复后重编，内嵌修复后的同一份 dist。08:42:34 之后再无别的 debug 包；`09:04:33` 那个同尺寸 release 包是**修复前**构建，已被 09:16:57 取代，不要拿它当出货件。
 > 全量 e2e：`TOTAL=144 PASS=138 FAIL=0 SKIP=6` → **RESULT: PASS**。
 
 ## 一、首屏三行结论
@@ -85,9 +85,9 @@
 ## 八、本轮数字（可复核）
 
 - **dist 三项**：`index.html` 14,099 B / sha256[:16] `6122F2E66EAF1576`；`tingyu-web.js` 52,656 B / `2B9CB899058F80D7`；`tingyu-web_bg.wasm` 2,170,739 B / `999A80AB4C453243`。
-- **web-meta**（`GET /api/system/web-meta`，Bearer token）：`embedded=true`、`source=dist`、`wasmSha=999a80ab4c453243…`、`indexSha=6122f2e66eaf1576…`、`jsSha=2b9cb899058f80d7…`、`files=14`、`bytes=2,434,088`（CSS 修复后重编，+107 B；9 个 CSS 共 195,378 B）；`builtAt=2026-12-15T01:14:33Z`（=09:14:33）；`GET /` 14,099 B、`GET /tingyu-web.js` 52,656 B，与磁盘一致。
+- **web-meta**（`GET /api/system/web-meta`，Bearer token）：`embedded=true`、`source=dist`、`wasmSha=999a80ab4c453243…`、`indexSha=6122f2e66eaf1576…`、`jsSha=2b9cb899058f80d7…`、`files=14`、`bytes=2,434,088`（CSS 修复后重编，+107 B；9 个 CSS 共 195,378 B）；`builtAt=2026-12-15T01:14:33Z`（=09:14:33）；`GET /` 14,099 B、`GET /tingyu-web.js` 52,656 B，与**当时那份 dist** 一致（对应 09:14:33 的 release 构建；工作区 dist 后来被 t122 等前端任务重建为 dev 包，拿现在的磁盘文件按本行核对会不一致——核对前先看 `builtAt`）。
 - **e2e**：`TOTAL=144 PASS=138 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0 (56.7s)` → `RESULT: PASS`；`web-meta` 组 `[PASS] 内嵌 dist == 磁盘 dist`（三行 sha 逐项相等）；`EXE_BYTES=29645312`、`EXE_MTIME=2026-12-15 08:42:34`、`GIT_DIRTY_COUNT=0`。
-- **purity**：`PURITY|files=52|handlers=178|hits=0`。
+- **purity**：`PURITY|files=52|handlers=178|hits=0`（09:16 出货包那一轮；此后前端文件有增删，当前树已是 `files=53`，判据仍是 `hits=0`）。
 - **体积对照（为什么 exe 从 119 MB 变 29 MB）**：release wasm **2,170,739 B** vs 昨夜 dev 包 **92,309,914 B** vs 上一版 release **2,162,430 B**——40× 差距来自 debug 符号与未优化代码，不是功能差异；这也是"确实换成了 release 前端"的物证。
 - **出货二进制（release profile）**：`target\release\tingyu.exe` **8,607,232 B @09:16:57**（CSS 修复后重编；字节数与前一版巧合相同，但用 `Select-String` 扫二进制可命中 `#c62828`/`--signal-fill`、命中 0 次 `--ink-3`，证明嵌的是新 CSS），内嵌同一份 dist（`web-meta` 三行 sha 同样逐项相等），`run-e2e.ps1 -SkipBuild -Exe …\release\tingyu.exe` → `TOTAL=144 PASS=138 FAIL=0 SKIP=6 (57.3s)`、`RESULT: PASS`。debug 29 MB / release 8.6 MB 的差别是调试信息与未优化代码，不是两套功能。
 
