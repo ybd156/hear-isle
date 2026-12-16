@@ -7,8 +7,49 @@ use crate::api::{self, LxScripts};
 use crate::components::icons::Icon;
 use crate::logic::settings as settings_logic;
 use crate::state::store;
-use crate::views::settings::patch;
+use crate::views::settings::{patch, select_options};
 use crate::views::{Empty, ErrLine, Spinner};
+
+/// 试听音质（t161）：服务端 `previewQuality` 只收 `auto` / `320k` / `128k`。
+/// 之前前端写的是 `128k` / `320k` / `flac`——既没有 `auto`（库里默认值，于是下拉空白），
+/// 又有服务端不认的 `flac`（选了就 400「试听音质只能是 auto / 320k / 128k」）。
+const PREVIEW_QUALITIES: &[(&str, &str)] = &[
+    ("auto", "自动（按音源可用）"),
+    ("320k", "320k"),
+    ("128k", "128k"),
+];
+
+/// 歌词优先级（t161）：服务端 `lyricPrefer` 只收
+/// `auto` / `netease` / `qq` / `kugou` / `kuwo` / `migu`。
+/// 之前前端写的是 `local` / `online` / `auto`，前两个服务端不认（选了就 400）。
+const LYRIC_PREFERS: &[(&str, &str)] = &[
+    ("auto", "自动（本地歌词优先）"),
+    ("netease", "网易云优先"),
+    ("qq", "QQ 音乐优先"),
+    ("kugou", "酷狗优先"),
+    ("kuwo", "酷我优先"),
+    ("migu", "咪咕优先"),
+];
+
+/// 优先源（t161）：单值枚举，空串 = 不限（服务端 `preferSource` 允许空串）。
+/// 原来是个文本框（placeholder「例如 netease,qq」），而服务端只收单值，填了就 400。
+const PREFER_SOURCES: &[(&str, &str)] = &[
+    ("", "自动（不限）"),
+    ("netease", "网易云音乐"),
+    ("qq", "QQ 音乐"),
+    ("kugou", "酷狗音乐"),
+    ("kuwo", "酷我音乐"),
+    ("migu", "咪咕音乐"),
+];
+
+/// 优先格式（t161）：单值枚举，空串 = 不限（服务端 `preferFormat` 允许空串）。
+const PREFER_FORMATS: &[(&str, &str)] = &[
+    ("", "自动（不限）"),
+    ("flac", "FLAC 无损"),
+    ("mp3-320", "MP3 320k"),
+    ("mp3-128", "MP3 128k"),
+    ("any", "任意（不挑格式）"),
+];
 
 #[component]
 pub fn Sources() -> impl IntoView {
@@ -329,6 +370,28 @@ pub fn Sources() -> impl IntoView {
         text
     };
 
+    // t161：下拉的「当前值」读的是 `s.settings`（不是本页的 `resp`）——`save_keyed`
+    // 保存成功后只刷新 `s.settings`、不 bump `s.reload`，读 `resp` 的话 `prop:value`
+    // 会在保存后把下拉拨回旧值（服务端已经是新值，界面却显示旧的）。
+    // 同时读一下 `settings_err`：保存被服务端拒绝时 `s.settings` 不变，靠这次重算
+    // 把 `prop:value` 与选项重新求值，DOM 才会回落到服务端仍生效的值。
+    let cur_prefer_source = move || {
+        let _ = s.settings_err.get();
+        s.settings.get().prefer_source
+    };
+    let cur_prefer_format = move || {
+        let _ = s.settings_err.get();
+        s.settings.get().prefer_format
+    };
+    let cur_preview_quality = move || {
+        let _ = s.settings_err.get();
+        s.settings.get().preview_quality
+    };
+    let cur_lyric_prefer = move || {
+        let _ = s.settings_err.get();
+        s.settings.get().lyric_prefer
+    };
+
     view! {
         <div class="ty-settings">
             <ErrLine err=err />
@@ -378,45 +441,47 @@ pub fn Sources() -> impl IntoView {
                 </div>
                 <div class="ty-field">
                     <label for="st-sources-2">"优先源"</label>
-                    <input id="st-sources-2"
-                        type="text"
-                        placeholder="例如 netease,qq"
-                        prop:value=move || resp.get().map(|r| r.settings.prefer_source).unwrap_or_default()
+                    <select id="st-sources-2"
+                        class="ty-select"
+                        prop:value=move || cur_prefer_source()
                         on:change=move |ev| set("preferSource", serde_json::json!(event_target_value(&ev)))
-                    />
+                    >
+                        {move || select_options(cur_prefer_source(), PREFER_SOURCES)}
+                    </select>
+                    <crate::views::settings::FieldErr key="preferSource" />
                 </div>
                 <div class="ty-field">
                     <label for="st-sources-3">"优先格式"</label>
-                    <input id="st-sources-3"
-                        type="text"
-                        placeholder="例如 flac,mp3"
-                        prop:value=move || resp.get().map(|r| r.settings.prefer_format).unwrap_or_default()
+                    <select id="st-sources-3"
+                        class="ty-select"
+                        prop:value=move || cur_prefer_format()
                         on:change=move |ev| set("preferFormat", serde_json::json!(event_target_value(&ev)))
-                    />
+                    >
+                        {move || select_options(cur_prefer_format(), PREFER_FORMATS)}
+                    </select>
+                    <crate::views::settings::FieldErr key="preferFormat" />
                 </div>
                 <div class="ty-field">
                     <label for="st-sources-4">"试听音质"</label>
                     <select id="st-sources-4"
                         class="ty-select"
-                        prop:value=move || resp.get().map(|r| r.settings.preview_quality).unwrap_or_default()
+                        prop:value=move || cur_preview_quality()
                         on:change=move |ev| set("previewQuality", serde_json::json!(event_target_value(&ev)))
                     >
-                        <option value="128k">"128k"</option>
-                        <option value="320k">"320k"</option>
-                        <option value="flac">"无损"</option>
+                        {move || select_options(cur_preview_quality(), PREVIEW_QUALITIES)}
                     </select>
+                    <crate::views::settings::FieldErr key="previewQuality" />
                 </div>
                 <div class="ty-field">
                     <label for="st-sources-5">"歌词优先级"</label>
                     <select id="st-sources-5"
                         class="ty-select"
-                        prop:value=move || resp.get().map(|r| r.settings.lyric_prefer).unwrap_or_default()
+                        prop:value=move || cur_lyric_prefer()
                         on:change=move |ev| set("lyricPrefer", serde_json::json!(event_target_value(&ev)))
                     >
-                        <option value="local">"本地优先"</option>
-                        <option value="online">"在线优先"</option>
-                        <option value="auto">"自动"</option>
+                        {move || select_options(cur_lyric_prefer(), LYRIC_PREFERS)}
                     </select>
+                    <crate::views::settings::FieldErr key="lyricPrefer" />
                 </div>
                 <div class="ty-field">
                     <label for="st-sources-6">"只用 LX 脚本源"</label>

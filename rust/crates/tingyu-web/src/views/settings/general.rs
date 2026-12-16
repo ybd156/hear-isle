@@ -8,7 +8,7 @@ use crate::components::icons::Icon;
 use crate::logic::account;
 use crate::logic::settings as settings_logic;
 use crate::state::store;
-use crate::views::settings::patch;
+use crate::views::settings::{patch, select_options};
 use crate::views::{ErrLine, Spinner};
 
 /// 自动扫描间隔（t158）：值必须是服务端 `valid_duration` 认的写法——关闭是 `0`
@@ -52,30 +52,6 @@ const BITRATES: &[(&str, &str)] = &[
 
 /// 转码格式（t158）：服务端只收 `mp3` / `aac`，原来的 `opus` 会被 400 挡回来。
 const TRANSCODE_FORMATS: &[(&str, &str)] = &[("mp3", "MP3"), ("aac", "AAC")];
-
-/// 生成一组 `<option>`，每项自带 `selected`（t158 修「下拉空白」）。
-///
-/// 旧写法只给 `<select>` 设 `prop:value`，选项是 `collect_view` 动态渲染的：
-/// 值先设、选项后到，`<select>` 匹配不到就显示空白（`scanInterval=30m` 与
-/// `deleteMode=ask` 都是这个原因）。这里把当前值也作为重建依赖，并在当前值
-/// 不在候选表里时补一条「（当前值）」，避免库里有自定义值时又变空白。
-fn select_options(cur: String, items: &[(&str, &str)]) -> AnyView {
-    let mut list: Vec<(String, String)> = items
-        .iter()
-        .map(|(v, l)| (v.to_string(), l.to_string()))
-        .collect();
-    if !cur.is_empty() && !list.iter().any(|(v, _)| *v == cur) {
-        list.push((cur.clone(), format!("{cur}（当前值）")));
-    }
-    list.into_iter()
-        .map(|(v, label)| {
-            let on = v == cur;
-            let val = v.clone();
-            view! { <option value=val selected=on>{label}</option> }.into_any()
-        })
-        .collect_view()
-        .into_any()
-}
 
 #[component]
 pub fn General() -> impl IntoView {

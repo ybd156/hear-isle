@@ -53,6 +53,38 @@ pub fn patch(s: Store, key: &str, val: serde_json::Value) {
     settings_logic::save_keyed(s, key, serde_json::json!({ key: val }));
 }
 
+/// 生成一组 `<option>`，每项自带 `selected`（t158 修「下拉空白」，t161 起为
+/// general / sources / playback 三页共用）。
+///
+/// 旧写法只给 `<select>` 设 `prop:value`，选项是 `collect_view` 动态渲染的：
+/// 值先设、选项后到，`<select>` 匹配不到就显示空白（`scanInterval=30m`、
+/// `deleteMode=ask`、播放页的速率/睡眠/阈值/每页条数都是这个原因）。
+/// 这里让每个 `<option>` 自带 `selected`，并在当前值不在候选表里时补一条
+/// 「（当前值）」，避免库里有自定义值时又变空白。
+pub fn select_options(cur: String, items: &[(&str, &str)]) -> AnyView {
+    let owned: Vec<(String, String)> = items
+        .iter()
+        .map(|(v, l)| (v.to_string(), l.to_string()))
+        .collect();
+    select_options_owned(cur, &owned)
+}
+
+/// 同 [`select_options`]，但候选标签是运行时拼出来的（例如 `format!("{v}×")`）。
+pub fn select_options_owned(cur: String, items: &[(String, String)]) -> AnyView {
+    let mut list: Vec<(String, String)> = items.to_vec();
+    if !cur.is_empty() && !list.iter().any(|(v, _)| *v == cur) {
+        list.push((cur.clone(), format!("{cur}（当前值）")));
+    }
+    list.into_iter()
+        .map(|(v, label)| {
+            let on = v == cur;
+            let val = v.clone();
+            view! { <option value=val selected=on>{label}</option> }.into_any()
+        })
+        .collect_view()
+        .into_any()
+}
+
 /// 这个字段当前是否处于保存失败状态（t144 字段级提示）。
 ///
 /// 返回 true 时输入框应带 `aria-invalid="true"`，并且 `<FieldErr />` 会显示
