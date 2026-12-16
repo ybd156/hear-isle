@@ -459,6 +459,9 @@ pub fn Online() -> impl IntoView {
 
     // t167：在线搜歌单（按关键词）。选中的源里逐个搜，结果带 source 以便点进详情。
     let do_pl_search = move || {
+        if pl_busy.get_untracked() {
+            return;
+        }
         let term = pl_kw.get_untracked().trim().to_string();
         if term.is_empty() {
             return;
@@ -670,12 +673,16 @@ pub fn Online() -> impl IntoView {
                     <Icon name="i-search" />
                     <input
                         type="search"
-                        placeholder="曲目 / 艺术家 / 专辑…"
-                        prop:value=move || kw.get()
-                        on:input=move |ev| kw.set(event_target_value(&ev))
+                        aria-label=move || if tab.get() == "pls" { "搜索在线歌单" } else { "搜索在线曲目" }
+                        placeholder=move || if tab.get() == "pls" { "搜索在线歌单（如：周杰伦、摇滚）…" } else { "曲目 / 艺术家 / 专辑…" }
+                        prop:value=move || if tab.get() == "pls" { pl_kw.get() } else { kw.get() }
+                        on:input=move |ev| {
+                            let v = event_target_value(&ev);
+                            if tab.get_untracked() == "pls" { pl_kw.set(v); } else { kw.set(v); }
+                        }
                         on:keydown=move |ev| {
                             if ev.key() == "Enter" {
-                                ds_enter();
+                                if tab.get_untracked() == "pls" { do_pl_search(); } else { ds_enter(); }
                             }
                         }
                     />
@@ -684,19 +691,26 @@ pub fn Online() -> impl IntoView {
                 // 这两个下拉降级为「下载偏好」，默认收起。
                 <button
                     class="ty-btn ghost"
+                    class:hidden=move || tab.get() == "pls"
                     aria-expanded=move || if dl_open.get() { "true" } else { "false" }
                     on:click=move |_| dl_open.update(|v| *v = !*v)
                 >
                     <Icon name="i-download" />
                     {move || if dl_open.get() { "收起下载偏好" } else { "下载偏好" }}
                 </button>
-                <button class="ty-btn" on:click=move |_| ds_btn()>
+                <button class="ty-btn"
+                    disabled=move || tab.get() == "pls" && pl_busy.get()
+                    on:click=move |_| {
+                    if tab.get_untracked() == "pls" { do_pl_search(); } else { ds_btn(); }
+                }>
                     <Icon name="i-search" />
-                    "搜索"
+                    {move || if tab.get() == "pls" {
+                        if pl_busy.get() { "搜索中…" } else { "搜歌单" }
+                    } else { "搜索" }}
                 </button>
             </div>
 
-            <Show when=move || dl_open.get() fallback=|| ()>
+            <Show when=move || dl_open.get() && tab.get() != "pls" fallback=|| ()>
                 <div class="dl-pref">
                     <label class="dl-pref-f">
                         <span>"下载格式"</span>
@@ -850,27 +864,7 @@ pub fn Online() -> impl IntoView {
             </Show>
 
             <Show when=move || tab.get() == "pls" fallback=|| ()>
-                <div class="ty-toolbar">
-                    <div class="ty-search inline grow">
-                        <Icon name="i-search" />
-                        <input
-                            type="search"
-                            placeholder="搜索在线歌单（如：周杰伦、摇滚）…"
-                            aria-label="搜索在线歌单"
-                            prop:value=move || pl_kw.get()
-                            on:input=move |ev| pl_kw.set(event_target_value(&ev))
-                            on:keydown=move |ev| {
-                                if ev.key() == "Enter" {
-                                    do_pl_search();
-                                }
-                            }
-                        />
-                    </div>
-                    <button class="ty-btn" disabled=move || pl_busy.get() on:click=move |_| do_pl_search()>
-                        <Icon name="i-search" />
-                        {move || if pl_busy.get() { "搜索中…" } else { "搜歌单" }}
-                    </button>
-                </div>
+                // 不再单独放第二个搜索框：统一用页面顶部的搜索框（按当前 tab 分发到 do_pl_search）。
                 <ErrLine err=pl_err />
                 <Show when=move || pl_busy.get() fallback=|| ()>
                     <Spinner />
