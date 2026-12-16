@@ -18,12 +18,41 @@ fn preview(url: &str) {
     }
 }
 
+/// 搜索结果行上那枚「实际音质」小字。
+///
+/// 服务端在搜索结果里就带回了 `quality`（`320k` / `flac` / `999k`…）与 `ext`
+/// （`mp3` / `flac`…），所以**搜索前不需要用户先选音质**：能不能给、给多大，
+/// 搜出来就知道。两个字段都空时返回空串 —— 不写「未知」占位，宁可不显示。
+fn quality_label(it: &OnlineItem) -> String {
+    let q = it.quality.trim();
+    let ext = it.ext.trim().trim_start_matches('.').to_ascii_uppercase();
+    let q_low = q.to_ascii_lowercase();
+    let q_is_container = matches!(
+        q_low.as_str(),
+        "flac" | "mp3" | "m4a" | "opus" | "aac" | "wav" | "ape"
+    );
+    match (q.is_empty(), ext.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => q.to_string(),
+        (true, false) => ext,
+        (false, false) => {
+            if q_is_container || q_low == ext.to_ascii_lowercase() {
+                ext
+            } else {
+                format!("{ext} · {q}")
+            }
+        }
+    }
+}
+
 /// 一行在线曲目
 #[component]
 fn OnlineRow(
     item: OnlineItem,
-    #[prop(default = "mp3".to_string())] format: String,
-    #[prop(default = "320k".to_string())] quality: String,
+    /// 下载偏好（空串 = 自动：源给什么下什么）
+    #[prop(default = String::new())] format: String,
+    /// 试听/解析偏好（空串 = 自动：服务端按源默认挑）
+    #[prop(default = String::new())] quality: String,
 ) -> impl IntoView {
     let s = store();
     let it = StoredValue::new(item.clone());
@@ -33,6 +62,8 @@ fn OnlineRow(
     let cover = img_src(&item.cover);
     let dur = fmt_dur(item.duration_s);
     let dur_flag = dur.clone();
+    let qtext = quality_label(&item);
+    let qflag = qtext.clone();
 
     view! {
         <div class="q-item">
@@ -46,6 +77,10 @@ fn OnlineRow(
                     <Show when=move || !dur_flag.is_empty() fallback=|| ()>
                         <span class="dot">"·"</span>
                         <span>{dur.clone()}</span>
+                    </Show>
+                    <Show when=move || !qflag.is_empty() fallback=|| ()>
+                        <span class="dot">"·"</span>
+                        <span class="q-q" title="搜索结果给出的音质">{qtext.clone()}</span>
                     </Show>
                     <span class="tag src" title=item.source.clone()>
                         {crate::source::label(&item.source)}
@@ -104,8 +139,11 @@ pub fn Online() -> impl IntoView {
     let err = RwSignal::new(String::new());
     let loading = RwSignal::new(false);
     let tab = RwSignal::new("search");
-    let format = RwSignal::new("mp3".to_string());
-    let quality = RwSignal::new("320k".to_string());
+    // 空串 = 自动：搜索阶段不需要用户先定格式/音质，下载时才按偏好走。
+    let format = RwSignal::new(String::new());
+    let quality = RwSignal::new(String::new());
+    // 「下载偏好」面板（默认收起，避免搜索前就被要求做选择）
+    let dl_open = RwSignal::new(false);
     // 流式搜索：逐源结果块 / 单源报错 / 收尾信息 / 还没回来的源数
     let blocks = RwSignal::new(Vec::<api::SourceBlock>::new());
     let stream_errs = RwSignal::new(Vec::<(String, String, String)>::new());
@@ -113,6 +151,10 @@ pub fn Online() -> impl IntoView {
     let pending = RwSignal::new(0usize);
     let live = RwSignal::new(false);
     let generation = RwSignal::new(0u32);
+    // 只重试失败源：`retry_mode` 让 do_search 保留已成功源的块（不清空整页），
+    // `retrying` 是「正在重试的源」，用于在原位显示「重试中…」。
+    let retry_mode = RwSignal::new(false);
+    let retrying = RwSignal::new(Vec::<String>::new());
     let stream = std::rc::Rc::new(std::cell::RefCell::new(None::<api::SearchStream>));
 
     Effect::new(move |_| {
@@ -147,15 +189,28 @@ pub fn Online() -> impl IntoView {
             let picked_now: Vec<String> = picked.get_untracked().into_iter().collect();
             let expect_n = picked_now.len();
             let src = picked_now.join(",");
-            loading.set(true);
-            live.set(false);
-            err.set(String::new());
-            errors.set(Vec::new());
-            stream_errs.set(Vec::new());
-            blocks.set(Vec::new());
-            done.set(None);
-            pending.set(expect_n);
-            items.set(Vec::new());
+            let only_failed = retry_mode.get_untracked();
+            retry_mode.set(false);
+            if only_failed {
+                // 「重试失败源」：只换失败的那几组，已成功源的结果保持可见。
+                // 之前这里无条件清空 blocks/items，弱网下看起来就是「整页被刷白了」。
+                stream_errs.update(|v| v.retain(|(src, _, _)| !picked_now.contains(src)));
+                retrying.set(picked_now.clone());
+                done.set(None);
+                pending.set(expect_n);
+                live.set(true);
+            } else {
+                retrying.set(Vec::new());
+                loading.set(true);
+                live.set(false);
+                err.set(String::new());
+                errors.set(Vec::new());
+                stream_errs.set(Vec::new());
+                blocks.set(Vec::new());
+                done.set(None);
+                pending.set(expect_n);
+                items.set(Vec::new());
+            }
 
             let slot = stream.clone();
             // 回调是 Fn，闭包内只能借用：先把要用的字符串另存一份
@@ -173,6 +228,7 @@ pub fn Online() -> impl IntoView {
                         loading.set(false);
                         live.set(true);
                         let name = b.source.clone();
+                        retrying.update(|v| v.retain(|s| s != &name));
                         blocks.update(|bs| match bs.iter_mut().find(|x| x.source == name) {
                             Some(old) => *old = b,
                             None => bs.push(b),
@@ -192,6 +248,8 @@ pub fn Online() -> impl IntoView {
                     } => {
                         pending.update(|n| *n = n.saturating_sub(1));
                         loading.set(false);
+                        let name = source.clone();
+                        retrying.update(|v| v.retain(|s| s != &name));
                         stream_errs.update(|v| v.push((source, error, kind)));
                     }
                     api::SearchEvent::Done { ms, cancelled, .. } => {
@@ -199,6 +257,7 @@ pub fn Online() -> impl IntoView {
                         loading.set(false);
                         live.set(false);
                         pending.set(0);
+                        retrying.set(Vec::new());
                     }
                     api::SearchEvent::Fallback => {
                         // 流式不可用：回退到非流式接口，行为与改造前一致
@@ -418,13 +477,17 @@ pub fn Online() -> impl IntoView {
     // 「重试失败源」：do_search 是同步读 picked 生成 src 快照，这里临时收窄再还原，
     // 用户的源勾选不会被改掉。
     let retry_failed = Callback::new(move |_| {
-        retry_srcs.set(Some(
-            stream_errs
-                .get_untracked()
-                .into_iter()
-                .map(|(s, _, _)| s)
-                .collect(),
-        ));
+        let list: Vec<String> = stream_errs
+            .get_untracked()
+            .into_iter()
+            .map(|(s, _, _)| s)
+            .collect();
+        if list.is_empty() {
+            return;
+        }
+        retry_srcs.set(Some(list));
+        // 标记「只补失败源」：do_search 见到它就保留已成功源的结果
+        retry_mode.set(true);
         retry_tick.update(|n| *n += 1);
     });
     {
@@ -528,30 +591,56 @@ pub fn Online() -> impl IntoView {
                         }
                     />
                 </div>
-                <select
-                    class="ty-select"
-                    prop:value=move || format.get()
-                    on:change=move |ev| format.set(event_target_value(&ev))
+                // 音质/格式不再是搜索的前置条件：搜出来才看得到实际能给什么，
+                // 这两个下拉降级为「下载偏好」，默认收起。
+                <button
+                    class="ty-btn ghost"
+                    aria-expanded=move || if dl_open.get() { "true" } else { "false" }
+                    on:click=move |_| dl_open.update(|v| *v = !*v)
                 >
-                    <option value="mp3">"MP3"</option>
-                    <option value="flac">"FLAC"</option>
-                    <option value="m4a">"M4A"</option>
-                    <option value="opus">"Opus"</option>
-                </select>
-                <select
-                    class="ty-select"
-                    prop:value=move || quality.get()
-                    on:change=move |ev| quality.set(event_target_value(&ev))
-                >
-                    <option value="128k">"128k"</option>
-                    <option value="320k">"320k"</option>
-                    <option value="flac">"无损"</option>
-                </select>
+                    <Icon name="i-download" />
+                    {move || if dl_open.get() { "收起下载偏好" } else { "下载偏好" }}
+                </button>
                 <button class="ty-btn" on:click=move |_| ds_btn()>
                     <Icon name="i-search" />
                     "搜索"
                 </button>
             </div>
+
+            <Show when=move || dl_open.get() fallback=|| ()>
+                <div class="dl-pref">
+                    <label class="dl-pref-f">
+                        <span>"下载格式"</span>
+                        <select
+                            class="ty-select"
+                            prop:value=move || format.get()
+                            on:change=move |ev| format.set(event_target_value(&ev))
+                        >
+                            <option value="">"自动（源给什么下什么）"</option>
+                            <option value="mp3">"MP3"</option>
+                            <option value="flac">"FLAC"</option>
+                            <option value="m4a">"M4A"</option>
+                            <option value="opus">"Opus"</option>
+                        </select>
+                    </label>
+                    <label class="dl-pref-f">
+                        <span>"下载音质"</span>
+                        <select
+                            class="ty-select"
+                            prop:value=move || quality.get()
+                            on:change=move |ev| quality.set(event_target_value(&ev))
+                        >
+                            <option value="">"自动（最优可用）"</option>
+                            <option value="128k">"128k"</option>
+                            <option value="320k">"320k"</option>
+                            <option value="flac">"无损"</option>
+                        </select>
+                    </label>
+                    <span class="hint">
+                        "只影响下载与试听；每条结果后面显示的是该曲目实际提供的音质。"
+                    </span>
+                </div>
+            </Show>
 
             <div class="ty-chips">{source_chips}</div>
 
@@ -584,11 +673,39 @@ pub fn Online() -> impl IntoView {
                     <div class="src-errs">
                         <div class="src-partial" style="display:flex;align-items:center;gap:var(--sp-2)">
                             <span class="dim">{partial}</span>
-                            <button class="ty-btn ghost" on:click=move |_| retry_failed.run(())>
-                                "重试失败源"
+                            <button
+                                class="ty-btn ghost"
+                                disabled=move || !retrying.get().is_empty()
+                                on:click=move |_| retry_failed.run(())
+                            >
+                                {move || if retrying.get().is_empty() { "重试失败源" } else { "重试中…" }}
                             </button>
                         </div>
                         {stream_err_rows}
+                    </div>
+                </Show>
+                // 重试进行中：在原位逐源显示「重试中…」，成功源的结果留在上面不动
+                <Show when=move || !retrying.get().is_empty() fallback=|| ()>
+                    <div class="src-errs">
+                        <p class="src-partial dim">
+                            {move || {
+                                let n = retrying.get().len();
+                                format!("正在重试 {n} 个失败源，其它源的结果仍然可用")
+                            }}
+                        </p>
+                        {move || {
+                            retrying
+                                .get()
+                                .into_iter()
+                                .map(|src| {
+                                    view! {
+                                        <p class="src-err retrying">
+                                            {format!("{}：重试中…", crate::source::label(&src))}
+                                        </p>
+                                    }
+                                })
+                                .collect_view()
+                        }}
                     </div>
                 </Show>
                 <Show when=move || search_vs.get().is_ready() fallback=|| ()>
@@ -714,8 +831,10 @@ pub fn OnlinePlaylistPage(
     let cover = RwSignal::new(String::new());
     let err = RwSignal::new(String::new());
     let loading = RwSignal::new(true);
-    let format = RwSignal::new("mp3".to_string());
-    let quality = RwSignal::new("320k".to_string());
+    // 空串 = 自动：详情页同样不预设格式/音质，下载偏好收进面板。
+    let format = RwSignal::new(String::new());
+    let quality = RwSignal::new(String::new());
+    let dl_open = RwSignal::new(false);
     let src_sv = StoredValue::new(source.clone());
     let id_sv = StoredValue::new(id.clone());
 
@@ -760,14 +879,6 @@ pub fn OnlinePlaylistPage(
                     <h1>{move || name.get()}</h1>
                     <p class="dim">{move || format!("{} 首", items.get().len())}</p>
                     <div class="ty-actions">
-                        <select
-                            class="ty-select"
-                            prop:value=move || format.get()
-                            on:change=move |ev| format.set(event_target_value(&ev))
-                        >
-                            <option value="mp3">"MP3"</option>
-                            <option value="flac">"FLAC"</option>
-                        </select>
                         <button
                             class="ty-btn"
                             on:click=move |_| {
@@ -778,7 +889,45 @@ pub fn OnlinePlaylistPage(
                             <Icon name="i-download" />
                             "下载全部"
                         </button>
+                        <button
+                            class="ty-btn ghost"
+                            aria-expanded=move || if dl_open.get() { "true" } else { "false" }
+                            on:click=move |_| dl_open.update(|v| *v = !*v)
+                        >
+                            {move || if dl_open.get() { "收起下载偏好" } else { "下载偏好" }}
+                        </button>
                     </div>
+                    <Show when=move || dl_open.get() fallback=|| ()>
+                        <div class="dl-pref">
+                            <label class="dl-pref-f">
+                                <span>"格式"</span>
+                                <select
+                                    class="ty-select"
+                                    prop:value=move || format.get()
+                                    on:change=move |ev| format.set(event_target_value(&ev))
+                                >
+                                    <option value="">"自动"</option>
+                                    <option value="mp3">"MP3"</option>
+                                    <option value="flac">"FLAC"</option>
+                                    <option value="m4a">"M4A"</option>
+                                    <option value="opus">"Opus"</option>
+                                </select>
+                            </label>
+                            <label class="dl-pref-f">
+                                <span>"音质"</span>
+                                <select
+                                    class="ty-select"
+                                    prop:value=move || quality.get()
+                                    on:change=move |ev| quality.set(event_target_value(&ev))
+                                >
+                                    <option value="">"自动（最优可用）"</option>
+                                    <option value="128k">"128k"</option>
+                                    <option value="320k">"320k"</option>
+                                    <option value="flac">"无损"</option>
+                                </select>
+                            </label>
+                        </div>
+                    </Show>
                 </div>
             </div>
             <ErrLine err=err />

@@ -1570,3 +1570,38 @@ textarea[aria-invalid="true"] {
 .pick-list .ty-row:last-child {
   border-bottom: 0;
 }
+
+/* ---- t156：脚本卡片 ----------------------------------------------------
+ * 之前这几张卡用 `.lx-line`（歌词抽屉的行样式：padding/cursor/color），
+ * 卡片里没有 grid，删除按钮被挤到下一行，标题右侧就空出一大片。
+ * 这里给脚本卡片自己的类，两列 grid：内容 + 右上删除键。
+ */
+.lx-script{
+    display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;
+    grid-template-areas:"main del";
+    gap:var(--sp-1) var(--sp-2);
+    padding:var(--sp-2) var(--sp-3);
+    border:1px solid var(--line);border-radius:var(--r-sm);
+    background:var(--surface);
+}
+.lx-script .lx-main{display:flex;flex-direction:column;gap:var(--sp-1);min-width:0}
+/* views.css 里 `.lx-name{flex:1 1 220px}` 是给横向 flex 行用的；
+ * 这里 .lx-main 是纵向 flex，flex-basis 220px 会变成「高度 220px」= 大片空白。
+ * 显式 flex:0 0 auto 把它压回内容高度。 */
+.lx-script .lx-name{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);font-weight:600;color:var(--content);min-width:0;flex:0 0 auto}
+.lx-script .lx-srcs{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.lx-script .lx-srcs .ty-chip{min-height:26px;padding:0 8px;font-size:var(--fs-caption)}
+.lx-script .lx-by{color:var(--content-secondary);font-size:var(--fs-caption);font-variant-numeric:tabular-nums}
+.lx-script-del{grid-area:del;justify-self:end}
+
+/* ---- t156：在线页「下载偏好」面板 --------------------------------------
+ * 音质/格式不再是搜索前置条件：默认「自动」，只在下载/试听时生效。
+ */
+.dl-pref{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2) var(--sp-3);padding:var(--sp-2) var(--sp-3);margin-bottom:var(--sp-2);border:1px solid var(--line);border-radius:var(--r-sm);background:var(--surface-sunken)}
+.dl-pref-f{display:inline-flex;align-items:center;gap:6px;color:var(--content-secondary);font-size:var(--fs-caption)}
+.dl-pref .ty-select{min-height:32px}
+.dl-pref .hint{flex:1 1 220px;min-width:0;font-size:var(--fs-caption);color:var(--content-secondary)}
+
+/* ---- t156：结果行的实际音质 / 逐源重试行 ---- */
+.q-q{color:var(--accent);font-family:var(--font-num);font-size:var(--fs-caption);font-variant-numeric:tabular-nums}
+.src-err.retrying{opacity:.75;font-style:normal}

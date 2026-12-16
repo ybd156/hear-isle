@@ -1512,6 +1512,16 @@ pub async fn trash_purge(days: i64) -> Result<Value, String> {
     post("/api/trash/purge", &json!({ "days": days })).await
 }
 
+/// 清空回收站（全部条目）。
+///
+/// 不能用 `trash_purge(0)` 代替：服务端 `collections_api::trash_purge`（以及 Go
+/// `handleTrashPurge`）都把 `days <= 0` 兜成 30，即「只删 30 天前的」。刚删进回收站
+/// 的东西一条都不会动，界面却提示「已清空」—— 用户现场就是这么撞上的。
+/// `/api/trash/empty` 走 `st.trash.empty("")`，`all=true` 时清掉全部批次。
+pub async fn trash_empty() -> Result<Value, String> {
+    post("/api/trash/empty", &json!({ "all": true })).await
+}
+
 pub async fn backup_list() -> Result<BackupResp, String> {
     get("/api/backup").await
 }

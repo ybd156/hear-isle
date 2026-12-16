@@ -310,17 +310,30 @@ pub fn Storage() -> impl IntoView {
                         on:click=move |_| {
                             s.confirm(
                                 "清空回收站",
-                                "彻底删除回收站内全部文件，不可恢复。",
+                                "彻底删除回收站内全部文件，不可恢复。删除后无法撤销，\
+                                 也不会进系统的系统回收站。",
                                 "清空",
                                 true,
                                 move || {
                                     spawn_local(async move {
-                                        match api::trash_purge(0).await {
-                                            Ok(_) => crate::state::toast("已清空"),
+                                        // 走 `/api/trash/empty`（all=true）：`trash_purge(0)` 在
+                                        // 服务端会被兜成「只删 30 天前的」，刚删进来的条目不动，
+                                        // 表现就是「点了没反应、列表还在」。
+                                        match api::trash_empty().await {
+                                            Ok(v) => {
+                                                let n = v
+                                                    .get("removed")
+                                                    .and_then(|x| x.as_i64())
+                                                    .unwrap_or(0);
+                                                crate::state::toast(&format!(
+                                                    "已清空回收站（{n} 项）"
+                                                ));
+                                                // 刷列表必须等接口回来：提前刷会读到删除前的快照
+                                                s.reload.update(|n| *n += 1);
+                                            }
                                             Err(e) => crate::state::toast_err(&e),
                                         }
                                     });
-                                    s.reload.update(|n| *n += 1);
                                 },
                             );
                         }
