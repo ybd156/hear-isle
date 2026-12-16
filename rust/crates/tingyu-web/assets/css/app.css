@@ -103,6 +103,9 @@
     display: flex;
     align-items: center;
     gap: var(--sp-3);
+    /* t158：顶栏是 nowrap 的 flex，子项默认 min-width:auto（= 内容最小宽），
+       窗口一窄就互相顶出重叠；整条栏允许收缩到容器宽。 */
+    min-width: 0;
     padding: 0 var(--sp-4);
     background: var(--veil-raised);
     backdrop-filter: blur(12px);
@@ -120,6 +123,11 @@
     display: flex;
     align-items: center;
     gap: var(--sp-2);
+    /* t158：搜索框吃掉中间的全部剩余空间，窄屏可收缩（min-width:0 覆盖
+       flex 子项默认的 min-width:auto，否则 input 的固有宽度会把它撑住）。 */
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: 560px;
     height: 36px;
     padding: 0 var(--sp-3);
     background: var(--surface-raised);
@@ -154,11 +162,29 @@
     max-width: none;
 }
 
-.ty-user {
-    margin-left: auto;
+.ty-top-right {
+    /* t158：右侧「头像 + 用户名 + 退出」不参与压缩，整组贴右。 */
+    flex: 0 0 auto;
     display: flex;
     align-items: center;
+    min-width: 0;
+    margin-left: auto;
+}
+
+.ty-user {
+    margin-left: 0;
+    display: flex;
+    align-items: center;
+    flex: 0 0 auto;
     gap: var(--sp-2);
+    white-space: nowrap;
+}
+
+.ty-user-name {
+    max-width: 14ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .ty-avatar {
@@ -1003,6 +1029,14 @@
     }
     .ty-field {
         grid-template-columns: 160px minmax(0, 1fr);
+    }
+}
+
+/* t158：<900px 顶栏只留头像与「退出」，用户名文字隐藏（否则 390 宽下
+   搜索框被挤到 90px 还容易与右侧贴在一起）。 */
+@media (max-width: 899.98px) {
+    .ty-user-name {
+        display: none;
     }
 }
 
