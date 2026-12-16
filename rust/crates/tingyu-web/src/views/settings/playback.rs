@@ -8,6 +8,7 @@ use crate::player;
 use crate::prefs;
 use crate::state::{store, PlayMode};
 use crate::views::PageHead;
+use crate::views::settings::select_options_owned;
 
 #[component]
 pub fn Playback() -> impl IntoView {
@@ -25,6 +26,41 @@ pub fn Playback() -> impl IntoView {
     let ly_font = RwSignal::new(prefs::ly_font());
 
     let refresh_sleep = move || sleep_remain.set(prefs::sleep_remain_text());
+
+    // t161：四个下拉的选项都自带 `selected`（旧写法只给 `<select>` 设 `prop:value`，
+    // 选项是 `collect_view` 动态渲染的——值先设、选项后到，浏览器匹配不到就显示空白，
+    // 于是速率/睡眠/阈值/条数在刷新后全变空）。标签要运行时拼，所以用 owned 版本。
+    let rate_opts = move || -> Vec<(String, String)> {
+        prefs::RATES
+            .iter()
+            .map(|v| {
+                let label = if *v == "1" {
+                    "1.0×".to_string()
+                } else {
+                    format!("{v}×")
+                };
+                (v.to_string(), label)
+            })
+            .collect()
+    };
+    let sleep_opts = move || -> Vec<(String, String)> {
+        prefs::SLEEP_CHOICES
+            .iter()
+            .map(|(v, n)| (v.to_string(), n.to_string()))
+            .collect()
+    };
+    let clip_opts = move || -> Vec<(String, String)> {
+        prefs::CLIP_LIMITS
+            .iter()
+            .map(|v| (v.to_string(), format!("{v} 秒")))
+            .collect()
+    };
+    let page_opts = move || -> Vec<(String, String)> {
+        [20usize, 30, 50, 100]
+            .into_iter()
+            .map(|v| (v.to_string(), format!("{v} 条")))
+            .collect()
+    };
 
     view! {
         <div class="ty-settings">
@@ -84,17 +120,7 @@ pub fn Playback() -> impl IntoView {
                             rate.set(prefs::rate());
                         }
                     >
-                        {prefs::RATES
-                            .iter()
-                            .map(|v| {
-                                let label = if *v == "1" {
-                                    "1.0×".to_string()
-                                } else {
-                                    format!("{v}×")
-                                };
-                                view! { <option value=*v>{label}</option> }
-                            })
-                            .collect_view()}
+                        {move || select_options_owned(rate.get(), &rate_opts())}
                     </select>
                 </div>
 
@@ -110,10 +136,7 @@ pub fn Playback() -> impl IntoView {
                             refresh_sleep();
                         }
                     >
-                        {prefs::SLEEP_CHOICES
-                            .iter()
-                            .map(|(v, n)| view! { <option value=*v>{*n}</option> })
-                            .collect_view()}
+                        {move || select_options_owned(sleep.get(), &sleep_opts())}
                     </select>
                 </div>
 
@@ -133,10 +156,7 @@ pub fn Playback() -> impl IntoView {
                             clip.set(prefs::short_clip_limit());
                         }
                     >
-                        {prefs::CLIP_LIMITS
-                            .iter()
-                            .map(|v| view! { <option value=v.to_string()>{format!("{v} 秒")}</option> })
-                            .collect_view()}
+                        {move || select_options_owned(clip.get().to_string(), &clip_opts())}
                     </select>
                 </div>
 
@@ -177,10 +197,7 @@ pub fn Playback() -> impl IntoView {
                             page.set(prefs::page_size());
                         }
                     >
-                        {[20usize, 30, 50, 100]
-                            .into_iter()
-                            .map(|v| view! { <option value=v.to_string()>{format!("{v} 条")}</option> })
-                            .collect_view()}
+                        {move || select_options_owned(page.get().to_string(), &page_opts())}
                     </select>
                 </div>
 

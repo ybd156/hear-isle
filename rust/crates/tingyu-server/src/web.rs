@@ -245,6 +245,14 @@ impl tower_http::compression::Predicate for CompressTextual {
         {
             return false;
         }
+        // t165：Range / 206 原样放行。带 `Content-Range` 的响应字节区间是客户端
+        // 按偏移算好的（音频拖动、断点续传），重编码会改掉字节布局——哪怕 MIME
+        // 恰好落在白名单里（如 `application/wasm` 的 Range 请求）也不许压。
+        if response.status() == StatusCode::PARTIAL_CONTENT
+            || headers.contains_key(header::CONTENT_RANGE)
+        {
+            return false;
+        }
         let ctype = headers
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
@@ -567,6 +575,20 @@ mod tests {
             .body(Body::from(vec![0u8; 8]))
             .unwrap();
         assert!(CompressTextual.should_compress(&no_len));
+        // t165：Range / 206 一律原样（哪怕 MIME 是 application/wasm）。
+        let mut partial = resp("application/wasm", 64 * 1024);
+        *partial.status_mut() = StatusCode::PARTIAL_CONTENT;
+        partial.headers_mut().insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_static("bytes 0-1023/2048"),
+        );
+        assert!(!CompressTextual.should_compress(&partial));
+        let mut has_range = resp("application/wasm", 64 * 1024);
+        has_range.headers_mut().insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_static("bytes 0-1023/2048"),
+        );
+        assert!(!CompressTextual.should_compress(&has_range));
     }
 
     /// 端到端：真的挂上 `CompressionLayer` 之后——
@@ -594,9 +616,23 @@ mod tests {
                     async move { ([(header::CONTENT_TYPE, "audio/mpeg")], audio) }
                 }),
             )
+            .route(
+                "/a.wasm",
+                axum::routing::get(move || async {
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        [
+                            (header::CONTENT_TYPE, "application/wasm"),
+                            (header::CONTENT_RANGE, "bytes 0-1023/2798144"),
+                        ],
+                        vec![0u8; 1024],
+                    )
+                }),
+            )
             .layer(
                 tower_http::compression::CompressionLayer::new()
                     .gzip(true)
+                    .br(true)
                     .compress_when(CompressTextual),
             );
 
@@ -652,6 +688,61 @@ mod tests {
                 res.headers().get(header::CONTENT_ENCODING).is_none(),
                 "未协商时不得压缩"
             );
+        });
+    }
+
+    /// t165：206 + `Content-Range` 即使 MIME 可压（application/wasm）、客户端要
+    /// gzip/br，也必须原样放行——Range 字节区间不许被重编码。
+    #[test]
+    fn range_206_is_never_reencoded() {
+        use tower::ServiceExt;
+        let app = axum::Router::new()
+            .route(
+                "/r.wasm",
+                axum::routing::get(|| async {
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        [
+                            (header::CONTENT_TYPE, "application/wasm"),
+                            (header::CONTENT_RANGE, "bytes 0-1023/2798144"),
+                        ],
+                        vec![0xABu8; 1024],
+                    )
+                }),
+            )
+            .layer(
+                tower_http::compression::CompressionLayer::new()
+                    .gzip(true)
+                    .br(true)
+                    .compress_when(CompressTextual),
+            );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let req = axum::http::Request::builder()
+                .uri("/r.wasm")
+                .header("accept-encoding", "gzip, br")
+                .body(Body::empty())
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+            assert!(
+                res.headers().get(header::CONTENT_ENCODING).is_none(),
+                "206 不得带 Content-Encoding"
+            );
+            assert_eq!(
+                res.headers()
+                    .get(header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("bytes 0-1023/2798144"),
+                "Content-Range 必须原样"
+            );
+            let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(body.len(), 1024, "字节数必须原样");
         });
     }
 }

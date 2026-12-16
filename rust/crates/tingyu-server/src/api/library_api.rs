@@ -450,8 +450,14 @@ pub async fn folders(
         }
         root_raw
     };
+    // t167：`path` 是「相对 root 的子路径」，空 = root 这一层本身。
+    // 旧实现把空 path 填成 `root.clone()`（`/music`），再经 `normalize_sub`
+    // 变成 `music`，于是按前缀 `music/` 去比 `rel_path`（`在线/…`）一条也
+    // 匹配不上——线上 /api/folders 恒回 `dirs:[], tracks:[], total:0`
+    // （2026-12-16 巡检「#/folders 这个目录下没有曲目」）。与 Go 的
+    // handleFolders 对齐：sub 只来自 path 参数。
     let sub = if path.is_empty() {
-        root.clone()
+        String::new()
     } else if root.is_empty() {
         path
     } else {

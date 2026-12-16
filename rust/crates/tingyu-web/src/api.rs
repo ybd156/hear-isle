@@ -268,6 +268,10 @@ pub struct Playlist {
     pub name: String,
     pub comment: String,
     pub owner: String,
+    /// 列表接口（`/api/playlists`）给的是 `PlaylistSummary`：只有 `trackCount`，没有 `trackIds`。
+    #[serde(rename = "trackCount")]
+    pub track_count: i64,
+    /// 详情接口才有；列表接口里为空。
     #[serde(rename = "trackIds")]
     pub track_ids: Vec<String>,
     #[serde(rename = "createdAt")]
@@ -275,6 +279,17 @@ pub struct Playlist {
     #[serde(rename = "updatedAt")]
     pub updated_at: i64,
     pub cover: String,
+}
+
+impl Playlist {
+    /// 曲目数：列表看 `trackCount`，详情看 `trackIds`（两者缺一按另一个兜底）。
+    pub fn count(&self) -> usize {
+        if self.track_ids.is_empty() {
+            self.track_count.max(0) as usize
+        } else {
+            self.track_ids.len()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

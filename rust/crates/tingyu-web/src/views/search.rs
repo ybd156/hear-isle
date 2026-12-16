@@ -131,7 +131,7 @@ pub fn SearchPage(#[prop(into, default = String::new())] q: String) -> impl Into
                         view! {
                             <div class="empty state-view">
                                 <p class="hint">
-                                    {move || format!("没有匹配「{}」的曲目、专辑或艺术家", term())}
+                                    {move || format!("没有匹配「{}」的曲目、专辑、艺术家或歌单", term())}
                                 </p>
                                 <div class="ty-actions">
                                     <button
@@ -171,9 +171,7 @@ pub fn SearchPage(#[prop(into, default = String::new())] q: String) -> impl Into
                             when=move || !res.get().playlists.is_empty()
                             fallback=move || {
                                 view! {
-                                    <p class="dim small">
-                                        "当前服务端还不支持按歌单搜索（服务端补齐后这里会自动出现）"
-                                    </p>
+                                    <p class="dim small">"没有匹配的歌单"</p>
                                 }
                             }
                         >

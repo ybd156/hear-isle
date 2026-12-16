@@ -23,7 +23,11 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 tokio.workspace = true
 axum.workspace = true
-tower-http.workspace = true
+# t165：在 workspace 的 `trace`+`compression-gzip` 之上给本 crate 加开 `compression-br`
+# （Cargo 的 feature 是并集）。wasm 用 br 比 gzip 再省约 20–25%，而首屏唯一大件
+# 就是 2.79 MB 的 `tingyu-web_bg.wasm`（NAS 上裸传 13–15 s）。编码由客户端
+# `Accept-Encoding` 协商（gzip / br 都开），服务端不猜。
+tower-http = { workspace = true, features = ["compression-br"] }
 bytes.workspace = true
 base64.workspace = true
 reqwest.workspace = true

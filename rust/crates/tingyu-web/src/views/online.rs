@@ -136,6 +136,13 @@ pub fn Online() -> impl IntoView {
     let charts = RwSignal::new(Vec::<OnlineChartEntry>::new());
     let pl_url = RwSignal::new(String::new());
     let pl = RwSignal::new(Option::<OnlinePlaylist>::None);
+    // t167：在线「歌单搜索」——之前只有「粘贴链接解析」，没有按关键词搜歌单的入口，
+    // 用户报「无法搜索歌单」。服务端 `/api/online/playlist/search` 早就有了。
+    let pl_kw = RwSignal::new(String::new());
+    let pl_hits = RwSignal::new(Vec::<(String, api::OnlineItem)>::new());
+    let pl_busy = RwSignal::new(false);
+    let pl_searched = RwSignal::new(false);
+    let pl_err = RwSignal::new(String::new());
     let err = RwSignal::new(String::new());
     let loading = RwSignal::new(false);
     let tab = RwSignal::new("search");
@@ -450,6 +457,91 @@ pub fn Online() -> impl IntoView {
             .collect_view()
     };
 
+    // t167：在线搜歌单（按关键词）。选中的源里逐个搜，结果带 source 以便点进详情。
+    let do_pl_search = move || {
+        if pl_busy.get_untracked() {
+            return;
+        }
+        let term = pl_kw.get_untracked().trim().to_string();
+        if term.is_empty() {
+            return;
+        }
+        let mut srcs: Vec<String> = picked.get_untracked().into_iter().collect();
+        if srcs.is_empty() {
+            srcs = sources.get_untracked();
+        }
+        srcs.sort();
+        pl_busy.set(true);
+        pl_err.set(String::new());
+        pl_searched.set(false);
+        pl_hits.set(Vec::new());
+        spawn_local(async move {
+            let mut out: Vec<(String, api::OnlineItem)> = Vec::new();
+            let mut errs: Vec<String> = Vec::new();
+            for s in srcs {
+                match api::online_playlist_search(&term, &s).await {
+                    Ok(r) => {
+                        for it in r.playlists {
+                            out.push((s.clone(), it));
+                        }
+                    }
+                    Err(e) => {
+                        // tx / mg 没有歌单搜索能力（服务端回 unsupported / not implemented），
+                        // 不算错误，别把「源不支持」当成失败糊在结果页上。
+                        let low = e.to_lowercase();
+                        if !(low.contains("unsupported")
+                            || low.contains("not supported")
+                            || low.contains("not implemented"))
+                        {
+                            errs.push(format!("{}：{}", crate::source::label(&s), e));
+                        }
+                    }
+                }
+            }
+            pl_hits.set(out);
+            if !errs.is_empty() {
+                pl_err.set(errs.join("；"));
+            }
+            pl_busy.set(false);
+            pl_searched.set(true);
+        });
+    };
+
+    let pl_hit_cards = move || {
+        pl_hits
+            .get()
+            .into_iter()
+            .map(|(src, it)| {
+                let href = format!("#/online/playlist?source={}&id={}", enc(&src), enc(&it.id));
+                let creator = it
+                    .rest
+                    .get("creator")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let tc = it
+                    .rest
+                    .get("track_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let meta = if creator.is_empty() {
+                    format!("{} 首 · {}", tc, crate::source::label(&src))
+                } else {
+                    format!("{} 首 · {} · {}", tc, creator, crate::source::label(&src))
+                };
+                view! {
+                    <a class="ty-chart-card" href=href>
+                        <img src=img_src(&it.cover) alt="" loading="lazy" />
+                        <div class="meta">
+                            <span class="name">{it.name}</span>
+                            <span class="dim">{meta}</span>
+                        </div>
+                    </a>
+                }
+            })
+            .collect_view()
+    };
+
     let pl_items = move || {
         let f = format.get();
         let q = quality.get();
@@ -581,12 +673,16 @@ pub fn Online() -> impl IntoView {
                     <Icon name="i-search" />
                     <input
                         type="search"
-                        placeholder="曲目 / 艺术家 / 专辑…"
-                        prop:value=move || kw.get()
-                        on:input=move |ev| kw.set(event_target_value(&ev))
+                        aria-label=move || if tab.get() == "pls" { "搜索在线歌单" } else { "搜索在线曲目" }
+                        placeholder=move || if tab.get() == "pls" { "搜索在线歌单（如：周杰伦、摇滚）…" } else { "曲目 / 艺术家 / 专辑…" }
+                        prop:value=move || if tab.get() == "pls" { pl_kw.get() } else { kw.get() }
+                        on:input=move |ev| {
+                            let v = event_target_value(&ev);
+                            if tab.get_untracked() == "pls" { pl_kw.set(v); } else { kw.set(v); }
+                        }
                         on:keydown=move |ev| {
                             if ev.key() == "Enter" {
-                                ds_enter();
+                                if tab.get_untracked() == "pls" { do_pl_search(); } else { ds_enter(); }
                             }
                         }
                     />
@@ -595,19 +691,26 @@ pub fn Online() -> impl IntoView {
                 // 这两个下拉降级为「下载偏好」，默认收起。
                 <button
                     class="ty-btn ghost"
+                    class:hidden=move || tab.get() == "pls"
                     aria-expanded=move || if dl_open.get() { "true" } else { "false" }
                     on:click=move |_| dl_open.update(|v| *v = !*v)
                 >
                     <Icon name="i-download" />
                     {move || if dl_open.get() { "收起下载偏好" } else { "下载偏好" }}
                 </button>
-                <button class="ty-btn" on:click=move |_| ds_btn()>
+                <button class="ty-btn"
+                    disabled=move || tab.get() == "pls" && pl_busy.get()
+                    on:click=move |_| {
+                    if tab.get_untracked() == "pls" { do_pl_search(); } else { ds_btn(); }
+                }>
                     <Icon name="i-search" />
-                    "搜索"
+                    {move || if tab.get() == "pls" {
+                        if pl_busy.get() { "搜索中…" } else { "搜歌单" }
+                    } else { "搜索" }}
                 </button>
             </div>
 
-            <Show when=move || dl_open.get() fallback=|| ()>
+            <Show when=move || dl_open.get() && tab.get() != "pls" fallback=|| ()>
                 <div class="dl-pref">
                     <label class="dl-pref-f">
                         <span>"下载格式"</span>
@@ -650,6 +753,9 @@ pub fn Online() -> impl IntoView {
                 </button>
                 <button class="ty-tab" class:active=move || tab.get() == "charts" on:click=move |_| tab.set("charts")>
                     "榜单"
+                </button>
+                <button class="ty-tab" class:active=move || tab.get() == "pls" on:click=move |_| tab.set("pls")>
+                    "搜歌单"
                 </button>
                 <button class="ty-tab" class:active=move || tab.get() == "link" on:click=move |_| tab.set("link")>
                     "歌单链接"
@@ -754,6 +860,24 @@ pub fn Online() -> impl IntoView {
                     fallback=|| view! { <Empty text="暂无榜单（先配置源脚本）" /> }
                 >
                     <div class="ty-chart-grid">{chart_cards}</div>
+                </Show>
+            </Show>
+
+            <Show when=move || tab.get() == "pls" fallback=|| ()>
+                // 不再单独放第二个搜索框：统一用页面顶部的搜索框（按当前 tab 分发到 do_pl_search）。
+                <ErrLine err=pl_err />
+                <Show when=move || pl_busy.get() fallback=|| ()>
+                    <Spinner />
+                </Show>
+                <Show
+                    when=move || !pl_hits.get().is_empty()
+                    fallback=move || view! {
+                        <Show when=move || pl_searched.get() && !pl_busy.get() fallback=|| ()>
+                            <Empty text="没有搜到歌单（换个关键词或勾选更多源试试）" />
+                        </Show>
+                    }
+                >
+                    <div class="ty-chart-grid">{pl_hit_cards}</div>
                 </Show>
             </Show>
 

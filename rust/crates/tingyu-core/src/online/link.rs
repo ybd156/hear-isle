@@ -8,6 +8,10 @@
 /// `evil-kugou.com` 这种后缀冒充。
 pub const DIRECT_HOSTS: &[&str] = &[
     "kugou.com",
+    // 酷狗图片 CDN（`c1.kgimg.com` 等）与 `kugou.com` 不同域：歌单封面走
+    // `/api/proxy/image?url=…` 时被主机白名单 400 挡回（2026-12-16 线上
+    // 「搜歌单」结果封面全裂）。
+    "kgimg.com",
     "migu.cn",
     "dmhmusic.com",
     "taihe.com",

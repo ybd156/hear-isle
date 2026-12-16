@@ -168,7 +168,7 @@ pub fn DialogHost() -> impl IntoView {
                             {
                                 let pid = p.id.clone();
                                 let name = p.name.clone();
-                                let n = p.track_ids.len();
+                                let n = p.count();
                                 view! {
                                     <button
                                         class="co-row"

@@ -17,7 +17,7 @@
  * ty-v1 → ty-v2：2026-12-16 换镜像那天，有机器上还留着旧 SW 缓存的旧外壳，
  * 打开后看到的仍是上一版页面（与「反代指到旧容器」的现象很像，但 curl 拿到的
  * index/wasm 是新的）。bump 一次，让这些浏览器自动换新。 */
-const VERSION = 'ty-v2';
+const VERSION = 'ty-v3';
 const CACHE = `tingyu-${VERSION}`;
 
 /* 预缓存：只放「离线降级也需要」和「没有 SRI 的小文件」 */
@@ -65,7 +65,11 @@ function isShellAsset(url) {
 }
 
 function isNetFirst(url) {
-  return NET_FIRST.includes(url.pathname);
+  // CSS 也走网络优先：改版时样式文件名不变（Trunk filehash=false），
+  // 缓存优先会让用户长期看到上一版的色板/间距（2026-12-16 线上真实发生过：
+  // 服务端已是新色，浏览器里还是旧的暖色外壳）。CSS 一共约 60 KB，
+  // 网络优先的代价远小于「用户以为没改」。失败仍回落缓存。
+  return NET_FIRST.includes(url.pathname) || url.pathname.startsWith('/css/');
 }
 
 self.addEventListener('fetch', (ev) => {

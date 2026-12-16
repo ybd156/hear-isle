@@ -8,7 +8,7 @@ use crate::components::icons::Icon;
 use crate::logic::account;
 use crate::logic::settings as settings_logic;
 use crate::state::store;
-use crate::views::settings::patch;
+use crate::views::settings::{patch, select_options};
 use crate::views::{ErrLine, Spinner};
 
 /// 自动扫描间隔（t158）：值必须是服务端 `valid_duration` 认的写法——关闭是 `0`
@@ -53,30 +53,6 @@ const BITRATES: &[(&str, &str)] = &[
 /// 转码格式（t158）：服务端只收 `mp3` / `aac`，原来的 `opus` 会被 400 挡回来。
 const TRANSCODE_FORMATS: &[(&str, &str)] = &[("mp3", "MP3"), ("aac", "AAC")];
 
-/// 生成一组 `<option>`，每项自带 `selected`（t158 修「下拉空白」）。
-///
-/// 旧写法只给 `<select>` 设 `prop:value`，选项是 `collect_view` 动态渲染的：
-/// 值先设、选项后到，`<select>` 匹配不到就显示空白（`scanInterval=30m` 与
-/// `deleteMode=ask` 都是这个原因）。这里把当前值也作为重建依赖，并在当前值
-/// 不在候选表里时补一条「（当前值）」，避免库里有自定义值时又变空白。
-fn select_options(cur: String, items: &[(&str, &str)]) -> AnyView {
-    let mut list: Vec<(String, String)> = items
-        .iter()
-        .map(|(v, l)| (v.to_string(), l.to_string()))
-        .collect();
-    if !cur.is_empty() && !list.iter().any(|(v, _)| *v == cur) {
-        list.push((cur.clone(), format!("{cur}（当前值）")));
-    }
-    list.into_iter()
-        .map(|(v, label)| {
-            let on = v == cur;
-            let val = v.clone();
-            view! { <option value=val selected=on>{label}</option> }.into_any()
-        })
-        .collect_view()
-        .into_any()
-}
-
 #[component]
 pub fn General() -> impl IntoView {
     let s = store();
@@ -105,12 +81,12 @@ pub fn General() -> impl IntoView {
     // t158：每个下拉的「当前值」都同时读 `settings_err`——保存被服务端拒绝时
     // 这个信号会变，`prop:value` 与选项列表随之重算，把 DOM 拉回服务端值，
     // 而不是停在用户刚选的那个非法选项上。
+    // t167：当前值一律读 `s.settings`（保存成功后 `save_keyed` 刷新的是它），
+    // 不再读本页挂载时那份 `resp`——否则保存成功、toast「已保存」，下拉却被
+    // 旧值覆盖回去（2026-12-16 用户报「删除方式保存覆盖」）。
     let cur_scan = move || {
         let _ = s.settings_err.get();
-        let v = resp
-            .get()
-            .map(|r| r.settings.scan_interval)
-            .unwrap_or_default();
+        let v = s.settings.get().scan_interval;
         let v = v.trim().to_string();
         if v.is_empty() {
             "0".to_string()
@@ -120,12 +96,7 @@ pub fn General() -> impl IntoView {
     };
     let cur_del = move || {
         let _ = s.settings_err.get();
-        let v = resp
-            .get()
-            .map(|r| r.settings.delete_mode)
-            .unwrap_or_default()
-            .trim()
-            .to_lowercase();
+        let v = s.settings.get().delete_mode.trim().to_lowercase();
         if v.is_empty() {
             "ask".to_string()
         } else {
@@ -134,12 +105,7 @@ pub fn General() -> impl IntoView {
     };
     let cur_rule = move || {
         let _ = s.settings_err.get();
-        let v = resp
-            .get()
-            .map(|r| r.settings.filename_rule)
-            .unwrap_or_default()
-            .trim()
-            .to_lowercase();
+        let v = s.settings.get().filename_rule.trim().to_lowercase();
         if v.is_empty() {
             "auto".to_string()
         } else {
@@ -148,12 +114,7 @@ pub fn General() -> impl IntoView {
     };
     let cur_bitrate = move || {
         let _ = s.settings_err.get();
-        let v = resp
-            .get()
-            .map(|r| r.settings.transcode_bitrate)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+        let v = s.settings.get().transcode_bitrate.trim().to_string();
         if v.is_empty() {
             "192k".to_string()
         } else {
@@ -162,12 +123,7 @@ pub fn General() -> impl IntoView {
     };
     let cur_fmt = move || {
         let _ = s.settings_err.get();
-        let v = resp
-            .get()
-            .map(|r| r.settings.transcode_format)
-            .unwrap_or_default()
-            .trim()
-            .to_lowercase();
+        let v = s.settings.get().transcode_format.trim().to_lowercase();
         if v.is_empty() {
             "mp3".to_string()
         } else {
@@ -198,7 +154,7 @@ pub fn General() -> impl IntoView {
                     <label for="st-general-2">"扫描时去重（同路径多份只留一份）"</label>
                     <input id="st-general-2"
                         type="checkbox"
-                        prop:checked=move || resp.get().map(|r| r.settings.dedupe).unwrap_or(false)
+                        prop:checked=move || s.settings.get().dedupe
                         on:change=move |ev| set("dedupe", serde_json::json!(event_target_checked(&ev)))
                     />
                 </div>
@@ -254,7 +210,7 @@ pub fn General() -> impl IntoView {
                     <label for="st-general-7">"关闭回收站"</label>
                     <input id="st-general-7"
                         type="checkbox"
-                        prop:checked=move || resp.get().map(|r| r.settings.trash_off).unwrap_or(false)
+                        prop:checked=move || s.settings.get().trash_off
                         on:change=move |ev| set("trashOff", serde_json::json!(event_target_checked(&ev)))
                     />
                 </div>
@@ -265,7 +221,7 @@ pub fn General() -> impl IntoView {
                         type="number"
                         min="1"
                         aria-invalid=move || if crate::views::settings::bad(s, "trashDays") { "true" } else { "false" }
-                        prop:value=move || resp.get().map(|r| r.settings.trash_days.to_string()).unwrap_or_default()
+                        prop:value=move || s.settings.get().trash_days.to_string()
                         on:change=move |ev| {
                             let n: i64 = event_target_value(&ev).parse().unwrap_or(30);
                             set("trashDays", serde_json::json!(n));
@@ -281,7 +237,7 @@ pub fn General() -> impl IntoView {
                     <label for="st-general-8">"自动补全封面"</label>
                     <input id="st-general-8"
                         type="checkbox"
-                        prop:checked=move || !resp.get().map(|r| r.settings.cover_enrich_off).unwrap_or(true)
+                        prop:checked=move || !s.settings.get().cover_enrich_off
                         on:change=move |ev| set("coverEnrichOff", serde_json::json!(!event_target_checked(&ev)))
                     />
                 </div>
@@ -289,7 +245,7 @@ pub fn General() -> impl IntoView {
                     <label for="st-general-9">"自动补全歌词"</label>
                     <input id="st-general-9"
                         type="checkbox"
-                        prop:checked=move || !resp.get().map(|r| r.settings.lyric_enrich_off).unwrap_or(true)
+                        prop:checked=move || !s.settings.get().lyric_enrich_off
                         on:change=move |ev| set("lyricEnrichOff", serde_json::json!(!event_target_checked(&ev)))
                     />
                 </div>
@@ -297,7 +253,7 @@ pub fn General() -> impl IntoView {
                     <label for="st-general-10">"预览时自动保存"</label>
                     <input id="st-general-10"
                         type="checkbox"
-                        prop:checked=move || resp.get().map(|r| r.settings.autosave_preview).unwrap_or(false)
+                        prop:checked=move || s.settings.get().autosave_preview
                         on:change=move |ev| set("autosavePreview", serde_json::json!(event_target_checked(&ev)))
                     />
                 </div>
