@@ -195,7 +195,7 @@ pub fn PlaylistCard(pl: Playlist) -> impl IntoView {
     let href = format!("#/playlist/{}", enc(&pl.id));
     let name = pl.name.clone();
     let name_title = name.clone();
-    let meta = format!("{} 首", pl.track_ids.len());
+    let meta = format!("{} 首", pl.count());
     // 标签直接来自歌单备注里的 hashtag（`#流行`、`#女声` 这样写）。
     // 服务端还没有独立的 tags 字段，备注是最省事、也不改协议的位置。
     let tags = tags_of(&pl.comment);
