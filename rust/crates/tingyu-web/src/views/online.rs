@@ -1002,6 +1002,7 @@ pub fn OnlinePlaylistPage(
         let source = src_sv.get_value();
         let id = id_sv.get_value();
         loading.set(true);
+        err.set(String::new());
         spawn_local(async move {
             match online::chart(&source, &id).await {
                 Ok(c) => {
@@ -1035,8 +1036,8 @@ pub fn OnlinePlaylistPage(
                     <p class="eyebrow">
                         {move || crate::source::label(&src_sv.get_value())}
                     </p>
-                    <h1>{move || name.get()}</h1>
-                    <p class="dim">{move || format!("{} 首", items.get().len())}</p>
+                    <h1>{move || if name.get().is_empty() && loading.get() { "加载中…".to_string() } else { name.get() }}</h1>
+                    <p class="dim">{move || if loading.get() && items.get().is_empty() { String::new() } else { format!("{} 首", items.get().len()) }}</p>
                     <div class="ty-actions">
                         <button
                             class="ty-btn"
@@ -1136,10 +1137,15 @@ pub fn OnlinePlaylistPage(
             <Show when=move || loading.get() fallback=|| ()>
                 <Spinner />
             </Show>
-            <Show
-                when=move || !items.get().is_empty()
-                fallback=|| view! { <Empty text="这个歌单没有曲目" /> }
-            >
+            <Show when=move || !loading.get() && err.get().is_empty() fallback=|| ()>
+                <Show
+                    when=move || !items.get().is_empty()
+                    fallback=|| view! { <Empty text="这个歌单没有曲目" /> }
+                >
+                    <div class="q-list">{rows}</div>
+                </Show>
+            </Show>
+            <Show when=move || !loading.get() && !err.get().is_empty() && !items.get().is_empty() fallback=|| ()>
                 <div class="q-list">{rows}</div>
             </Show>
         </div>

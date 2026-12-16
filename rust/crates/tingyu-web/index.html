@@ -23,6 +23,27 @@
   } catch (e) {}
 })();
 </script>
+<!-- 记录 wasm 是否正在下载：慢网络下 wasm 要十几秒才到，兜底脚本不能在它下载中途
+     再发一份 no-store 的 wasm 请求（两份抢带宽，反而更慢）。 -->
+<script>
+(function () {
+  try {
+    var orig = window.fetch;
+    if (!orig) return;
+    window.__tyWasmFetching = 0;
+    window.__tyWasmLoaded = false;
+    window.fetch = function (input, init) {
+      var url = typeof input === 'string' ? input : (input && input.url) || '';
+      if (url.indexOf('tingyu-web_bg.wasm') < 0) return orig.apply(this, arguments);
+      window.__tyWasmFetching++;
+      var p = orig.apply(this, arguments);
+      p.then(function (r) { window.__tyWasmFetching--; window.__tyWasmLoaded = true; return r; },
+             function (e) { window.__tyWasmFetching--; throw e; });
+      return p;
+    };
+  } catch (e) {}
+})();
+</script>
 <link data-trunk rel="copy-dir" href="assets/css" />
 <link data-trunk rel="copy-file" href="assets/favicon.svg" />
 <link data-trunk rel="copy-file" href="assets/manifest.json" />
@@ -134,6 +155,9 @@
   var tries = 0;
   function rescue() {
     if (mounted() || tries >= 2) return;
+    // wasm 已经开始跑了（只是挂载慢）或正在下载：兜底再实例化一份只会重复挂载、抢带宽。
+    if (window.__tyStarted) return;
+    if (window.__tyWasmFetching > 0) return;
     tries++;
     try { console.log('[boot] 走兜底 ' + tries + '/' + 2); } catch (e) {}
     Array.prototype.forEach.call(
@@ -153,8 +177,9 @@
       .then(function () { window.__tyBootRescued = tries; })
       .catch(function (e) { window.__tyBootRescueError = String((e && e.message) || e); });
   }
-  setTimeout(rescue, 3500);
-  setTimeout(rescue, 9000);
+  setTimeout(rescue, 5000);
+  setTimeout(rescue, 15000);
+  setTimeout(rescue, 30000);
 })();
 </script>
 </body>

@@ -6,7 +6,7 @@
 //!
 //! 与 `lxhost/host.mjs` 的对应关系、以及每个宿主注入项的达成度，见 [`api_gaps`]。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -820,6 +820,8 @@ pub struct ProbeSession {
     rt: Runtime,
     ctx: Context,
     state: Rc<RefCell<ProbeState>>,
+    /// 本次派发的截止时间（QuickJS 中断处理器据此打断死等/慢脚本）。
+    deadline: Rc<Cell<Option<Instant>>>,
 }
 
 impl ProbeSession {
@@ -827,6 +829,13 @@ impl ProbeSession {
     pub fn load(script_source: &str) -> Result<Self, String> {
         let rt = Runtime::new().map_err(|e| format!("rquickjs runtime: {e}"))?;
         rt.set_memory_limit(128 * 1024 * 1024);
+        let deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+        {
+            let d = deadline.clone();
+            rt.set_interrupt_handler(Some(Box::new(move || {
+                d.get().map(|t| Instant::now() >= t).unwrap_or(false)
+            })));
+        }
         let ctx = Context::full(&rt).map_err(|e| format!("rquickjs context: {e}"))?;
         let state: Rc<RefCell<ProbeState>> = Rc::new(RefCell::new(ProbeState::default()));
         {
@@ -875,7 +884,12 @@ impl ProbeSession {
             Ok(())
         })?;
 
-        Ok(Self { rt, ctx, state })
+        Ok(Self {
+            rt,
+            ctx,
+            state,
+            deadline,
+        })
     }
 
     /// `lx.send(EVENT_NAMES.inited, {sources})` 的原始载荷。
@@ -931,6 +945,30 @@ impl ProbeSession {
                 .and_then(Value::as_str)
                 .unwrap_or("未知错误")
                 .to_string())
+        }
+    }
+
+    /// 带超时的派发：超时由 QuickJS 中断处理器打断（脚本里的死等/慢接口不再拖满 60s）。
+    pub fn dispatch_with_timeout(
+        &self,
+        action: &str,
+        source: &str,
+        info: &Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, String> {
+        let Some(limit) = timeout else {
+            return self.dispatch(action, source, info);
+        };
+        let until = Instant::now() + limit;
+        self.deadline.set(Some(until));
+        let out = self.dispatch(action, source, info);
+        self.deadline.set(None);
+        match out {
+            Err(_e) if Instant::now() >= until => Err(format!(
+                "内嵌引擎派发超时（{}s）",
+                limit.as_secs().max(1)
+            )),
+            other => other,
         }
     }
 

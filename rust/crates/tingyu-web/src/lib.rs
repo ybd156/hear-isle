@@ -24,6 +24,19 @@ use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(start)]
 pub fn start() {
+    // 启动兜底脚本（index.html 的 rescue）在慢网络下可能再实例化一份 wasm，
+    // 第二次 start 会再挂一份 App、再发一轮请求、界面重复。只让第一个实例挂载。
+    let key = wasm_bindgen::JsValue::from_str("__tyStarted");
+    if let Some(win) = web_sys::window() {
+        let already = js_sys::Reflect::get(&win, &key)
+            .map(|v| v.is_truthy())
+            .unwrap_or(false);
+        if already {
+            return;
+        }
+        let _ = js_sys::Reflect::set(&win, &key, &wasm_bindgen::JsValue::TRUE);
+    }
+
     console_error_panic_hook::set_once();
     theme::init();
     motion::init();

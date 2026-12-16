@@ -50,10 +50,12 @@ impl LxHost for LxEngine {
                 // 内嵌引擎是同步阻塞的（JS 执行 + 命令通道 recv），取链却可能
                 // 等上游几秒：挪到 blocking 池，别占着 tokio worker。
                 let path = script.path.clone();
-                let payload = req.clone();
-                let inline = tokio::task::spawn_blocking(move || match rt.load(&path, &body) {
-                    Ok(()) => rt.invoke(&payload),
-                    Err(msg) => Err(msg),
+                let mut payload = req.clone();
+                payload.timeout = Some(timeout.as_millis().min(u64::MAX as u128) as u64);
+                // 装载与派发放在同一条工作线程命令里完成：并发取链时
+                // 不会出现「刚装载的脚本被另一路换掉」的竞态。
+                let inline = tokio::task::spawn_blocking(move || {
+                    rt.load_and_invoke(&path, &body, &payload)
                 })
                 .await
                 .map_err(|e| OnlineError::internal(format!("内嵌引擎任务失败：{e}")))?;
