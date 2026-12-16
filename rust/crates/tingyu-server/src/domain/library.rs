@@ -12,6 +12,27 @@ use tingyu_core::{Album, Artist, Db, Track};
 use super::{FolderDir, FolderView, Genre, Page, ScoredTrack, SearchResult};
 use super::library_index::{self, ReadIndex};
 use super::pinyin::{self, TrackInitials};
+use serde::Serialize;
+use tingyu_core::Playlist;
+
+/// `/api/search` 命中里的歌单项（第 4 个字段 `playlists` 的元素）。
+///
+/// 字段名与列表页 [`super::collections::PlaylistSummary`] 对齐（`trackCount` /
+/// `updatedAt` 那套 camelCase），但**不带 `comment`/`updatedAt`**：搜索面板只
+/// 用来跳转，多一个字段就多一份前端要跟的口径。`matched` 是命中的列名，
+/// 当前恒为 `name`（将来放开 comment/owner 时给出具体列，前端只做高亮）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistHit {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner: String,
+    pub track_count: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cover: String,
+    pub matched: String,
+}
 
 /// 曲目查询条件。字段全 `Option`，`None` 表示不限制。
 #[derive(Debug, Clone)]
@@ -524,6 +545,73 @@ impl Library {
         })
     }
 
+    /// 歌单名命中（`/api/search` 的第 4 个字段）。
+    ///
+    /// 匹配口径与 `matches()` **完全一致**：只 `trim()` 首尾 + `to_lowercase()`
+    /// 后做子串包含；不折叠中间空白、不做分词/模糊 —— 别在这里新造一套归一化，
+    /// 否则「搜歌能出、搜歌单不出」这种口径分叉迟早出现。
+    ///
+    /// 排序（与歌单列表页 `Collections::playlists_for` 的口径对齐）：名称**完全
+    /// 相等** → **前缀命中** → **包含命中**；同一档内按 `updatedAt` 降序（列表页
+    /// 就是 `updated_at` 降序）。`sort_by` 是稳定的，所以同档且 `updatedAt` 相同
+    /// 时保持 `Db` 里的原始顺序，不会每次请求之间抖。
+    ///
+    /// `trackCount` 数的是「`track_ids` 里**库里真实存在**的 id」：悬空 id 不算，
+    /// 但**在线虚拟曲目（`path` 为空、`onlineSource` 非空）必须算** —— 2026-12-15
+    /// 的 prune 事故正是按「文件在不在」判可见性，把 22 条在线曲目连同歌单一起清空。
+    pub fn search_playlists(&self, query: &str, cap: usize) -> Vec<PlaylistHit> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let playlists = self.db.playlists();
+        if playlists.is_empty() {
+            return Vec::new();
+        }
+        // 一次读锁拿曲目表，只建 `&str → &Track` 的引用表（不 clone 任何 Track）。
+        let guard = self.db.read();
+        let by_id: HashMap<&str, &Track> =
+            guard.data.tracks.iter().map(|t| (t.id.as_str(), t)).collect();
+
+        // (档位, updatedAt, 下标)：档位 0 = 名称完全相等，1 = 前缀，2 = 包含。
+        let mut ranked: Vec<(u8, i64, usize)> = Vec::new();
+        for (i, p) in playlists.iter().enumerate() {
+            let name = p.name.trim().to_lowercase();
+            let rank = if name == needle {
+                0
+            } else if name.starts_with(&needle) {
+                1
+            } else if name.contains(&needle) {
+                2
+            } else {
+                continue;
+            };
+            ranked.push((rank, p.updated_at, i));
+        }
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        if cap > 0 {
+            ranked.truncate(cap);
+        }
+        ranked
+            .into_iter()
+            .map(|(_, _, i)| {
+                let p = &playlists[i];
+                PlaylistHit {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    owner: p.owner.clone(),
+                    track_count: p
+                        .track_ids
+                        .iter()
+                        .filter(|id| by_id.contains_key(id.as_str()))
+                        .count(),
+                    cover: playlist_cover(p, &by_id),
+                    matched: "name".to_string(),
+                }
+            })
+            .collect()
+    }
+
     // ── 文件夹视图 ─────────────────────────────────────────────────────────
 
     /// 原生 `/api/folders`：统计子目录曲目数 + 本层曲目，并补上磁盘上的空目录。
@@ -727,6 +815,36 @@ pub fn dedupe_key(t: &Track) -> String {
 //    改前跑一次 `T101_DUMP=…` 落盘，改后再跑一次 `T101_FIXTURE=…` 比，
 //    这样「改前」的答案是被真的录下来过的，不是只有自我循环论证。
 // ---------------------------------------------------------------------------
+/// 歌单封面：显式 `cover` → 第一首带 `coverKey` 的曲目 → 第一首带在线封面。
+///
+/// 与 `Collections::cover_url` 同一口径、同一顺序（那边给 `/api/playlists` 用）。
+/// 之所以在这里再来一份：搜索这一路要的是「不 clone 任何 Track」的引用表版本，
+/// 而 `Collections::cover_url` 走的是 `tracks_by_ids`（整库 clone 一次）。
+/// 改口径时两处一起改 —— 单测 `search_playlist_cover_matches_list_page_rules`
+/// 钉的是这里的顺序。
+fn playlist_cover(p: &Playlist, by_id: &HashMap<&str, &Track>) -> String {
+    let explicit = p.cover.trim();
+    if !explicit.is_empty() {
+        return format!("/api/proxy/image?url={}", crate::util::q_escape(explicit));
+    }
+    for id in p.track_ids.iter() {
+        if let Some(t) = by_id.get(id.as_str()) {
+            if !t.cover_key.trim().is_empty() {
+                return format!("/api/cover/{}", t.cover_key);
+            }
+        }
+    }
+    for id in p.track_ids.iter() {
+        if let Some(t) = by_id.get(id.as_str()) {
+            let url = t.online_cover.trim();
+            if !url.is_empty() {
+                return format!("/api/proxy/image?url={}", crate::util::q_escape(url));
+            }
+        }
+    }
+    String::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1814,5 +1932,160 @@ mod tests {
         eprintln!(
             "T140|seg|tracks500|n={n}|clone_all={clone_all:.3}|filter_sort={filter_sort:.3}|new_page_total={new_page:.3}|page_serde={serde:.3}"
         );
+    }
+
+    // ── t148 `/api/search` 的歌单命中 ─────────────────────────────────────
+
+    /// 造一个歌单。`Library` 只有读路径，写歌单要走 `Db` 的数据面。
+    fn playlist(id: &str, name: &str, updated_at: i64, ids: &[&str]) -> Playlist {
+        Playlist {
+            id: id.to_string(),
+            name: name.to_string(),
+            owner: "admin".to_string(),
+            track_ids: ids.iter().map(|s| s.to_string()).collect(),
+            updated_at,
+            ..Default::default()
+        }
+    }
+
+    fn push_playlist(lib: &Library, p: Playlist) {
+        lib.db().write().data.playlists.push(p);
+    }
+
+    /// ①按歌单名命中。
+    #[test]
+    fn search_playlists_hits_by_name() {
+        let lib = tiny("pl-hit", 3);
+        push_playlist(&lib, playlist("p1", "同花顺进行曲", 100, &["t0", "t1"]));
+        push_playlist(&lib, playlist("p2", "夜曲合集", 200, &["t2"]));
+
+        let hits = lib.search_playlists("同花顺", 100);
+        assert_eq!(hits.len(), 1, "只该命中歌单名包含「同花顺」的那一个");
+        assert_eq!(hits[0].id, "p1");
+        assert_eq!(hits[0].name, "同花顺进行曲");
+        assert_eq!(hits[0].owner, "admin");
+        assert_eq!(hits[0].track_count, 2);
+        assert_eq!(hits[0].matched, "name", "命中的列是 name");
+    }
+
+    /// ②大小写/首尾空格归一命中（与 `matches()` 同一口径）。
+    #[test]
+    fn search_playlists_normalizes_case_and_outer_spaces() {
+        let lib = tiny("pl-norm", 1);
+        push_playlist(&lib, playlist("p1", "Midnight Drive", 100, &["t0"]));
+        for q in ["midnight", "MIDNIGHT", "  Midnight  ", "night dri"] {
+            assert_eq!(
+                lib.search_playlists(q, 100).len(),
+                1,
+                "query {q:?} 该命中「Midnight Drive」"
+            );
+        }
+        // 与 `matches()` 一致：只 trim 首尾 + to_lowercase，**不折叠中间空白**。
+        assert!(
+            lib.search_playlists("mid night", 100).is_empty(),
+            "中间空格不该被当成归一化目标"
+        );
+    }
+
+    /// ③无命中回空数组（含「一个歌单都没有」与空关键词）。
+    #[test]
+    fn search_playlists_no_hit_is_empty() {
+        let lib = tiny("pl-none", 1);
+        push_playlist(&lib, playlist("p1", "同花顺进行曲", 100, &[]));
+        assert!(lib.search_playlists("zzz", 100).is_empty());
+        assert!(lib.search_playlists("   ", 100).is_empty(), "空关键词回空");
+
+        let empty = tiny("pl-empty", 0);
+        assert!(
+            empty.search_playlists("同花顺", 100).is_empty(),
+            "没有歌单时回空数组，不是 panic"
+        );
+    }
+
+    /// ④`trackCount` 把「path 为空但在线」的曲目算进去，悬空 id 不算。
+    ///
+    /// 对应 2026-12-15 的事故：在线虚拟曲目 `path` 为空，任何「按文件是否存在」
+    /// 的过滤都会把它们当成不存在 —— 这里只按 id 是否在库里判。
+    #[test]
+    fn search_playlist_track_count_counts_online_tracks() {
+        let lib = tiny("pl-online", 2);
+        lib.db().upsert_track(Track {
+            id: "on00000000000001".to_string(),
+            title: "游京 (奋斗进行曲)".to_string(),
+            artist: "DJ筱轩".to_string(),
+            online_source: "netease".to_string(),
+            ..Default::default() // root / rel_path / path 全空 = 在线虚拟曲目
+        });
+        lib.db().reindex();
+
+        push_playlist(
+            &lib,
+            playlist("p1", "同花顺进行曲", 100, &["t0", "on00000000000001", "gone"]),
+        );
+        let hits = lib.search_playlists("同花顺", 100);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].track_count, 2,
+            "path 为空的在线曲目必须算进 trackCount，悬空 id 不算"
+        );
+    }
+
+    /// ⑤排序：完全相等 > 前缀 > 包含，同档 `updatedAt` 降序；上限与 tracks 一致。
+    #[test]
+    fn search_playlists_orders_exact_prefix_contains_then_updated_at() {
+        let lib = tiny("pl-order", 0);
+        push_playlist(&lib, playlist("p-contains", "我的夜曲收藏", 900, &[]));
+        push_playlist(&lib, playlist("p-exact", "夜曲", 100, &[]));
+        push_playlist(&lib, playlist("p-prefix-new", "夜曲 remix", 800, &[]));
+        push_playlist(&lib, playlist("p-prefix-old", "夜曲 live", 200, &[]));
+
+        let ids: Vec<String> = lib
+            .search_playlists("夜曲", 100)
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["p-exact", "p-prefix-new", "p-prefix-old", "p-contains"],
+            "名称完全相等 > 前缀命中 > 包含命中；同级按 updatedAt 降序"
+        );
+
+        let capped: Vec<String> = lib
+            .search_playlists("夜曲", 2)
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        assert_eq!(capped, vec!["p-exact", "p-prefix-new"], "cap 与 tracks 一样截断");
+    }
+
+    /// 封面口径：显式 cover 优先，其次第一首带 coverKey 的曲目，再其次在线封面。
+    #[test]
+    fn search_playlist_cover_matches_list_page_rules() {
+        let lib = tiny("pl-cover", 2);
+        let mut explicit = playlist("p-exp", "显式封面", 300, &["t0"]);
+        explicit.cover = "https://example.com/a.jpg".to_string();
+        push_playlist(&lib, explicit);
+
+        lib.db().upsert_track(Track {
+            id: "t-covered".to_string(),
+            root: "D:/Music".to_string(),
+            rel_path: "A/c.flac".to_string(),
+            path: "D:/Music/A/c.flac".to_string(),
+            title: "有封面".to_string(),
+            cover_key: "ck-1".to_string(),
+            ..Default::default()
+        });
+        lib.db().reindex();
+        push_playlist(&lib, playlist("p-key", "封面取曲目", 200, &["t-covered"]));
+        push_playlist(&lib, playlist("p-none", "没有封面", 100, &["t0"]));
+
+        let hits = lib.search_playlists("封面", 100);
+        let by_id = |id: &str| hits.iter().find(|h| h.id == id).unwrap().cover.clone();
+        assert_eq!(
+            by_id("p-exp"),
+            "/api/proxy/image?url=https%3A%2F%2Fexample.com%2Fa.jpg"
+        );
+        assert_eq!(by_id("p-key"), "/api/cover/ck-1");
+        assert_eq!(by_id("p-none"), "");
     }
 }

@@ -1,0 +1,379 @@
+//! 「正在播放」全屏页（t159）：大封面 / 进度 / 控制 / 同步歌词 / 返回。
+//!
+//! 歌词的解析、偏移与高亮**全部复用 `lyrics.rs`**（同一份 `lyric_lines` /
+//! `lyric_idx` / `lyric_offset` / `ty_lyric_offset`），这里只负责排版和
+//! 「把当前行滚到容器中部」；不复制第二份解析逻辑，也不另建播放状态。
+//!
+//! 进入时的来源页 hash 存在 sessionStorage（`ty_now_from`），返回是一次性的：
+//! 取走即删，取不到就回首页。
+
+use leptos::prelude::*;
+use wasm_bindgen::JsCast;
+
+use crate::components::icons::Icon;
+use crate::lyrics;
+use crate::player;
+use crate::state::{store, PlayMode};
+use crate::util::{current_hash, fmt_dur, navigate, track_cover, ss_del, ss_get, ss_set};
+
+/// 进入前所在页的 hash（sessionStorage）。
+pub const FROM_KEY: &str = "ty_now_from";
+
+/// 点播放条进全屏页之前调用：记住来源页。
+/// 已经在 `#/now` 上时不覆盖 —— 否则返回目标会被改成自己。
+pub fn remember_from() {
+    let h = current_hash();
+    if h.is_empty() || h == "#" || h == "#/" || h == "#/now" {
+        return;
+    }
+    ss_set(FROM_KEY, &h);
+}
+
+/// 返回来源页：来源是一次性的（取走即删）；没有或非法就回首页。
+pub fn leave() {
+    let target = ss_get(FROM_KEY)
+        .filter(|h| !h.is_empty() && h != "#" && h != "#/" && h != "#/now")
+        .unwrap_or_else(|| "#/home".to_string());
+    ss_del(FROM_KEY);
+    navigate(&target);
+}
+
+#[component]
+pub fn NowPage() -> impl IntoView {
+    let s = store();
+    // `current()` 内部是 untracked 快照；显式读两个底层 signal 建立响应式依赖。
+    let cur = move || {
+        let _ = (s.queue.get(), s.qindex.get());
+        s.current()
+    };
+    let has = move || cur().is_some();
+
+    let cover = move || cur().map(|t| track_cover(&t)).unwrap_or_default();
+    // 封面可能为空串（没封面）或 404（在线源挂了）：两种都回落占位图，
+    // 不能让 `<img src="">` 变破图。判定沿用播放条那套「看 naturalWidth」——
+    // `error` 不冒泡，Leptos 的委托接不到。
+    let cover_fail = RwSignal::new(false);
+    let cover_img = NodeRef::<leptos::html::Img>::new();
+    // 组件卸载（返回上一页）后，还在 sleep 的封面探测任务必须立刻收手：
+    // 去读已释放的 NodeRef / 写已释放的 `cover_fail` 会让 reactive_graph panic
+    // （实测 Esc 返回时报 "Tried to access a reactive value that has already been disposed"）。
+    // 用一个普通 Arc<AtomicBool> 标记存活（on_cleanup 要求 Send + Sync），on_cleanup 置 false。
+    let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let alive_drop = alive.clone();
+    on_cleanup(move || alive_drop.store(false, std::sync::atomic::Ordering::Relaxed));
+    Effect::new(move |_| {
+        let src = cover();
+        cover_fail.set(false);
+        if src.is_empty() {
+            return;
+        }
+        let alive = alive.clone();
+        leptos::task::spawn_local(async move {
+            for _ in 0..2 {
+                gloo_timers::future::TimeoutFuture::new(900).await;
+                if !alive.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let bad = match cover_img.get() {
+                    Some(el) => js_sys::Reflect::get(&el, &"naturalWidth".into())
+                        .ok()
+                        .and_then(|v| v.as_f64())
+                        .map(|w| w <= 0.0)
+                        .unwrap_or(false),
+                    None => false,
+                };
+                if bad {
+                    cover_fail.set(true);
+                    return;
+                }
+            }
+        });
+    });
+    let show_cover = move || !cover().is_empty() && !cover_fail.get();
+
+    let title = move || {
+        cur()
+            .map(|t| if t.title.is_empty() { "未命名曲目".to_string() } else { t.title })
+            .unwrap_or_else(|| "未在播放".to_string())
+    };
+    let sub = move || {
+        cur()
+            .map(|t| match (t.artist.is_empty(), t.album.is_empty()) {
+                (false, false) => format!("{} · {}", t.artist, t.album),
+                (false, true) => t.artist,
+                (true, false) => t.album,
+                (true, true) => "未知艺术家".to_string(),
+            })
+            .unwrap_or_default()
+    };
+
+    let pct = move || {
+        let d = s.dur.get();
+        if d > 0.0 {
+            (s.pos.get() / d * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        }
+    };
+    let vol_pct = move || (s.volume.get() * 100.0).clamp(0.0, 100.0);
+    let muted = move || s.muted.get() || s.volume.get() <= 0.001;
+
+    let seek = move |ev: web_sys::Event| {
+        let v = event_target_value(&ev).parse::<f64>().unwrap_or(0.0);
+        let d = s.dur.get_untracked();
+        player::seek(s, d * v / 100.0);
+    };
+    let vol = move |ev: web_sys::Event| {
+        let v = event_target_value(&ev).parse::<f64>().unwrap_or(0.0);
+        s.set_volume(v / 100.0);
+    };
+
+    // ---------------------------------------------------------------- 歌词
+    // 暂停时没有 timeupdate，高亮不会跟着 pos 走；这里显式跟随
+    // 歌词/偏移/进度重算一次（`tick` 内部是 untracked 读取，不会成环）。
+    Effect::new(move |_| {
+        let _ = s.lyric_lines.get();
+        let _ = s.lyric_offset.get();
+        let _ = s.pos.get();
+        lyrics::tick(s);
+    });
+
+    // 当前行滚到容器中部（抽屉那套 `el("ty-lyrics")` 在开关页里不存在，
+    // 这里用自己的容器 NodeRef 做同样的几何计算）。
+    let lines_ref = NodeRef::<leptos::html::Div>::new();
+    Effect::new(move |_| {
+        if s.lyric_idx.get() < 0 {
+            return;
+        }
+        let Some(box_el) = lines_ref.get() else {
+            return;
+        };
+        let Ok(Some(active)) = box_el.query_selector(".now-line.on") else {
+            return;
+        };
+        let Ok(el) = active.dyn_into::<web_sys::HtmlElement>() else {
+            return;
+        };
+        let box_h = box_el.client_height() as f64;
+        let target = (el.offset_top() as f64 - box_h / 2.0 + el.offset_height() as f64 / 2.0).max(0.0);
+        box_el.set_scroll_top(target as i32);
+    });
+
+    let lines = move || {
+        s.lyric_lines
+            .get()
+            .into_iter()
+            .enumerate()
+            .map(|(i, (t, text))| {
+                let idx = i as i32;
+                view! {
+                    <p
+                        class="lx-line now-line"
+                        class:on=move || s.lyric_idx.get() == idx
+                        class:next=move || s.lyric_idx.get() + 1 == idx
+                        title="点击跳到这一句"
+                        on:click=move |_| lyrics::seek_line(s, t)
+                    >
+                        {text}
+                    </p>
+                }
+            })
+            .collect_view()
+    };
+    let plain = move || s.lyric_plain.get();
+    // 有时间轴 → 双行歌词；只有纯文本 → 整段展示；两者都没有 → 明确的空态（不留空白）。
+    let plain_show = move || s.lyric_lines.get().is_empty() && !s.lyric_plain.get().trim().is_empty();
+    let no_lyric = move || s.lyric_lines.get().is_empty() && s.lyric_plain.get().trim().is_empty();
+
+    let off_label = move || format!("偏移 {:+.1}s", s.lyric_offset.get());
+    let off_aria = move || {
+        format!(
+            "歌词偏移 {:.1} 秒（正数表示歌词提前，负数表示歌词延后）",
+            s.lyric_offset.get()
+        )
+    };
+
+    view! {
+        <div class="now-page">
+            <div class="now-top">
+                <button
+                    class="ty-btn ghost now-back"
+                    title="返回（Esc）"
+                    aria-label="返回"
+                    on:click=move |_| leave()
+                >
+                    <Icon name="i-arrow-left" />
+                    <span>"返回"</span>
+                </button>
+            </div>
+
+            <Show
+                when=has
+                fallback=|| {
+                    view! {
+                        <div class="now-empty">
+                            <div class="empty small">"还没有在播放的曲目"</div>
+                            <p class="hint">"到曲库里挑一首，或在上面的搜索框里找点新东西。"</p>
+                        </div>
+                    }
+                }
+            >
+                <div class="now-body">
+                    <section class="now-left">
+                        <div class="now-cover">
+                            <div
+                                class="pl-cover-ph"
+                                class:hidden=move || show_cover()
+                                aria-hidden="true"
+                            >
+                                <span>"♪"</span>
+                            </div>
+                            <img
+                                node_ref=cover_img
+                                src=cover
+                                alt=""
+                                class:hidden=move || !show_cover()
+                            />
+                        </div>
+
+                        <h1 class="now-title" title=title>
+                            {title}
+                        </h1>
+                        <p class="now-sub" title=sub>
+                            {sub}
+                        </p>
+
+                        <div class="now-seek">
+                            <span class="t num">{move || fmt_dur(s.pos.get())}</span>
+                            <input
+                                class="range"
+                                type="range"
+                                min="0"
+                                max="100"
+                                step="0.1"
+                                aria-label="播放进度"
+                                prop:value=move || format!("{:.2}", pct())
+                                style=move || format!("--fill:{:.4}", pct() / 100.0)
+                                on:input=seek
+                            />
+                            <span class="t num">{move || fmt_dur(s.dur.get())}</span>
+                        </div>
+
+                        <div class="now-btns">
+                            <button
+                                class="icon-btn"
+                                title=move || s.mode.get().label()
+                                aria-label=move || s.mode.get().label()
+                                on:click=move |_| player::cycle_mode(s)
+                            >
+                                <span class="ico" class:hidden=move || s.mode.get() != PlayMode::Loop>
+                                    <Icon name="i-mode-loop" />
+                                </span>
+                                <span class="ico" class:hidden=move || s.mode.get() != PlayMode::One>
+                                    <Icon name="i-mode-one" />
+                                </span>
+                                <span
+                                    class="ico"
+                                    class:hidden=move || s.mode.get() != PlayMode::Shuffle
+                                >
+                                    <Icon name="i-mode-shuffle" />
+                                </span>
+                            </button>
+                            <button class="icon-btn" title="上一首" on:click=move |_| player::back(s)>
+                                <Icon name="i-prev" />
+                            </button>
+                            <button
+                                class="play-btn now-play"
+                                title="播放/暂停"
+                                aria-label="播放/暂停"
+                                on:click=move |_| player::toggle(s)
+                            >
+                                <span class="ico" class:hidden=move || s.playing.get()>
+                                    <Icon name="i-play" />
+                                </span>
+                                <span class="ico" class:hidden=move || !s.playing.get()>
+                                    <Icon name="i-pause" />
+                                </span>
+                            </button>
+                            <button
+                                class="icon-btn"
+                                title="下一首"
+                                on:click=move |_| player::advance(s, false)
+                            >
+                                <Icon name="i-next" />
+                            </button>
+                            <div class="now-vol">
+                                <button
+                                    class="icon-btn"
+                                    title=move || if muted() { "取消静音" } else { "静音" }
+                                    aria-label=move || if muted() { "取消静音" } else { "静音" }
+                                    on:click=move |_| player::toggle_mute(s)
+                                >
+                                    <span class="ico" class:hidden=muted>
+                                        <Icon name="i-volume" />
+                                    </span>
+                                    <span class="ico" class:hidden=move || !muted()>
+                                        <Icon name="i-volume-off" />
+                                    </span>
+                                </button>
+                                <input
+                                    class="range"
+                                    type="range"
+                                    min="0"
+                                    max="100"
+                                    step="1"
+                                    aria-label="音量"
+                                    prop:value=move || format!("{:.0}", vol_pct())
+                                    style=move || format!("--fill:{:.4}", vol_pct() / 100.0)
+                                    on:input=vol
+                                />
+                            </div>
+                        </div>
+                    </section>
+
+                    <section class="now-lyrics" aria-label="歌词">
+                        <div class="now-lyrics-head">
+                            <h2>"歌词"</h2>
+                            <p class="hint">"点某一句直接跳到那里；时间轴不准时用下面的偏移微调。"</p>
+                        </div>
+                        <div class="now-lines" node_ref=lines_ref>
+                            {lines}
+                        </div>
+                        <div class="lx-plain now-plain" class:hidden=move || !plain_show()>
+                            {plain}
+                        </div>
+                        <div class="empty small" class:hidden=move || !no_lyric()>
+                            "这首歌没有歌词"
+                        </div>
+                        <footer class="lx-foot now-lx-foot">
+                            <button
+                                class="btn ghost small"
+                                title="歌词延后 0.5 秒"
+                                aria-label="歌词延后 0.5 秒"
+                                on:click=move |_| lyrics::set_offset(s, -lyrics::OFFSET_STEP)
+                            >
+                                "−0.5s"
+                            </button>
+                            <button
+                                class="lx-off"
+                                title="点此把偏移归零"
+                                aria-label=off_aria
+                                on:click=move |_| lyrics::reset_offset(s)
+                            >
+                                {off_label}
+                            </button>
+                            <button
+                                class="btn ghost small"
+                                title="歌词提前 0.5 秒"
+                                aria-label="歌词提前 0.5 秒"
+                                on:click=move |_| lyrics::set_offset(s, lyrics::OFFSET_STEP)
+                            >
+                                "+0.5s"
+                            </button>
+                        </footer>
+                    </section>
+                </div>
+            </Show>
+        </div>
+    }
+}

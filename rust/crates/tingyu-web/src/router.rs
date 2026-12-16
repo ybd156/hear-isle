@@ -7,6 +7,8 @@ use wasm_bindgen::JsCast;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
     Home,
+    /// 「正在播放」全屏页（`#/now`，t159）
+    Now,
     AlbumsRecent,
     Albums,
     Artists,
@@ -67,6 +69,10 @@ pub fn parse(hash: &str) -> Route {
     let h = hash.trim_start_matches('#');
     if h.is_empty() || h == "/" {
         return Route::Home;
+    }
+    // `#/now` 精确匹配（别让 `/nowhere` 之类被吃掉）
+    if h == "/now" || h.starts_with("/now?") {
+        return Route::Now;
     }
     // 前缀匹配，长前缀优先（与 JS routes 表顺序等价）
     if h.starts_with("/albums?sort=recent") {
@@ -149,6 +155,7 @@ fn decode(s: &str) -> String {
 pub fn hash_of(r: &Route) -> String {
     match r {
         Route::Home => "#/home".into(),
+        Route::Now => "#/now".into(),
         Route::AlbumsRecent => "#/albums?sort=recent".into(),
         Route::Albums => "#/albums".into(),
         Route::Artists => "#/artists".into(),
@@ -185,6 +192,7 @@ pub fn hash_of(r: &Route) -> String {
 pub fn nav_key(r: &Route) -> &'static str {
     match r {
         Route::Home => "#/home",
+        Route::Now => "#/now",
         Route::Favorites => "#/favorites",
         Route::History => "#/history",
         Route::Albums | Route::AlbumsRecent | Route::Album(_) => "#/albums",

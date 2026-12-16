@@ -1,4 +1,10 @@
 //! 日志视图：尾部日志 + 自动刷新。
+//!
+//! 三态（服务端 t154 起 `/api/logs` 未配置也回 200，字段 `configured`/`enabled`/`items`/`note`）：
+//! - `configured=false` → 灰底提示 `note`（默认「未启用文件日志（设 SY_LOG 后重启）」）；
+//! - `configured=true && enabled=false` → 灰底提示「日志文件还没产生内容（首次写入后出现）」；
+//! - 两者都真 → 正常渲染 `items`。
+//! **未配置不是错误**：只出灰底说明，不出红色错误横幅。
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -8,12 +14,17 @@ use crate::components::icons::Icon;
 use crate::state::store;
 use crate::views::{ErrLine, PageHead, Spinner};
 
+const NOTE_UNCONFIGURED: &str = "未启用文件日志（设 SY_LOG 后重启）";
+const NOTE_NOT_BORN: &str = "日志文件还没产生内容（首次写入后出现）";
+
 #[component]
 pub fn Logs() -> impl IntoView {
     let s = store();
     let lines = RwSignal::new(Vec::<String>::new());
     let path = RwSignal::new(String::new());
     let enabled = RwSignal::new(true);
+    let configured = RwSignal::new(true);
+    let note = RwSignal::new(String::new());
     let auto = RwSignal::new(false);
     let tail = RwSignal::new(500usize);
     let err = RwSignal::new(String::new());
@@ -24,9 +35,13 @@ pub fn Logs() -> impl IntoView {
         spawn_local(async move {
             match api::logs(n).await {
                 Ok(v) => {
+                    configured.set(v.configured);
                     enabled.set(v.enabled);
                     path.set(v.path);
-                    lines.set(v.lines);
+                    note.set(v.note);
+                    // 新字段 `items` 与旧字段 `lines` 同源；老服务端只给 `lines`。
+                    lines.set(if !v.items.is_empty() { v.items } else { v.lines });
+                    err.set(String::new());
                 }
                 Err(e) => err.set(e),
             }
@@ -56,6 +71,21 @@ pub fn Logs() -> impl IntoView {
         });
     });
 
+    let notice = move || {
+        if !configured.get() {
+            let n = note.get();
+            if n.is_empty() {
+                NOTE_UNCONFIGURED.to_string()
+            } else {
+                n
+            }
+        } else if !enabled.get() {
+            NOTE_NOT_BORN.to_string()
+        } else {
+            String::new()
+        }
+    };
+    let has_logs = move || configured.get() && enabled.get();
     let body = move || lines.get().join("\n");
 
     view! {
@@ -90,14 +120,16 @@ pub fn Logs() -> impl IntoView {
                 </button>
                 <span class="dim">{move || path.get()}</span>
             </div>
-            <Show when=move || !enabled.get() fallback=|| ()>
-                <p class="ty-warn">"服务端未开启日志文件（可用 --log 启动参数开启）。"</p>
+            <Show when=move || !notice().is_empty() fallback=|| ()>
+                <p class="ty-loginfo" role="status">{move || notice()}</p>
             </Show>
             <ErrLine err=err />
             <Show when=move || loading.get() fallback=|| ()>
                 <Spinner />
             </Show>
-            <pre class="ty-logbox">{body}</pre>
+            <Show when=has_logs fallback=|| ()>
+                <pre class="ty-logbox">{body}</pre>
+            </Show>
         </div>
     }
 }

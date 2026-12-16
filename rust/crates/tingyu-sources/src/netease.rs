@@ -158,7 +158,12 @@ pub struct SearchRow {
     pub duration_s: u32,
 }
 
-/// 解析 `/api/search/get` 的 `result.songs[]`。
+/// 解析搜索响应：`/api/cloudsearch/pc`（`al`/`ar`/`dt`）与老
+/// `/api/search/get`（`album`/`artists`/`duration`）两种形状都认。
+///
+/// 为什么要兼容两种：老接口回的 `album` 只有 `picId`、**没有 `picUrl`**，
+/// 于是搜索条目的 `cover` 恒空（前端缩略图全是占位）；`cloudsearch/pc` 给
+/// `al.picUrl`。两条都解析，才能既不改搜索入口、又把封面补上。
 pub fn search_rows(data: &Value) -> Vec<SearchRow> {
     let songs = data
         .get("result")
@@ -178,9 +183,13 @@ pub fn search_rows(data: &Value) -> Vec<SearchRow> {
         if sid.is_empty() {
             continue;
         }
-        let singer = song
-            .get("artists")
-            .and_then(|v| v.as_array())
+        let artists = song
+            .get("ar")
+            .or_else(|| song.get("artists"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let singer = artists
+            .as_array()
             .map(|artists| {
                 artists
                     .iter()
@@ -190,7 +199,21 @@ pub fn search_rows(data: &Value) -> Vec<SearchRow> {
                     .join(" / ")
             })
             .unwrap_or_default();
-        let album = song.get("album").cloned().unwrap_or(Value::Null);
+        let album = song
+            .get("al")
+            .or_else(|| song.get("album"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let cover = album
+            .get("picUrl")
+            .and_then(|v| v.as_str())
+            .map(crate::charts::https_cover)
+            .unwrap_or_default();
+        let duration_ms = song
+            .get("dt")
+            .and_then(|v| v.as_u64())
+            .or_else(|| song.get("duration").and_then(|v| v.as_u64()))
+            .unwrap_or(0);
         rows.push(SearchRow {
             id: sid,
             name: song
@@ -204,12 +227,8 @@ pub fn search_rows(data: &Value) -> Vec<SearchRow> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
-            cover: album
-                .get("picUrl")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            duration_s: (song.get("duration").and_then(|v| v.as_u64()).unwrap_or(0) / 1000) as u32,
+            cover,
+            duration_s: (duration_ms / 1000) as u32,
         });
     }
     rows
@@ -294,6 +313,40 @@ pub fn chunk_ids(ids: &[String], batch: usize) -> Vec<Vec<String>> {
         .map(|c| c.iter().filter(|id| id.chars().all(|c| c.is_ascii_digit())).cloned().collect())
         .filter(|c: &Vec<String>| !c.is_empty())
         .collect()
+}
+
+/// 从 `/api/song/detail` 响应里取第一首的封面地址（`al.picUrl` / `album.picUrl`）。
+pub fn detail_cover(data: &Value) -> Option<String> {
+    let song = data.get("songs")?.as_array()?.first()?;
+    let al = song.get("al").or_else(|| song.get("album"))?;
+    let pic = al.get("picUrl").and_then(Value::as_str)?;
+    let u = crate::charts::https_cover(pic);
+    if u.is_empty() {
+        None
+    } else {
+        Some(u)
+    }
+}
+
+/// 按 id 取封面地址：`/api/song/detail?ids=[id]` → 第一首的 `al.picUrl`。
+///
+/// `/api/online/cover?id=wy:<id>` 的直达路径。此前它只有「把 id 当关键词搜」
+/// 和 `resolve`（要直链）两条路：前者搜不到，后者给的 `cover` 为空 ⇒ 404。
+pub async fn cover_by_id(client: &reqwest::Client, id: &str) -> Option<String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let api = format!("{SONG_DETAIL_API}?ids={}", ids_json(&[id.to_string()]));
+    let resp = client
+        .get(&api)
+        .headers(base_headers(""))
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .ok()?;
+    let data: Value = resp.json().await.ok()?;
+    detail_cover(&data)
 }
 
 pub struct Netease {
@@ -427,8 +480,8 @@ impl Netease {
             .unwrap_or_default())
     }
 
-    /// 按 id 批量补曲目详情（`_netease_songs_by_ids`），单批失败跳过。
-    pub async fn songs_by_ids(
+/// 按 id 批量补曲目详情（`_netease_songs_by_ids`），单批失败跳过。
+pub async fn songs_by_ids(
         &self,
         ctx: &Ctx,
         ids: &[String],
@@ -479,10 +532,13 @@ impl Source for Netease {
                 return Ok(Vec::new());
             }
             let want = limit.clamp(1, 50);
+            // 先走 `cloudsearch/pc`：只有它回 `al.picUrl`（老 `/api/search/get`
+            // 的 `album` 只有 `picId`，搜索条目因此没有封面）。限流/改版时退回
+            // 老接口——那时封面会是空，但结果本身还在。
             let resp = self
                 .client
-                .get(SEARCH_API)
-                .query(&[
+                .post(CLOUDSEARCH_API)
+                .form(&[
                     ("s", kw.to_string()),
                     ("type", "1".to_string()),
                     ("limit", want.to_string()),
@@ -493,7 +549,24 @@ impl Source for Netease {
                 .send()
                 .await?;
             let data: Value = resp.json().await.unwrap_or(Value::Null);
-            let rows = search_rows(&data);
+            let mut rows = search_rows(&data);
+            if rows.is_empty() {
+                let resp = self
+                    .client
+                    .get(SEARCH_API)
+                    .query(&[
+                        ("s", kw.to_string()),
+                        ("type", "1".to_string()),
+                        ("limit", want.to_string()),
+                        ("offset", "0".to_string()),
+                    ])
+                    .headers(base_headers(""))
+                    .timeout(Duration::from_secs(8))
+                    .send()
+                    .await?;
+                let fallback: Value = resp.json().await.unwrap_or(Value::Null);
+                rows = search_rows(&fallback);
+            }
             if rows.is_empty() {
                 return Ok(Vec::new());
             }
@@ -908,6 +981,16 @@ mod tests {
     }
 
     #[test]
+    fn detail_cover_reads_al_and_album_and_upgrades_https() {
+        let d = serde_json::json!({"songs": [{"al": {"picUrl": "http://p1.music.126.net/a.jpg?param=1"}}]});
+        assert_eq!(detail_cover(&d).as_deref(), Some("https://p1.music.126.net/a.jpg"));
+        let d = serde_json::json!({"songs": [{"album": {"picUrl": "https://p2/b.jpg"}}]});
+        assert_eq!(detail_cover(&d).as_deref(), Some("https://p2/b.jpg"));
+        assert_eq!(detail_cover(&serde_json::json!({"songs": []})), None);
+        assert_eq!(detail_cover(&serde_json::json!({"code": 404})), None);
+    }
+
+    #[test]
     fn search_rows_maps_artists_and_album() {
         let data = serde_json::json!({"result": {"songs": [{
             "id": 186016,
@@ -921,7 +1004,26 @@ mod tests {
         assert_eq!(rows[0].id, "186016");
         assert_eq!(rows[0].singer, "周杰伦");
         assert_eq!(rows[0].album, "叶惠美");
-        assert_eq!(rows[0].cover, "http://p/1.jpg");
+        // 封面地址统一升 https（老接口回的是 http，混合内容会被浏览器拦）。
+        assert_eq!(rows[0].cover, "https://p/1.jpg");
+        assert_eq!(rows[0].duration_s, 269);
+    }
+
+    #[test]
+    fn search_rows_reads_cloudsearch_shape_with_cover() {
+        // `/api/cloudsearch/pc` 的形状：`al.picUrl` 有值、`ar`/`dt` 而非 `artists`/`duration`。
+        let data = serde_json::json!({"result": {"songs": [{
+            "id": 186016,
+            "name": "晴天",
+            "ar": [{"name": "周杰伦"}],
+            "al": {"name": "叶惠美", "picUrl": "http://p2.music.126.net/abc.jpg?param=130y130"},
+            "dt": 269000
+        }]}});
+        let rows = search_rows(&data);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].singer, "周杰伦");
+        assert_eq!(rows[0].album, "叶惠美");
+        assert_eq!(rows[0].cover, "https://p2.music.126.net/abc.jpg");
         assert_eq!(rows[0].duration_s, 269);
     }
 

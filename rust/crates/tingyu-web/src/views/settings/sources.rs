@@ -68,8 +68,19 @@ pub fn Sources() -> impl IntoView {
                         let version = sc.version.clone();
                         let author = sc.author.clone();
                         let ver = version.clone();
+                        // 作者行空时整行不渲染 —— 否则空 div 会在「来源 chips」下面
+                        // 撑出一段没内容的间隙。
+                        let byline = if author.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!("by {}", author.trim())
+                        };
+                        let has_by = !byline.is_empty();
                         view! {
-                            <div class="lx-line">
+                            // 注意：这里**不能**用 `.lx-line`。那个类属于歌词抽屉
+                            // （app.css 的 `.lx-line{padding/cursor/color}`），套上来之后
+                            // 卡片里的删除按钮会掉到下一行，标题右边空出一大片。
+                            <div class="lx-script">
                                 <div class="lx-main">
                                     <div class="lx-name">
                                         <span>{name.clone()}</span>
@@ -87,6 +98,7 @@ pub fn Sources() -> impl IntoView {
                                                     <button
                                                         class="ty-chip"
                                                         class:active=on
+                                                        title=src2.clone()
                                                         on:click=move |_| {
                                                             let src = src2.clone();
                                                             let id = id.clone();
@@ -96,18 +108,19 @@ pub fn Sources() -> impl IntoView {
                                                             s.reload.update(|n| *n += 1);
                                                         }
                                                     >
-                                                        {src}
+                                                        // 芯片显示中文源名，raw key 留在 title 里方便排查
+                                                        {crate::source::label(&src)}
                                                     </button>
                                                 }
                                             })
                                             .collect_view()}
                                     </div>
-                                    <div class="dim small">
-                                        {if author.is_empty() { String::new() } else { format!("by {author}") }}
-                                    </div>
+                                    <Show when=move || has_by fallback=|| ()>
+                                        <div class="lx-by">{byline.clone()}</div>
+                                    </Show>
                                 </div>
                                 <button
-                                    class="icon-btn"
+                                    class="icon-btn lx-script-del"
                                     title="删除脚本"
                                     on:click=move |_| {
                                         let id = id_del.clone();

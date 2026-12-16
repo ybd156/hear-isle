@@ -9,7 +9,7 @@ use crate::components::icons::{BrandDot, Icon};
 use crate::components::player_bar::PlayerBar;
 use crate::components::toast::Toast;
 use crate::router::{admin_only, nav_key, Route};
-use crate::state::{store, Store};
+use crate::state::{store, Auth, Store};
 use crate::theme;
 use crate::util::navigate;
 use crate::views;
@@ -41,14 +41,17 @@ pub fn App() -> impl IntoView {
     // t112：主题按钮要显示当前值；theme::current() 读的是 localStorage、不是信号，
     // 所以点一次就把返回的人话写进这个本地信号，按钮文案才会跟着变。
     let theme_label = RwSignal::new(theme::label());
-    let logged = move || s.user.get().is_some();
+    // t160：登录态是三态（Unknown / LoggedOut / LoggedIn）。`logged` 只看信号，
+    // 不再从 `user` 是否有值推断——那会让「还没判定完」被当成「未登录」，
+    // 刷新时先画登录页再切主界面（闪一下）。
+    let logged = move || s.auth.get() == Auth::LoggedIn;
 
     // 非管理员手敲管理类 hash（`#/settings`、`#/logs` …）：踢回首页并提示一次。
-    // 必须等 `auth_ready`（`/api/auth/me` 已给结论）再判，否则管理员深链会在
+    // 必须等登录态判定完成（`/api/auth/me` 已给结论）再判，否则管理员深链会在
     // me 返回前被误判成普通用户。
     Effect::new(move |_| {
         let r = s.route.get();
-        if !s.auth_ready.get() {
+        if s.auth.get() == Auth::Unknown {
             return;
         }
         if admin_only(&r) && !s.admin.get() {
@@ -75,6 +78,10 @@ pub fn App() -> impl IntoView {
     });
 
     view! {
+        <>
+        // t160：判定完成前只给中性占位——既不画登录表单（否则刷新会先闪一下登录页），
+        // 也不画主界面骨架（否则未登录时会露出半截壳子）。
+        <Show when=move || s.auth.get() != Auth::Unknown fallback=|| view! { <BootSplash /> }>
         // 未登录：整页只有登录卡（侧栏/顶栏/播放条一律不渲染）。
         <Show
             when=logged
@@ -82,7 +89,11 @@ pub fn App() -> impl IntoView {
                 view! { <div class="ty-login-page"><views::login::Login /></div> }
             }
         >
-        <div class="ty-shell" class:side-open=move || s.sidebar.get()>
+        <div
+            class="ty-shell"
+            class:side-open=move || s.sidebar.get()
+            class:now-open=move || matches!(s.route.get(), Route::Now)
+        >
             <aside class="ty-rail">
                 <a class="ty-brand" href="#/home" on:click=move |_| s.sidebar.set(false)>
                     <BrandDot />
@@ -146,9 +157,15 @@ pub fn App() -> impl IntoView {
             <LyricsDrawer />
             <QueueDrawer />
             <DialogHost />
-            <Toast />
         </div>
         </Show>
+        </Show>
+
+        // Toast 必须放在 `<Show>` 外面：登录失败时要能弹「用户名或密码错误」，
+        // 而这个提示恰恰发生在未登录态（Show 的 fallback 里）—— 放里面等于永远不显示，
+        // 用户看到的就是「点了登录，什么都没发生」（2026-12-15 上线首日反馈）。
+        <Toast />
+        </>
     }
 }
 
@@ -285,10 +302,12 @@ fn SearchBox() -> impl IntoView {
 #[component]
 fn UserMenu() -> impl IntoView {
     let s = store();
-    let name = move || s.user.get().unwrap_or_default();
+    // 判定中（乐观 LoggedIn、me 还没回来）先给一个占位名，避免右上角
+    // 在「登录」链接与用户名之间跳一下。
+    let name = move || s.user.get().unwrap_or_else(|| "…".to_string());
     view! {
         <Show
-            when=move || s.user.get().is_some()
+            when=move || s.auth.get() == Auth::LoggedIn
             fallback=|| view! { <a class="ty-btn ghost" href="#/login">"登录"</a> }
         >
             <div class="ty-user">
@@ -309,6 +328,19 @@ fn UserMenu() -> impl IntoView {
     }
 }
 
+/// 登录态判定中的中性占位（t160）。
+///
+/// 复用 `.ty-login-page`：`index.html` 的首屏占位脚本一旦看到它就撤掉 `#ty-boot`，
+/// 且整块背景/居中与登录页一致，所以「占位 → 登录页」或「占位 → 主界面」都不会闪白。
+#[component]
+fn BootSplash() -> impl IntoView {
+    view! {
+        <div class="ty-login-page ty-auth-boot" role="status" aria-live="polite">
+            <p class="ty-auth-boot-txt">"正在恢复登录状态…"</p>
+        </div>
+    }
+}
+
 fn first_char(s: &str) -> String {
     s.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into())
 }
@@ -318,6 +350,7 @@ fn Router(s: Store) -> impl IntoView {
     view! {
         {move || match s.route.get() {
             Route::Home => view! { <views::home::Home /> }.into_any(),
+            Route::Now => view! { <views::now::NowPage /> }.into_any(),
             Route::Albums => view! { <views::library::Albums recent=false /> }.into_any(),
             Route::AlbumsRecent => view! { <views::library::Albums recent=true /> }.into_any(),
             Route::Artists => view! { <views::library::Artists /> }.into_any(),

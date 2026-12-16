@@ -14,24 +14,12 @@ pub struct PickCtl {
     pub picked: RwSignal<std::collections::HashSet<String>>,
 }
 
-
-fn sub_line(t: &Track) -> String {
-    let artist = if t.artist.is_empty() {
+fn artist_of(t: &Track) -> String {
+    if t.artist.is_empty() {
         t.album_artist.clone()
     } else {
         t.artist.clone()
-    };
-    let mut parts: Vec<String> = Vec::new();
-    if !artist.is_empty() {
-        parts.push(artist);
     }
-    if !t.album.is_empty() {
-        parts.push(t.album.clone());
-    }
-    if !t.format.is_empty() {
-        parts.push(t.format.to_uppercase());
-    }
-    parts.join(" · ")
 }
 
 fn del_track(s: Store, t: Track) {
@@ -55,11 +43,31 @@ fn del_track(s: Store, t: Track) {
     );
 }
 
+/// 列模板（`grid-template-columns` 的值）。
+///
+/// 列是按需存在的：本地曲库没有「源」列，专辑页没有「专辑」列。
+/// 所以模板由 Rust 算出来写成 `--track-cols`，而不是在 CSS 里写死 ——
+/// 少一列就少一段轨道，行与表头永远同一套比例。
+fn cols_template(show_album: bool) -> String {
+    // 「源」列**始终占位**：本地曲目的源格是空的（等于不显示源），
+    // 但如果按数据有无来增删列，表头与行就会各差一格 —— 试过，错位非常明显。
+    let mut cols: Vec<&str> = vec!["44px", "minmax(0,2.4fr)", "minmax(0,1.3fr)"];
+    if show_album {
+        cols.push("minmax(0,1.4fr)");
+    }
+    cols.push("64px");
+    cols.push("92px");
+    cols.push("128px");
+    cols.join(" ")
+}
+
 #[component]
 fn TrackRow(
     index: usize,
     track: Track,
     list: RwSignal<Vec<Track>>,
+    /// 列模板（由 `TrackTable` 统一算好，行不能自己猜）
+    cols: Signal<String>,
     #[prop(default = true)] show_album: bool,
     #[prop(default = true)] show_cover: bool,
     #[prop(default = false)] removable: bool,
@@ -100,8 +108,21 @@ fn TrackRow(
     };
     let album = track.album.clone();
     let album_id = track.album_id.clone();
+    let artist = artist_of(&track);
     let dur = fmt_dur(track.duration as f64);
-    let sub = sub_line(&track);
+    // 源那一列：本地曲目留空（本地就没有「源」这回事），在线曲目显示中文源名。
+    let src_text = if track.online_source.is_empty() {
+        String::new()
+    } else {
+        crate::source::label(&track.online_source)
+    };
+    let src_raw = track.online_source.clone();
+    // view! 里同一变量既做属性又做子节点时，宏会先消费子节点那次；
+    // 所以显示用的字符串单独留一份，避免 `borrow of moved value`。
+    let artist_show = artist.clone();
+    let album_show = album.clone();
+    let src_show = src_text.clone();
+    let src_hidden = src_text.is_empty();
     let t_for_del = StoredValue::new(track.clone());
     let label = if remove_label.is_empty() {
         if in_queue {
@@ -162,7 +183,12 @@ fn TrackRow(
     });
 
     view! {
-        <tr class="track-row" class:playing=playing data-row-id=id_row>
+        <tr
+            class="track-row"
+            class:playing=playing
+            data-row-id=id_row
+            style=move || format!("--track-cols:{}", cols.get())
+        >
             <td class="idx">
                 {pick_cell}
                 <button
@@ -178,7 +204,7 @@ fn TrackRow(
                     {format!("{}", index + 1)}
                 </button>
             </td>
-            <td>
+            <td class="col-title">
                 <div class="tt tt-row">
                     <span class="row-cover" class:hidden=move || !show_cover || cover_empty>
                         <img src=cover.clone() alt="" loading="lazy" />
@@ -192,14 +218,21 @@ fn TrackRow(
                             }
                             .into_any()
                         }}
-                        <small>{sub.clone()}</small>
                     </span>
                 </div>
             </td>
-            <td class="num" class:hidden=move || !show_album>
-                <span class="hint">{album}</span>
+            <td class="col-artist">
+                <span class="dim-2" title=artist>{artist_show}</span>
             </td>
-            <td class="num">{dur}</td>
+            <td class="col-album" class:hidden=move || !show_album>
+                <span class="dim-2" title=album>{album_show}</span>
+            </td>
+            <td class="num col-dur">{dur}</td>
+            <td class="col-src">
+                <span class="tag src" title=src_raw class:hidden=src_hidden>
+                    {src_show}
+                </span>
+            </td>
             <td class="act">
                 <button
                     class="icon-btn"
@@ -278,7 +311,13 @@ pub fn TrackTable(
     #[prop(default = false)] in_queue: bool,
     #[prop(into, default = String::new())] remove_label: String,
     #[prop(default = None)] pick: Option<PickCtl>,
+    /// 空列表时的指路文案（曲库页传「去设置里添加曲库目录」，其他地方留空）
+    #[prop(into, default = String::new())] empty_hint: String,
 ) -> impl IntoView {
+    let cols = Signal::derive(move || cols_template(show_album));
+    let head_cols = cols;
+    let hint = empty_hint.clone();
+
     let rows = move || {
         tracks
             .get()
@@ -290,6 +329,7 @@ pub fn TrackTable(
                         index=i
                         track=t
                         list=tracks
+                        cols=cols
                         show_album=show_album
                         show_cover=show_cover
                         removable=removable
@@ -306,18 +346,25 @@ pub fn TrackTable(
         <div class="tracks-wrap">
             <table class="tracks">
                 <thead>
-                    <tr>
+                    <tr style=move || format!("--track-cols:{}", head_cols.get())>
                         <th class="idx">"#"</th>
-                        <th>"标题"</th>
-                        <th class="num" class:hidden=move || !show_album>"专辑"</th>
-                        <th class="num">"时长"</th>
+                        <th class="col-title">"标题"</th>
+                        <th class="col-artist">"艺术家"</th>
+                        <th class="col-album" class:hidden=move || !show_album>
+                            "专辑"
+                        </th>
+                        <th class="num col-dur">"时长"</th>
+                        <th class="col-src">"源"</th>
                         <th class="act"></th>
                     </tr>
                 </thead>
                 <tbody>{rows}</tbody>
             </table>
             <div class="empty" class:hidden=move || !tracks.get().is_empty()>
-                <p class="hint">"这里还没有歌。"</p>
+                <p class="hint">"这里还没有曲目。"</p>
+                <Show when=move || !empty_hint.is_empty() fallback=|| ()>
+                    <p class="dim small">{hint.clone()}</p>
+                </Show>
             </div>
         </div>
     }

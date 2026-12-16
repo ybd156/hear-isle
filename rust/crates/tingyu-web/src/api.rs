@@ -39,10 +39,19 @@ async fn exec(req: Request, auth_redirect: bool) -> Result<Value, String> {
     let status = res.status();
     let text = res.text().await.unwrap_or_default();
     if status == 401 {
+        // 401 有两种含义：会话过期（要踢回登录页）与「用户名或密码错误」（登录接口）。
+        // 服务端给的 message 一律照抄——否则用户输错密码会看到「登录已过期，请重新登录」，
+        // 完全指错方向（线上实例真机复现过）。
+        let server_msg = serde_json::from_str::<Value>(&text).ok().and_then(|v| {
+            v.get("message")
+                .and_then(|m| m.as_str())
+                .filter(|m| !m.is_empty() && *m != "ok")
+                .map(|m| m.to_string())
+        });
         if auth_redirect {
             crate::state::force_logout();
         }
-        return Err("登录已过期，请重新登录".into());
+        return Err(server_msg.unwrap_or_else(|| "登录已过期，请重新登录".into()));
     }
     if status >= 400 {
         if let Ok(v) = serde_json::from_str::<Value>(&text) {
@@ -420,6 +429,22 @@ pub struct SearchResult {
     pub tracks: Vec<Track>,
     pub albums: Vec<Album>,
     pub artists: Vec<Artist>,
+    /// 歌单命中（字段由服务端 t148 补齐）：老服务端不回这一项，
+    /// 所以整段 `#[serde(default)]`，前端按空列表处理即可。
+    pub playlists: Vec<SearchPlaylist>,
+}
+
+/// 搜索命中的歌单。字段与 `Playlist` 不完全一致（详情页要 `trackIds`，
+/// 搜索结果只要数量），所以单独一个宽松结构：**少字段不报错**。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SearchPlaylist {
+    pub id: String,
+    pub name: String,
+    pub owner: String,
+    pub cover: String,
+    #[serde(alias = "trackCount")]
+    pub track_count: i64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -545,9 +570,16 @@ pub struct AutostartState {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct LogsResp {
+    /// 老读法（服务端仍保留）
     pub lines: Vec<String>,
     pub enabled: bool,
     pub path: String,
+    /// t154 起的新字段：`configured=false` 表示根本没配日志文件（HTTP 仍是 200），
+    /// `enabled=true && configured=true` 才是正常有日志可渲染。
+    pub items: Vec<String>,
+    pub total: i64,
+    pub configured: bool,
+    pub note: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -669,6 +701,23 @@ pub struct LxStat {
     pub fail: i64,
 }
 
+/// 时间戳字段的宽松反序列化：服务端不同版本给 i64 秒、数字字符串或 null，
+/// 一律折成 i64 秒（解析不了就 0）。教训：DTO 对齐前先 curl 真实响应（见 docs/ui.md）。
+fn de_ts<'de, D>(d: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Value::deserialize(d).unwrap_or(Value::Null);
+    Ok(match v {
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .unwrap_or(0),
+        Value::String(s) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    })
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct TrashResp {
@@ -682,14 +731,19 @@ pub struct TrashResp {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct TrashItem {
+    /// 服务端 t149 补了 `id`；老版本只有 `batch`（形如 `20261215-111628`），
+    /// 用 alias 兼容两种形状，避免「服务端还没升级」时整页红条。
     pub id: String,
+    /// 原本文件路径：新版本叫 `original`，老版本叫 `path`。
     pub original: String,
     pub name: String,
     pub size: i64,
     #[serde(rename = "sizeTxt")]
     pub size_txt: String,
-    #[serde(rename = "deletedAt")]
-    pub deleted_at: String,
+    /// **秒级 i64**（真机 `deletedAt: 1797333397`）。这里曾经写成 `String`，
+    /// 直接导致 `invalid type: integer … expected a string` 把整个响应打挂 —— 时间戳一律 i64。
+    #[serde(rename = "deletedAt", deserialize_with = "de_ts")]
+    pub deleted_at: i64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -706,8 +760,9 @@ pub struct BackupItem {
     pub size: i64,
     #[serde(rename = "sizeTxt")]
     pub size_txt: String,
-    #[serde(rename = "modTime")]
-    pub mod_time: String,
+    /// 服务端 t149 统一成 `createdAt`（秒级 i64）；老版本给 `modTime`。
+    #[serde(rename = "createdAt", alias = "modTime", deserialize_with = "de_ts")]
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -738,16 +793,25 @@ pub struct CacheCover {
 #[serde(default)]
 pub struct ShareItem {
     pub token: String,
+    /// 服务端 `Share` 只给 `token/trackIds/playlistId/title/createdAt/expiresAt`，
+    /// 下面几个展示字段由前端从这些推出来（老接口才直接给）。
     pub kind: String,
     pub id: String,
     pub title: String,
     pub subtitle: String,
-    #[serde(rename = "createdAt")]
-    pub created_at: String,
-    #[serde(rename = "expiresAt")]
-    pub expires_at: String,
+    /// 服务端 `Share.created_at` / `expires_at` 是 **秒级 i64**（`domain/sharing.rs:328`），
+    /// 曾经写成 `String` 会在 `GET /api/shares` 整页红条 —— 与 `/api/trash` 同一类坑。
+    #[serde(rename = "createdAt", deserialize_with = "de_ts")]
+    pub created_at: i64,
+    /// 0 = 永久
+    #[serde(rename = "expiresAt", deserialize_with = "de_ts")]
+    pub expires_at: i64,
     pub hits: i64,
     pub url: String,
+    #[serde(rename = "trackIds")]
+    pub track_ids: Vec<String>,
+    #[serde(rename = "playlistId")]
+    pub playlist_id: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1446,6 +1510,16 @@ pub async fn trash_restore(id: &str) -> Result<Value, String> {
 
 pub async fn trash_purge(days: i64) -> Result<Value, String> {
     post("/api/trash/purge", &json!({ "days": days })).await
+}
+
+/// 清空回收站（全部条目）。
+///
+/// 不能用 `trash_purge(0)` 代替：服务端 `collections_api::trash_purge`（以及 Go
+/// `handleTrashPurge`）都把 `days <= 0` 兜成 30，即「只删 30 天前的」。刚删进回收站
+/// 的东西一条都不会动，界面却提示「已清空」—— 用户现场就是这么撞上的。
+/// `/api/trash/empty` 走 `st.trash.empty("")`，`all=true` 时清掉全部批次。
+pub async fn trash_empty() -> Result<Value, String> {
+    post("/api/trash/empty", &json!({ "all": true })).await
 }
 
 pub async fn backup_list() -> Result<BackupResp, String> {

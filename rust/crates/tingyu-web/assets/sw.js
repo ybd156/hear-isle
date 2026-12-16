@@ -12,7 +12,12 @@
  *
  * 版本号变了才会重建缓存：改资源后记得 bump VERSION。
  */
-const VERSION = 'ty-v1';
+/* 版本号必须随「用户可见的改动」一起 bump：
+ * 浏览器只在 sw.js 字节变化时才装新 SW，装了才会 `skipWaiting` + 删旧缓存。
+ * ty-v1 → ty-v2：2026-12-16 换镜像那天，有机器上还留着旧 SW 缓存的旧外壳，
+ * 打开后看到的仍是上一版页面（与「反代指到旧容器」的现象很像，但 curl 拿到的
+ * index/wasm 是新的）。bump 一次，让这些浏览器自动换新。 */
+const VERSION = 'ty-v2';
 const CACHE = `tingyu-${VERSION}`;
 
 /* 预缓存：只放「离线降级也需要」和「没有 SRI 的小文件」 */

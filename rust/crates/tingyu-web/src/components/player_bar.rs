@@ -5,6 +5,21 @@ use crate::player;
 use crate::state::{store, PlayMode};
 use crate::util::{fmt_dur, track_cover};
 
+/// 点封面 / 曲名进入「正在播放」全屏页（t159）：先记住来源页，返回时才回得去。
+fn open_now() {
+    crate::views::now::remember_from();
+    crate::util::navigate("#/now");
+}
+
+/// `role="button"` 的 div 不会自己处理键盘 —— Enter / Space 与点击等价。
+fn now_key(ev: web_sys::KeyboardEvent) {
+    let k = ev.key();
+    if k == "Enter" || k == " " {
+        ev.prevent_default();
+        open_now();
+    }
+}
+
 #[component]
 pub fn PlayerBar() -> impl IntoView {
     let s = store();
@@ -91,7 +106,15 @@ pub fn PlayerBar() -> impl IntoView {
     view! {
         <footer class="player">
             <div class="pl-left">
-                <div class="pl-cover">
+                <div
+                    class="pl-cover"
+                    role="button"
+                    tabindex="0"
+                    title="打开正在播放"
+                    aria-label="打开正在播放"
+                    on:click=move |_| open_now()
+                    on:keydown=now_key
+                >
                     <div class="pl-cover-ph" class:hidden=move || show_cover() aria-hidden="true">
                         <span>"♪"</span>
                     </div>
@@ -103,7 +126,15 @@ pub fn PlayerBar() -> impl IntoView {
                         class:hidden=move || !show_cover()
                     />
                 </div>
-                <div class="pl-meta">
+                <div
+                    class="pl-meta"
+                    role="button"
+                    tabindex="0"
+                    title="打开正在播放"
+                    aria-label="打开正在播放"
+                    on:click=move |_| open_now()
+                    on:keydown=now_key
+                >
                     <div class="pl-title" title=title>{title}</div>
                     <div class="pl-sub" title=sub>{sub}</div>
                 </div>
@@ -111,7 +142,9 @@ pub fn PlayerBar() -> impl IntoView {
                     class="icon-btn fav"
                     class:on=is_fav
                     title="收藏"
-                    on:click=move |_| {
+                    on:click=move |ev| {
+                        // 收藏按钮在可点区域旁边：显式阻止冒泡，别顺手把页面带走。
+                        ev.stop_propagation();
                         if let Some(t) = s.current() {
                             s.toggle_fav(&t.id);
                         }

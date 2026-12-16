@@ -466,6 +466,165 @@ def probe_network(timeout=6.0):
     return False, "两次外网探测均失败（%s）" % last if "last" in dir() else "外网不可达"
 
 
+# ── 设置项枚举白名单（来源：rust/crates/tingyu-server/src/domain/ops.rs::update_settings）──
+#
+# 为什么要有这张表：连续两轮前端 bug 都是「前端传的取值不在服务端白名单里、保存被 400
+# 拒掉但界面看不出来」——deleteMode 传 trash/direct、previewQuality 传 flac、
+# lyricPrefer 传 local/online。服务端白名单本身是对的，缺的是机器闸门：本表把「哪些值
+# 合法、非法值该报哪句中文」固化成数据，再由 `check_settings_enum()` 逐键打一次
+# 「合法值往返」+「非法值被拒」，前端再传错也会在 e2e 里红。
+#
+# 五列依次是：(键, 一个合法值, 一个非法值, 期望 400 message 里必须出现的中文片段, 来源)
+# message 片段逐字取自 ops.rs，别改成意译——那会把「服务端文案被改」这件事漏掉。
+SETTINGS_ENUM_KEYS = [
+    ("scanInterval", "30m", "5x",
+     "扫描间隔格式不对，最小 1m，例如 30m / 2h，0 表示关闭", "ops.rs:222-232"),
+    ("transcodeBitrate", "192k", "999k",
+     "转码码率只能是 96k/128k/192k/256k/320k", "ops.rs:234-242"),
+    ("transcodeFormat", "aac", "ogg",
+     "转码格式只支持 mp3 / aac", "ops.rs:243-249"),
+    ("preferSource", "netease", "spotify",
+     "优先源只支持 netease/kuwo/migu/qq/kugou", "ops.rs:250-258"),
+    ("preferFormat", "mp3-320", "wav",
+     "音质偏好只支持 flac / mp3-320 / mp3-128 / any", "ops.rs:259-267"),
+    ("previewQuality", "320k", "flac",
+     "试听音质只能是 auto / 320k / 128k", "ops.rs:307-313"),
+    ("lyricPrefer", "netease", "local",
+     "歌词源只能是 auto/netease/qq/kugou/kuwo/migu", "ops.rs:314-325"),
+    ("deleteMode", "file", "trash",
+     "删除方式只能是 ask / lib / file", "ops.rs:326-332"),
+    ("filenameRule", "split", "regex",
+     "文件名解析规则只能是 auto / split / title", "ops.rs:343-349"),
+]
+
+
+def check_settings_enum(ctx):
+    """设置项枚举往返：合法值 PUT 200 且 GET 回读一致；非法值 400 且带该键的中文原因。
+
+    全部直连本机、**不走 `net_assert`**（一次判定）。跑完把开测前读到的原值写回去，
+    不把审计机的设置留在测试值上。
+    """
+    http, rep = ctx["http"], ctx["rep"]
+    auth = {"Authorization": "Bearer " + ctx["token"]} if ctx.get("token") else {}
+    base = (http.get("/api/settings", headers=auth).json() or {}).get("data") or {}
+    before = base.get("settings") or {}
+    try:
+        for key, ok_val, bad_val, want_msg, src in SETTINGS_ENUM_KEYS:
+            # ① 合法值：PUT 200，PUT 回包与 GET 回读都要等于该值
+            r = http.req("PUT", "/api/settings", headers=auth, body={key: ok_val})
+            put_val = ((r.json() or {}).get("data") or {}).get(key)
+            back = ((http.get("/api/settings", headers=auth).json() or {}).get("data") or {}).get("settings") or {}
+            got = back.get(key)
+            good = r.status == 200 and put_val == ok_val and got == ok_val
+            rep.add(
+                "settings",
+                "设置项 %s 合法值 %r 往返（PUT 200 + 回读一致）" % (key, ok_val),
+                PASS if good else FAIL,
+                r.status,
+                "PUT=%s 回包=%r、GET 回读=%r｜合法值清单见 %s" % (r.status, put_val, got, src),
+            )
+            # ② 非法值：400，且 message 必须带该键的中文原因（锁住服务端不被前端带偏）
+            r2 = http.req("PUT", "/api/settings", headers=auth, body={key: bad_val})
+            msg2 = (r2.json() or {}).get("message") or ""
+            bad = r2.status == 400 and want_msg in msg2
+            rep.add(
+                "settings",
+                "设置项 %s 非法值 %r 被拒（400 + 中文原因）" % (key, bad_val),
+                PASS if bad else FAIL,
+                r2.status,
+                "PUT=%s message=%r｜期望 400 且含 %r（%s）"
+                % (r2.status, brief(msg2, 120), want_msg, src),
+            )
+    finally:
+        restore = {k: before[k] for k, *_ in SETTINGS_ENUM_KEYS if k in before}
+        if restore:
+            http.req("PUT", "/api/settings", headers=auth, body=restore)
+
+
+# ── 数值型设置键的范围校验（来源：rust/crates/tingyu-server/src/domain/ops.rs::update_settings）──
+#
+# 与枚举表同源，只是判据从「白名单」变成「区间」。每条给出两个**合法边界值**
+# （min 与 max，都要 200 且回读一致）和两个**越界值**（各带一句逐字中文原因）。
+#
+# 三个坑，改表时别踩：
+#   1. `trashDays` / `sourceTimeout` / `sourceLimit` 的 `0` 是「本次不改」的哨兵
+#      （`if v != 0 { … }`），**不是越界**——越界要拿 3651 / 2 / 9 这类值去撞。
+#   2. `downloadRateKbps=0` 是**合法值**（0 = 不限速），别当越界。
+#   3. `downloadConcurrency` / `downloadRateKbps` 还接受字符串数字
+#      （`val.as_i64().or_else(|s| s.trim().parse())`），整数与 "8" 走同一分支。
+#
+# 五列：(键, [(合法值, …)], [(越界值, 期望 400 中文片段), …], 来源)
+SETTINGS_NUM_KEYS = [
+    ("trashDays", [1, 3650],
+     [(3651, "回收站保留天数只能是 1–3650"),
+      (-1, "回收站保留天数只能是 1–3650")], "ops.rs:334-342"),
+    ("sourceTimeout", [3, 30],
+     [(2, "单源超时只能是 3–30 秒"),
+      (31, "单源超时只能是 3–30 秒")], "ops.rs:289-297"),
+    ("sourceLimit", [10, 200],
+     [(9, "单源条数只能是 10–200"),
+      (201, "单源条数只能是 10–200")], "ops.rs:298-306"),
+    ("downloadConcurrency", [1, 8],
+     [(0, "同时下载数只能是 1–8"),
+      (9, "同时下载数只能是 1–8")], "ops.rs:354-363"),
+    ("downloadRateKbps", [0, 1048576],
+     [(-1, "下载限速只能是 0–1048576 KB/s（0 = 不限）"),
+      (1048577, "下载限速只能是 0–1048576 KB/s（0 = 不限）")], "ops.rs:364-373"),
+]
+
+
+def check_settings_numeric(ctx):
+    """数值型设置键的**边界**与**越界**往返。
+
+    每个键两条线：边界值（min 与 max）必须 200 且 `GET /api/settings` 回读等于写入值；
+    越界值必须 400 且 message 逐字带该键的中文原因。全部直连、不走 `net_assert`；
+    跑完把开测前读到的原值写回。
+    """
+    http, rep = ctx["http"], ctx["rep"]
+    auth = {"Authorization": "Bearer " + ctx["token"]} if ctx.get("token") else {}
+    base = (http.get("/api/settings", headers=auth).json() or {}).get("data") or {}
+    before = base.get("settings") or {}
+    try:
+        for key, vals, bads, src in SETTINGS_NUM_KEYS:
+            # ① 合法边界值：min 与 max 各写一次，PUT 200 + 回读一致（min/max 一起收进一行）
+            seen = []
+            ok_all = True
+            last_status = 0
+            for v in vals:
+                r = http.req("PUT", "/api/settings", headers=auth, body={key: v})
+                last_status = r.status
+                back = ((http.get("/api/settings", headers=auth).json() or {}).get("data") or {}).get("settings") or {}
+                got = back.get(key)
+                seen.append("%s→回读 %r" % (v, got))
+                if not (r.status == 200 and got == v):
+                    ok_all = False
+            rep.add(
+                "settings",
+                "数值键 %s 合法边界值 %s 往返（PUT 200 + 回读一致）"
+                % (key, "/".join(str(v) for v in vals)),
+                PASS if ok_all else FAIL,
+                last_status,
+                "；".join(seen) + "｜区间来源 %s" % src,
+            )
+            # ② 越界值：每个都要 400 且 message 逐字含该键中文原因
+            for bad_val, want_msg in bads:
+                r2 = http.req("PUT", "/api/settings", headers=auth, body={key: bad_val})
+                msg2 = (r2.json() or {}).get("message") or ""
+                ok = r2.status == 400 and want_msg in msg2
+                rep.add(
+                    "settings",
+                    "数值键 %s 越界值 %r 被拒（400 + 中文原因）" % (key, bad_val),
+                    PASS if ok else FAIL,
+                    r2.status,
+                    "PUT=%s message=%r｜期望 400 且含 %r（%s）"
+                    % (r2.status, brief(msg2, 120), want_msg, src),
+                )
+    finally:
+        restore = {k: before[k] for k, *_ in SETTINGS_NUM_KEYS if k in before}
+        if restore:
+            http.req("PUT", "/api/settings", headers=auth, body=restore)
+
+
 # ---------------------------------------------------------------------------
 # 包完整性闸门（dist / purity）——必须早于所有 UI 类断言
 # ---------------------------------------------------------------------------
@@ -1240,16 +1399,28 @@ def check_native(ctx):
     )
 
     # t24 新增：前端资产必须是 Leptos（trunk dist），不能是 Go 树里的旧前端。
-    # 判据取「只有 Leptos 产物才有」的三样：/tingyu-web.js、modulepreload、
-    # wasm 的 type 标注；同时断言 Go 旧前端的招牌 `style.css?v=__ASSET_V__` 不在。
+    # 判据取「只有 Leptos 产物才有」的：/tingyu-web.js、type="module" 的胶水脚本；
+    # 同时断言 Go 旧前端的招牌 `style.css?v=__ASSET_V__` 不在。
+    # 注意（t153）：原来还要求 modulepreload / `type="application/wasm"`，那两条
+    # 是 Trunk 注入的 preload 提示，已从产物里主动剥掉（pattern_preload=""），
+    # 因为它们会在 chunked 无 Content-Length 的链路上与模块请求互锁、导致首屏白屏。
+    # 判据跟着产物改，不是放宽：仍然只认 Leptos，且强约束「不许回到 preload 提示」。
     r = http.get("/", timeout=30)
     body = r.text or ""
+    # 判据只看真实标签：index.html 的注释里解释了为什么剥掉 preload 提示，
+    # 注释/兜底脚本里出现 `rel="modulepreload"` 字样不算产物真的注入了它 ——
+    # 按「<link … modulepreload … >」整条标签匹配，注释里没有 href 因此不会命中。
+    body_tags = re.sub(r"<!--.*?-->", "", body, flags=re.S)
+    injected_preload = bool(
+        re.search(r"<link[^>]*modulepreload[^>]*>", body_tags)
+        or re.search(r'<link[^>]*as="fetch"[^>]*>', body_tags)
+    )
     leptos_ok = (
         r.status == 200
         and "/tingyu-web.js" in body
-        and "modulepreload" in body
-        and 'type="application/wasm"' in body
+        and 'type="module"' in body
         and "__ASSET_V__" not in body
+        and not injected_preload
     )
     rep.add(
         "native",
@@ -1260,8 +1431,8 @@ def check_native(ctx):
         % (
             len(body),
             "/tingyu-web.js" in body,
-            "modulepreload" in body,
-            'type="application/wasm"' in body,
+            injected_preload,
+            'type="module"' in body,
             "__ASSET_V__" in body,
         ),
     )
@@ -3456,6 +3627,8 @@ def mode_run(args):
         check_web_meta(ctx)
         check_single_instance(ctx)
         check_native(ctx)
+        check_settings_enum(ctx)
+        check_settings_numeric(ctx)
         check_login_perf(ctx)
         check_err_semantics(ctx)
         check_ssrf(ctx)

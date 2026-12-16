@@ -9,7 +9,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use tingyu_core::scan::Scanner;
-use tingyu_core::{Db, ScanState, Settings};
+use tingyu_core::{Db, ScanState, Settings, Track};
 
 /// 曲库根信息（对外字段固定）。
 #[derive(Debug, Clone, Serialize)]
@@ -18,6 +18,46 @@ pub struct RootInfo {
     pub path: String,
     pub track_count: usize,
     pub available: bool,
+}
+
+/// 按根统计曲目数（从 `Ops::roots` 里抽出来的纯函数，方便单测）。
+///
+/// 口径与 `Db::stats().tracks` 一致 —— **只数非 hidden 的曲目**，且**不按「文件
+/// 是否存在」过滤**。后者是 t145 的教训：在线曲目 `path` 为空，拿文件存在性判它是
+/// 「已删除」，一次扫描就把 22 条在线曲目清光了。
+///
+/// 归属规则：
+/// - 本地曲目：`track.root == 根路径`（精确相等，`rel_path` 已按根切好）；
+/// - **在线曲目（`path` 与 `root` 都为空）没有根，归入第一个根**。它们的文件本来就
+///   不在任何本地目录里，但确实属于曲库；不这么算，只有一个根时设置页显示
+///   「/music · 0 首」而 `/api/settings` 的 `stats.tracks` 说 19 首（线上实例的
+///   现象）。归入第一个根还保证了「各根之和 == stats.tracks」，不会重复计数。
+pub fn root_infos(tracks: &[Track], roots: &[String]) -> Vec<RootInfo> {
+    let mut counts = vec![0usize; roots.len()];
+    for t in tracks {
+        if t.hidden {
+            continue;
+        }
+        if t.path.is_empty() && t.root.is_empty() {
+            // 在线（虚拟）曲目：无根，记到第一个根名下。
+            if let Some(first) = counts.first_mut() {
+                *first += 1;
+            }
+            continue;
+        }
+        if let Some(i) = roots.iter().position(|r| r == &t.root) {
+            counts[i] += 1;
+        }
+    }
+    roots
+        .iter()
+        .zip(counts)
+        .map(|(path, count)| RootInfo {
+            available: Path::new(path).is_dir(),
+            path: path.clone(),
+            track_count: count,
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -90,20 +130,10 @@ impl Ops {
     // ── 曲库根 ─────────────────────────────────────────────────────────────
 
     pub fn roots(&self) -> Vec<RootInfo> {
-        let tracks = self.db.visible_tracks();
-        self.db
-            .roots()
-            .into_iter()
-            .map(|path| {
-                let count = tracks.iter().filter(|t| t.root == path).count();
-                let available = Path::new(&path).is_dir();
-                RootInfo {
-                    path,
-                    track_count: count,
-                    available,
-                }
-            })
-            .collect()
+        // 一次读锁里算完：改前是 `visible_tracks()` 整份 clone 再按 root 过滤，
+        // 5000 首库上光这一条就要复制几万个 String（设置页一打开就跑）。
+        let g = self.db.read();
+        root_infos(&g.data.tracks, &g.data.roots)
     }
 
     pub fn add_root(&self, raw: &str) -> Result<AddRootResult, String> {
@@ -590,5 +620,67 @@ fn fs_allowed(roots: &[String], abs: &str) -> bool {
         s.len() == 2 && s.as_bytes()[1] == b':'
     } else {
         abs_clean == "/"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(root: &str, path: &str, hidden: bool) -> Track {
+        Track {
+            id: format!("{root}|{path}"),
+            path: path.to_string(),
+            root: root.to_string(),
+            hidden,
+            ..Track::default()
+        }
+    }
+
+    /// 工单 t149 ①：一个根下 2 条本地 + 3 条在线 → 5，且 hidden 不算（与
+    /// `stats.tracks` 同口径）。
+    #[test]
+    fn root_count_includes_online_and_skips_hidden() {
+        let tracks = vec![
+            track("/music", "/music/本地/1.flac", false),
+            track("/music", "/music/本地/2.flac", false),
+            // 在线曲目：path / root 都为空。
+            track("", "", false),
+            track("", "", false),
+            track("", "", false),
+            // 隐藏曲目不计。
+            track("/music", "/music/本地/3.flac", true),
+            // 不属于任何根的本地曲目（根被删掉了）也不计。
+            track("/gone", "/gone/4.flac", false),
+        ];
+        let roots = vec!["/music".to_string()];
+        let got = root_infos(&tracks, &roots);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].path, "/music");
+        assert_eq!(got[0].track_count, 5, "2 本地 + 3 在线");
+    }
+
+    /// 多个根时在线曲目只记到第一个根，各根之和仍等于曲库可见曲目数。
+    #[test]
+    fn root_count_online_goes_to_first_root_only() {
+        let tracks = vec![
+            track("/a", "/a/1.flac", false),
+            track("/a", "/a/2.flac", false),
+            track("/b", "/b/1.flac", false),
+            track("", "", false),
+            track("", "", false),
+        ];
+        let roots = vec!["/a".to_string(), "/b".to_string()];
+        let got = root_infos(&tracks, &roots);
+        assert_eq!(got.iter().map(|r| r.track_count).collect::<Vec<_>>(), vec![4, 1]);
+        let visible = tracks.iter().filter(|t| !t.hidden).count();
+        assert_eq!(got.iter().map(|r| r.track_count).sum::<usize>(), visible);
+    }
+
+    /// 没有配置根时返回空表（不 panic，也不把在线曲目吞掉算到虚根上）。
+    #[test]
+    fn root_count_without_roots_is_empty() {
+        let tracks = vec![track("", "", false)];
+        assert!(root_infos(&tracks, &[]).is_empty());
     }
 }

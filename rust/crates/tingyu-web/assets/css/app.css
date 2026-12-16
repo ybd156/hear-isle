@@ -103,6 +103,9 @@
     display: flex;
     align-items: center;
     gap: var(--sp-3);
+    /* t158：顶栏是 nowrap 的 flex，子项默认 min-width:auto（= 内容最小宽），
+       窗口一窄就互相顶出重叠；整条栏允许收缩到容器宽。 */
+    min-width: 0;
     padding: 0 var(--sp-4);
     background: var(--veil-raised);
     backdrop-filter: blur(12px);
@@ -120,6 +123,11 @@
     display: flex;
     align-items: center;
     gap: var(--sp-2);
+    /* t158：搜索框吃掉中间的全部剩余空间，窄屏可收缩（min-width:0 覆盖
+       flex 子项默认的 min-width:auto，否则 input 的固有宽度会把它撑住）。 */
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: 560px;
     height: 36px;
     padding: 0 var(--sp-3);
     background: var(--surface-raised);
@@ -154,11 +162,29 @@
     max-width: none;
 }
 
-.ty-user {
-    margin-left: auto;
+.ty-top-right {
+    /* t158：右侧「头像 + 用户名 + 退出」不参与压缩，整组贴右。 */
+    flex: 0 0 auto;
     display: flex;
     align-items: center;
+    min-width: 0;
+    margin-left: auto;
+}
+
+.ty-user {
+    margin-left: 0;
+    display: flex;
+    align-items: center;
+    flex: 0 0 auto;
     gap: var(--sp-2);
+    white-space: nowrap;
+}
+
+.ty-user-name {
+    max-width: 14ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .ty-avatar {
@@ -1006,6 +1032,14 @@
     }
 }
 
+/* t158：<900px 顶栏只留头像与「退出」，用户名文字隐藏（否则 390 宽下
+   搜索框被挤到 90px 还容易与右侧贴在一起）。 */
+@media (max-width: 899.98px) {
+    .ty-user-name {
+        display: none;
+    }
+}
+
 @media (max-width: 860px) {
     .ty-shell {
         grid-template-columns: minmax(0, 1fr);
@@ -1509,3 +1543,169 @@ textarea[aria-invalid="true"] {
   border-color: var(--signal) !important;
   box-shadow: 0 0 0 3px var(--signal-wash);
 }
+/* ── t151：批量删除与刮削多选 ───────────────────────────── */
+.pick-cb {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.album-card {
+  position: relative;
+}
+.album-card .pick-cb {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 2;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--line);
+}
+.album-card.picking {
+  cursor: pointer;
+}
+.album-card.on {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.pick-row {
+  cursor: pointer;
+  min-height: 44px;
+}
+.pick-row.on {
+  background: var(--accent-wash, rgba(10, 110, 209, 0.08));
+}
+.pick-row .name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pick-row .dim {
+  flex: none;
+  max-width: 46%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pick-list {
+  max-height: 360px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+}
+.pick-list .ty-row:last-child {
+  border-bottom: 0;
+}
+
+/* ---- t156：脚本卡片 ----------------------------------------------------
+ * 之前这几张卡用 `.lx-line`（歌词抽屉的行样式：padding/cursor/color），
+ * 卡片里没有 grid，删除按钮被挤到下一行，标题右侧就空出一大片。
+ * 这里给脚本卡片自己的类，两列 grid：内容 + 右上删除键。
+ */
+.lx-script{
+    display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;
+    grid-template-areas:"main del";
+    gap:var(--sp-1) var(--sp-2);
+    padding:var(--sp-2) var(--sp-3);
+    border:1px solid var(--line);border-radius:var(--r-sm);
+    background:var(--surface);
+}
+.lx-script .lx-main{display:flex;flex-direction:column;gap:var(--sp-1);min-width:0}
+/* views.css 里 `.lx-name{flex:1 1 220px}` 是给横向 flex 行用的；
+ * 这里 .lx-main 是纵向 flex，flex-basis 220px 会变成「高度 220px」= 大片空白。
+ * 显式 flex:0 0 auto 把它压回内容高度。 */
+.lx-script .lx-name{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);font-weight:600;color:var(--content);min-width:0;flex:0 0 auto}
+.lx-script .lx-srcs{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.lx-script .lx-srcs .ty-chip{min-height:26px;padding:0 8px;font-size:var(--fs-caption)}
+.lx-script .lx-by{color:var(--content-secondary);font-size:var(--fs-caption);font-variant-numeric:tabular-nums}
+.lx-script-del{grid-area:del;justify-self:end}
+
+/* ---- t156：在线页「下载偏好」面板 --------------------------------------
+ * 音质/格式不再是搜索前置条件：默认「自动」，只在下载/试听时生效。
+ */
+.dl-pref{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2) var(--sp-3);padding:var(--sp-2) var(--sp-3);margin-bottom:var(--sp-2);border:1px solid var(--line);border-radius:var(--r-sm);background:var(--surface-sunken)}
+.dl-pref-f{display:inline-flex;align-items:center;gap:6px;color:var(--content-secondary);font-size:var(--fs-caption)}
+.dl-pref .ty-select{min-height:32px}
+.dl-pref .hint{flex:1 1 220px;min-width:0;font-size:var(--fs-caption);color:var(--content-secondary)}
+
+/* ---- t156：结果行的实际音质 / 逐源重试行 ---- */
+.q-q{color:var(--accent);font-family:var(--font-num);font-size:var(--fs-caption);font-variant-numeric:tabular-nums}
+.src-err.retrying{opacity:.75;font-style:normal}
+
+/* ---- t159：「正在播放」全屏页（#/now） ----------------------------------
+ * 版式：左「大封面 + 标题 + 进度 + 控制」／右「同步歌词」；窄屏单列。
+ * 歌词高亮沿用 .lx-line 的 on/next 语义（与抽屉同一套 token），这里只加
+ * 「容器内居中滚动」需要的滚动盒与排版。
+ */
+.now-page{display:flex;flex-direction:column;gap:var(--sp-4);max-width:var(--content-max);margin:0 auto;min-height:100%}
+.now-top{display:flex;align-items:center}
+.now-back{display:inline-flex;align-items:center;gap:var(--sp-2)}
+.now-back .ico{width:16px;height:16px}
+.now-body{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,.95fr);gap:var(--sp-7);align-items:start}
+.now-left{display:flex;flex-direction:column;gap:var(--sp-4);min-width:0}
+.now-cover{position:relative;width:100%;max-width:400px;aspect-ratio:1/1;border-radius:var(--r-lg);overflow:hidden;background:var(--surface-sunken);box-shadow:var(--shadow-2)}
+.now-cover img{display:block;width:100%;height:100%;object-fit:cover}
+.now-cover .pl-cover-ph{font-size:3.5rem}
+.now-title{margin:0;font-family:var(--font-display);font-size:clamp(1.5rem,1.1rem + 1.3vw,2.25rem);line-height:1.2;color:var(--content);overflow-wrap:anywhere}
+.now-sub{margin:0;color:var(--content-secondary);font-size:var(--fs-body);overflow-wrap:anywhere}
+.now-seek{display:flex;align-items:center;gap:var(--sp-3);width:100%;max-width:520px}
+.now-seek .t{flex:none;min-width:44px;color:var(--content-secondary);font-size:var(--fs-caption)}
+.now-seek .range{flex:1 1 auto;min-width:0;min-height:var(--hit)}
+.now-btns{display:flex;align-items:center;gap:var(--sp-3);flex-wrap:wrap;width:100%;max-width:520px}
+.now-play{width:52px;height:52px;min-width:52px;min-height:52px;margin:0}
+.now-play .ico{width:22px;height:22px}
+.now-vol{display:flex;align-items:center;gap:var(--sp-2);flex:1 1 140px;min-width:120px}
+.now-vol .range{flex:1 1 auto;min-width:0;min-height:var(--hit)}
+
+.now-lyrics{display:flex;flex-direction:column;gap:var(--sp-3);min-width:0}
+.now-lyrics-head h2{margin:0;font-family:var(--font-display);font-size:var(--fs-title);color:var(--content)}
+.now-lyrics-head .hint{margin:2px 0 0;font-size:var(--fs-caption);color:var(--content-secondary)}
+.now-lines{flex:1 1 auto;min-height:200px;max-height:min(58vh,520px);overflow-y:auto;overscroll-behavior:contain;padding:var(--sp-2) 0;scrollbar-width:thin}
+.now-lines .now-line{margin:0;padding:9px 12px;border-radius:var(--r-sm);color:var(--content-secondary);font-size:var(--fs-body);line-height:1.5;cursor:pointer;transition:color var(--dur-1) var(--ease),background var(--dur-1) var(--ease)}
+.now-lines .now-line:hover{background:var(--row-hover);color:var(--content)}
+.now-lines .now-line:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.now-lines .now-line.on{color:var(--accent);font-weight:600}
+.now-lines .now-line.next{opacity:.78}
+.now-plain{max-height:min(58vh,520px);overflow-y:auto;overscroll-behavior:contain;color:var(--content-secondary);font-size:var(--fs-body);line-height:1.6;white-space:pre-wrap}
+.now-lx-foot{border-top:1px solid var(--line);padding-top:var(--sp-3)}
+.now-empty{display:flex;flex-direction:column;gap:var(--sp-2);align-items:flex-start}
+
+/* 播放条在 `#/now` 上一律隐藏（**所有宽度**，不只是移动端）：页内已经有更大的
+ * 播放/进度/音量控件，留着它既重复，又会在矮视口（实测 1440×560）盖住封面下的
+ * 标题与歌词脚注里的偏移按钮。 */
+.ty-shell.now-open .player{display:none}
+
+@media (max-width:900px){
+  .now-body{grid-template-columns:minmax(0,1fr);gap:var(--sp-5)}
+  .now-cover{max-width:320px}
+  .now-lines,.now-plain{max-height:none}
+}
+
+/* 移动端（≤700px）：`#/now` 真正全屏 —— 顶栏与播放条让位，页面自己铺满并内部滚动。
+ * 返回后 `.now-open` 随路由消失，顶栏/播放条自动回来。 */
+@media (max-width:700px){
+  .ty-shell.now-open{grid-template-rows:0 minmax(0,1fr)}
+  .ty-shell.now-open .ty-top{display:none}
+  .ty-shell.now-open .ty-main{padding:0;overflow:hidden}
+  .ty-shell.now-open .now-page{height:100%;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:var(--sp-4) var(--sp-4) calc(var(--sp-6) + env(safe-area-inset-bottom));box-sizing:border-box}
+  .ty-shell.now-open .now-cover{max-width:min(78vw,300px);margin:0 auto}
+  .ty-shell.now-open .now-left{align-items:center;text-align:center}
+  .ty-shell.now-open .now-seek,.ty-shell.now-open .now-btns{max-width:none}
+  .ty-shell.now-open .now-btns{justify-content:center}
+}
+
+/* ── 登录态判定占位（t160）────────────────────────────────────────────
+   `Auth::Unknown` 期间只画这一块：不画登录表单（否则刷新会先闪一下登录页），
+   也不画主界面。复用 .ty-login-page 的背景/居中，与后续页面无缝衔接。 */
+.ty-auth-boot{display:grid;place-items:center;gap:var(--sp-2)}
+.ty-auth-boot-txt{margin:0;color:var(--content-secondary);font-size:var(--fs-body);letter-spacing:.02em;animation:ty-auth-boot-in .18s ease-out both}
+@keyframes ty-auth-boot-in{from{opacity:0}to{opacity:1}}
+@media (prefers-reduced-motion:reduce){.ty-auth-boot-txt{animation:none}}

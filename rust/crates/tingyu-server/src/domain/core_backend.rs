@@ -28,6 +28,8 @@ use tingyu_core::store::Db;
 
 use crate::domain::collections::{Collections, VirtualTrack};
 use tingyu_sources::search::{self as sources_search, SearchOptions};
+// 榜单真取数（网易云/QQ/酷狗），与 `tingyu_core::online::charts` 的静态目录区分开。
+use tingyu_sources::charts as chart_data;
 use tingyu_sources::{
     quality, BoxFut, Ctx, Playlist, Registry, ResolveRequest, Song, Source, SourceError,
 };
@@ -552,7 +554,7 @@ impl CoreBackend {
     }
 
     /// 榜单目录：`kind` 为空 / `all` 时全量，`limit` 为 0 表示不限。
-    fn charts_value(&self, kind: &str, limit: usize) -> Result<Value, String> {
+    async fn charts_value(&self, kind: &str, limit: usize) -> Result<Value, String> {
         let raw = kind.trim();
         let list: Vec<&'static charts::Chart> = if raw.is_empty() || raw.eq_ignore_ascii_case("all")
         {
@@ -564,7 +566,24 @@ impl CoreBackend {
             charts::by_kind(k)
         };
         let cap = if limit == 0 { list.len() } else { limit };
-        let items: Vec<Value> = list.iter().take(cap).map(|c| chart_value(c)).collect();
+        // 只保留真能取到曲目的源：`kw`/`mg` 在上游没有可用的公开榜单接口，
+        // 留在响应里就是「零首」的假条目（用户现场反馈的正是这个）。
+        let list: Vec<&'static charts::Chart> = list
+            .into_iter()
+            .filter(|c| chart_data::fetchable(c.source))
+            .take(cap)
+            .collect();
+        // 缓存优先 + 三源并行 + 整批 8s 预算（冷启动不卡首屏，单源失败只降级自己）。
+        let reqs: Vec<(String, String)> = list
+            .iter()
+            .map(|c| (c.source.to_string(), c.id.to_string()))
+            .collect();
+        let fetched = chart_data::list(&self.core.ctx, &reqs).await;
+        let items: Vec<Value> = list
+            .iter()
+            .zip(fetched.iter())
+            .map(|(c, d)| chart_value(c, d))
+            .collect();
         let total = items.len();
         Ok(json!({ "items": items, "count": total }))
     }
@@ -595,7 +614,42 @@ impl CoreBackend {
         if id.is_empty() {
             return Err("缺少榜单 id".to_string());
         }
-        let (name, cover, items) = self.playlist_body(source, id).await?;
+        // 先走歌单接口（老路径）；它取不到（如 QQ 榜单没有可播歌单、或源站
+        // 限流）或返回空曲目时，退回榜单真取数，并注明这次用了哪条路。
+        let mut note = String::new();
+        let (mut name, mut cover, mut items) = match self.playlist_body(source, id).await {
+            Ok(v) => v,
+            Err(e) => {
+                note = format!("歌单接口取不到（{e}），改用榜单接口");
+                (String::new(), String::new(), Vec::new())
+            }
+        };
+        if items.is_empty() {
+            let d = chart_data::get(&self.core.ctx, source, id, false).await;
+            if d.items.is_empty() {
+                let why = d
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "榜单接口也没取到曲目".to_string());
+                if note.is_empty() {
+                    note = why.clone();
+                }
+                if items.is_empty() && name.is_empty() {
+                    return Err(format!("取不到这个榜单的曲目：{why}"));
+                }
+            } else {
+                if name.is_empty() {
+                    name = d.name.clone();
+                }
+                if cover.is_empty() {
+                    cover = d.cover.clone();
+                }
+                items = chart_items(&d);
+                if note.is_empty() {
+                    note = "歌单接口没有曲目，改用榜单接口".to_string();
+                }
+            }
+        }
         // 目录里有登记就用中文名（歌单接口给的名字往往是源站的数字标题）
         let name = match charts::find(source, id) {
             Some(c) => c.name.to_string(),
@@ -607,6 +661,8 @@ impl CoreBackend {
             "source": source,
             "id": id,
             "items": items,
+            // 空字符串 = 走的是歌单接口；非空说明降级过并给原因。
+            "note": note,
         }))
     }
 
@@ -2451,8 +2507,17 @@ fn cover_url_by_bare_id<'a>(
         let mut meta: Option<Song> = None;
         let mut url = String::new();
 
+        // 0) 网易云有按 id 取详情的接口：直接拿 `al.picUrl`。把数字 id 当关键词
+        //    搜是搜不到这首歌的，而 `resolve` 回的 `cover` 可能为空 ⇒ 此前 404。
+        if matches!(key, "wy" | "netease") {
+            if let Some(u) = tingyu_sources::netease::cover_by_id(&ctx.http, id).await {
+                url = u;
+            }
+        }
+
         // 1) search：结果里的 `cover` 往往就是可用直链
-        match src.search(ctx, id, COVER_SEARCH_LIMIT).await {
+        if url.is_empty() {
+            match src.search(ctx, id, COVER_SEARCH_LIMIT).await {
             Ok(items) => {
                 search_hits = items.len();
                 if let Some(hit) = pick_cover_candidate(&items, id) {
@@ -2465,7 +2530,8 @@ fn cover_url_by_bare_id<'a>(
                     tried.push(format!("search: {} 条结果里没有匹配这首 id 的", items.len()));
                 }
             }
-            Err(e) => tried.push(format!("search: {e}")),
+                Err(e) => tried.push(format!("search: {e}")),
+            }
         }
 
         // 2) resolve：老路径，补 `Playable.cover`
@@ -2934,16 +3000,67 @@ fn parse_chart_kind(raw: &str) -> Option<charts::ChartKind> {
     })
 }
 
-/// 目录里的一个榜单 → 前端 `OnlineChartEntry`。
-fn chart_value(c: &charts::Chart) -> Value {
+/// 搜索源列表：只列 `tingyu-sources` **真的实现了搜索**的源。
+///
+/// `tx`（QQ 音乐）在 `SOURCE_KEYS`/`ALIASES` 里只是登记（榜单 id 归一要用），
+/// 没有 `tx.rs` ⇒ 任何搜索都会回 `source not implemented: tx`。把它挂进搜索源
+/// 列表，前端 chips 里就永远有一个点开必报错的源。
+fn search_sources() -> Vec<&'static str> {
+    SOURCE_KEYS
+        .iter()
+        .copied()
+        .filter(|k| tingyu_sources::SUPPORTED_KEYS.contains(&k))
+        .collect()
+}
+
+/// 目录里的一个榜单 + 真取到的数据 → 前端 `OnlineChartEntry`。
+///
+/// `count` 是**本次真实取到的曲目数**（不是 0），`cover` 取源站榜单封面，
+/// `tracks` 给前 3 首做首屏预览；`error` 只在这次没取到时出现。
+fn chart_value(c: &charts::Chart, d: &chart_data::ChartData) -> Value {
+    let cover = if d.cover.trim().is_empty() {
+        d.items
+            .iter()
+            .map(|t| t.cover.trim())
+            .find(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string()
+    } else {
+        d.cover.clone()
+    };
     json!({
         "source": c.source,
         "id": c.id,
         "name": c.name,
         "kind": c.kind.as_str(),
-        "cover": "",
-        "count": 0,
+        "cover": cover,
+        "count": d.items.len(),
+        "tracks": chart_items(d).into_iter().take(3).collect::<Vec<_>>(),
+        "error": d.error.clone().unwrap_or_default(),
     })
+}
+
+/// 榜单曲目 → 前端 `OnlineItem`（与 [`playlist_tracks`] 同一形状，少 `token` 之外一致）。
+fn chart_items(d: &chart_data::ChartData) -> Vec<Value> {
+    d.items
+        .iter()
+        .map(|t| {
+            json!({
+                "source": t.source,
+                "id": t.id,
+                "token": "",
+                "name": t.name,
+                "singer": t.singer,
+                "album": t.album,
+                "cover": t.cover,
+                "ext": "",
+                "duration": t.duration,
+                "duration_s": t.duration as f64,
+                "quality": "",
+                "songmid": "",
+            })
+        })
+        .collect()
 }
 
 /// 歌单曲目 → 前端 `OnlineItem`（与 `playlist_body` 同一形状）。
@@ -3088,7 +3205,7 @@ impl OnlineBackend for CoreBackend {
                     "configured": true,
                     "backend": "tingyu-core",
                     "lx": { "backend": self.core.lx.backend() },
-                    "sources": SOURCE_KEYS,
+                    "sources": search_sources(),
                 })),
                 other => Err(format!("暂不支持的在线操作：{other}")),
             }
@@ -3247,7 +3364,7 @@ impl OnlineBackend for CoreBackend {
 
     /// 榜单目录：`kind` 为空 / `all` 时全量。
     fn charts<'a>(&'a self, kind: &'a str, limit: usize) -> BoxFuture<'a, Result<Value, String>> {
-        Box::pin(async move { self.charts_value(kind, limit) })
+        Box::pin(async move { self.charts_value(kind, limit).await })
     }
 
     /// 建下载任务（直链缺省时先取链，再入 `tingyu-core` 的下载队列）。
@@ -4243,6 +4360,112 @@ mod lx_search_tests {
         assert!(!e.contains("500"), "业务错误不该带 500：{e}");
         assert!(!e.contains("暂不支持的在线操作"), "{e}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod tests_charts {
+    use super::*;
+
+    fn catalog_chart(source: &str, id: &str) -> &'static charts::Chart {
+        charts::find(source, id).expect("目录里应有这个榜单")
+    }
+
+    #[test]
+    fn search_sources_never_lists_the_unimplemented_tx() {
+        let keys = search_sources();
+        assert!(!keys.contains(&"tx"), "tx 没有搜索实现，不该挂进搜索源列表：{keys:?}");
+        assert!(keys.contains(&"wy") && keys.contains(&"kw") && keys.contains(&"mg"));
+        // 归一表里 qq/tx 仍在（榜单 id 与别名解析要用）
+        assert_eq!(tingyu_sources::normalize_source("qq"), Some("tx"));
+        // 但目录里 qq 榜单能取数
+        assert!(chart_data::fetchable("qq"));
+    }
+
+    #[test]
+    fn chart_value_carries_real_count_cover_and_preview_tracks() {
+        let c = catalog_chart("wy", "3778678");
+        let mut d = chart_data::ChartData {
+            source: "wy".to_string(),
+            id: "3778678".to_string(),
+            name: "飙升榜".to_string(),
+            cover: "https://p1.music.126.net/cover.jpg".to_string(),
+            ..Default::default()
+        };
+        for i in 1..=5 {
+            d.items.push(chart_data::ChartItem {
+                source: "wy".to_string(),
+                id: format!("{i}"),
+                name: format!("歌{i}"),
+                singer: "歌手".to_string(),
+                album: "专辑".to_string(),
+                cover: format!("https://p2.music.126.net/{i}.jpg"),
+                duration: 200 + i,
+                rank: i,
+            });
+        }
+        let v = chart_value(c, &d);
+        assert_eq!(v["count"], json!(5));
+        assert_eq!(v["cover"], json!("https://p1.music.126.net/cover.jpg"));
+        assert_eq!(v["name"], json!(c.name));
+        assert_eq!(v["kind"], json!(c.kind.as_str()));
+        assert_eq!(v["tracks"].as_array().unwrap().len(), 3);
+        assert_eq!(v["tracks"][0]["id"], json!("1"));
+        assert_eq!(v["tracks"][0]["source"], json!("wy"));
+        assert_eq!(v["error"], json!(""));
+    }
+
+    #[test]
+    fn chart_value_falls_back_to_first_track_cover_and_reports_error() {
+        let c = catalog_chart("tx", "26");
+        let mut d = chart_data::ChartData {
+            source: "tx".to_string(),
+            id: "26".to_string(),
+            error: Some("取数超时（6s）".to_string()),
+            ..Default::default()
+        };
+        let v = chart_value(c, &d);
+        assert_eq!(v["count"], json!(0));
+        assert_eq!(v["cover"], json!(""));
+        assert_eq!(v["error"], json!("取数超时（6s）"));
+
+        d.error = None;
+        d.items.push(chart_data::ChartItem {
+            source: "tx".to_string(),
+            id: "aaa".to_string(),
+            name: "晴天".to_string(),
+            cover: "https://y.gtimg.cn/alb1.jpg".to_string(),
+            ..Default::default()
+        });
+        let v = chart_value(c, &d);
+        assert_eq!(v["count"], json!(1));
+        assert_eq!(v["cover"], json!("https://y.gtimg.cn/alb1.jpg"));
+    }
+
+    #[test]
+    fn chart_items_share_the_playlist_item_shape() {
+        let d = chart_data::ChartData {
+            source: "kg".to_string(),
+            id: "8888".to_string(),
+            items: vec![chart_data::ChartItem {
+                source: "kg".to_string(),
+                id: "H1".to_string(),
+                name: "晴天".to_string(),
+                singer: "周杰伦".to_string(),
+                album: "叶惠美".to_string(),
+                cover: "https://x/1.jpg".to_string(),
+                duration: 269,
+                rank: 1,
+            }],
+            ..Default::default()
+        };
+        let items = chart_items(&d);
+        assert_eq!(items.len(), 1);
+        for key in ["source", "id", "token", "name", "singer", "album", "cover", "ext", "duration", "duration_s", "quality", "songmid"] {
+            assert!(items[0].get(key).is_some(), "缺字段 {key}");
+        }
+        assert_eq!(items[0]["duration"], json!(269));
+        assert_eq!(items[0]["duration_s"], json!(269.0));
     }
 }
 

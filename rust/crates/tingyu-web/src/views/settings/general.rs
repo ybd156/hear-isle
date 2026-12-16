@@ -11,14 +11,71 @@ use crate::state::store;
 use crate::views::settings::patch;
 use crate::views::{ErrLine, Spinner};
 
+/// 自动扫描间隔（t158）：值必须是服务端 `valid_duration` 认的写法——关闭是 `0`
+/// （不是 `off`，`off` 会被 400「扫描间隔格式不对」挡回来）。
 const INTERVALS: &[(&str, &str)] = &[
-    ("off", "关闭"),
+    ("0", "关闭"),
     ("15m", "15 分钟"),
+    ("30m", "30 分钟"),
     ("1h", "1 小时"),
+    ("2h", "2 小时"),
     ("6h", "6 小时"),
     ("12h", "12 小时"),
     ("24h", "每天"),
 ];
+
+/// 删除方式（t158）：服务端 `domain/ops.rs::update_settings` 只收 `ask` / `lib` / `file`。
+/// 之前前端写的是 `trash` / `direct`，一选就 400「删除方式只能是 ask / lib / file」，
+/// 而且库里是 `ask` 时下拉里没有这一项，于是默认也显示空白。
+const DELETE_MODES: &[(&str, &str)] = &[
+    ("ask", "每次询问（默认）"),
+    ("lib", "只从曲库移除（磁盘文件保留）"),
+    ("file", "同时删除磁盘文件（不可恢复）"),
+];
+
+/// 文件名解析规则（t158）：服务端只收 `auto` / `split` / `title`。
+/// 原来是一个文本框（placeholder `{artist} - {title}`），填进去必 400。
+const FILENAME_RULES: &[(&str, &str)] = &[
+    ("auto", "自动（左侧像艺术家才拆成「艺术家 - 标题」）"),
+    ("split", "总是按「艺术家 - 标题」拆分"),
+    ("title", "整个文件名当作标题，不拆"),
+];
+
+/// 转码码率（t158）：服务端白名单含 `96k`，原来少了这一档。
+const BITRATES: &[(&str, &str)] = &[
+    ("96k", "96k"),
+    ("128k", "128k"),
+    ("192k", "192k"),
+    ("256k", "256k"),
+    ("320k", "320k"),
+];
+
+/// 转码格式（t158）：服务端只收 `mp3` / `aac`，原来的 `opus` 会被 400 挡回来。
+const TRANSCODE_FORMATS: &[(&str, &str)] = &[("mp3", "MP3"), ("aac", "AAC")];
+
+/// 生成一组 `<option>`，每项自带 `selected`（t158 修「下拉空白」）。
+///
+/// 旧写法只给 `<select>` 设 `prop:value`，选项是 `collect_view` 动态渲染的：
+/// 值先设、选项后到，`<select>` 匹配不到就显示空白（`scanInterval=30m` 与
+/// `deleteMode=ask` 都是这个原因）。这里把当前值也作为重建依赖，并在当前值
+/// 不在候选表里时补一条「（当前值）」，避免库里有自定义值时又变空白。
+fn select_options(cur: String, items: &[(&str, &str)]) -> AnyView {
+    let mut list: Vec<(String, String)> = items
+        .iter()
+        .map(|(v, l)| (v.to_string(), l.to_string()))
+        .collect();
+    if !cur.is_empty() && !list.iter().any(|(v, _)| *v == cur) {
+        list.push((cur.clone(), format!("{cur}（当前值）")));
+    }
+    list.into_iter()
+        .map(|(v, label)| {
+            let on = v == cur;
+            let val = v.clone();
+            view! { <option value=val selected=on>{label}</option> }.into_any()
+        })
+        .collect_view()
+        .into_any()
+}
 
 #[component]
 pub fn General() -> impl IntoView {
@@ -45,6 +102,79 @@ pub fn General() -> impl IntoView {
         patch(s, key, val);
     };
 
+    // t158：每个下拉的「当前值」都同时读 `settings_err`——保存被服务端拒绝时
+    // 这个信号会变，`prop:value` 与选项列表随之重算，把 DOM 拉回服务端值，
+    // 而不是停在用户刚选的那个非法选项上。
+    let cur_scan = move || {
+        let _ = s.settings_err.get();
+        let v = resp
+            .get()
+            .map(|r| r.settings.scan_interval)
+            .unwrap_or_default();
+        let v = v.trim().to_string();
+        if v.is_empty() {
+            "0".to_string()
+        } else {
+            v
+        }
+    };
+    let cur_del = move || {
+        let _ = s.settings_err.get();
+        let v = resp
+            .get()
+            .map(|r| r.settings.delete_mode)
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        if v.is_empty() {
+            "ask".to_string()
+        } else {
+            v
+        }
+    };
+    let cur_rule = move || {
+        let _ = s.settings_err.get();
+        let v = resp
+            .get()
+            .map(|r| r.settings.filename_rule)
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        if v.is_empty() {
+            "auto".to_string()
+        } else {
+            v
+        }
+    };
+    let cur_bitrate = move || {
+        let _ = s.settings_err.get();
+        let v = resp
+            .get()
+            .map(|r| r.settings.transcode_bitrate)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if v.is_empty() {
+            "192k".to_string()
+        } else {
+            v
+        }
+    };
+    let cur_fmt = move || {
+        let _ = s.settings_err.get();
+        let v = resp
+            .get()
+            .map(|r| r.settings.transcode_format)
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        if v.is_empty() {
+            "mp3".to_string()
+        } else {
+            v
+        }
+    };
+
     view! {
         <div class="ty-settings">
             <ErrLine err=err />
@@ -58,15 +188,10 @@ pub fn General() -> impl IntoView {
                     <label for="st-general-1">"自动扫描间隔"</label>
                     <select id="st-general-1"
                         class="ty-select"
-                        prop:value=move || resp.get().map(|r| r.settings.scan_interval).unwrap_or_default()
+                        prop:value=move || cur_scan()
                         on:change=move |ev| set("scanInterval", serde_json::json!(event_target_value(&ev)))
                     >
-                        {INTERVALS
-                            .iter()
-                            .map(|(v, label)| {
-                                view! { <option value=*v>{*label}</option> }
-                            })
-                            .collect_view()}
+                        {move || select_options(cur_scan(), INTERVALS)}
                     </select>
                 </div>
                 <div class="ty-field">
@@ -79,12 +204,13 @@ pub fn General() -> impl IntoView {
                 </div>
                 <div class="ty-field">
                     <label for="st-general-3">"文件名规则"</label>
-                    <input id="st-general-3"
-                        type="text"
-                        placeholder="{artist} - {title}"
-                        prop:value=move || resp.get().map(|r| r.settings.filename_rule).unwrap_or_default()
+                    <select id="st-general-3"
+                        class="ty-select"
+                        prop:value=move || cur_rule()
                         on:change=move |ev| set("filenameRule", serde_json::json!(event_target_value(&ev)))
-                    />
+                    >
+                        {move || select_options(cur_rule(), FILENAME_RULES)}
+                    </select>
                 </div>
             </section>
 
@@ -94,25 +220,20 @@ pub fn General() -> impl IntoView {
                     <label for="st-general-4">"转码码率"</label>
                     <select id="st-general-4"
                         class="ty-select"
-                        prop:value=move || resp.get().map(|r| r.settings.transcode_bitrate).unwrap_or_default()
+                        prop:value=move || cur_bitrate()
                         on:change=move |ev| set("transcodeBitrate", serde_json::json!(event_target_value(&ev)))
                     >
-                        <option value="128k">"128k"</option>
-                        <option value="192k">"192k"</option>
-                        <option value="256k">"256k"</option>
-                        <option value="320k">"320k"</option>
+                        {move || select_options(cur_bitrate(), BITRATES)}
                     </select>
                 </div>
                 <div class="ty-field">
                     <label for="st-general-5">"转码格式"</label>
                     <select id="st-general-5"
                         class="ty-select"
-                        prop:value=move || resp.get().map(|r| r.settings.transcode_format).unwrap_or_default()
+                        prop:value=move || cur_fmt()
                         on:change=move |ev| set("transcodeFormat", serde_json::json!(event_target_value(&ev)))
                     >
-                        <option value="mp3">"MP3"</option>
-                        <option value="aac">"AAC"</option>
-                        <option value="opus">"Opus"</option>
+                        {move || select_options(cur_fmt(), TRANSCODE_FORMATS)}
                     </select>
                 </div>
             </section>
@@ -123,11 +244,10 @@ pub fn General() -> impl IntoView {
                     <label for="st-general-6">"删除方式"</label>
                     <select id="st-general-6"
                         class="ty-select"
-                        prop:value=move || resp.get().map(|r| r.settings.delete_mode).unwrap_or_default()
+                        prop:value=move || cur_del()
                         on:change=move |ev| set("deleteMode", serde_json::json!(event_target_value(&ev)))
                     >
-                        <option value="trash">"移入回收站"</option>
-                        <option value="direct">"直接删除"</option>
+                        {move || select_options(cur_del(), DELETE_MODES)}
                     </select>
                 </div>
                 <div class="ty-field">

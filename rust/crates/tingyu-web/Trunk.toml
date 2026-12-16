@@ -2,6 +2,14 @@
 target = "index.html"
 dist = "dist"
 filehash = false
+# 关掉 SRI：内联 init 的 modulepreload/preload 带 integrity 时，在 chunked
+# 无 Content-Length 的响应上会与 module 请求互锁，wasm 一直不发起（线上 6 秒白屏）。
+no_sri = true
+# t153：Trunk 0.22 固定注入的两条 preload 提示（modulepreload / preload as=fetch）即使不带 integrity，
+# 在线上 socat 的 chunked 无 Content-Length 链路上仍会与内联 `await init({module_or_path})` 的模块请求互锁。
+# Trunk 没有「关掉 preload」的开关，但 pattern_preload 可以自定义这条提示的模板 —— 置空即不注入
+# （pattern_script 保留默认：<script type="module"> 走胶水默认的 init）。
+pattern_preload = ""
 offline = true
 
 [watch]

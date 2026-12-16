@@ -489,6 +489,12 @@ pub fn load() -> Config {
                 }
             }
         }
+        // 日志文件默认开启：Go 的 `-log-file` 帮助原文就是「留空则写到 <data>/tingyu.log」，
+        // Rust 版一度把「未配置」当成「不写文件」→ 日志页永远空、排障没有落盘记录。
+        // 这里对齐 Go：仍未指定时，写到 `<data>/tingyu.log`（轮转 8 MiB × 5 份）。
+        if cfg.log_file.is_none() {
+            cfg.log_file = Some(cfg.data_dir.join("tingyu.log"));
+        }
         if cfg.web_dist.is_none() {
             if let Some(v) = obj.get("webDist").and_then(|v| v.as_str()) {
                 if !v.trim().is_empty() {

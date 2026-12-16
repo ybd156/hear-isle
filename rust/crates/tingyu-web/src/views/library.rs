@@ -4,7 +4,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::api::{self, Album, Artist, FolderResp, RootItem, Track};
-use crate::components::cards::{AlbumCard, ArtistCard};
+use crate::components::cards::{AlbumCard, ArtistCard, CardPick};
 use crate::components::icons::Icon;
 use crate::components::pager::Pager;
 use crate::components::state_view::{self, StateView};
@@ -61,11 +61,16 @@ pub fn Albums(#[prop(default = false)] recent: bool) -> impl IntoView {
         });
     });
 
+    // t151：专辑多选 → 批量删除（mode=lib 只出库，不动磁盘文件）。
+    let sel_on = RwSignal::new(false);
+    let sel = RwSignal::new(std::collections::HashSet::<String>::new());
+    let sel_n = Signal::derive(move || sel.get().len());
+    let pick = CardPick { on: sel_on, picked: sel };
     let cards = move || {
         albums
             .get()
             .into_iter()
-            .map(|a| view! { <AlbumCard album=a /> })
+            .map(|a| view! { <AlbumCard album=a pick=pick /> })
             .collect_view()
     };
     // t109：与曲目页同一套五态判定（错误/离线/空互斥，重试 = 重拉本页）
@@ -93,6 +98,110 @@ pub fn Albums(#[prop(default = false)] recent: bool) -> impl IntoView {
                         if n > 0 { format!("共 {n} 张 · 已加载 {m} 张") } else { format!("已加载 {m} 张") }
                     }}
                 </span>
+                <button
+                    class="ty-btn ghost"
+                    aria-pressed=move || if sel_on.get() { "true" } else { "false" }
+                    on:click=move |_| {
+                        let next = !sel_on.get_untracked();
+                        sel_on.set(next);
+                        if !next {
+                            sel.set(Default::default());
+                        }
+                    }
+                >
+                    <Icon name="i-check" />
+                    {move || if sel_on.get() { "退出多选" } else { "多选" }}
+                </button>
+                <Show when=move || sel_on.get() fallback=|| ()>
+                    <button
+                        class="ty-btn ghost"
+                        on:click=move |_| {
+                            let ids: std::collections::HashSet<String> =
+                                albums.get_untracked().into_iter().map(|a| a.id).collect();
+                            sel.set(ids);
+                        }
+                    >
+                        "全选本页"
+                    </button>
+                </Show>
+                <Show when=move || sel_on.get() && (sel_n.get() > 0) fallback=|| ()>
+                    <button
+                        class="ty-btn ghost"
+                        on:click=move |_| {
+                            sel.set(Default::default());
+                        }
+                    >
+                        "清空选择"
+                    </button>
+                </Show>
+                <Show when=move || sel_on.get() && (sel_n.get() > 0) fallback=|| ()>
+                    <button
+                        class="ty-btn ghost"
+                        on:click=move |_| {
+                            let picked = sel.get_untracked();
+                            let n = picked.len();
+                            if n == 0 {
+                                return;
+                            }
+                            let tracks: i64 = albums
+                                .get_untracked()
+                                .into_iter()
+                                .filter(|a| picked.contains(&a.id))
+                                .map(|a| a.track_count)
+                                .sum();
+                            let mut ids: Vec<String> = picked.into_iter().collect();
+                            ids.sort();
+                            s.confirm(
+                                "批量删除专辑",
+                                &format!(
+                                    "将删除 {n} 张专辑下的 {tracks} 条曲目记录（磁盘文件不动）。\
+                                     只移除曲库记录，不删磁盘文件；需要删文件请到「设置 → 存储」\
+                                     切换删除模式后再逐首删除。"
+                                ),
+                                "删除",
+                                true,
+                                move || {
+                                    let ids = ids.clone();
+                                    spawn_local(async move {
+                                        let mut ok = 0usize;
+                                        let mut removed = 0i64;
+                                        let mut first_err = String::new();
+                                        for id in &ids {
+                                            match api::delete_album(id, "lib").await {
+                                                Ok(v) => {
+                                                    ok += 1;
+                                                    removed += v
+                                                        .get("removed")
+                                                        .and_then(|x| x.as_i64())
+                                                        .unwrap_or(0);
+                                                }
+                                                Err(e) => {
+                                                    if first_err.is_empty() {
+                                                        first_err = e;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        sel_on.set(false);
+                                        sel.set(Default::default());
+                                        if first_err.is_empty() {
+                                            s.toast(&format!(
+                                                "已删除 {ok} 张专辑，移除 {removed} 条曲目记录"
+                                            ));
+                                        } else {
+                                            crate::state::toast_err(&format!(
+                                                "删除 {ok} 张专辑、移除 {removed} 条记录；失败：{first_err}"
+                                            ));
+                                        }
+                                        s.reload.update(|n| *n += 1);
+                                    });
+                                },
+                            );
+                        }
+                    >
+                        {move || format!("删除 {} 张", sel_n.get())}
+                    </button>
+                </Show>
             </div>
             <StateView state=vs rows=6 />
             <Show when=move || vs.get().is_ready() fallback=|| ()>
@@ -352,10 +461,71 @@ pub fn Tracks() -> impl IntoView {
                         {move || format!("刮削 {} 首", sel_n.get())}
                     </button>
                 </Show>
+                <Show when=move || sel_on.get() && (sel_n.get() > 0) fallback=|| ()>
+                    <button
+                        class="ty-btn ghost"
+                        on:click=move |_| {
+                            let mut ids: Vec<String> = sel.get_untracked().into_iter().collect();
+                            ids.sort();
+                            let n = ids.len();
+                            if n == 0 {
+                                return;
+                            }
+                            s.confirm(
+                                "批量删除曲目",
+                                &format!(
+                                    "将删除 {n} 条曲目记录（磁盘文件不动）。\
+                                     只移除曲库记录，不删磁盘文件；需要删文件请到「设置 → 存储」\
+                                     切换删除模式后再逐首删除。"
+                                ),
+                                "删除",
+                                true,
+                                move || {
+                                    let ids = ids.clone();
+                                    spawn_local(async move {
+                                        match api::delete_tracks(&ids, "lib").await {
+                                            Ok(v) => {
+                                                let removed = v
+                                                    .get("removed")
+                                                    .and_then(|x| x.as_i64())
+                                                    .unwrap_or(0);
+                                                let failed = v
+                                                    .get("failed")
+                                                    .and_then(|x| x.as_i64())
+                                                    .unwrap_or(0);
+                                                if failed > 0 {
+                                                    crate::state::toast_err(&format!(
+                                                        "已移除 {removed} 条曲目记录，{failed} 条失败"
+                                                    ));
+                                                } else {
+                                                    s.toast(&format!(
+                                                        "已移除 {removed} 条曲目记录（磁盘文件未动）"
+                                                    ));
+                                                }
+                                            }
+                                            Err(e) => crate::state::toast_err(&e),
+                                        }
+                                        sel_on.set(false);
+                                        sel.set(Default::default());
+                                        s.reload.update(|n| *n += 1);
+                                    });
+                                },
+                            );
+                        }
+                    >
+                        {move || format!("删除 {} 条", sel_n.get())}
+                    </button>
+                </Show>
             </div>
             <StateView state=vs rows=8 />
             <Show when=move || vs.get().is_ready() fallback=|| ()>
-                <TrackTable tracks=shown removable=true remove_label="删除" pick=Some(pick_ctl) />
+                <TrackTable
+                    tracks=shown
+                    removable=true
+                    remove_label="删除"
+                    pick=Some(pick_ctl)
+                    empty_hint="曲库还是空的：到「设置」里添加曲库目录，再回来点「重新扫描」"
+                />
                 <Pager page=page total=total per=100 />
             </Show>
         </div>

@@ -20,12 +20,20 @@ pub fn label(src: &str) -> String {
         return "本地库".to_string();
     }
     let key = raw.to_ascii_lowercase();
-    let known: [(&str, &str); 12] = [
+    // 左边是「服务端 / LX 脚本可能给出的 key」，一律小写比较：
+    // 全名（netease…）来自内置源，短码（wy/kg/kw/mg/tx）来自 LX 自定义源，
+    // 线上实例就是拿短码当 key 的，只认全名会把 `kw` 直接怼到界面上。
+    let known: [(&str, &str); 17] = [
         ("netease", "网易云"),
+        ("wy", "网易云"),
         ("kugou", "酷狗"),
+        ("kg", "酷狗"),
         ("migu", "咪咕"),
+        ("mg", "咪咕"),
         ("kuwo", "酷我"),
+        ("kw", "酷我"),
         ("qq", "QQ 音乐"),
+        ("tx", "QQ 音乐"),
         ("tencent", "QQ 音乐"),
         ("bilibili", "哔哩哔哩"),
         ("bili", "哔哩哔哩"),
@@ -46,6 +54,66 @@ pub fn label(src: &str) -> String {
         };
     }
     raw.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::label;
+
+    #[test]
+    fn known_keys_are_chinese() {
+        // 12 个键各一条：内置全名 5 + LX 短码 5 + 两个别名/下载态。
+        let cases = [
+            ("netease", "网易云"),
+            ("kugou", "酷狗"),
+            ("kuwo", "酷我"),
+            ("migu", "咪咕"),
+            ("qq", "QQ 音乐"),
+            ("tencent", "QQ 音乐"),
+            ("bilibili", "哔哩哔哩"),
+            ("bili", "哔哩哔哩"),
+            ("download", "已下载"),
+            ("wy", "网易云"),
+            ("kg", "酷狗"),
+            ("kw", "酷我"),
+            ("mg", "咪咕"),
+            ("tx", "QQ 音乐"),
+        ];
+        for (key, want) in cases {
+            assert_eq!(label(key), want, "key={key}");
+        }
+    }
+
+    #[test]
+    fn short_codes_are_case_insensitive() {
+        // 源脚本写 `WY` / `Kw` 也得认出来，不能因为大小写掉到兜底分支。
+        assert_eq!(label("WY"), "网易云");
+        assert_eq!(label("Kw"), "酷我");
+        assert_eq!(label("MG"), "咪咕");
+        assert_eq!(label("TX"), "QQ 音乐");
+        assert_eq!(label("NetEase"), "网易云");
+    }
+
+    #[test]
+    fn unknown_key_is_shown_as_is() {
+        // 兜底：宁可露出 key，也不假装认识（否则排查时看不出是哪个源）。
+        assert_eq!(label("acme-music"), "acme-music");
+        assert_eq!(label("WY2"), "WY2");
+    }
+
+    #[test]
+    fn empty_and_local_map_to_local_library() {
+        assert_eq!(label(""), "本地库");
+        assert_eq!(label("   "), "本地库");
+        assert_eq!(label("local"), "本地库");
+        assert_eq!(label("Library"), "本地库");
+    }
+
+    #[test]
+    fn lx_custom_source_keeps_its_name() {
+        assert_eq!(label("lx:MySource"), "LX 源 MySource");
+        assert_eq!(label("custom"), "LX 自定义源");
+    }
 }
 
 /// 回退链：首选源 + 设置里配置的跨源顺序（去重、去空）。
@@ -80,4 +148,3 @@ pub fn unavailable_message(err: &str, tried: &[String]) -> String {
     }
     m
 }
-

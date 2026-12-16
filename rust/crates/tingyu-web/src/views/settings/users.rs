@@ -6,7 +6,6 @@ use leptos::task::spawn_local;
 use crate::api::{self, ShareItem, UserItem};
 use crate::components::icons::Icon;
 use crate::state::store;
-use crate::util::fmt_when_iso;
 use crate::views::{Empty, ErrLine, Spinner};
 
 #[component]
@@ -59,7 +58,7 @@ pub fn Users() -> impl IntoView {
                         <Show when=move || is_admin fallback=|| view! { <span class="tag">"普通"</span> }>
                             <span class="tag ok">"管理员"</span>
                         </Show>
-                        <span class="dim">{fmt_when_iso(&u.created_at.to_string())}</span>
+                        <span class="dim">{crate::util::fmt_stamp(u.created_at)}</span>
                         <div class="ty-actions">
                             <button
                                 class="icon-btn"
@@ -145,14 +144,49 @@ pub fn Users() -> impl IntoView {
             .into_iter()
             .map(|it| {
                 let token = it.token.clone();
-                let url = it.url.clone();
+                // 服务端只回 token/trackIds/playlistId/title/createdAt/expiresAt，
+                // 其余展示字段在这里推出来（见 api.rs ShareItem 注释）。
+                let is_pl = !it.playlist_id.is_empty();
+                let kind = if !it.kind.is_empty() {
+                    it.kind.clone()
+                } else if is_pl {
+                    "歌单".to_string()
+                } else {
+                    "曲目".to_string()
+                };
+                let subtitle = if !it.subtitle.is_empty() {
+                    it.subtitle.clone()
+                } else if is_pl {
+                    format!("{} 首", it.track_ids.len())
+                } else if it.track_ids.is_empty() {
+                    String::new()
+                } else {
+                    format!("{} 个曲目 id", it.track_ids.len())
+                };
+                let title = if !it.title.is_empty() {
+                    it.title.clone()
+                } else if is_pl {
+                    "未命名分享".to_string()
+                } else {
+                    "未命名分享".to_string()
+                };
+                let url = if !it.url.is_empty() {
+                    it.url.clone()
+                } else {
+                    format!("{}/s/{}", crate::util::win().location().origin().unwrap_or_default(), it.token)
+                };
+                let exp = if it.expires_at <= 0 {
+                    "永久".to_string()
+                } else {
+                    crate::util::fmt_stamp(it.expires_at)
+                };
                 view! {
                     <div class="ty-row">
-                        <span class="tag">{it.kind.clone()}</span>
-                        <span class="name">{it.title.clone()}</span>
-                        <span class="dim">{it.subtitle.clone()}</span>
+                        <span class="tag">{kind}</span>
+                        <span class="name">{title}</span>
+                        <span class="dim">{subtitle}</span>
                         <span class="dim">{format!("{} 次", it.hits)}</span>
-                        <span class="dim">{it.expires_at.clone()}</span>
+                        <span class="dim">{exp}</span>
                         <div class="ty-actions">
                             <button
                                 class="icon-btn"

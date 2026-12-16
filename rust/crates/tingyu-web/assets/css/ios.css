@@ -816,3 +816,483 @@ td.num,
     flex: none;
   }
 }
+
+/* ==========================================================================
+   t147 · 紧凑曲目表：40px 行高 / 固定比例列 / sticky 表头 / hover 出行内操作
+   列模板由 Rust 算好写进行的 `--track-cols`（本地库没有「源」列、专辑页没有
+   「专辑」列），CSS 只消费它 —— 表头与行永远同一套轨道，不会错列。
+   ========================================================================== */
+
+.dim-2 {
+  color: var(--content-secondary);
+}
+
+/* 表格整体改成网格：<table>/<tbody> 只当容器，行是 grid，格子是 block。 */
+.tracks-wrap {
+  border: 0.5px solid var(--line);
+  border-radius: var(--r-md);
+  /* 表头 sticky 需要一个「有高度上限的滚动容器」，否则它相对视口粘，
+     会飘到顶栏下面去。62vh 是「一屏能看到十几行」与「别把页面撑太长」的折中。 */
+  max-height: min(62vh, 560px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.tracks {
+  display: block;
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
+}
+
+.tracks thead {
+  display: block;
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: var(--surface-raised, var(--surface));
+  box-shadow: var(--hairline);
+}
+
+.tracks tbody {
+  display: block;
+}
+
+.tracks thead tr,
+.tracks tbody tr {
+  display: grid;
+  grid-template-columns: var(--track-cols, 44px minmax(0, 2.4fr) minmax(0, 1.3fr) 64px 128px);
+  align-items: center;
+  column-gap: 10px;
+  padding-inline: 8px;
+}
+
+.tracks thead th,
+.tracks tbody td {
+  display: block;
+  min-width: 0;
+  padding: 0;
+  font-size: var(--fs-label);
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tracks thead th {
+  height: 34px;
+  line-height: 34px;
+  color: var(--content-secondary);
+  font-weight: 500;
+  letter-spacing: 0.02em;
+}
+
+.tracks tbody tr {
+  height: 40px;
+}
+
+.tracks tbody td {
+  color: var(--content-secondary);
+}
+
+/* 主标题优先被看到：正文色 + 500 字重；其余列留在次要色里。 */
+.tracks .col-title .tt-name,
+.tracks .col-title .link {
+  color: var(--content);
+  font-weight: 500;
+}
+
+.tracks .col-dur,
+.tracks .idx {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.tracks .idx {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  overflow: visible;
+}
+
+.tracks .idx .icon-btn.mini {
+  min-width: 22px;
+  min-height: 22px;
+  font-size: var(--fs-caption);
+  color: var(--content-secondary);
+}
+
+.tracks .col-title .tt {
+  gap: 8px;
+}
+
+.tracks .col-title .row-cover {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+}
+
+.tracks .tag.src {
+  font-size: var(--fs-caption);
+  padding: 1px 6px;
+  border-radius: var(--r-xs);
+  background: var(--accent-wash);
+  color: var(--accent);
+}
+
+/* 行内操作：固定槽位（不改行高），默认透明，hover / 键盘聚焦 / 正在播放时浮出。
+   不写 display:none —— 那样按钮会退出 tab 序列，键盘用户点不到。 */
+.tracks td.act {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  overflow: visible;
+  opacity: 0;
+  transition: opacity var(--dur-1) var(--ease-ios);
+}
+
+.tracks tbody tr:hover td.act,
+.tracks tbody tr:focus-within td.act,
+.tracks tbody tr.playing td.act {
+  opacity: 1;
+}
+
+/* 触屏没有 hover：常显，否则等于没有行内操作 */
+@media (hover: none) {
+  .tracks td.act {
+    opacity: 1;
+  }
+}
+
+/* 窄屏收成「序号 + 标题 + 时长 + 操作」四列，艺术家/专辑/源收起。 */
+@media (max-width: 719px) {
+  .tracks thead {
+    display: none;
+  }
+
+  .tracks thead tr,
+  .tracks tbody tr {
+    grid-template-columns: 40px minmax(0, 1fr) 56px 88px;
+  }
+
+  .tracks .col-artist,
+  .tracks .col-album,
+  .tracks .col-src {
+    display: none;
+  }
+
+  .tracks tbody tr {
+    height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tracks td.act {
+    transition: none;
+  }
+}
+
+/* ---------------------------------------------- t147 · 歌单命中列表 + 命中高亮 */
+.pl-hits {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border: 0.5px solid var(--line);
+  border-radius: var(--r-md);
+  overflow: hidden;
+}
+
+.pl-hit {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  min-height: 40px;
+  padding: 0 var(--sp-3);
+  border-bottom: 0.5px solid var(--line);
+  color: var(--content);
+}
+
+.pl-hit:last-child {
+  border-bottom: 0;
+}
+
+.pl-hit:hover {
+  background: var(--row-hover, var(--accent-wash));
+}
+
+.pl-hit-name {
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 命中片段：用强调色底 + 正文字色，保证在浅色/深色下都是 4.5:1 以上 */
+mark {
+  background: var(--accent-wash-strong, var(--accent-wash));
+  color: var(--content);
+  border-radius: 3px;
+  padding: 0 1px;
+}
+
+@media (max-width: 719px) {
+  .pl-hit {
+    min-height: 44px;
+  }
+}
+/* ── 歌单标签（备注里的 #hashtag / 曲目流派） ───────────────────── */
+.pl-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 6px;
+}
+.pl-tags .tag {
+    font-size: 11px;
+    line-height: 18px;
+    padding: 0 8px;
+    border-radius: 999px;
+    background: var(--accent-wash, rgba(10, 132, 255, 0.1));
+    color: var(--content-secondary);
+    white-space: nowrap;
+}
+/* 列表页行内的标签跟着行基线走，不要额外顶高行 */
+.pl-hit .pl-tags {
+    margin: 0;
+    flex: 0 1 auto;
+}
+.pl-hit {
+    align-items: center;
+    gap: 8px;
+}
+
+/* ==========================================================================
+   t150 · 登录页两栏 + 日志页灰底说明
+   - ≥900px：左 44% 品牌区（纯 CSS 渐变光斑，无外部图/font），右 56% 表单区；
+   - <900px：左栏 display:none，只留单列表单；
+   - 输入框 44px 高、错误行内 role=alert、动画只动 transform/opacity。
+   ========================================================================== */
+
+.ty-login-page {
+  display: block;
+  padding: 0;
+  overflow: auto;
+}
+
+.ty-login {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  place-items: stretch;
+  width: 100%;
+  min-height: 100dvh;
+  padding: 0;
+  background: var(--surface);
+}
+
+.ty-login-art {
+  display: none;
+}
+
+.ty-login-side {
+  display: grid;
+  place-items: center;
+  padding: var(--sp-5);
+  min-height: 100dvh;
+}
+
+.ty-login-card {
+  width: min(360px, 100%);
+  box-sizing: border-box;
+  padding: var(--sp-5);
+}
+
+.ty-login-form label {
+  font-size: 0.75rem;
+  color: var(--content-secondary);
+}
+
+.ty-login-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+
+/* 必须压过 components.css 的 input:not([type=range]):not([type=checkbox]){height:var(--hit)}（0,2,1） */
+.ty-login-form input:not([type="range"]):not([type="checkbox"]) {
+  box-sizing: border-box;
+  width: 100%;
+  height: 44px;
+  font-size: 0.9375rem;
+}
+
+.ty-login-form input[aria-invalid="true"] {
+  border-color: var(--signal);
+  box-shadow: 0 0 0 3px var(--signal-wash);
+}
+
+.ty-login-heading {
+  margin: 0;
+  font-size: 1.0625rem;
+  font-weight: 600;
+  letter-spacing: var(--ls-display);
+  color: var(--content);
+}
+
+.ty-login-err {
+  margin: 0;
+}
+
+.ty-login-hint {
+  margin: 0;
+  font-size: 0.75rem;
+  line-height: 1.5;
+}
+
+.ty-login-brand {
+  justify-content: flex-start;
+}
+
+@media (min-width: 900px) {
+  .ty-login {
+    grid-template-columns: 44% 56%;
+  }
+
+  .ty-login-art {
+    display: block;
+    position: relative;
+    overflow: hidden;
+    min-height: 100dvh;
+    background: var(--surface-raised);
+    border-right: 1px solid var(--line);
+  }
+
+  /* 冷色光斑：三层渐变叠加，纯 CSS；只做 transform 漂移，不动 opacity */
+  .ty-login-art-glow {
+    position: absolute;
+    inset: -18%;
+    background:
+      radial-gradient(52% 46% at 22% 18%, var(--accent-wash-strong), transparent 70%),
+      radial-gradient(46% 40% at 78% 74%, var(--accent-wash), transparent 72%),
+      conic-gradient(
+        from 210deg at 42% 58%,
+        transparent 0deg,
+        var(--accent-wash) 80deg,
+        transparent 170deg,
+        var(--accent-wash-strong) 280deg,
+        transparent 360deg
+      );
+    animation: ty-login-drift 22s ease-in-out infinite alternate;
+    will-change: transform;
+  }
+
+  .ty-login-art-body {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: var(--sp-3);
+    height: 100%;
+    padding: var(--sp-8, 48px) clamp(32px, 6vw, 72px);
+    box-sizing: border-box;
+  }
+
+  .ty-login-art-mark {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+  }
+
+  .ty-login-art-title {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: clamp(2.25rem, 3.4vw, 3rem);
+    font-weight: 700;
+    letter-spacing: var(--ls-display);
+    color: var(--content);
+    line-height: 1.1;
+  }
+
+  .ty-login-art-sub {
+    margin: 0;
+    font-size: 1rem;
+    color: var(--content-secondary);
+  }
+
+  .ty-login-points {
+    list-style: none;
+    margin: var(--sp-4) 0 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+    max-width: 30rem;
+    font-size: 0.875rem;
+    line-height: 1.55;
+    color: var(--content-secondary);
+  }
+
+  .ty-login-points li {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--sp-2);
+  }
+
+  .ty-login-dot {
+    flex: none;
+    width: 6px;
+    height: 6px;
+    margin-top: 0.55em;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+
+  /* 大屏上品牌文字已在左栏，卡片顶部只留主题按钮 */
+  .ty-login-brand > div {
+    display: none;
+  }
+
+  .ty-login-brand {
+    justify-content: flex-end;
+  }
+
+  .ty-login-brand .icon-btn {
+    margin-left: 0;
+  }
+
+  .ty-login-side {
+    padding: var(--sp-6) clamp(24px, 5vw, 64px);
+  }
+}
+
+@keyframes ty-login-drift {
+  from {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    transform: translate3d(2%, -2%, 0) scale(1.05);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ty-login-art-glow {
+    animation: none;
+  }
+}
+
+/* 日志页：未配置/未产生内容时的灰底说明（不是错误） */
+.ty-loginfo {
+  margin: 0;
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-sunken);
+  color: var(--content-secondary);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+}

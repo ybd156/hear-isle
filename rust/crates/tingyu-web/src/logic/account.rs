@@ -1,7 +1,7 @@
 use leptos::prelude::*;
 
 use crate::api::{self, Me};
-use crate::state::{Store, TOKEN_KEY};
+use crate::state::{Auth, Store, TOKEN_KEY};
 use crate::util::{ls_del, ls_set, navigate};
 
 #[derive(serde::Deserialize, Default)]
@@ -16,8 +16,11 @@ pub struct LoginResp {
 
 pub fn login(s: Store, user: String, pw: String) {
     let user = user.trim().to_string();
+    s.login_err.set(None);
     if user.is_empty() || pw.is_empty() {
-        s.toast("账号和密码都要填");
+        let msg = "请输入用户名和密码".to_string();
+        s.login_err.set(Some(msg.clone()));
+        s.toast(msg);
         return;
     }
     leptos::task::spawn_local(async move {
@@ -32,7 +35,7 @@ pub fn login(s: Store, user: String, pw: String) {
                     r.user
                 }));
                 s.admin.set(r.admin);
-                s.auth_ready.set(true);
+                s.auth.set(Auth::LoggedIn);
                 s.toast(if r.weak_pw {
                     "登录成功，建议尽快改密码"
                 } else {
@@ -45,7 +48,10 @@ pub fn login(s: Store, user: String, pw: String) {
                     s.favs.set(f.into_iter().map(|t| t.id).collect());
                 }
             }
-            Err(e) => s.toast(e),
+            Err(e) => {
+                s.login_err.set(Some(e.clone()));
+                s.toast(e);
+            }
         }
     });
 }
@@ -57,6 +63,7 @@ pub fn logout(s: Store) {
         ls_del(TOKEN_KEY);
         s.user.set(None);
         s.admin.set(false);
+        s.auth.set(Auth::LoggedOut);
         navigate("#/login");
     });
 }

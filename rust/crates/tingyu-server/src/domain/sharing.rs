@@ -435,11 +435,26 @@ impl ShareStore {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrashItem {
-    pub name: String,
-    pub path: String,
-    pub size: i64,
-    pub deleted_at: i64,
+    /// 回收站批次目录名（`stamp_compact`，如 `20261215-111628`）。
+    ///
+    /// 兼容字段：与 `id` 同值。前端 `TrashItem` 契约里叫 `id`，旧脚本/旧调用读
+    /// `batch`；保留一个版本，下个大版本删。
     pub batch: String,
+    /// 条目在回收站里的绝对路径。
+    ///
+    /// 兼容字段：与 `original` 同值（前端契约叫 `original`）；保留一个版本。
+    pub path: String,
+    /// 条目标识 = 批次目录名。前端整批恢复/清空按它发。
+    pub id: String,
+    /// 条目在回收站里的绝对路径（`/api/trash/restore` 认这个值）。
+    pub original: String,
+    pub name: String,
+    pub size: i64,
+    /// 人类可读大小（`142.3 MB`），前端直接显示，不用再算。
+    pub size_txt: String,
+    /// 秒级 Unix 时间戳。**不改成字符串**：全站时间戳口径统一（顺手也用这个口径
+    /// 排 `/api/backup/list` 的序）。
+    pub deleted_at: i64,
 }
 
 #[derive(Clone)]
@@ -495,17 +510,24 @@ impl Trash {
             };
             for f in inner.flatten() {
                 let md = f.metadata().ok();
+                let path = f.path().to_string_lossy().to_string();
+                let size = md.as_ref().map(|m| m.len() as i64).unwrap_or(0);
                 out.push(TrashItem {
+                    // 老字段（= id / original），一个版本的兼容窗口。
+                    batch: batch.clone(),
+                    path: path.clone(),
+                    // 前端 `TrashItem` 契约字段。
+                    id: batch.clone(),
+                    original: path,
                     name: f.file_name().to_string_lossy().to_string(),
-                    path: f.path().to_string_lossy().to_string(),
-                    size: md.as_ref().map(|m| m.len() as i64).unwrap_or(0),
+                    size,
+                    size_txt: crate::util::human_bytes(size),
                     deleted_at: md
                         .as_ref()
                         .and_then(|m| m.modified().ok())
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|d| d.as_secs() as i64)
                         .unwrap_or(0),
-                    batch: batch.clone(),
                 });
             }
         }
@@ -612,6 +634,41 @@ impl Backup {
             ));
         }
         out.sort_by(|a, b| b.2.cmp(&a.2));
+        out
+    }
+
+    /// 备份文件列表：`*.zip`（本项目 `Backup::create` 打的包）**加** `*.tgz`
+    /// （旧 Go 版本留下的包 / 运维手工放进 `<data>/backups` 的包）。
+    ///
+    /// `/api/backups` 走的是上面只认 zip 的 `list()`（老契约不动）；前端的
+    /// `GET /api/backup/list` 用这一个，免得「立即备份」刚打好的 `.zip` 不出现在
+    /// 备份区里。返回 `(文件名, 字节数, 秒级 mtime)`，按时间倒序。
+    pub fn list_all(&self) -> Vec<(String, i64, i64)> {
+        let mut out = Vec::new();
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return out;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let ext = p
+                .extension()
+                .map(|x| x.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if ext != "zip" && ext != "tgz" {
+                continue;
+            }
+            let md = e.metadata().ok();
+            out.push((
+                e.file_name().to_string_lossy().to_string(),
+                md.as_ref().map(|m| m.len() as i64).unwrap_or(0),
+                md.and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0),
+            ));
+        }
+        // 同一秒内多个包时按名字兜底，保证顺序稳定（前端列表不抖）。
+        out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)));
         out
     }
 
@@ -969,5 +1026,109 @@ impl Downloads {
         }
         drop(g);
         self.db.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "tingyu-sharing-{tag}-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(6)
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    /// 工单 t149 ③：`/api/trash` 的条目要同时满足前端契约（`id`/`original`/
+    /// `sizeTxt`/`deletedAt` 数字）与一个版本的旧字段（`batch`/`path`）。
+    #[test]
+    fn trash_item_carries_frontend_contract_and_legacy_aliases() {
+        let root = tmpdir("trash");
+        let batch = "20261215-111628";
+        let dir = root.join(batch);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("某首歌.flac");
+        std::fs::write(&file, vec![0u8; 1536]).unwrap();
+
+        let items = Trash::new(root.clone()).list();
+        assert_eq!(items.len(), 1);
+        let it = &items[0];
+        assert_eq!(it.id, batch, "id 必须等于批次目录名");
+        assert_eq!(it.batch, it.id, "batch 是 id 的兼容别名");
+        assert_eq!(it.original, it.path, "original 是 path 的兼容别名");
+        assert_eq!(
+            it.original,
+            file.to_string_lossy().to_string(),
+            "original 是回收站里的绝对路径"
+        );
+        assert_eq!(it.name, "某首歌.flac");
+        assert_eq!(it.size, 1536);
+        // `util::human_bytes` 的格式：<10 保留两位小数（`1.50KB`），≥10 一位。
+        assert_eq!(it.size_txt, "1.50KB", "人类可读大小走 util::human_bytes");
+        assert!(it.deleted_at > 0, "deletedAt 是秒级时间戳");
+
+        // 真实 JSON 形状（前端按这个取字段）。
+        let v = serde_json::to_value(it).unwrap();
+        assert_eq!(v["id"], serde_json::json!(batch));
+        assert_eq!(v["batch"], serde_json::json!(batch));
+        assert_eq!(v["original"], v["path"]);
+        assert_eq!(v["sizeTxt"], serde_json::json!("1.50KB"));
+        assert!(v["deletedAt"].is_i64(), "deletedAt 保持数字，不改字符串");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 工单 t149 ②：备份列表要能看见「立即备份」打的 `.zip`，也认旧 `.tgz`；
+    /// 无关文件（`.txt`）不列，按时间倒序。
+    #[test]
+    fn backup_list_all_sees_zip_and_tgz_sorted_desc() {
+        let root = tmpdir("backups");
+        std::fs::write(root.join("backup-20261215-100000.zip"), b"zip").unwrap();
+        std::fs::write(root.join("backup-20261215-110000.tgz"), b"tgz!").unwrap();
+        std::fs::write(root.join("note.txt"), b"x").unwrap();
+
+        // mtime 显式设定，别依赖同一秒内的写入顺序。
+        let set_at = |name: &str, secs: u64| {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(root.join(name))
+                .unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+        set_at("backup-20261215-100000.zip", 1_000);
+        set_at("backup-20261215-110000.tgz", 2_000);
+
+        let got = Backup::new(root.clone()).list_all();
+        let names: Vec<&str> = got.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["backup-20261215-110000.tgz", "backup-20261215-100000.zip"],
+            "按 mtime 倒序，且不列未知识扩展名"
+        );
+        assert_eq!(got[0].1, 4, "tgz 4 字节");
+
+        // `/api/backups` 老契约仍是「只认 zip」，别被这次改动带跑。
+        let old: Vec<String> = Backup::new(root.clone())
+            .list()
+            .into_iter()
+            .map(|(n, _, _)| n)
+            .collect();
+        assert_eq!(old, vec!["backup-20261215-100000.zip"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 空目录/不存在的目录都回空表（handler 会包成 `{"items":[],"total":0}`）。
+    #[test]
+    fn backup_list_all_empty_dir_is_empty() {
+        let root = tmpdir("backups-empty");
+        assert!(Backup::new(root.clone()).list_all().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(Backup::new(root.join("不存在")).list_all().is_empty());
     }
 }

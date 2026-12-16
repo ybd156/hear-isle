@@ -193,6 +193,21 @@ pub fn fmt_date(ts: i64) -> String {
     )
 }
 
+/// 秒级时间戳 → `12-15 11:16`（列表里够用、不占宽）。0 / 负数显示 `—`。
+pub fn fmt_stamp(ts: i64) -> String {
+    if ts <= 0 {
+        return "—".to_string();
+    }
+    let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ts as f64 * 1000.0));
+    format!(
+        "{:02}-{:02} {:02}:{:02}",
+        d.get_month() + 1,
+        d.get_date(),
+        d.get_hours(),
+        d.get_minutes()
+    )
+}
+
 /// RFC3339 字符串 → `YYYY-MM-DD HH:MM`；解析不了就原样返回。
 pub fn fmt_when_iso(s: &str) -> String {
     if s.is_empty() {
@@ -265,6 +280,65 @@ pub fn artist_cover(a: &crate::api::Artist) -> String {
 
 pub fn stream_url(id: &str) -> String {
     format!("/api/stream/{}", enc(id))
+}
+
+/// 在线虚拟曲目：没有本地文件（`path` 为空），或带 `onlineSource`。
+///
+/// 这类曲目不在本地磁盘上，`/api/stream/{id}` 必定 404 —— 必须走在线试听代理。
+pub fn is_online_track(t: &crate::api::Track) -> bool {
+    !t.online_source.trim().is_empty() || t.path.trim().is_empty()
+}
+
+/// 播放地址的唯一来源：本地曲目走 `/api/stream/{id}`，在线曲目走
+/// `/api/online/preview?source=&id=`（服务端解析直链并代理，支持 Range / HEAD）。
+///
+/// 以前所有 `set_src` 都直接拼 `/api/stream/{id}`，在线曲目一播就是 404。
+/// 播放、恢复、预取、预取回退都必须经过这个函数。
+pub fn play_src(t: &crate::api::Track) -> String {
+    if !is_online_track(t) {
+        return stream_url(&t.id);
+    }
+    let src = t.online_source.trim();
+    let oid = t.online_id.trim();
+    // `onlineId` 为空时退回 `id`（服务端约定 id 可自带 `source:` 前缀）。
+    let id = if oid.is_empty() { t.id.trim() } else { oid };
+    if id.is_empty() {
+        return stream_url(&t.id);
+    }
+    format!("/api/online/preview?source={}&id={}", enc(src), enc(id))
+}
+
+#[cfg(test)]
+mod play_src_tests {
+    use super::is_online_track;
+
+    fn track(id: &str, path: &str, online_source: &str, online_id: &str) -> crate::api::Track {
+        crate::api::Track {
+            id: id.to_string(),
+            path: path.to_string(),
+            online_source: online_source.to_string(),
+            online_id: online_id.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn local_track_with_path_is_not_online() {
+        let t = track("abc", "/music/a.flac", "", "");
+        assert!(!is_online_track(&t));
+    }
+
+    #[test]
+    fn track_with_online_source_is_online() {
+        let t = track("kw:1", "", "kw", "1");
+        assert!(is_online_track(&t));
+    }
+
+    #[test]
+    fn track_without_path_is_online() {
+        let t = track("x", "", "", "");
+        assert!(is_online_track(&t));
+    }
 }
 
 pub fn navigate(hash: &str) {

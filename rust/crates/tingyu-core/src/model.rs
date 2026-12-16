@@ -257,7 +257,11 @@ pub struct Settings {
 
     #[serde(rename = "crossOff")]
     pub cross_off: bool,
-    #[serde(rename = "crossOrder")]
+    // Go 侧 `crossOrder` / `scrapeFields` 是 nil 切片时会把 **`null`** 写进盘
+    // （不是 `[]`）。只写 `#[serde(default)]` 对显式 null 不生效，一个
+    // `"scrapeFields":null` 就能让整份 library.json 判成不可读 →
+    // 原文另存 `.broken-*`、退回空库，歌单/收藏/历史全丢（2026-12-15 NAS 首启事故）。
+    #[serde(rename = "crossOrder", default, deserialize_with = "de_default")]
     pub cross_order: Vec<String>,
     #[serde(rename = "sourceTimeout")]
     pub source_timeout: i32,
@@ -283,7 +287,7 @@ pub struct Settings {
     pub cover_enrich_off: bool,
     #[serde(rename = "lyricEnrichOff")]
     pub lyric_enrich_off: bool,
-    #[serde(rename = "scrapeFields")]
+    #[serde(rename = "scrapeFields", default, deserialize_with = "de_default")]
     pub scrape_fields: Vec<String>,
 
     /// 全局同时下载数（1..=8）。超出的一律 `pending`，不占 HTTP 连接。

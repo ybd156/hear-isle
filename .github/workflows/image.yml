@@ -33,7 +33,11 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    # 用 22.04 而不是 24.04：镜像基础是 debian bookworm（glibc 2.36），
+    # 24.04 runner 编出来的二进制会带上 `GLIBC_2.39` 的 weak 符号依赖，
+    # 容器里每次启动都刷 `weak version 'GLIBC_2.39' not found`（2026-12-15 实测）。
+    # 22.04（glibc 2.35）编出来的才能干净跑在 bookworm 上。
+    runs-on: ubuntu-22.04
     permissions:
       contents: read
       packages: write
@@ -84,6 +88,22 @@ jobs:
           fi
           trunk --version
 
+      # Trunk.toml 里 `offline = true`（本机网络拉 crates 很慢，本地一律离线），
+      # 于是 trunk 也不会去 GitHub 下载 wasm-bindgen —— 2026-12-15 的两次 run 就是死在
+      #   couldn't find application wasm-bindgen (version: 0.2.130), unable to download in offline mode
+      # 先自己装一份同版本 CLI（trunk 会优先用 PATH 里的），版本从 Cargo.lock 读，
+      # 免得 Cargo.lock 升了 wasm-bindgen 而这里写死旧版本又红一次。
+      - name: install wasm-bindgen-cli (offline trunk 需要 pre-installed 二进制)
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          VER=$(awk '/^name = "wasm-bindgen"$/{f=1} f && /^version = /{gsub(/["[:space:]]/,"",$3); print $3; exit}' Cargo.lock)
+          echo "Cargo.lock 里的 wasm-bindgen = ${VER}"
+          if ! command -v wasm-bindgen >/dev/null || [ "$(wasm-bindgen --version | awk '{print $2}')" != "$VER" ]; then
+            cargo install --locked wasm-bindgen-cli --version "$VER"
+          fi
+          wasm-bindgen --version
+
       # 前端产物 dist/ 被 .gitignore 忽略、不进 git，但 build.rs 会把它**编译期内嵌**进
       # 二进制（rust/crates/tingyu-server/build.rs:73-103）。不跑这一步，镜像里的二进制
       # 就只有 API、页面 503。所以这一步失败就让整个构建红掉，不许悄悄产出「没前端」的镜像。
@@ -100,12 +120,48 @@ jobs:
         working-directory: rust
         run: |
           set -euo pipefail
-          cargo build --release --locked -p tingyu-server 2>&1 | tee /tmp/cargo-build.log
-          # 二次确认 build.rs 真的把 dist 内嵌了（否则镜像会缺前端，且上面那步可能白跑）
-          grep -q "web dist 命中" /tmp/cargo-build.log || {
-            echo "::error::build.rs 没有内嵌前端 dist（镜像会缺页面），检查 rust/crates/tingyu-web/dist"
+          # --features lx-rquickjs：把进程内 JS 引擎编进去（LX 脚本默认走它，镜像里还要 node 兜底）。
+          # 这条开关改变了「auto 后端」的实际行为，所以镜像必须与它一致 —— 别在这里省掉。
+          cargo build --release --locked -p tingyu-server --features lx-rquickjs 2>&1 | tee /tmp/cargo-build.log
+
+      # 二次确认 build.rs 真的把 dist 内嵌了（否则镜像会缺前端，且上面那步可能白跑）。
+      # 注意：不能 grep cargo 输出里「web dist 命中」—— build.rs:191-195 明确写了「命中是正常路径，
+      # 不刷 cargo:warning」（否则每次干净构建都多一条警告）。2026-12-15 的 run 49497251919 就是
+      # 因为这条 grep 永远不命中而红在最后一步，二进制其实是好的。
+      # 这里改成从**真实行为**判：在 /tmp 里起二进制（cwd 不在仓库内 ⇒ 磁盘兜底路径都不命中，
+      # 只能走内嵌），GET / 必须是 200 且返回的 HTML 引用 tingyu-web.js。
+      - name: verify embedded web dist (run the binary, not grep the log)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/webcheck/data
+          ( cd /tmp/webcheck && exec "$GITHUB_WORKSPACE/target/release/tingyu" \
+              -data /tmp/webcheck/data -addr 127.0.0.1:53199 \
+              -user ci -pass ci-check-pass \
+              > /tmp/webcheck/server.log 2>&1 ) &
+          SRV=$!
+          trap 'kill $SRV 2>/dev/null || true' EXIT
+          UP=no
+          for i in $(seq 1 40); do
+            if curl -fsS -m 1 http://127.0.0.1:53199/healthz >/dev/null 2>&1; then UP=yes; break; fi
+            if ! kill -0 $SRV 2>/dev/null; then break; fi   # 进程已退出，不必再等
+            sleep 0.25
+          done
+          if [ "$UP" != yes ]; then
+            echo "::error::二进制没有起来（/healthz 不通，进程状态见下）"
+            cat /tmp/webcheck/server.log || true
             exit 1
+          fi
+          CODE=$(curl -s -m 5 -o /tmp/webcheck/index.html -w '%{http_code}' http://127.0.0.1:53199/ || echo "000")
+          echo "GET / -> ${CODE}"
+          if [ "$CODE" != "200" ]; then
+            echo "::error::内嵌前端没生效：GET / 返回 ${CODE}"
+            head -c 2000 /tmp/webcheck/server.log || true
+            exit 1
+          fi
+          grep -q "tingyu-web.js" /tmp/webcheck/index.html || {
+            echo "::error::返回的 HTML 没有引用 tingyu-web.js，可能服务的是空壳"; exit 1
           }
+          echo "内嵌前端 OK：$(wc -c < /tmp/webcheck/index.html) 字节 index.html，引用 tingyu-web.js"
 
       # 产物改名 + 放进镜像构建上下文：与 Go 版命令行完全一致（docker/tingyu-linux-amd64）。
       - name: stage binary
