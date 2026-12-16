@@ -482,7 +482,17 @@ pub fn Online() -> impl IntoView {
                             out.push((s.clone(), it));
                         }
                     }
-                    Err(e) => errs.push(format!("{}：{}", crate::source::label(&s), e)),
+                    Err(e) => {
+                        // tx / mg 没有歌单搜索能力（服务端回 unsupported / not implemented），
+                        // 不算错误，别把「源不支持」当成失败糊在结果页上。
+                        let low = e.to_lowercase();
+                        if !(low.contains("unsupported")
+                            || low.contains("not supported")
+                            || low.contains("not implemented"))
+                        {
+                            errs.push(format!("{}：{}", crate::source::label(&s), e));
+                        }
+                    }
                 }
             }
             pl_hits.set(out);
