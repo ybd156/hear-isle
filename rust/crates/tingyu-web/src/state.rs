@@ -127,6 +127,9 @@ pub struct Store {
     pub prompt: RwSignal<Option<Prompt>>,
     /// 待加入歌单的曲目 id（非空时弹出歌单选择器）
     pub pl_pick: RwSignal<Option<Vec<String>>>,
+    /// 待加入歌单的**在线**曲目（非空时弹出同一个歌单选择器，选中后走
+    /// `/api/online/playlist/import` 登记成虚拟 Track 再进歌单）
+    pub pl_pick_online: RwSignal<Option<Vec<api::OnlineItem>>>,
     /// 递增计数：任何需要整页重取的数据都靠它触发
     pub reload: RwSignal<u32>,
     /// 睡眠定时器状态。**不持久化**（理由见 `sleep.rs` 文件头：跨会话的定时器会让人
@@ -171,6 +174,7 @@ impl Store {
             confirm: RwSignal::new(None),
             prompt: RwSignal::new(None),
             pl_pick: RwSignal::new(None),
+            pl_pick_online: RwSignal::new(None),
             reload: RwSignal::new(0),
             sleep: RwSignal::new(crate::sleep::Kind::Off),
             sleep_open: RwSignal::new(false),
@@ -286,6 +290,10 @@ impl Store {
         }
         if self.pl_pick.get_untracked().is_some() {
             self.pl_pick.set(None);
+            return true;
+        }
+        if self.pl_pick_online.get_untracked().is_some() {
+            self.pl_pick_online.set(None);
             return true;
         }
         if self.queue_open.get_untracked() {

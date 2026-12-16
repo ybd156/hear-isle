@@ -367,8 +367,8 @@ fn Router(s: Store) -> impl IntoView {
             Route::Playlist(id) => view! { <views::playlist::PlaylistPage id=id /> }.into_any(),
             Route::Search(q) => view! { <views::search::SearchPage q=q /> }.into_any(),
             Route::Online => view! { <views::online::Online /> }.into_any(),
-            Route::OnlinePlaylist(id) => {
-                view! { <views::online::OnlinePlaylistPage id=id /> }.into_any()
+            Route::OnlinePlaylist { source, id } => {
+                view! { <views::online::OnlinePlaylistPage source=source id=id /> }.into_any()
             }
             Route::Scrape => view! { <views::scrape::Scrape /> }.into_any(),
             Route::Downloads => view! { <views::downloads::Downloads /> }.into_any(),
