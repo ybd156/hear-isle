@@ -41,6 +41,20 @@ pub enum PlayMode {
     Shuffle,
 }
 
+/// 登录态三态（t160）。
+///
+/// 以前只有 `user: Option<String>` 一个信号：`None` 既表示「还没判定」也表示
+/// 「未登录」，于是刷新时首帧必然画登录表单，等 `/api/auth/me` 回来再换成主界面
+/// —— 用户看到的就是「闪一下登录页」。现在把「还没判定」单独拆成 `Unknown`，
+/// 它只渲染中性占位，不画登录表单也不画主界面。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Auth {
+    #[default]
+    Unknown,
+    LoggedOut,
+    LoggedIn,
+}
+
 impl PlayMode {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -76,9 +90,10 @@ impl PlayMode {
 pub struct Store {
     pub user: RwSignal<Option<String>>,
     pub admin: RwSignal<bool>,
-    /// `/api/auth/me` 的结论是否已经拿到。路由守卫要等它——否则 admin 深链
+    /// 登录态三态（t160）。`Unknown` 期间不渲染登录表单也不渲染主界面。
+    /// 路由守卫也用它：判定完成前不判「非管理员越权」——否则 admin 深链
     /// `#/settings` 会在 me 返回前被当成普通用户踢回首页。
-    pub auth_ready: RwSignal<bool>,
+    pub auth: RwSignal<Auth>,
     pub route: RwSignal<Route>,
     pub queue: RwSignal<Vec<Track>>,
     pub qindex: RwSignal<i32>,
@@ -129,7 +144,7 @@ impl Store {
         Store {
             user: RwSignal::new(None),
             admin: RwSignal::new(false),
-            auth_ready: RwSignal::new(false),
+            auth: RwSignal::new(Auth::Unknown),
             route: RwSignal::new(Route::Home),
             queue: RwSignal::new(Vec::new()),
             qindex: RwSignal::new(-1),
@@ -289,6 +304,7 @@ impl Store {
         ls_del(TOKEN_KEY);
         self.user.set(None);
         self.admin.set(false);
+        self.auth.set(Auth::LoggedOut);
         // 换个人登录不该看到上一个人的队列
         crate::persist::clear();
         self.queue.set(Vec::new());
@@ -373,6 +389,7 @@ pub fn force_logout() {
     if let Some(s) = try_store() {
         s.user.set(None);
         s.admin.set(false);
+        s.auth.set(Auth::LoggedOut);
     }
     if !crate::util::current_hash().starts_with("#/login") {
         crate::util::navigate("#/login");
@@ -392,20 +409,27 @@ pub fn init() -> Store {
 pub fn bootstrap(s: Store) {
     api::set_token(&ls_get(TOKEN_KEY).unwrap_or_default());
     let has_token = api::token().map(|t| !t.is_empty()).unwrap_or(false);
+    if !has_token {
+        // 没有 token：判定完成（init 已置 LoggedOut，这里兜一次防止 token 为空串）。
+        s.auth.set(Auth::LoggedOut);
+    }
     leptos::task::spawn_local(async move {
         if has_token {
             match api::get_json::<api::Me>("/api/auth/me").await {
                 Ok(me) => {
                     s.user.set(Some(me.user));
                     s.admin.set(me.admin);
-                    s.auth_ready.set(true);
+                    s.auth.set(Auth::LoggedIn);
                     // 登录态有效 → 把上次的队列/进度复位（不自动播放）
                     crate::persist::restore(s);
                 }
                 Err(_) => {
+                    // token 过期 / 被服务端踢掉：乐观态收回，回登录页。
                     api::set_token("");
                     ls_del(TOKEN_KEY);
-                    s.auth_ready.set(true);
+                    s.user.set(None);
+                    s.admin.set(false);
+                    s.auth.set(Auth::LoggedOut);
                 }
             }
         }

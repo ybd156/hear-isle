@@ -1701,3 +1701,11 @@ textarea[aria-invalid="true"] {
   .ty-shell.now-open .now-seek,.ty-shell.now-open .now-btns{max-width:none}
   .ty-shell.now-open .now-btns{justify-content:center}
 }
+
+/* ── 登录态判定占位（t160）────────────────────────────────────────────
+   `Auth::Unknown` 期间只画这一块：不画登录表单（否则刷新会先闪一下登录页），
+   也不画主界面。复用 .ty-login-page 的背景/居中，与后续页面无缝衔接。 */
+.ty-auth-boot{display:grid;place-items:center;gap:var(--sp-2)}
+.ty-auth-boot-txt{margin:0;color:var(--content-secondary);font-size:var(--fs-body);letter-spacing:.02em;animation:ty-auth-boot-in .18s ease-out both}
+@keyframes ty-auth-boot-in{from{opacity:0}to{opacity:1}}
+@media (prefers-reduced-motion:reduce){.ty-auth-boot-txt{animation:none}}

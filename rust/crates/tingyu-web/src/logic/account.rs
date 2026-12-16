@@ -1,7 +1,7 @@
 use leptos::prelude::*;
 
 use crate::api::{self, Me};
-use crate::state::{Store, TOKEN_KEY};
+use crate::state::{Auth, Store, TOKEN_KEY};
 use crate::util::{ls_del, ls_set, navigate};
 
 #[derive(serde::Deserialize, Default)]
@@ -35,7 +35,7 @@ pub fn login(s: Store, user: String, pw: String) {
                     r.user
                 }));
                 s.admin.set(r.admin);
-                s.auth_ready.set(true);
+                s.auth.set(Auth::LoggedIn);
                 s.toast(if r.weak_pw {
                     "登录成功，建议尽快改密码"
                 } else {
@@ -63,6 +63,7 @@ pub fn logout(s: Store) {
         ls_del(TOKEN_KEY);
         s.user.set(None);
         s.admin.set(false);
+        s.auth.set(Auth::LoggedOut);
         navigate("#/login");
     });
 }
