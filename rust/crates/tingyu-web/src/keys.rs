@@ -22,6 +22,10 @@ pub fn init(s: Store) {
         if ev.key() == "Escape" {
             if s.close_sheet() {
                 ev.prevent_default();
+            } else if matches!(s.route.get_untracked(), crate::router::Route::Now) {
+                // 全屏「正在播放」页：Esc 返回来源页（与左上角返回按钮同一条路径）。
+                ev.prevent_default();
+                crate::views::now::leave();
             }
             return;
         }

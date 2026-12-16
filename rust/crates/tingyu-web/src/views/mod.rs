@@ -7,6 +7,7 @@ pub mod home;
 pub mod library;
 pub mod login;
 pub mod logs;
+pub mod now;
 pub mod online;
 pub mod playlists;
 pub mod playlist;

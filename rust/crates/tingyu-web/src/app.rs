@@ -83,7 +83,11 @@ pub fn App() -> impl IntoView {
                 view! { <div class="ty-login-page"><views::login::Login /></div> }
             }
         >
-        <div class="ty-shell" class:side-open=move || s.sidebar.get()>
+        <div
+            class="ty-shell"
+            class:side-open=move || s.sidebar.get()
+            class:now-open=move || matches!(s.route.get(), Route::Now)
+        >
             <aside class="ty-rail">
                 <a class="ty-brand" href="#/home" on:click=move |_| s.sidebar.set(false)>
                     <BrandDot />
@@ -324,6 +328,7 @@ fn Router(s: Store) -> impl IntoView {
     view! {
         {move || match s.route.get() {
             Route::Home => view! { <views::home::Home /> }.into_any(),
+            Route::Now => view! { <views::now::NowPage /> }.into_any(),
             Route::Albums => view! { <views::library::Albums recent=false /> }.into_any(),
             Route::AlbumsRecent => view! { <views::library::Albums recent=true /> }.into_any(),
             Route::Artists => view! { <views::library::Artists /> }.into_any(),

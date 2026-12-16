@@ -1639,3 +1639,65 @@ textarea[aria-invalid="true"] {
 /* ---- t156：结果行的实际音质 / 逐源重试行 ---- */
 .q-q{color:var(--accent);font-family:var(--font-num);font-size:var(--fs-caption);font-variant-numeric:tabular-nums}
 .src-err.retrying{opacity:.75;font-style:normal}
+
+/* ---- t159：「正在播放」全屏页（#/now） ----------------------------------
+ * 版式：左「大封面 + 标题 + 进度 + 控制」／右「同步歌词」；窄屏单列。
+ * 歌词高亮沿用 .lx-line 的 on/next 语义（与抽屉同一套 token），这里只加
+ * 「容器内居中滚动」需要的滚动盒与排版。
+ */
+.now-page{display:flex;flex-direction:column;gap:var(--sp-4);max-width:var(--content-max);margin:0 auto;min-height:100%}
+.now-top{display:flex;align-items:center}
+.now-back{display:inline-flex;align-items:center;gap:var(--sp-2)}
+.now-back .ico{width:16px;height:16px}
+.now-body{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,.95fr);gap:var(--sp-7);align-items:start}
+.now-left{display:flex;flex-direction:column;gap:var(--sp-4);min-width:0}
+.now-cover{position:relative;width:100%;max-width:400px;aspect-ratio:1/1;border-radius:var(--r-lg);overflow:hidden;background:var(--surface-sunken);box-shadow:var(--shadow-2)}
+.now-cover img{display:block;width:100%;height:100%;object-fit:cover}
+.now-cover .pl-cover-ph{font-size:3.5rem}
+.now-title{margin:0;font-family:var(--font-display);font-size:clamp(1.5rem,1.1rem + 1.3vw,2.25rem);line-height:1.2;color:var(--content);overflow-wrap:anywhere}
+.now-sub{margin:0;color:var(--content-secondary);font-size:var(--fs-body);overflow-wrap:anywhere}
+.now-seek{display:flex;align-items:center;gap:var(--sp-3);width:100%;max-width:520px}
+.now-seek .t{flex:none;min-width:44px;color:var(--content-secondary);font-size:var(--fs-caption)}
+.now-seek .range{flex:1 1 auto;min-width:0;min-height:var(--hit)}
+.now-btns{display:flex;align-items:center;gap:var(--sp-3);flex-wrap:wrap;width:100%;max-width:520px}
+.now-play{width:52px;height:52px;min-width:52px;min-height:52px;margin:0}
+.now-play .ico{width:22px;height:22px}
+.now-vol{display:flex;align-items:center;gap:var(--sp-2);flex:1 1 140px;min-width:120px}
+.now-vol .range{flex:1 1 auto;min-width:0;min-height:var(--hit)}
+
+.now-lyrics{display:flex;flex-direction:column;gap:var(--sp-3);min-width:0}
+.now-lyrics-head h2{margin:0;font-family:var(--font-display);font-size:var(--fs-title);color:var(--content)}
+.now-lyrics-head .hint{margin:2px 0 0;font-size:var(--fs-caption);color:var(--content-secondary)}
+.now-lines{flex:1 1 auto;min-height:200px;max-height:min(58vh,520px);overflow-y:auto;overscroll-behavior:contain;padding:var(--sp-2) 0;scrollbar-width:thin}
+.now-lines .now-line{margin:0;padding:9px 12px;border-radius:var(--r-sm);color:var(--content-secondary);font-size:var(--fs-body);line-height:1.5;cursor:pointer;transition:color var(--dur-1) var(--ease),background var(--dur-1) var(--ease)}
+.now-lines .now-line:hover{background:var(--row-hover);color:var(--content)}
+.now-lines .now-line:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.now-lines .now-line.on{color:var(--accent);font-weight:600}
+.now-lines .now-line.next{opacity:.78}
+.now-plain{max-height:min(58vh,520px);overflow-y:auto;overscroll-behavior:contain;color:var(--content-secondary);font-size:var(--fs-body);line-height:1.6;white-space:pre-wrap}
+.now-lx-foot{border-top:1px solid var(--line);padding-top:var(--sp-3)}
+.now-empty{display:flex;flex-direction:column;gap:var(--sp-2);align-items:flex-start}
+
+/* 播放条在 `#/now` 上一律隐藏（**所有宽度**，不只是移动端）：页内已经有更大的
+ * 播放/进度/音量控件，留着它既重复，又会在矮视口（实测 1440×560）盖住封面下的
+ * 标题与歌词脚注里的偏移按钮。 */
+.ty-shell.now-open .player{display:none}
+
+@media (max-width:900px){
+  .now-body{grid-template-columns:minmax(0,1fr);gap:var(--sp-5)}
+  .now-cover{max-width:320px}
+  .now-lines,.now-plain{max-height:none}
+}
+
+/* 移动端（≤700px）：`#/now` 真正全屏 —— 顶栏与播放条让位，页面自己铺满并内部滚动。
+ * 返回后 `.now-open` 随路由消失，顶栏/播放条自动回来。 */
+@media (max-width:700px){
+  .ty-shell.now-open{grid-template-rows:0 minmax(0,1fr)}
+  .ty-shell.now-open .ty-top{display:none}
+  .ty-shell.now-open .ty-main{padding:0;overflow:hidden}
+  .ty-shell.now-open .now-page{height:100%;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:var(--sp-4) var(--sp-4) calc(var(--sp-6) + env(safe-area-inset-bottom));box-sizing:border-box}
+  .ty-shell.now-open .now-cover{max-width:min(78vw,300px);margin:0 auto}
+  .ty-shell.now-open .now-left{align-items:center;text-align:center}
+  .ty-shell.now-open .now-seek,.ty-shell.now-open .now-btns{max-width:none}
+  .ty-shell.now-open .now-btns{justify-content:center}
+}
