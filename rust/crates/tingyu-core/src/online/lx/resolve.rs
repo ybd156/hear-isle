@@ -158,8 +158,11 @@ pub async fn link_for(
         let end = (idx + cfg.wave.max(1)).min(pool.len());
         let wave = &pool[idx..end];
 
-        // 一波内并发；用序号标注，好取「最小成功」
-        let mut futs = Vec::with_capacity(wave.len());
+        // 一波内并发；用序号标注，好取「最小成功」。
+        // 早退：序号更小的候选都已落定（失败）时，当前最小成功就是最终答案，
+        // 不再等后面排队的脚本 —— 内嵌引擎单线程派发，等满一波会被慢脚本拖到 60s。
+        use futures::stream::{FuturesUnordered, StreamExt};
+        let mut futs = FuturesUnordered::new();
         for (offset, script) in wave.iter().enumerate() {
             let timeout = attempt_timeout(cfg, budget);
             futs.push(async move {
@@ -167,10 +170,15 @@ pub async fn link_for(
                 (offset, script, got)
             });
         }
-        let results = futures::future::join_all(futs).await;
 
         let mut best: Option<(usize, Link)> = None;
-        for (offset, script, got) in results {
+        let mut resolved = vec![false; wave.len()];
+        let mut lowest_pending = 0usize;
+        while let Some((offset, script, got)) = futs.next().await {
+            resolved[offset] = true;
+            while lowest_pending < resolved.len() && resolved[lowest_pending] {
+                lowest_pending += 1;
+            }
             match got {
                 Ok(link) => {
                     host.record(&script.id, &q.source, true);
@@ -183,6 +191,11 @@ pub async fn link_for(
                         host.record(&script.id, &q.source, false);
                     }
                     errors.push(msg);
+                }
+            }
+            if let Some((bo, _)) = best.as_ref() {
+                if lowest_pending > *bo {
+                    break;
                 }
             }
         }
@@ -515,11 +528,9 @@ mod tests {
         let link = link_for(&host, &cfg, &q(), &budget).await.unwrap();
         assert_eq!(link.url, "https://a.test/1.flac");
         assert_eq!(link.script, "甲");
-        // 同一波内所有脚本都跑了，成功的都要记一次（健康度统计要真实样本）
-        assert_eq!(
-            host.records(),
-            vec![("s1".to_string(), true), ("s2".to_string(), true)]
-        );
+        // 早退语义：序号 0 的脚本成功后，后面的脚本不再调用、也不记样本
+        // （内嵌引擎单线程派发，等满一波会被慢脚本拖到 60s）。
+        assert_eq!(host.records(), vec![("s1".to_string(), true)]);
     }
 
     #[tokio::test]

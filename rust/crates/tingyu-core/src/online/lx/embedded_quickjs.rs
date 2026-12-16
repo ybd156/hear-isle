@@ -21,6 +21,7 @@
 //! 中转；这里是**进程内直接函数调用**，没有 HTTP、没有子进程、没有端口。
 //! 垫片能力差异见 `embedded_probe::api_gaps()`。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,6 +29,16 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::embedded::JsRuntime;
+
+/// 调用方放弃等待（提前返回/超时）时置位的取消旗标：工作线程排队到这条
+/// 命令时据此跳过，免得被放弃的脚本把后面的命令全堵住。
+struct CancelGuard(Arc<AtomicBool>);
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 use super::embedded_probe::ProbeSession;
 use super::host_api::HostRequest;
 
@@ -41,6 +52,7 @@ enum Cmd {
         name: String,
         code: String,
         reply: Sender<Result<Option<Value>, String>>,
+        cancel: Arc<AtomicBool>,
     },
     /// 派发 `request` 事件；回脚本返回值。
     Invoke {
@@ -48,6 +60,19 @@ enum Cmd {
         source: String,
         info: Value,
         reply: Sender<Result<Value, String>>,
+        cancel: Arc<AtomicBool>,
+    },
+    /// 装载（同脚本复用会话）并立刻派发：同一条命令里完成，
+    /// 并发调用时不会出现「刚装载的脚本被另一路换掉」的竞态。
+    Run {
+        name: String,
+        code: String,
+        action: String,
+        source: String,
+        info: Value,
+        timeout_ms: u64,
+        reply: Sender<Result<Value, String>>,
+        cancel: Arc<AtomicBool>,
     },
     Shutdown,
 }
@@ -86,10 +111,13 @@ impl RquickjsBackend {
     fn call_load(&self, name: &str, code: &str) -> Result<Option<Value>, String> {
         let tx = self.channel()?;
         let (rtx, rrx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _guard = CancelGuard(cancel.clone());
         tx.send(Cmd::Load {
             name: name.to_string(),
             code: code.to_string(),
             reply: rtx,
+            cancel,
         })
         .map_err(|_| "内嵌引擎线程已退出".to_string())?;
         let inited = rrx
@@ -102,6 +130,43 @@ impl RquickjsBackend {
             *slot = Some(name.to_string());
         }
         Ok(inited)
+    }
+
+    fn call_run(
+        &self,
+        name: &str,
+        code: &str,
+        req: &HostRequest,
+        timeout: Option<Duration>,
+    ) -> Result<Value, String> {
+        let tx = self.channel()?;
+        let (rtx, rrx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _guard = CancelGuard(cancel.clone());
+        let timeout_ms = timeout
+            .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+            .unwrap_or(0);
+        tx.send(Cmd::Run {
+            name: name.to_string(),
+            code: code.to_string(),
+            action: req.action.clone(),
+            source: req.source.clone(),
+            info: req
+                .info
+                .clone()
+                .unwrap_or_else(|| Value::Object(Default::default())),
+            timeout_ms,
+            reply: rtx,
+            cancel,
+        })
+        .map_err(|_| "内嵌引擎线程已退出".to_string())?;
+        let out = rrx
+            .recv_timeout(REPLY_TIMEOUT)
+            .map_err(|_| format!("内嵌引擎派发超时（{}s）", REPLY_TIMEOUT.as_secs()))??;
+        if let Ok(mut slot) = self.loaded.lock() {
+            *slot = Some(name.to_string());
+        }
+        Ok(out)
     }
 }
 
@@ -130,11 +195,14 @@ impl JsRuntime for RquickjsBackend {
         }
         let tx = self.channel()?;
         let (rtx, rrx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _guard = CancelGuard(cancel.clone());
         tx.send(Cmd::Invoke {
             action: req.action.clone(),
             source: req.source.clone(),
             info: req.info.clone().unwrap_or_else(|| Value::Object(Default::default())),
             reply: rtx,
+            cancel,
         })
         .map_err(|_| "内嵌引擎线程已退出".to_string())?;
         rrx.recv_timeout(REPLY_TIMEOUT)
@@ -143,6 +211,16 @@ impl JsRuntime for RquickjsBackend {
 
     fn inited(&self) -> Option<Value> {
         self.inited.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn load_and_invoke(
+        &self,
+        script_name: &str,
+        code: &str,
+        req: &HostRequest,
+    ) -> Result<Value, String> {
+        let timeout = req.timeout.map(Duration::from_millis);
+        self.call_run(script_name, code, req, timeout)
     }
 }
 
@@ -162,7 +240,16 @@ fn worker(rx: Receiver<Cmd>) {
     let mut loaded_key = String::new();
     while let Ok(cmd) = rx.recv() {
         match cmd {
-            Cmd::Load { name, code, reply } => {
+            Cmd::Load {
+                name,
+                code,
+                reply,
+                cancel,
+            } => {
+                // 调用方已放弃（提前返回/超时）：别把后面的排队命令也拖死。
+                if cancel.load(Ordering::Relaxed) {
+                    continue;
+                }
                 // 同一份脚本重复装载直接复用：取链是热路径，不能每首歌重 eval。
                 let key = format!("{name}#{}", short_hash(&code));
                 if session.is_some() && key == loaded_key {
@@ -193,12 +280,57 @@ fn worker(rx: Receiver<Cmd>) {
                 source,
                 info,
                 reply,
+                cancel,
             } => {
+                if cancel.load(Ordering::Relaxed) {
+                    continue;
+                }
                 let Some(s) = session.as_ref() else {
                     let _ = reply.send(Err("内嵌引擎里没有已装载的脚本".to_string()));
                     continue;
                 };
                 let out = s.dispatch(&action, &source, &info);
+                let _ = reply.send(out);
+            }
+            Cmd::Run {
+                name,
+                code,
+                action,
+                source,
+                info,
+                timeout_ms,
+                reply,
+                cancel,
+            } => {
+                if cancel.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let key = format!("{name}#{}", short_hash(&code));
+                if !(session.is_some() && key == loaded_key) {
+                    match ProbeSession::load(&code) {
+                        Ok(s) => {
+                            let _ = s.pump(64);
+                            session = Some(s);
+                            loaded_key = key;
+                        }
+                        Err(e) => {
+                            session = None;
+                            loaded_key.clear();
+                            let _ = reply.send(Err(e));
+                            continue;
+                        }
+                    }
+                }
+                let Some(s) = session.as_ref() else {
+                    let _ = reply.send(Err("内嵌引擎里没有已装载的脚本".to_string()));
+                    continue;
+                };
+                let limit = if timeout_ms == 0 {
+                    None
+                } else {
+                    Some(Duration::from_millis(timeout_ms))
+                };
+                let out = s.dispatch_with_timeout(&action, &source, &info, limit);
                 let _ = reply.send(out);
             }
             Cmd::Shutdown => break,

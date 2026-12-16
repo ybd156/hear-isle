@@ -38,6 +38,18 @@ pub trait JsRuntime: Send + Sync {
     /// 调用脚本的 `request` 处理器，返回它交给宿主的原始结果。
     fn invoke(&self, req: &HostRequest) -> Result<Value, String>;
 
+    /// 装载脚本并立刻派发一次。默认拆成两步；能原子完成的实现（内嵌引擎）
+    /// 应覆盖本方法，避免并发调用时刚装载的脚本被另一路换掉。
+    fn load_and_invoke(
+        &self,
+        script_name: &str,
+        code: &str,
+        req: &HostRequest,
+    ) -> Result<Value, String> {
+        self.load(script_name, code)?;
+        self.invoke(req)
+    }
+
     /// 脚本 `lx.send('inited', …)` 的原始载荷（`/list` 的声明来源）。
     ///
     /// 默认 `None`：不是所有引擎都能回读这条事件（占位实现、测试桩不需要）。
