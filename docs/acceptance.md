@@ -2,7 +2,10 @@
 
 > 历史档案：本文的 Go 行号引用指向已移除的 Go 实现，原文见 3bfb1a0（归档复算命令见 docs/README.md）。
 
-> **最新（t162：设置项枚举往返进默认断言，debug `tingyu.exe` 35,188,736 B / mtime 2026-12-16 11:23:57，`BUILD_TARGET_DIR=D:\AItool\rust\target`、`-SkipBuild`）**：
+> **最新（t163：数值型设置键的边界/越界往返，debug `tingyu.exe` 35,270,656 B / mtime 2026-12-16 11:57:20，`BUILD_TARGET_DIR=D:\AItool\rust\target`、`-SkipBuild`）**：
+> `TOTAL=182 PASS=177 FAIL=0 SKIP=5 RETRIED=0 FLAKY_FAIL=0`（59.9s）→ **`RESULT: PASS`**。新增 `settings` 组 **15 行**（§3.15）：5 个数值键 ×「合法边界值往返（min 与 max 各写一次、都要 200 且 `GET /api/settings` 回读一致）」+「两个越界值各 400 且 message **逐字**带中文原因」。`GIT_DIRTY_COUNT=8`。
+>
+> **前一轮（t162：设置项枚举往返进默认断言，debug `tingyu.exe` 35,188,736 B / mtime 2026-12-16 11:23:57）**：
 > `TOTAL=167 PASS=162 FAIL=0 SKIP=5 RETRIED=0 FLAKY_FAIL=0`（64.3s）→ **`RESULT: PASS`**。新增 `settings` 组 **18 行**（§3.14，9 个枚举键 ×「合法值往返」+「非法值被拒」）：合法值 `PUT /api/settings` → 200 且 `GET /api/settings` 回读一致；非法值 → 400 且 message **逐字**含该键的中文原因——`deleteMode=trash`、`previewQuality=flac`、`lyricPrefer=local` 这三个正是今晚前端踩过的值，现在传错会直接红。`GIT_DIRTY_COUNT=2`。
 >
 > **前一轮（2026-12-15 15:29 出货件：`target\release\tingyu.exe` 9,766,912 B / mtime 2026-12-15 15:46:45 / sha256[:16] `3E499EBD6BC97DD8`，`BUILD_TARGET_DIR=D:\AItool\rust\target`、`-SkipBuild`）**：
@@ -117,7 +120,7 @@ pwsh -NoProfile -File tools\verify\run-e2e.ps1 -SkipBuild -CleanStale
 
 ---
 
-## 3. 断言矩阵与逐项结果（t11 快照 47 条 → t33 基线 65 条 → 收口 97 条 → t37/t47 复核 102 条 → t56 复验 115 条 → t66 121 条 → t78 包完整性闸门 129 条 → t81 纯净度并入默认 128 条 → t91 恒定行 129 条 → t97 SSRF 9 条 138 条 → t97 追加 SVG 4 条 142 条 → t113 release 交付 144 条 → t136 LX 码率判据 6 条 149 条 → t162 设置项枚举 18 条 167 条）
+## 3. 断言矩阵与逐项结果（t11 快照 47 条 → t33 基线 65 条 → 收口 97 条 → t37/t47 复核 102 条 → t56 复验 115 条 → t66 121 条 → t78 包完整性闸门 129 条 → t81 纯净度并入默认 128 条 → t91 恒定行 129 条 → t97 SSRF 9 条 138 条 → t97 追加 SVG 4 条 142 条 → t113 release 交付 144 条 → t136 LX 码率判据 6 条 149 条 → t162 设置项枚举 18 条 167 条 → t163 数值键 15 条 182 条）
 
 标记：**PASS** 契约满足；**FAIL** 契约被违反；**SKIP** 环境/素材不具备（原因见第 4 节）。
 
@@ -436,6 +439,23 @@ if ($v.Count -ne 1 -or $v[0] -ne 'nosniff') { $fail += 1 }   # 计数必须 == 1
 2. 非法值的 message 片段是**逐字**取自 `ops.rs` 的，不允许意译或只比「400」。这样服务端文案被改动时也会红——文案是前端唯一能展示给用户的原因，它退化成「参数错误」就等于没有护栏。
 >
 **`RESULT` 口径**：这 18 行是 FAIL 级别（不是 SKIP）。真跑红通常意味着两件事之一：服务端白名单被改窄/改宽（前端会跟着坏），或 `GET /api/settings` 的回读路径变了（前端设置页会读不到值）。
+
+### 3.15 数值型设置键的边界与越界（settings，15 行 = 5 键 × 3；t163 落地）
+
+> 与 §3.14 同源（`rust/crates/tingyu-server/src/domain/ops.rs::update_settings`），只是判据从「白名单」换成「区间」。每键 3 行：**1 行合法边界往返**（min 与 max 各写一次，`PUT` 都要 200 且 `GET /api/settings` 回读等于写入值）+ **2 行越界被拒**（各 400 且 message 逐字含中文原因）。表在 `tools/verify/e2e_acceptance.py` 的 `SETTINGS_NUM_KEYS`，由 `check_settings_numeric(ctx)` 执行（`mode_run` 里紧跟 `check_settings_enum`，非 `net_assert`，`finally` 回写原值）。
+
+| 键 | 合法边界值（min / max，都要回读一致） | 越界值 → 400 中文原因 | 来源 |
+| --- | --- | --- | --- |
+| `trashDays` | `1` / `3650` | `3651`、`-1` → `回收站保留天数只能是 1–3650` | `ops.rs:334-342` |
+| `sourceTimeout` | `3` / `30` | `2`、`31` → `单源超时只能是 3–30 秒` | `ops.rs:289-297` |
+| `sourceLimit` | `10` / `200` | `9`、`201` → `单源条数只能是 10–200` | `ops.rs:298-306` |
+| `downloadConcurrency` | `1` / `8` | `0`、`9` → `同时下载数只能是 1–8` | `ops.rs:354-363` |
+| `downloadRateKbps` | `0` / `1048576` | `-1`、`1048577` → `下载限速只能是 0–1048576 KB/s（0 = 不限）` | `ops.rs:364-373` |
+
+**三个坑（改表时别踩）**
+1. `trashDays` / `sourceTimeout` / `sourceLimit` 的 **`0` 是「本次不改」的哨兵**（`if v != 0 { … }`），不是越界也不是合法写入——拿 `0` 去测既不会 400 也不会改值，所以越界值用 `3651`/`2`/`9` 这类真正落在区间外的数。
+2. **`downloadRateKbps=0` 是合法值**（0 = 不限速），所以它出现在「合法边界」列而不是越界列；这一列同时也是「`0` 不算越界」的回归锁。
+3. `downloadConcurrency` 与 `downloadRateKbps` 还接受**字符串数字**（`val.as_i64().or_else(|s| s.trim().parse())`），整数 `8` 与 `"8"` 走同一分支；前三个键只认 JSON 整数（字符串会按 0 处理＝忽略），这一点没在断言里铺开，写在这里备查。
 
 ## 4. SKIP 项（环境/素材原因，非缺陷）
 

@@ -541,6 +541,90 @@ def check_settings_enum(ctx):
             http.req("PUT", "/api/settings", headers=auth, body=restore)
 
 
+# ── 数值型设置键的范围校验（来源：rust/crates/tingyu-server/src/domain/ops.rs::update_settings）──
+#
+# 与枚举表同源，只是判据从「白名单」变成「区间」。每条给出两个**合法边界值**
+# （min 与 max，都要 200 且回读一致）和两个**越界值**（各带一句逐字中文原因）。
+#
+# 三个坑，改表时别踩：
+#   1. `trashDays` / `sourceTimeout` / `sourceLimit` 的 `0` 是「本次不改」的哨兵
+#      （`if v != 0 { … }`），**不是越界**——越界要拿 3651 / 2 / 9 这类值去撞。
+#   2. `downloadRateKbps=0` 是**合法值**（0 = 不限速），别当越界。
+#   3. `downloadConcurrency` / `downloadRateKbps` 还接受字符串数字
+#      （`val.as_i64().or_else(|s| s.trim().parse())`），整数与 "8" 走同一分支。
+#
+# 五列：(键, [(合法值, …)], [(越界值, 期望 400 中文片段), …], 来源)
+SETTINGS_NUM_KEYS = [
+    ("trashDays", [1, 3650],
+     [(3651, "回收站保留天数只能是 1–3650"),
+      (-1, "回收站保留天数只能是 1–3650")], "ops.rs:334-342"),
+    ("sourceTimeout", [3, 30],
+     [(2, "单源超时只能是 3–30 秒"),
+      (31, "单源超时只能是 3–30 秒")], "ops.rs:289-297"),
+    ("sourceLimit", [10, 200],
+     [(9, "单源条数只能是 10–200"),
+      (201, "单源条数只能是 10–200")], "ops.rs:298-306"),
+    ("downloadConcurrency", [1, 8],
+     [(0, "同时下载数只能是 1–8"),
+      (9, "同时下载数只能是 1–8")], "ops.rs:354-363"),
+    ("downloadRateKbps", [0, 1048576],
+     [(-1, "下载限速只能是 0–1048576 KB/s（0 = 不限）"),
+      (1048577, "下载限速只能是 0–1048576 KB/s（0 = 不限）")], "ops.rs:364-373"),
+]
+
+
+def check_settings_numeric(ctx):
+    """数值型设置键的**边界**与**越界**往返。
+
+    每个键两条线：边界值（min 与 max）必须 200 且 `GET /api/settings` 回读等于写入值；
+    越界值必须 400 且 message 逐字带该键的中文原因。全部直连、不走 `net_assert`；
+    跑完把开测前读到的原值写回。
+    """
+    http, rep = ctx["http"], ctx["rep"]
+    auth = {"Authorization": "Bearer " + ctx["token"]} if ctx.get("token") else {}
+    base = (http.get("/api/settings", headers=auth).json() or {}).get("data") or {}
+    before = base.get("settings") or {}
+    try:
+        for key, vals, bads, src in SETTINGS_NUM_KEYS:
+            # ① 合法边界值：min 与 max 各写一次，PUT 200 + 回读一致（min/max 一起收进一行）
+            seen = []
+            ok_all = True
+            last_status = 0
+            for v in vals:
+                r = http.req("PUT", "/api/settings", headers=auth, body={key: v})
+                last_status = r.status
+                back = ((http.get("/api/settings", headers=auth).json() or {}).get("data") or {}).get("settings") or {}
+                got = back.get(key)
+                seen.append("%s→回读 %r" % (v, got))
+                if not (r.status == 200 and got == v):
+                    ok_all = False
+            rep.add(
+                "settings",
+                "数值键 %s 合法边界值 %s 往返（PUT 200 + 回读一致）"
+                % (key, "/".join(str(v) for v in vals)),
+                PASS if ok_all else FAIL,
+                last_status,
+                "；".join(seen) + "｜区间来源 %s" % src,
+            )
+            # ② 越界值：每个都要 400 且 message 逐字含该键中文原因
+            for bad_val, want_msg in bads:
+                r2 = http.req("PUT", "/api/settings", headers=auth, body={key: bad_val})
+                msg2 = (r2.json() or {}).get("message") or ""
+                ok = r2.status == 400 and want_msg in msg2
+                rep.add(
+                    "settings",
+                    "数值键 %s 越界值 %r 被拒（400 + 中文原因）" % (key, bad_val),
+                    PASS if ok else FAIL,
+                    r2.status,
+                    "PUT=%s message=%r｜期望 400 且含 %r（%s）"
+                    % (r2.status, brief(msg2, 120), want_msg, src),
+                )
+    finally:
+        restore = {k: before[k] for k, *_ in SETTINGS_NUM_KEYS if k in before}
+        if restore:
+            http.req("PUT", "/api/settings", headers=auth, body=restore)
+
+
 # ---------------------------------------------------------------------------
 # 包完整性闸门（dist / purity）——必须早于所有 UI 类断言
 # ---------------------------------------------------------------------------
@@ -3544,6 +3628,7 @@ def mode_run(args):
         check_single_instance(ctx)
         check_native(ctx)
         check_settings_enum(ctx)
+        check_settings_numeric(ctx)
         check_login_perf(ctx)
         check_err_semantics(ctx)
         check_ssrf(ctx)
