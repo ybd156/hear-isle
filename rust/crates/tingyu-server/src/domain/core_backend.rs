@@ -1039,12 +1039,20 @@ impl CoreBackend {
     /// 把请求体里的字段拼成 `PlayRequest` 再取链。
     ///
     /// `lx_only` = 只走自定义源脚本（`/api/lx/play` 的语义）。
+    /// 用户设置「只用 LX 脚本源」（`settings.lxOnly`）同样生效：这里与入参取或，
+    /// 让经门面（`/api/online/*` 及 fnos/Subsonic 等）的取链也先走 LX。
     async fn play_from(
         &self,
         req: &Value,
         lx_only: bool,
         budget_secs: u64,
     ) -> Result<Value, String> {
+        let lx_only = lx_only
+            || self
+                .deps
+                .as_ref()
+                .map(|d| d.db.settings().lx_only)
+                .unwrap_or(false);
         let id = v_str(req, "id");
         if id.is_empty() {
             return Err("缺少 id".to_string());
@@ -4552,15 +4560,25 @@ mod setup_tests {
         let v = b.call("lx.host.start", &json!({})).await.expect("拉起宿主");
         assert_eq!(v["ok"], json!(true), "op 应报 ok：{v}");
         let base = v["base"].as_str().unwrap_or_default().to_string();
-        assert!(base.starts_with("http://"), "base 应是 http 地址：{v}");
-
         let after = b.setup().await.expect("自检");
-        assert_eq!(
-            after["host"]["running"],
-            json!(true),
-            "拉起之后 running 应为 true：{after}"
-        );
-        assert_eq!(after["host"]["base"].as_str().unwrap_or_default(), base);
+        if after["host"]["backend"] == json!("embedded") {
+            // 内嵌后端（`--features lx-rquickjs`）没有 node 子进程也没有端口：
+            // `host.start` 仍报 ok，但 base 为空、running 恒为 false。
+            assert!(base.is_empty(), "内嵌后端不该给出 http base：{v}");
+            assert_eq!(
+                after["host"]["running"],
+                json!(false),
+                "内嵌后端没有子进程，running 应保持 false：{after}"
+            );
+        } else {
+            assert!(base.starts_with("http://"), "base 应是 http 地址：{v}");
+            assert_eq!(
+                after["host"]["running"],
+                json!(true),
+                "拉起之后 running 应为 true：{after}"
+            );
+            assert_eq!(after["host"]["base"].as_str().unwrap_or_default(), base);
+        }
         b.core.lx.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -32,18 +32,9 @@ pub async fn favorites() -> Result<Vec<Track>, String> {
 }
 
 pub async fn history(limit: usize) -> Result<Vec<Track>, String> {
-    let list = api::history(limit).await?;
-    // 历史接口只回 trackId，用详情补全（失败则跳过该条）
-    let mut out = Vec::new();
-    for h in list.items {
-        if h.track_id.is_empty() {
-            continue;
-        }
-        if let Ok(t) = api::track(&h.track_id).await {
-            out.push(t);
-        }
-    }
-    Ok(out)
+    // 服务端 `/api/history/tracks` 一次返回完整 Track（顺序/重复与历史一致，
+    // 已删除曲目已跳过），不再逐条请求 `/api/track/{id}`。
+    Ok(api::history_tracks(limit).await?.items)
 }
 
 pub fn play(s: Store, list: Vec<Track>, start: usize) {

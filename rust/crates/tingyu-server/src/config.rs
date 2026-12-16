@@ -489,12 +489,6 @@ pub fn load() -> Config {
                 }
             }
         }
-        // 日志文件默认开启：Go 的 `-log-file` 帮助原文就是「留空则写到 <data>/tingyu.log」，
-        // Rust 版一度把「未配置」当成「不写文件」→ 日志页永远空、排障没有落盘记录。
-        // 这里对齐 Go：仍未指定时，写到 `<data>/tingyu.log`（轮转 8 MiB × 5 份）。
-        if cfg.log_file.is_none() {
-            cfg.log_file = Some(cfg.data_dir.join("tingyu.log"));
-        }
         if cfg.web_dist.is_none() {
             if let Some(v) = obj.get("webDist").and_then(|v| v.as_str()) {
                 if !v.trim().is_empty() {
@@ -534,6 +528,15 @@ pub fn load() -> Config {
                 cfg.online_direct_any = v;
             }
         }
+    }
+
+    // 日志文件默认开启：Go 的 `-log-file` 帮助原文就是「留空则写到 <data>/tingyu.log」，
+    // Rust 版一度把「未配置」当成「不写文件」→ 日志页永远空、排障没有落盘记录。
+    // 这里对齐 Go：仍未指定时，写到 `<data>/tingyu.log`（轮转 8 MiB × 5 份）。
+    // 注意必须放在 config.json 分支之外：没有 config.json 时 rt 是 Null，
+    // 旧写法只在 `if let Some(obj)` 里赋值，导致「从未改过设置」的机器日志页永远显示未启用。
+    if cfg.log_file.is_none() {
+        cfg.log_file = Some(cfg.data_dir.join("tingyu.log"));
     }
 
     // t94 / SEC-4：开了「采信转发头」却没指名可信网段，等于允许私网里的任何人自报来源 IP。
@@ -708,6 +711,20 @@ mod tests {
             "旧名生效时必须有一条改名告警：{:?}",
             cfg.boot_warnings
         );
+    }
+
+    /// 未配置日志路径时默认写到 `<data>/tingyu.log`；没有 config.json 的机器
+    /// （`load()` 走 rt=Null 分支）也必须拿到默认值，否则日志页永远显示未启用。
+    #[test]
+    fn log_file_defaults_to_data_dir_without_config_json() {
+        let _g = env_lock();
+        let data = std::env::temp_dir().join(format!("tingyu-cfg-{}", std::process::id()));
+        let cfg = load_with(
+            &[],
+            &["SY_LOG", "SY_LOG_FILE", "SY_MUSIC_DIR", "SY_LIBRARY"],
+        );
+        assert_eq!(cfg.data_dir, data);
+        assert_eq!(cfg.log_file, Some(data.join("tingyu.log")));
     }
 
     /// 反代信任默认关；开了才解析网段。

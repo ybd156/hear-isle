@@ -19,9 +19,10 @@ use axum::Router;
 
 use crate::state::AppState;
 
-/// 返回兼容层路由。
-pub fn router() -> Router<Arc<AppState>> {
+/// 返回兼容层路由。`state` 只给 FNOS 树的总闸用（`-no-compat` / 设置页关闭
+/// 飞牛兼容模式时整棵 `/music/api/v1/*` 统一 404）。
+pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .merge(subsonic::router())
-        .merge(fnos::router())
+        .merge(fnos::router_with_gate(state))
 }

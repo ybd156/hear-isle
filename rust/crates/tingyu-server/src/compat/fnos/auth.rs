@@ -135,7 +135,7 @@ pub fn is_relay(headers: &HeaderMap) -> bool {
 
 /// 解析会话。失败返回 `None`，由调用方统一回真 HTTP 401（Go `compat.go:203`）。
 pub fn session(st: &AppState, headers: &HeaderMap) -> Option<Who> {
-    if !st.cfg.fnos_compat {
+    if !st.fnos_compat() {
         return None;
     }
     if !access_code_ok(headers) {
@@ -211,7 +211,7 @@ pub async fn password_login(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !st.cfg.fnos_compat {
+    if !st.fnos_compat() {
         return envelope::fail(envelope::CODE_NOT_FOUND, "compat disabled");
     }
     let v: Value = match serde_json::from_slice(&body) {

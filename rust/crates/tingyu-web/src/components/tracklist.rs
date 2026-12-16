@@ -43,6 +43,36 @@ fn del_track(s: Store, t: Track) {
     );
 }
 
+/// 调用服务端分享接口创建链接并复制到剪贴板。
+///
+/// `kind` 为 `track` / `album` / `playlist`；服务端返回 `Share`（含 token），
+/// 前端拼出公开分享页 `/s/{token}`。`ttl_hours = 0` 表示永久。
+pub fn share_and_copy(kind: &str, id: &str) {
+    let id = id.trim().to_string();
+    if id.is_empty() {
+        crate::state::toast_err("缺少分享目标");
+        return;
+    }
+    let kind = kind.to_string();
+    leptos::task::spawn_local(async move {
+        match crate::api::share_create(&kind, &id, 0).await {
+            Ok(it) => {
+                let url = if !it.url.is_empty() {
+                    it.url
+                } else {
+                    let origin = crate::util::win()
+                        .location()
+                        .origin()
+                        .unwrap_or_default();
+                    format!("{origin}/s/{}", it.token)
+                };
+                crate::util::copy_text(&url);
+            }
+            Err(e) => crate::state::toast_err(&e),
+        }
+    });
+}
+
 /// 列模板（`grid-template-columns` 的值）。
 ///
 /// 列是按需存在的：本地曲库没有「源」列，专辑页没有「专辑」列。
@@ -51,7 +81,8 @@ fn del_track(s: Store, t: Track) {
 fn cols_template(show_album: bool) -> String {
     // 「源」列**始终占位**：本地曲目的源格是空的（等于不显示源），
     // 但如果按数据有无来增删列，表头与行就会各差一格 —— 试过，错位非常明显。
-    let mut cols: Vec<&str> = vec!["44px", "minmax(0,2.4fr)", "minmax(0,1.3fr)"];
+    // 序号列 52px：多选时「勾选框 + 播放序号」两个 24px/22px 按钮并排也放得下。
+    let mut cols: Vec<&str> = vec!["52px", "minmax(0,2.4fr)", "minmax(0,1.3fr)"];
     if show_album {
         cols.push("minmax(0,1.4fr)");
     }
@@ -72,17 +103,24 @@ fn TrackRow(
     #[prop(default = true)] show_cover: bool,
     #[prop(default = false)] removable: bool,
     #[prop(default = false)] in_queue: bool,
+    /// 歌单详情页传入：`removable=true` 时移除按钮走 `playlists::remove_track`，
+    /// 只把曲目移出歌单（管理员也一样），不会删库里的曲目文件。
+    #[prop(into, default = String::new())] playlist_id: String,
     #[prop(into, default = String::new())] remove_label: String,
     #[prop(default = None)] pick: Option<PickCtl>,
 ) -> impl IntoView {
     let s = store();
     let id = track.id.clone();
     let id_row = id.clone();
+    let id_rem = StoredValue::new(id.clone());
+    let pid_rem = StoredValue::new(playlist_id);
     let id_fav = id.clone();
     let id_fav2a = id.clone();
     let id_fav2b = id.clone();
+    let id_share = id.clone();
     let id_pick = id.clone();
     let id_sel = id.clone();
+    let shareable = !track.is_virtual();
     // 下载入口：只有带在线身份（online_source/online_id）的曲目才有可下载的源；
     // 纯本地曲目本来就在磁盘上，给下载按钮只会误导。
     let dl = if track.online_source.is_empty() || track.online_id.is_empty() {
@@ -162,7 +200,7 @@ fn TrackRow(
                     aria-pressed=move || {
                         if p.picked.get().contains(&id_a) { "true" } else { "false" }
                     }
-                    style="min-width:44px;min-height:44px"
+                    style="min-width:24px;min-height:24px"
                     on:click=move |_| {
                         let mut set = p.picked.get();
                         if !set.remove(&id_b) {
@@ -237,6 +275,16 @@ fn TrackRow(
                 <button
                     class="icon-btn"
                     type="button"
+                    title="分享"
+                    aria-label="分享"
+                    class:hidden=move || !shareable
+                    on:click=move |_| share_and_copy("track", &id_share)
+                >
+                    <Icon name="i-share" />
+                </button>
+                <button
+                    class="icon-btn"
+                    type="button"
                     title="收藏"
                     aria-pressed=move || if faved() { "true" } else { "false" }
                     on:click=move |_| s.toggle_fav(&id)
@@ -289,6 +337,12 @@ fn TrackRow(
                         on:click=move |_| {
                             if in_queue {
                                 crate::player::remove_at(s, index);
+                            } else if removable && !pid_rem.get_value().is_empty() {
+                                crate::logic::playlists::remove_track(
+                                    s,
+                                    pid_rem.get_value(),
+                                    id_rem.get_value(),
+                                );
                             } else if s.admin.get_untracked() {
                                 del_track(s, t_for_del.get_value());
                             }
@@ -309,6 +363,7 @@ pub fn TrackTable(
     #[prop(default = true)] show_cover: bool,
     #[prop(default = false)] removable: bool,
     #[prop(default = false)] in_queue: bool,
+    #[prop(into, default = String::new())] playlist_id: String,
     #[prop(into, default = String::new())] remove_label: String,
     #[prop(default = None)] pick: Option<PickCtl>,
     /// 空列表时的指路文案（曲库页传「去设置里添加曲库目录」，其他地方留空）
@@ -334,6 +389,7 @@ pub fn TrackTable(
                         show_cover=show_cover
                         removable=removable
                         in_queue=in_queue
+                        playlist_id=playlist_id.clone()
                         remove_label=remove_label.clone()
                         pick=pick
                     />

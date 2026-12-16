@@ -261,7 +261,7 @@ fn user_obj(user: &tingyu_core::User) -> Value {
 }
 
 fn compat_enabled(st: &AppState) -> bool {
-    st.cfg.fnos_compat
+    st.fnos_compat()
 }
 
 // ── 公开端点 ────────────────────────────────────────────────────────────────

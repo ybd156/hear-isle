@@ -20,16 +20,23 @@ pub fn About() -> impl IntoView {
     Effect::new(move |_| {
         let _ = s.reload.get();
         loading.set(true);
+        // 版本信息与扫描状态互不依赖，并发请求。
+        let bar = crate::logic::par::Barrier::new(2, move || loading.set(false));
+        let b = bar.clone();
         spawn_local(async move {
             match settings_logic::load().await {
                 Ok(v) => resp.set(Some(v)),
                 Err(e) => err.set(e),
             }
+            b.finish();
+        });
+        let b = bar.clone();
+        spawn_local(async move {
             match api::scan_state().await {
                 Ok(v) => scan.set(Some(v)),
                 Err(e) => err.set(e),
             }
-            loading.set(false);
+            b.finish();
         });
     });
 

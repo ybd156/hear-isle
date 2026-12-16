@@ -98,7 +98,7 @@ RUN set -eux; \
 # auto 后端优先用进程内引擎；但脚本一旦用到引擎没实现的接口（crypto.aes / wasm 之类），
 # auto 会回落到 node 子进程 —— 所以镜像里仍然放一份 node 作为兜底，否则那些脚本只能报错。
 # 只拷 node 本体（~110 MB），不要 npm/corepack 那一堆。
-FROM node:22-bookworm-slim AS nodebin
+FROM node:24-bookworm-slim AS nodebin
 FROM runtime-base AS runtime-base-with-node
 COPY --from=nodebin /usr/local/bin/node /usr/local/bin/node
 RUN /usr/local/bin/node --version

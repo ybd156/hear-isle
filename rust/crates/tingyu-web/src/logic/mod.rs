@@ -9,5 +9,6 @@
 pub mod account;
 pub mod library;
 pub mod online;
+pub mod par;
 pub mod playlists;
 pub mod settings;

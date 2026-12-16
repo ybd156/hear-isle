@@ -14,6 +14,14 @@ use tingyu_sources::search as sources_search;
 use super::{auth, json_body, St};
 use crate::envelope::{ok, ApiError};
 
+/// 用户设置「只用 LX 脚本源」（`settings.lxOnly`）。
+///
+/// 在线取链/试听/下载/直链代理都统一读这一处：开启后 `PlayRequest.lx_only`
+/// 为真，先走（且只走）自定义源脚本，不再先打原生音源接口。
+fn lx_only_setting(st: &crate::AppState) -> bool {
+    st.db.settings().lx_only
+}
+
 /// 上游故障码前缀：core 侧封面/抓图的错误串写成 `"[404] 源站没有这张图（HTTP 404）"`，
 /// 与 bridge 在 `domain::core_backend` 导出的 `error_status` / `strip_status_prefix` 同一格式。
 ///
@@ -207,7 +215,7 @@ pub async fn url(
             .or_else(|| crate::util::q_int_opt(&q, "interval"))
             .unwrap_or(0) as i64,
         quality: crate::util::q_trim(&q, "quality").to_string(),
-        lx_only: false,
+        lx_only: lx_only_setting(&st),
     };
     let budget = tingyu_core::online::Budget::new(std::time::Duration::from_secs(45));
     let played = core
@@ -358,7 +366,7 @@ pub async fn download(
         album: input.album.clone(),
         duration: input.duration,
         quality: wanted.clone(),
-        lx_only: false,
+        lx_only: lx_only_setting(&st),
     };
     let budget = tingyu_core::online::Budget::new(std::time::Duration::from_secs(45));
     let played = core.play(&req, &budget).await.map_err(|e| map_err(e.to_string()))?;
@@ -1292,7 +1300,7 @@ pub async fn online_resolve(
             .or_else(|| crate::util::q_int_opt(&q, "duration"))
             .unwrap_or(0) as i64,
         quality: crate::util::q_trim(&q, "quality").to_string(),
-        lx_only: false,
+        lx_only: lx_only_setting(&st),
     };
     let budget = tingyu_core::online::Budget::new(std::time::Duration::from_secs(60));
     let played = core
@@ -1365,6 +1373,7 @@ pub async fn online_download_batch(
 
     let mut tasks: Vec<String> = Vec::new();
     let mut failed: Vec<Value> = Vec::new();
+    let lx_only = lx_only_setting(&st);
     for it in input.items {
         if it.source.trim().is_empty() || it.id.trim().is_empty() {
             continue;
@@ -1377,7 +1386,7 @@ pub async fn online_download_batch(
             album: it.album.clone(),
             duration: it.duration,
             quality: quality.clone(),
-            lx_only: false,
+            lx_only,
         };
         let budget = tingyu_core::online::Budget::new(std::time::Duration::from_secs(45));
         let played = match core.play(&req, &budget).await {
@@ -1541,7 +1550,7 @@ pub async fn online_stream(
             .or_else(|| crate::util::q_int_opt(&q, "duration"))
             .unwrap_or(0) as i64,
         quality: crate::util::q_trim(&q, "quality").to_string(),
-        lx_only: false,
+        lx_only: lx_only_setting(&st),
     };
     let budget = tingyu_core::online::Budget::new(Duration::from_secs(60));
     let played = core

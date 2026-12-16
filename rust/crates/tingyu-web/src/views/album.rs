@@ -20,6 +20,7 @@ pub fn AlbumPage(#[prop(into)] id: String) -> impl IntoView {
     let tracks = RwSignal::new(Vec::new());
     let id_sv = StoredValue::new(id.clone());
     let id_play = id.clone();
+    let id_share = StoredValue::new(id_play.clone());
 
     Effect::new(move |_| {
         let _ = s.reload.get();
@@ -98,6 +99,17 @@ pub fn AlbumPage(#[prop(into)] id: String) -> impl IntoView {
                                 <Icon name="i-artist" />
                                 "艺术家"
                             </a>
+                            <button
+                                class="ty-btn ghost"
+                                disabled=move || !has_detail()
+                                on:click=move |_| {
+                                    let aid = id_share.get_value();
+                                    crate::components::tracklist::share_and_copy("album", &aid);
+                                }
+                            >
+                                <Icon name="i-share" />
+                                "分享"
+                            </button>
                         </div>
                     </Show>
                 </div>

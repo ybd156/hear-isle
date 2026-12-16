@@ -20,11 +20,18 @@ pub fn Network() -> impl IntoView {
     let loading = RwSignal::new(true);
 
     let reload = move || {
+        // 网卡 / 监听地址 / 开机自启 / 依赖工具互不依赖，并发请求（原来串行 4 次）。
+        let bar = crate::logic::par::Barrier::new(4, move || loading.set(false));
+        let b = bar.clone();
         spawn_local(async move {
             match api::net().await {
                 Ok(v) => net.set(Some(v)),
                 Err(e) => err.set(e),
             }
+            b.finish();
+        });
+        let b = bar.clone();
+        spawn_local(async move {
             match api::net_listen().await {
                 Ok(v) => {
                     addr.set(v.saved.addr.clone());
@@ -32,15 +39,23 @@ pub fn Network() -> impl IntoView {
                 }
                 Err(e) => err.set(e),
             }
+            b.finish();
+        });
+        let b = bar.clone();
+        spawn_local(async move {
             match api::autostart().await {
                 Ok(v) => auto.set(Some(v)),
                 Err(e) => err.set(e),
             }
+            b.finish();
+        });
+        let b = bar.clone();
+        spawn_local(async move {
             match api::tools().await {
                 Ok(v) => tools.set(Some(v)),
                 Err(e) => err.set(e),
             }
-            loading.set(false);
+            b.finish();
         });
     };
 

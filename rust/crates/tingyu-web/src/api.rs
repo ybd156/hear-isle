@@ -367,6 +367,10 @@ pub struct Settings {
     /// t130：下载限速 KB/s（0 = 不限，服务端 `downloadRateKbps`）。
     #[serde(rename = "downloadRateKbps")]
     pub download_rate_kbps: i64,
+    /// 飞牛（fnOS）兼容模式：关闭后 `/music/api/v1/*` 等 FNOS 兼容接口统一 404。
+    /// 默认开启；启动参数 `-no-compat` 时服务端强制关闭（`fnosCompatEffective=false`）。
+    #[serde(rename = "fnosCompat")]
+    pub fnos_compat: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -521,6 +525,9 @@ pub struct SettingsResp {
     pub transcode: bool,
     pub online: OnlineState,
     pub stats: Stats,
+    /// 服务端当前**实际生效**的飞牛兼容开关（`-no-compat` 时恒为 false）。
+    #[serde(rename = "fnosCompatEffective")]
+    pub fnos_compat_effective: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1304,6 +1311,11 @@ pub async fn favorites() -> Result<List<Track>, String> {
 
 pub async fn history(limit: usize) -> Result<List<HistoryEntry>, String> {
     get(&format!("/api/history?limit={limit}")).await
+}
+
+/// 最近播放的完整曲目：服务端一次查询返回，避免逐条 `/api/track/{id}`。
+pub async fn history_tracks(limit: usize) -> Result<List<Track>, String> {
+    get(&format!("/api/history/tracks?limit={limit}")).await
 }
 
 pub async fn add_history(track_id: &str, source: &str, position: i64) -> Result<Value, String> {

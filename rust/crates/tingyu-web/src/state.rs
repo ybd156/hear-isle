@@ -421,6 +421,19 @@ pub fn bootstrap(s: Store) {
         // 没有 token：判定完成（init 已置 LoggedOut，这里兜一次防止 token 为空串）。
         s.auth.set(Auth::LoggedOut);
     }
+    // me / settings / favorites 互不依赖：并发发出，避免启动时串行等三次往返。
+    leptos::task::spawn_local(async move {
+        if let Ok(r) = api::get_json::<api::SettingsResp>("/api/settings").await {
+            s.autosave.set(r.settings.autosave_preview);
+            s.settings.set(r.settings);
+        }
+    });
+    leptos::task::spawn_local(async move {
+        if let Ok(f) = api::get_json::<api::FavoritesResp>("/api/favorites").await {
+            let set: HashSet<String> = f.list().into_iter().map(|t| t.id).collect();
+            s.favs.set(set);
+        }
+    });
     leptos::task::spawn_local(async move {
         if has_token {
             match api::get_json::<api::Me>("/api/auth/me").await {
@@ -440,14 +453,6 @@ pub fn bootstrap(s: Store) {
                     s.auth.set(Auth::LoggedOut);
                 }
             }
-        }
-        if let Ok(r) = api::get_json::<api::SettingsResp>("/api/settings").await {
-            s.autosave.set(r.settings.autosave_preview);
-            s.settings.set(r.settings);
-        }
-        if let Ok(f) = api::get_json::<api::FavoritesResp>("/api/favorites").await {
-            let set: HashSet<String> = f.list().into_iter().map(|t| t.id).collect();
-            s.favs.set(set);
         }
         if let Some(a) = crate::player::audio() {
             a.set_volume(s.volume.get_untracked());

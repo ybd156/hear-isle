@@ -302,7 +302,7 @@ fn make_span<B>(req: &axum::http::Request<B>) -> tracing::Span {
 fn build_router(state: Arc<AppState>) -> Router {
     let app: Router<Arc<AppState>> = Router::new()
         .merge(api::router())
-        .merge(compat::router())
+        .merge(compat::router(state.clone()))
         .route("/", get(web::index))
         .route("/*path", get(web::asset))
         .fallback(web::not_found)

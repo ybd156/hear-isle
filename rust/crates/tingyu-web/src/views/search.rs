@@ -26,15 +26,19 @@ pub fn SearchPage(#[prop(into, default = String::new())] q: String) -> impl Into
     let loading = RwSignal::new(true);
     let done = RwSignal::new(false);
     let tracks = RwSignal::new(Vec::new());
+    let hist = RwSignal::new(crate::search_hist::list());
 
     Effect::new(move |_| {
         let _ = s.reload.get();
         let term = kw.get();
         if term.trim().is_empty() {
+            err.set(String::new());
             loading.set(false);
             done.set(false);
+            hist.set(crate::search_hist::list());
             return;
         }
+        err.set(String::new());
         loading.set(true);
         spawn_local(async move {
             match crate::api::search(&crate::search_hist::norm(&term)).await {
@@ -67,6 +71,32 @@ pub fn SearchPage(#[prop(into, default = String::new())] q: String) -> impl Into
         let r = res.get();
         r.tracks.len() + r.albums.len() + r.artists.len() + r.playlists.len()
     };
+    let hist_rows = move || {
+        hist.get()
+            .into_iter()
+            .map(|term| {
+                let pick = term.clone();
+                let label = term.clone();
+                view! {
+                    <button
+                        class="ty-chip"
+                        type="button"
+                        title=term
+                        on:click=move |_| {
+                            let v = pick.clone();
+                            crate::search_hist::push(&v);
+                            hist.set(crate::search_hist::list());
+                            kw.set(v.clone());
+                            navigate(&format!("#/search/{}", crate::util::enc(&v)));
+                        }
+                    >
+                        <Icon name="i-history" />
+                        <span>{label}</span>
+                    </button>
+                }
+            })
+            .collect_view()
+    };
 
     // 命中高亮：关键词取自输入框（`kw`），纯前端切词包 <mark>。
     let playlists = move || {
@@ -96,7 +126,16 @@ pub fn SearchPage(#[prop(into, default = String::new())] q: String) -> impl Into
         <div class="ty-page">
             <header class="ty-page-head">
                 <h1>"搜索"</h1>
-                <p class="dim">{move || format!("“{}” 共 {} 条结果", kw.get(), total())}</p>
+                <p class="dim">
+                    {move || {
+                        let term = crate::search_hist::norm(&kw.get());
+                        if term.is_empty() {
+                            "输入关键词搜索，或从搜索历史中选择".to_string()
+                        } else {
+                            format!("“{}” 共 {} 条结果", term, total())
+                        }
+                    }}
+                </p>
             </header>
             <div class="ty-toolbar">
                 <div class="ty-search inline">
@@ -113,6 +152,7 @@ pub fn SearchPage(#[prop(into, default = String::new())] q: String) -> impl Into
                                     return;
                                 }
                                 crate::search_hist::push(&v);
+                                hist.set(crate::search_hist::list());
                                 navigate(&format!("#/search/{}", crate::util::enc(&v)));
                             }
                         }
@@ -120,6 +160,33 @@ pub fn SearchPage(#[prop(into, default = String::new())] q: String) -> impl Into
                 </div>
             </div>
             <ErrLine err=err />
+            <Show when=move || crate::search_hist::norm(&kw.get()).is_empty() fallback=|| ()>
+                <section class="ty-sec">
+                    <div class="ty-sec-head">
+                        <h2>"搜索历史"</h2>
+                        <Show when=move || !hist.get().is_empty() fallback=|| ()>
+                            <button
+                                class="ty-btn ghost"
+                                style="margin-left:auto"
+                                on:click=move |_| {
+                                    crate::search_hist::clear();
+                                    hist.set(Vec::new());
+                                }
+                            >
+                                "清空"
+                            </button>
+                        </Show>
+                    </div>
+                    <Show
+                        when=move || !hist.get().is_empty()
+                        fallback=|| view! {
+                            <p class="dim small">"还没有搜索历史，输入关键词开始搜索。"</p>
+                        }
+                    >
+                        <div class="ty-chips">{hist_rows}</div>
+                    </Show>
+                </section>
+            </Show>
             <Show when=move || loading.get() fallback=|| ()>
                 <Spinner text="搜索中…" />
             </Show>

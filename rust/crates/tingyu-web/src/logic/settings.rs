@@ -21,12 +21,18 @@ pub fn save(s: Store, patch: serde_json::Value) {
 ///
 /// 成功时清空该错误并弹「已保存」——克制的一行确认，不弹详情。
 pub fn save_keyed(s: Store, key: &str, patch: serde_json::Value) {
+    save_keyed_msg(s, key, patch, "已保存");
+}
+
+/// 同 [`save_keyed`]，但成功 toast 可自定义（例如即时生效的设置提示
+/// 「已保存，即时生效」）。
+pub fn save_keyed_msg(s: Store, key: &str, patch: serde_json::Value, ok_msg: &'static str) {
     let key = key.to_string();
     leptos::task::spawn_local(async move {
         match api::update_settings(patch).await {
             Ok(_) => {
                 s.settings_err.set(None);
-                s.toast("已保存");
+                s.toast(ok_msg);
                 if let Ok(r) = load().await {
                     s.settings.set(r.settings);
                 }

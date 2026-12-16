@@ -139,6 +139,10 @@ pub fn router() -> Router<St> {
                 .post(collections_api::add_history)
                 .delete(collections_api::delete_history),
         )
+        .route(
+            "/api/history/tracks",
+            get(collections_api::history_tracks),
+        )
         // ── 分享 / 回收站 / 备份 / 下载 ────────────────────────────────────
         .route(
             "/api/share",
