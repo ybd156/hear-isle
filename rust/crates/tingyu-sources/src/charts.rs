@@ -1,0 +1,896 @@
+//! 排行榜的**真实**取数（对齐 Go `tingyu/charts.go`）。
+//!
+//! 为什么需要它：`tingyu-core/src/online/charts.rs` 里的 `CHARTS` 只是**目录**
+//! （id/名字/分类），没有曲目；早先 `/api/online/charts` 直接回目录，于是
+//! `count` 恒 0、`cover` 恒空——前端看到「榜单都是零首」。
+//!
+//! 这里做三件事：
+//! 1. 每个源各自的公开接口真取曲目（网易云 `v6/playlist/detail`、
+//!    QQ `fcg_v8_toplist_cp`、酷狗 `rank/song` + `album/info` 补封面）；
+//! 2. 进程内缓存（[`CACHE_TTL`]，键 `源:id`），**取到 0 条不缓存**，
+//!    否则上游限流一次就会在 TTL 内稳定返回空榜；
+//! 3. 单源失败只降级该源：`ChartData.error` 带原因，其它源照常返回。
+//!
+//! 解析与网络分开（`parse_*` 纯函数），单测不需要联网。
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{Ctx, PREVIEW_UA};
+
+/// 榜单缓存 TTL（Go `chartCacheTTL = 10 * time.Minute`）。
+pub const CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+/// 单个榜单的一次取数预算。Go 是整表 8s 并行，这里按榜单给 6s。
+pub const FETCH_TIMEOUT: Duration = Duration::from_secs(6);
+/// `/api/online/charts` 整批的等待预算：到点还没回来的源按「超时」降级，
+/// 保证冷启动首屏不会卡在一个慢源上。
+pub const LIST_BUDGET: Duration = Duration::from_secs(8);
+/// 缓存条数上限（15 个目录项 + 手动 `fresh=1`）。
+const CACHE_CAP: usize = 64;
+/// 酷狗 `album/info` 并发与预算（Go `fillKugouAlbums`：并发 10、6s）。
+const KG_ALBUM_CONCURRENCY: usize = 10;
+const KG_ALBUM_BUDGET: Duration = Duration::from_secs(6);
+const KG_ALBUM_MAX: usize = 60;
+
+pub const NETEASE_DETAIL_API: &str = "https://music.163.com/api/v6/playlist/detail";
+pub const NETEASE_REFERER: &str = "https://music.163.com/";
+/// 网易云榜单接口缺这三个 cookie 会回空 `tracks`（Go 原样照抄）。
+pub const NETEASE_CHART_COOKIE: &str = "appver=8.9.70; os=pc; NMTID=00O1234567890abcdef";
+pub const QQ_TOPLIST_API: &str = "https://c.y.qq.com/v8/fcg-bin/fcg_v8_toplist_cp.fcg";
+pub const QQ_REFERER: &str = "https://y.qq.com/";
+pub const QQ_ALBUM_COVER: &str = "https://y.gtimg.cn/music/photo_new/T002R300x300M000{albummid}_3.jpg";
+pub const KUGOU_RANK_API: &str = "http://mobilecdn.kugou.com/api/v3/rank/song";
+pub const KUGOU_ALBUM_API: &str = "http://mobilecdn.kugou.com/api/v3/album/info";
+
+/// 榜单里的一首曲目。字段名与 `tingyu_core::online::charts::ChartTrack` 对齐，
+/// 由 server 侧转成 `Value`。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChartItem {
+    pub source: String,
+    pub id: String,
+    pub name: String,
+    pub singer: String,
+    pub album: String,
+    pub cover: String,
+    pub duration: i64,
+    pub rank: i64,
+}
+
+/// 一个榜单的取数结果。`error` 非空表示这次没取到（曲目可能为空）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ChartData {
+    pub source: String,
+    pub id: String,
+    pub name: String,
+    pub cover: String,
+    pub items: Vec<ChartItem>,
+    pub error: Option<String>,
+}
+
+impl ChartData {
+    fn new(source: &str, id: &str) -> Self {
+        ChartData {
+            source: source.to_string(),
+            id: id.to_string(),
+            ..Default::default()
+        }
+    }
+
+    pub fn ok(&self) -> bool {
+        self.error.is_none() && !self.items.is_empty()
+    }
+}
+
+/// 该源是否有真取实现。`kw`/`mg` 在目录里但上游没有可用的公开榜单接口，
+/// `/api/online/charts` 只回能取到的源，避免再出现「零首」的条目。
+pub fn fetchable(source: &str) -> bool {
+    matches!(norm_key(source).as_str(), "wy" | "kg" | "tx")
+}
+
+/// 源键归一：认别名（`netease`→`wy`、`qq`→`tx`…），不认的原样保留
+/// （`kw`/`mg` 在目录里但没有取数实现，由 [`fetchable`] 决定去留）。
+fn norm_key(source: &str) -> String {
+    let s = source.trim().to_ascii_lowercase();
+    crate::normalize_source(&s)
+        .map(str::to_string)
+        .unwrap_or(s)
+}
+
+// --------------------------------------------------------------------------
+// 缓存
+// --------------------------------------------------------------------------
+
+struct Cached {
+    at: Instant,
+    data: ChartData,
+}
+
+fn cache() -> &'static Mutex<HashMap<String, Cached>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Cached>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_key(source: &str, id: &str) -> String {
+    format!("{source}:{id}")
+}
+
+/// 命中且未过期时返回缓存。
+pub fn cached(source: &str, id: &str) -> Option<ChartData> {
+    let guard = cache().lock().ok()?;
+    let hit = guard.get(&cache_key(source, id))?;
+    if hit.at.elapsed() >= CACHE_TTL {
+        return None;
+    }
+    Some(hit.data.clone())
+}
+
+fn store(data: &ChartData) {
+    if data.items.is_empty() {
+        // 取空不入缓存：上游限流一次不该让榜单空 10 分钟。
+        return;
+    }
+    if let Ok(mut guard) = cache().lock() {
+        if guard.len() >= CACHE_CAP {
+            let ttl = CACHE_TTL;
+            guard.retain(|_, v| v.at.elapsed() < ttl);
+            if guard.len() >= CACHE_CAP {
+                guard.clear();
+            }
+        }
+        guard.insert(
+            cache_key(&data.source, &data.id),
+            Cached {
+                at: Instant::now(),
+                data: data.clone(),
+            },
+        );
+    }
+}
+
+/// 手动失效（测试与 `fresh=1` 用）。
+pub fn invalidate(source: &str, id: &str) {
+    if let Ok(mut guard) = cache().lock() {
+        guard.remove(&cache_key(source, id));
+    }
+}
+
+// --------------------------------------------------------------------------
+// 对外入口
+// --------------------------------------------------------------------------
+
+/// 取一个榜单：先看缓存，`force` 时跳过缓存。
+pub async fn get(ctx: &Ctx, source: &str, id: &str, force: bool) -> ChartData {
+    let key = norm_key(source);
+    if !force {
+        if let Some(hit) = cached(&key, id) {
+            return hit;
+        }
+    }
+    let data = match tokio::time::timeout(FETCH_TIMEOUT, fetch(ctx, &key, id)).await {
+        Ok(d) => d,
+        Err(_) => ChartData {
+            source: key.clone(),
+            id: id.to_string(),
+            error: Some(format!("取数超时（{}s）", FETCH_TIMEOUT.as_secs())),
+            ..Default::default()
+        },
+    };
+    store(&data);
+    data
+}
+
+/// 批量取榜单：缓存优先，其余并行，整体最多等 [`LIST_BUDGET`]。
+///
+/// 返回值顺序与 `reqs` 一致；某源超时/失败只影响它自己。
+pub async fn list(ctx: &Ctx, reqs: &[(String, String)]) -> Vec<ChartData> {
+    let mut out: Vec<Option<ChartData>> = vec![None; reqs.len()];
+    let mut todo: Vec<(usize, String, String)> = Vec::new();
+    for (i, (source, id)) in reqs.iter().enumerate() {
+        let key = norm_key(source);
+        if let Some(hit) = cached(&key, id) {
+            out[i] = Some(hit);
+        } else {
+            todo.push((i, key, id.clone()));
+        }
+    }
+    if todo.is_empty() {
+        return out.into_iter().flatten().collect();
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    for (i, source, id) in todo {
+        let ctx = ctx.clone();
+        set.spawn(async move {
+            let r = tokio::time::timeout(FETCH_TIMEOUT, fetch(&ctx, &source, &id)).await;
+            (i, source, id, r)
+        });
+    }
+
+    let deadline = tokio::time::Instant::now() + LIST_BUDGET;
+    while !set.is_empty() {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(left, set.join_next()).await {
+            Ok(Some(Ok((i, source, id, r)))) => {
+                let data = match r {
+                    Ok(d) => d,
+                    Err(_) => ChartData {
+                        source,
+                        id,
+                        error: Some(format!("取数超时（{}s）", FETCH_TIMEOUT.as_secs())),
+                        ..Default::default()
+                    },
+                };
+                store(&data);
+                out[i] = Some(data);
+            }
+            Ok(Some(Err(e))) => {
+                tracing::warn!(error = %e, "榜单取数任务失败");
+            }
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    set.abort_all();
+
+    reqs.iter()
+        .enumerate()
+        .map(|(i, (source, id))| {
+            out[i].take().unwrap_or_else(|| ChartData {
+                source: norm_key(source),
+                id: id.clone(),
+                error: Some(format!("整批等待超过 {}s，本次没有返回", LIST_BUDGET.as_secs())),
+                ..Default::default()
+            })
+        })
+        .collect()
+}
+
+async fn fetch(ctx: &Ctx, source: &str, id: &str) -> ChartData {
+    match source {
+        "wy" => fetch_netease(ctx, id).await,
+        "tx" => fetch_qq(ctx, id).await,
+        "kg" => fetch_kugou(ctx, id).await,
+        other => ChartData {
+            source: other.to_string(),
+            id: id.to_string(),
+            error: Some(format!("该源没有榜单取数实现：{other}")),
+            ..Default::default()
+        },
+    }
+}
+
+// --------------------------------------------------------------------------
+// 网易云
+// --------------------------------------------------------------------------
+
+async fn fetch_netease(ctx: &Ctx, id: &str) -> ChartData {
+    let url = format!("{NETEASE_DETAIL_API}?id={id}&n=100&s=8");
+    let resp = ctx
+        .http
+        .get(&url)
+        .header(reqwest::header::USER_AGENT, PREVIEW_UA)
+        .header(reqwest::header::REFERER, NETEASE_REFERER)
+        .header(reqwest::header::COOKIE, NETEASE_CHART_COOKIE)
+        .send()
+        .await;
+    let body: Result<Value, _> = match resp {
+        Ok(r) => r.json().await,
+        Err(e) => {
+            return ChartData {
+                source: "wy".to_string(),
+                id: id.to_string(),
+                error: Some(format!("请求榜单失败：{e}")),
+                ..Default::default()
+            }
+        }
+    };
+    match body {
+        Ok(v) => parse_netease(&v, id),
+        Err(e) => ChartData {
+            source: "wy".to_string(),
+            id: id.to_string(),
+            error: Some(format!("榜单返回不是 JSON：{e}")),
+            ..Default::default()
+        },
+    }
+}
+
+/// 解析 `v6/playlist/detail`。空曲目时给一句能自解释的话（Go 文案）。
+pub fn parse_netease(v: &Value, id: &str) -> ChartData {
+    let pl = v.get("playlist").filter(|p| !p.is_null());
+    let mut out = ChartData::new("wy", id);
+    let Some(pl) = pl else {
+        out.error = Some("榜单返回里没有 playlist（接口限流或缺 cookie）".to_string());
+        return out;
+    };
+    out.name = pl
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    out.cover = https_cover(pl.get("coverImgUrl").and_then(Value::as_str).unwrap_or(""));
+    if out.cover.is_empty() {
+        out.cover = https_cover(pl.get("coverImgUrl").and_then(Value::as_str).unwrap_or(""));
+    }
+    let (mut rank, mut seen) = (0i64, HashSet::new());
+    if let Some(tracks) = pl.get("tracks").and_then(Value::as_array) {
+        for t in tracks {
+            let tid = json_id(t.get("id"));
+            if tid.is_empty() || !seen.insert(tid.clone()) {
+                continue;
+            }
+            let name = t.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let singer = t
+                .get("ar")
+                .and_then(Value::as_array)
+                .map(|ars| {
+                    ars.iter()
+                        .filter_map(|a| a.get("name").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
+                .unwrap_or_default();
+            let album = t
+                .get("al")
+                .and_then(|a| a.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let cover = t
+                .get("al")
+                .and_then(|a| a.get("picUrl"))
+                .and_then(Value::as_str)
+                .map(https_cover)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| out.cover.clone());
+            rank += 1;
+            out.items.push(ChartItem {
+                source: "wy".to_string(),
+                id: tid,
+                name,
+                singer,
+                album,
+                cover,
+                duration: t.get("dt").and_then(Value::as_i64).unwrap_or(0) / 1000,
+                rank,
+            });
+        }
+    }
+    if out.items.is_empty() {
+        out.error = Some("榜单这次没取到曲目（接口限流或缺 cookie）".to_string());
+    }
+    out
+}
+
+// --------------------------------------------------------------------------
+// QQ 音乐（只用于榜单；搜索没有实现，别把 tx 挂回搜索源列表）
+// --------------------------------------------------------------------------
+
+async fn fetch_qq(ctx: &Ctx, id: &str) -> ChartData {
+    let mut pages = Vec::new();
+    for begin in [0usize, 50] {
+        let url = format!(
+            "{QQ_TOPLIST_API}?topid={id}&format=json&page=detail&type=top&song_begin={begin}&song_num=50&g_tk=5381&uin=0&hostUin=0&platform=yqq&needNewCode=0"
+        );
+        let resp = ctx
+            .http
+            .get(&url)
+            .header(reqwest::header::USER_AGENT, PREVIEW_UA)
+            .header(reqwest::header::REFERER, QQ_REFERER)
+            .send()
+            .await;
+        match resp {
+            Ok(r) => match r.json::<Value>().await {
+                Ok(v) => pages.push(v),
+                Err(e) => {
+                    if pages.is_empty() {
+                        return ChartData {
+                            source: "tx".to_string(),
+                            id: id.to_string(),
+                            error: Some(format!("榜单返回不是 JSON：{e}")),
+                            ..Default::default()
+                        };
+                    }
+                }
+            },
+            Err(e) => {
+                if pages.is_empty() {
+                    return ChartData {
+                        source: "tx".to_string(),
+                        id: id.to_string(),
+                        error: Some(format!("请求榜单失败：{e}")),
+                        ..Default::default()
+                    };
+                }
+            }
+        }
+    }
+    parse_qq(&pages, id)
+}
+
+/// 解析 `fcg_v8_toplist_cp` 的多页响应。
+pub fn parse_qq(pages: &[Value], id: &str) -> ChartData {
+    let mut out = ChartData::new("tx", id);
+    let (mut rank, mut seen) = (0i64, HashSet::new());
+    for (i, page) in pages.iter().enumerate() {
+        if i == 0 {
+            out.name = page
+                .get("topinfo")
+                .and_then(|t| t.get("ListName"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+        }
+        let Some(list) = page.get("songlist").and_then(Value::as_array) else {
+            continue;
+        };
+        for row in list {
+            let data = row.get("data").unwrap_or(row);
+            let songmid = data
+                .get("songmid")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let name = data
+                .get("songname")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if songmid.is_empty() || name.is_empty() || !seen.insert(songmid.clone()) {
+                continue;
+            }
+            let singer = data
+                .get("singer")
+                .and_then(Value::as_array)
+                .map(|xs| {
+                    xs.iter()
+                        .filter_map(|s| s.get("name").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
+                .unwrap_or_default();
+            let albummid = data
+                .get("albummid")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            rank += 1;
+            out.items.push(ChartItem {
+                source: "tx".to_string(),
+                id: songmid,
+                name,
+                singer,
+                album: data
+                    .get("albumname")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                cover: if albummid.is_empty() {
+                    String::new()
+                } else {
+                    QQ_ALBUM_COVER.replace("{albummid}", &albummid)
+                },
+                duration: data.get("interval").and_then(Value::as_i64).unwrap_or(0),
+                rank,
+            });
+        }
+    }
+    if out.items.is_empty() {
+        out.error = Some("榜单这次没取到曲目（接口可能改了或限流）".to_string());
+    }
+    out
+}
+
+// --------------------------------------------------------------------------
+// 酷狗
+// --------------------------------------------------------------------------
+
+async fn fetch_kugou(ctx: &Ctx, id: &str) -> ChartData {
+    let url = format!("{KUGOU_RANK_API}?rankid={id}&page=1&pagesize=100&format=json");
+    let resp = ctx
+        .http
+        .get(&url)
+        .header(reqwest::header::USER_AGENT, PREVIEW_UA)
+        .send()
+        .await;
+    let body: Value = match resp {
+        Ok(r) => match r.json().await {
+            Ok(v) => v,
+            Err(e) => {
+                return ChartData {
+                    source: "kg".to_string(),
+                    id: id.to_string(),
+                    error: Some(format!("榜单返回不是 JSON：{e}")),
+                    ..Default::default()
+                }
+            }
+        },
+        Err(e) => {
+            return ChartData {
+                source: "kg".to_string(),
+                id: id.to_string(),
+                error: Some(format!("请求榜单失败：{e}")),
+                ..Default::default()
+            }
+        }
+    };
+    let mut out = parse_kugou(&body, id);
+    if out.ok() {
+        fill_kugou_albums(ctx, &body, &mut out).await;
+    }
+    out
+}
+
+/// 解析 `rank/song`。`filename` 形如「歌手 - 歌名」。
+pub fn parse_kugou(v: &Value, id: &str) -> ChartData {
+    let mut out = ChartData::new("kg", id);
+    out.name = v
+        .get("data")
+        .and_then(|d| d.get("rankname"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let (mut rank, mut seen) = (0i64, HashSet::new());
+    if let Some(info) = v
+        .get("data")
+        .and_then(|d| d.get("info"))
+        .and_then(Value::as_array)
+    {
+        for t in info {
+            let hash = t.get("hash").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            if hash.is_empty() || !seen.insert(hash.clone()) {
+                continue;
+            }
+            let (singer, name) = split_kugou_filename(
+                t.get("filename").and_then(Value::as_str).unwrap_or(""),
+            );
+            if name.is_empty() {
+                continue;
+            }
+            rank += 1;
+            out.items.push(ChartItem {
+                source: "kg".to_string(),
+                id: hash,
+                name,
+                singer,
+                album: t
+                    .get("remark")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                cover: String::new(),
+                duration: t.get("duration").and_then(Value::as_i64).unwrap_or(0),
+                rank,
+            });
+        }
+    }
+    if out.items.is_empty() {
+        out.error = Some("榜单这次没取到曲目（接口可能改了或限流）".to_string());
+    }
+    out
+}
+
+/// 「1. 周杰伦 - 晴天」→ `("周杰伦", "晴天")`。
+pub fn split_kugou_filename(raw: &str) -> (String, String) {
+    let mut s = raw.trim();
+    // 去掉开头的「序号. 」
+    let digits = s.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 {
+        let rest = &s[digits..];
+        if let Some(r) = rest.strip_prefix('.').or_else(|| rest.strip_prefix('、')) {
+            s = r.trim();
+        }
+    }
+    match s.split_once(" - ") {
+        Some((a, b)) => (a.trim().to_string(), b.trim().to_string()),
+        None => (String::new(), s.to_string()),
+    }
+}
+
+async fn fill_kugou_albums(ctx: &Ctx, raw: &Value, out: &mut ChartData) {
+    let mut want: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(info) = raw
+        .get("data")
+        .and_then(|d| d.get("info"))
+        .and_then(Value::as_array)
+    {
+        for t in info {
+            let album_id = t
+                .get("album_id")
+                .map(|v| match v {
+                    Value::String(s) => s.trim().to_string(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default();
+            if !album_id.is_empty() && album_id != "0" && seen.insert(album_id.clone()) {
+                want.push(album_id);
+            }
+            if want.len() >= KG_ALBUM_MAX {
+                break;
+            }
+        }
+    }
+    if want.is_empty() {
+        return;
+    }
+
+    let mut albums: HashMap<String, (String, String)> = HashMap::new();
+    let deadline = tokio::time::Instant::now() + KG_ALBUM_BUDGET;
+    for chunk in want.chunks(KG_ALBUM_CONCURRENCY) {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for album_id in chunk.to_vec() {
+            let ctx = ctx.clone();
+            set.spawn(async move {
+                let url = format!("{KUGOU_ALBUM_API}?albumid={album_id}&version=9108&plat=0");
+                let v: Value = ctx
+                    .http
+                    .get(&url)
+                    .header(reqwest::header::USER_AGENT, PREVIEW_UA)
+                    .send()
+                    .await
+                    .ok()?
+                    .json()
+                    .await
+                    .ok()?;
+                let data = v.get("data")?;
+                let name = data
+                    .get("albumname")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let cover = data
+                    .get("imgurl")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .replace("{size}", "400");
+                Some((album_id, name, cover))
+            });
+        }
+        while let Ok(Some(Ok(Some((id, name, cover))))) =
+            tokio::time::timeout(deadline.saturating_duration_since(tokio::time::Instant::now()), set.join_next()).await
+        {
+            albums.insert(id, (name, cover));
+        }
+        set.abort_all();
+    }
+
+    if albums.is_empty() {
+        return;
+    }
+    let mut by_id: HashMap<String, String> = HashMap::new();
+    if let Some(info) = raw
+        .get("data")
+        .and_then(|d| d.get("info"))
+        .and_then(Value::as_array)
+    {
+        for t in info {
+            let hash = t.get("hash").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let album_id = t
+                .get("album_id")
+                .map(|v| match v {
+                    Value::String(s) => s.trim().to_string(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default();
+            if !hash.is_empty() {
+                by_id.insert(hash, album_id);
+            }
+        }
+    }
+    for item in &mut out.items {
+        let Some(album_id) = by_id.get(&item.id) else { continue };
+        let Some((name, cover)) = albums.get(album_id) else { continue };
+        if item.album.is_empty() && !name.is_empty() {
+            item.album = name.clone();
+        }
+        if item.cover.is_empty() && !cover.is_empty() {
+            item.cover = cover.clone();
+        }
+    }
+}
+
+// --------------------------------------------------------------------------
+// 小工具
+// --------------------------------------------------------------------------
+
+fn json_id(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// 封面地址归一：`http://` → `https://`，去掉 `?param=` 之类的尺寸参数
+/// （上游给什么尺寸就用什么，本机没有图片解码器，不做缩放）。
+pub fn https_cover(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let no_query = raw.split('?').next().unwrap_or(raw);
+    if let Some(rest) = no_query.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else {
+        no_query.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn netease_playlist_is_parsed_with_count_and_cover() {
+        let v = json!({
+            "playlist": {
+                "name": "飙升榜",
+                "coverImgUrl": "http://p1.music.126.net/abc.jpg",
+                "tracks": [
+                    {
+                        "id": 111,
+                        "name": "晴天",
+                        "dt": 269000,
+                        "ar": [{"name": "周杰伦"}, {"name": "方文山"}],
+                        "al": {"name": "叶惠美", "picUrl": "http://p2.music.126.net/xyz.jpg?param=90y90"}
+                    },
+                    {"id": 111, "name": "重复的 id 应被跳过", "dt": 1000, "ar": [], "al": {}},
+                    {"id": 222, "name": "稻香", "dt": 223000, "ar": [{"name": "周杰伦"}], "al": {}}
+                ]
+            }
+        });
+        let d = parse_netease(&v, "3778678");
+        assert!(d.ok(), "error={:?}", d.error);
+        assert_eq!(d.name, "飙升榜");
+        assert_eq!(d.cover, "https://p1.music.126.net/abc.jpg");
+        assert_eq!(d.items.len(), 2);
+        let first = &d.items[0];
+        assert_eq!(first.id, "111");
+        assert_eq!(first.name, "晴天");
+        assert_eq!(first.singer, "周杰伦/方文山");
+        assert_eq!(first.album, "叶惠美");
+        assert_eq!(first.cover, "https://p2.music.126.net/xyz.jpg");
+        assert_eq!(first.duration, 269);
+        assert_eq!(first.rank, 1);
+        // 第二首 al 没图，回落到榜单封面
+        assert_eq!(d.items[1].cover, d.cover);
+        assert_eq!(d.items[1].rank, 2);
+    }
+
+    #[test]
+    fn netease_empty_playlist_reports_a_reason() {
+        let d = parse_netease(&json!({"playlist": {"name": "x", "tracks": []}}), "1");
+        assert!(!d.ok());
+        assert!(d.error.unwrap().contains("没取到曲目"));
+        let d = parse_netease(&json!({"code": 503}), "1");
+        assert!(d.error.unwrap().contains("没有 playlist"));
+    }
+
+    #[test]
+    fn qq_two_pages_are_merged_and_deduped() {
+        let p1 = json!({
+            "topinfo": {"ListName": "热歌榜"},
+            "songlist": [
+                {"data": {"songmid": "aaa", "songname": "晴天", "albumname": "叶惠美", "albummid": "alb1", "interval": 269,
+                          "singer": [{"name": "周杰伦"}]}},
+                {"data": {"songmid": "aaa", "songname": "重复", "interval": 1}}
+            ]
+        });
+        let p2 = json!({
+            "songlist": [
+                {"data": {"songmid": "bbb", "songname": "稻香", "albummid": "", "interval": 223,
+                          "singer": [{"name": "周杰伦"}, {"name": "袁咏琳"}]}}
+            ]
+        });
+        let d = parse_qq(&[p1, p2], "26");
+        assert!(d.ok());
+        assert_eq!(d.name, "热歌榜");
+        assert_eq!(d.items.len(), 2);
+        assert_eq!(d.items[0].cover, "https://y.gtimg.cn/music/photo_new/T002R300x300M000alb1_3.jpg");
+        assert_eq!(d.items[1].singer, "周杰伦/袁咏琳");
+        assert_eq!(d.items[1].cover, "");
+        assert_eq!(d.items[1].rank, 2);
+    }
+
+    #[test]
+    fn kugou_filename_split_handles_index_prefix() {
+        assert_eq!(
+            split_kugou_filename("1. 周杰伦 - 晴天"),
+            ("周杰伦".to_string(), "晴天".to_string())
+        );
+        assert_eq!(
+            split_kugou_filename("12、A - B - C"),
+            ("A".to_string(), "B - C".to_string())
+        );
+        assert_eq!(split_kugou_filename("只有歌名"), (String::new(), "只有歌名".to_string()));
+    }
+
+    #[test]
+    fn kugou_rank_is_parsed() {
+        let v = json!({
+            "data": {
+                "rankname": "酷狗飙升榜",
+                "info": [
+                    {"filename": "1. 周杰伦 - 晴天", "hash": "H1", "duration": 269, "album_id": "77", "remark": "叶惠美"},
+                    {"filename": "2. 林俊杰 - 江南", "hash": "H2", "duration": 250, "album_id": ""}
+                ]
+            }
+        });
+        let d = parse_kugou(&v, "8888");
+        assert!(d.ok());
+        assert_eq!(d.name, "酷狗飙升榜");
+        assert_eq!(d.items[0].singer, "周杰伦");
+        assert_eq!(d.items[0].name, "晴天");
+        assert_eq!(d.items[1].singer, "林俊杰");
+        assert_eq!(d.items.len(), 2);
+    }
+
+    #[test]
+    fn cache_roundtrips_and_ignores_empty_results() {
+        let key = ("wy", "test-cache-only");
+        invalidate(key.0, key.1);
+        assert!(cached(key.0, key.1).is_none());
+        let empty = ChartData::new(key.0, key.1);
+        store(&empty);
+        assert!(cached(key.0, key.1).is_none(), "空结果不该进缓存");
+
+        let mut d = ChartData::new(key.0, key.1);
+        d.items.push(ChartItem {
+            source: "wy".to_string(),
+            id: "1".to_string(),
+            name: "x".to_string(),
+            ..Default::default()
+        });
+        store(&d);
+        let hit = cached(key.0, key.1).expect("应命中缓存");
+        assert_eq!(hit.items.len(), 1);
+        invalidate(key.0, key.1);
+        assert!(cached(key.0, key.1).is_none());
+    }
+
+    #[test]
+    fn only_implemented_sources_are_fetchable() {
+        assert!(fetchable("wy"));
+        assert!(fetchable("netease"));
+        assert!(fetchable("qq"));
+        assert!(fetchable("kugou"));
+        assert!(!fetchable("kw"));
+        assert!(!fetchable("mg"));
+    }
+
+    #[test]
+    fn https_cover_normalizes_scheme_and_drops_size_query() {
+        assert_eq!(https_cover(" http://a.b/c.jpg?param=100y100 "), "https://a.b/c.jpg");
+        assert_eq!(https_cover("https://a.b/c.jpg"), "https://a.b/c.jpg");
+        assert_eq!(https_cover(""), "");
+    }
+}

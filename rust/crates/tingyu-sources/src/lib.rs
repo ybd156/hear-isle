@@ -18,6 +18,7 @@
 //! * **指标内建**：`metrics` 记录单源搜索、总搜索、直链解析的 P50/P95/最大值。
 
 pub mod budget;
+pub mod charts;
 pub mod cache;
 pub mod download;
 pub mod enrich;
