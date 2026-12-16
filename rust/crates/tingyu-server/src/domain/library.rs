@@ -1708,6 +1708,23 @@ mod tests {
         Library::new(db)
     }
 
+    /// t167：`/api/folders` 空 `path` 必须列出 root 这一层。
+    /// 2026-12-16 线上事故：handler 把空 path 填成 `root`（`/music`），
+    /// `normalize_sub` 后变 `music`，拿 `music/` 当 rel_path 前缀一条也匹配不上。
+    #[test]
+    fn folder_view_empty_sub_lists_root_level() {
+        let lib = tiny("folders", 2);
+        let v = lib.folder_view("D:/Music", "");
+        assert_eq!(v.dirs.len(), 1, "根下应列出子目录 A");
+        assert_eq!(v.dirs[0].name, "A");
+        assert_eq!(v.dirs[0].track_count, 2);
+        assert!(v.tracks.is_empty(), "两层深的曲目不该直接列在根层");
+
+        let sub = lib.folder_view("D:/Music", "A");
+        assert_eq!(sub.tracks.len(), 2, "进到 A 应看到 2 首");
+        assert!(sub.dirs.is_empty());
+    }
+
     fn album_count_of(lib: &Library, album: &str) -> i32 {
         lib.albums("name", usize::MAX, 0)
             .items

@@ -242,9 +242,21 @@ pub fn cover_url(key: &str) -> String {
 }
 
 /// 在线图床对 Referer 敏感，统一走服务端代理。
+///
+/// 服务端（`tingyu-server` 的 `domain/library.rs`、`domain/collections.rs`）
+/// 有些出口已经把封面拼成了 `/api/proxy/image?url=…` 或 `/api/cover/…`；
+/// 这里再包一层就会变成 `/api/proxy/image?url=%2Fapi%2Fproxy%2Fimage%3F…`，
+/// 服务端按主机白名单拒掉 → 400（2026-12-16 线上歌单/专辑封面全裂的根因）。
+/// 已经是本机代理路径或内联 data URL 的，原样返回。
 pub fn img_src(u: &str) -> String {
     if u.is_empty() {
         COVER_PLACEHOLDER.to_string()
+    } else if u.starts_with("/api/proxy/image")
+        || u.starts_with("/api/cover/")
+        || u.starts_with("data:")
+        || u.starts_with("blob:")
+    {
+        u.to_string()
     } else {
         format!("/api/proxy/image?url={}", enc(u))
     }

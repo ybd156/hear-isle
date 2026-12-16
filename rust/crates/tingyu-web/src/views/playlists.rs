@@ -129,8 +129,10 @@ pub fn Playlists() -> impl IntoView {
                 };
                 let name = highlight(&p.name, &t);
                 let tags = tags_of(&p.comment);
+                let cover = crate::util::img_src(&p.cover);
                 view! {
                     <a class="pl-hit" href=href>
+                        <img class="pl-hit-cover" src=cover alt="" loading="lazy" />
                         <span class="pl-hit-name">{name}</span>
                         <span class="pl-tags">
                             {tags
@@ -158,8 +160,10 @@ pub fn Playlists() -> impl IntoView {
                     format!("{} · {} 首", p.owner, p.track_count)
                 };
                 let name = highlight(&p.name, &t);
+                let cover = crate::util::img_src(&p.cover);
                 view! {
                     <a class="pl-hit" href=href>
+                        <img class="pl-hit-cover" src=cover alt="" loading="lazy" />
                         <span class="pl-hit-name">{name}</span>
                         <span class="dim small">{sub}</span>
                     </a>
