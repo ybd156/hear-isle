@@ -9,7 +9,7 @@ use web_sys::HtmlAudioElement;
 
 use crate::api::{self, Track};
 use crate::state::{PlayMode, Store};
-use crate::util::{fmt_dur, stream_url};
+use crate::util::{fmt_dur, play_src};
 
 pub const AUDIO_ID: &str = "audio";
 
@@ -250,20 +250,56 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
                 .current()
                 .map(|t| crate::source::label(&t.online_source))
                 .unwrap_or_else(|| "本地库".to_string());
+            // 在线曲目：`<audio>` 的 error 事件拿不到 HTTP 状态码，403/404 时
+            // 服务端的 `message`（如「解析结果里没有可播直链」「缺少 id 或 url」）
+            // 才是用户真正需要的原因。这里补一次同 URL 的探测，把原话带上。
+            let online_url = me
+                .current()
+                .filter(crate::util::is_online_track)
+                .map(|t| play_src(&t));
             clear_prefetch();
             if len <= 1 || n >= len {
                 FAILS.with(|c| c.set(0));
-                me.toast(format!(
-                    "该曲目在当前网络环境下不可用（{src} 直链不可播），曲目已保留在队列中"
-                ));
+                fail_toast(
+                    me,
+                    format!("该曲目在当前网络环境下不可用（{src} 直链不可播），曲目已保留在队列中"),
+                    online_url,
+                );
                 let _ = a2.pause();
                 me.playing.set(false);
             } else {
-                me.toast(format!("{src} 直链不可用，已跳到下一首（曲目保留在队列中）"));
+                fail_toast(
+                    me,
+                    format!("{src} 直链不可用，已跳到下一首（曲目保留在队列中）"),
+                    online_url,
+                );
                 advance(me, true);
             }
         });
     }
+}
+
+/// 播放失败时的提示：本地曲目直接给通用文案；在线曲目再探测一次 URL，
+/// 把服务端返回的 `message` 拼到文案后面（读不到就退回通用文案）。
+fn fail_toast(s: Store, base: String, online_url: Option<String>) {
+    let Some(url) = online_url else {
+        s.toast(base);
+        return;
+    };
+    leptos::task::spawn_local(async move {
+        let detail = match api::get::<serde_json::Value>(&url).await {
+            Ok(_) => String::new(),
+            Err(e) => e,
+        };
+        let useless = detail.is_empty()
+            || detail.contains("合法 JSON")
+            || detail.contains("字段不匹配");
+        if useless {
+            s.toast(base);
+        } else {
+            s.toast(format!("{base}：{detail}"));
+        }
+    });
 }
 
 /// 播放自然结束：优先用预取好的元素直接交接，否则走原来的 `advance`。
@@ -371,7 +407,7 @@ fn swap_to_prefetched(s: Store, aux: HtmlAudioElement, ni: i32) {
     } else if let Some(t) = s.current() {
         // Blob 还没到（整份 fetch 慢于本曲结束）：退回让元素自己取流，
         // 否则新元素 src 是空的，swap 完就是「静音但显示在播」。
-        aux.set_src(&stream_url(&t.id));
+        aux.set_src(&play_src(&t));
         let _ = aux.load();
         dbg_count("pf_fallback");
     }
@@ -450,9 +486,10 @@ fn save_data() -> bool {
 ///
 /// 全程走 JS（`fetch` → `response.blob()` → `URL.createObjectURL`），
 /// 这样不用给 `web-sys` 加 `Blob` / `Url` feature。
-fn start_blob_prefetch(id: String) {
+fn start_blob_prefetch(track: &crate::api::Track) {
     let Some(win) = web_sys::window() else { return };
-    let url = stream_url(&id);
+    let id = track.id.clone();
+    let url = play_src(track);
     let fetched = (|| -> Option<js_sys::Promise> {
         let f = js_sys::Reflect::get(win.as_ref(), &JsValue::from_str("fetch")).ok()?;
         let f = f.dyn_into::<js_sys::Function>().ok()?;
@@ -603,7 +640,7 @@ fn maybe_prefetch(s: Store, pos: f64) {
     } else {
         s.volume.get_untracked()
     });
-    start_blob_prefetch(next.id.clone());
+    start_blob_prefetch(&next);
     dbg_count("pf_start");
     AUX_TRACK.with(|c| *c.borrow_mut() = next.id.clone());
     PLAN.with(|c| *c.borrow_mut() = Some((ni, next.id.clone())));
@@ -731,9 +768,9 @@ pub fn update_position_state(s: Store) {
 pub fn restore_current(s: Store, pos: f64) {
     let Some(t) = s.current() else { return };
     let Some(a) = audio() else { return };
-    a.set_src(&stream_url(&t.id));
-    let _ = a.load();
-    let _ = a.pause();
+        a.set_src(&play_src(&t));
+        let _ = a.load();
+        let _ = a.pause();
     s.playing.set(false);
     s.dur.set(t.duration as f64);
     s.lyric_for.set(t.id.clone());
@@ -804,9 +841,9 @@ pub fn load_current(s: Store) {
     // 手动换歌 / 点播放：预取的东西不再对应目标曲目，立刻丢弃（省一倍流量）
     clear_prefetch();
     let Some(a) = audio() else { return };
-    a.set_src(&stream_url(&t.id));
-    let _ = a.load();
-    s.pos.set(0.0);
+        a.set_src(&play_src(&t));
+        let _ = a.load();
+        s.pos.set(0.0);
     s.dur.set(t.duration as f64);
     let _ = a.play();
     s.playing.set(true);
