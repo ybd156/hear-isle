@@ -256,7 +256,12 @@ impl Resolver {
         if req.lx_only {
             return self.play_lx(req, budget).await;
         }
-        let native_ok = self.registry.is_supported(&req.source) && !self.cooling(&req.source);
+        // 冷却表按内部短 key（wy/kg/kw…）记；请求里可能带对外别名（netease/kuwo…），
+        // 不归一的话别名与短 key 各记一份，冷却形同虚设。
+        let key = tingyu_sources::normalize_source(&req.source)
+            .map(str::to_string)
+            .unwrap_or_else(|| req.source.clone());
+        let native_ok = self.registry.is_supported(&req.source) && !self.cooling(&key);
         if !native_ok {
             if self.lx.is_some() {
                 return self.play_lx(req, budget).await;
@@ -280,7 +285,7 @@ impl Resolver {
                     err.kind(),
                     ErrKind::Network | ErrKind::Http5xx | ErrKind::Budget | ErrKind::Parse
                 ) {
-                    self.cool_down(&req.source);
+                    self.cool_down(&key);
                 }
                 // 原生失败 → 自定义源兜一次
                 if self.lx.is_some() && budget.remaining() > Duration::from_millis(300) {
@@ -372,7 +377,13 @@ impl Resolver {
             .lx
             .as_ref()
             .ok_or_else(|| OnlineError::unsupported("没有启用自定义源"))?;
-        let mut q = LinkQuery::new(&req.source, &req.id, &req.name, &req.singer)
+        // 洛雪脚本只认内部短 key（wy/kg/kw/tx/mg）；前端搜索结果、歌单链接解析
+        // 带的是对外别名（netease/kugou/kuwo/qq/migu），原样下发会被脚本判
+        // `[request] 不支持的平台`，取链直接失败。这里归一后再查脚本。
+        let source = tingyu_sources::normalize_source(&req.source)
+            .map(str::to_string)
+            .unwrap_or_else(|| req.source.clone());
+        let mut q = LinkQuery::new(&source, &req.id, &req.name, &req.singer)
             .with_duration(req.duration);
         if !req.quality.trim().is_empty() {
             q = q.with_quality(&req.quality);

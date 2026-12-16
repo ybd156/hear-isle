@@ -57,6 +57,8 @@ fn OnlineRow(
     let s = store();
     let it = StoredValue::new(item.clone());
     let it_dl = item.clone();
+    let it_add = item.clone();
+    let it_fav = item.clone();
     let fmt = format.clone();
     let q = quality.clone();
     let cover = img_src(&item.cover);
@@ -109,6 +111,39 @@ fn OnlineRow(
                     }
                 >
                     <Icon name="i-play" />
+                </button>
+                <button
+                    class="icon-btn"
+                    title="收藏"
+                    on:click=move |_| {
+                        let it = it_fav.clone();
+                        spawn_local(async move {
+                            let src = it.source.clone();
+                            match api::online_playlist_favorite("", "", &src, &[it]).await {
+                                Ok(v) => {
+                                    let n = v.get("added").and_then(|x| x.as_i64()).unwrap_or(0);
+                                    if n > 0 {
+                                        crate::state::toast("已收藏");
+                                    } else {
+                                        crate::state::toast("已在收藏里");
+                                    }
+                                }
+                                Err(e) => crate::state::toast_err(&e),
+                            }
+                        });
+                    }
+                >
+                    <Icon name="i-heart" />
+                </button>
+                <button
+                    class="icon-btn"
+                    title="加入歌单"
+                    on:click=move |_| {
+                        s.pl_pick.set(None);
+                        s.pl_pick_online.set(Some(vec![it_add.clone()]));
+                    }
+                >
+                    <Icon name="i-plus" />
                 </button>
                 <button
                     class="icon-btn"
@@ -441,7 +476,7 @@ pub fn Online() -> impl IntoView {
             .get()
             .into_iter()
             .map(|c| {
-                let href = format!("#/online/playlist?source={}&id={}", enc(&c.source), enc(&c.id));
+                let href = format!("#/online/pl/{}?source={}", enc(&c.id), enc(&c.source));
                 view! {
                     <a class="ty-chart-card" href=href>
                         <img src=img_src(&c.cover) alt="" loading="lazy" />
@@ -512,7 +547,7 @@ pub fn Online() -> impl IntoView {
             .get()
             .into_iter()
             .map(|(src, it)| {
-                let href = format!("#/online/playlist?source={}&id={}", enc(&src), enc(&it.id));
+                let href = format!("#/online/pl/{}?source={}", enc(&it.id), enc(&src));
                 let creator = it
                     .rest
                     .get("creator")
@@ -943,7 +978,7 @@ pub fn Online() -> impl IntoView {
     }
 }
 
-/// 在线歌单/榜单详情页（`#/online/playlist?source=&id=`）
+/// 在线歌单/榜单详情页（`#/online/pl/<id>?source=<source>`）
 #[component]
 pub fn OnlinePlaylistPage(
     #[prop(into, default = String::new())] source: String,
@@ -1012,6 +1047,49 @@ pub fn OnlinePlaylistPage(
                         >
                             <Icon name="i-download" />
                             "下载全部"
+                        </button>
+                        <button
+                            class="ty-btn"
+                            disabled=move || items.get().is_empty()
+                            on:click=move |_| {
+                                let list = items.get_untracked();
+                                if list.is_empty() {
+                                    return;
+                                }
+                                s.pl_pick.set(None);
+                                s.pl_pick_online.set(Some(list));
+                            }
+                        >
+                            <Icon name="i-plus" />
+                            "加入歌单"
+                        </button>
+                        <button
+                            class="ty-btn ghost"
+                            disabled=move || items.get().is_empty()
+                            on:click=move |_| {
+                                let list = items.get_untracked();
+                                if list.is_empty() {
+                                    return;
+                                }
+                                let src = src_sv.get_value();
+                                let nm = name.get_untracked();
+                                let cv = cover.get_untracked();
+                                spawn_local(async move {
+                                    match api::online_playlist_favorite(&nm, &cv, &src, &list).await {
+                                        Ok(v) => {
+                                            let added = v
+                                                .get("added")
+                                                .and_then(|x| x.as_i64())
+                                                .unwrap_or(0);
+                                            crate::state::toast(&format!("已收藏 {added} 首"));
+                                        }
+                                        Err(e) => crate::state::toast_err(&e),
+                                    }
+                                });
+                            }
+                        >
+                            <Icon name="i-heart" />
+                            "收藏"
                         </button>
                         <button
                             class="ty-btn ghost"

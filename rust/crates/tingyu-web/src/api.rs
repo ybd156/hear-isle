@@ -1971,26 +1971,60 @@ pub async fn online_playlist_search(q: &str, source: &str) -> Result<OnlinePlayl
     .await
 }
 
+/// 在线曲目 → 服务端 `VirtualTrack` 的 JSON。
+///
+/// 服务端是 `#[serde(rename_all = "camelCase")]` 且 `duration_s: i64`：发
+/// `duration_s` 会被静默忽略（时长成 0），发浮点会让反序列化直接失败，所以这里
+/// 发整数 `durationS`。
+fn online_track_json(t: &OnlineItem) -> Value {
+    let dur = if t.duration > 0 {
+        t.duration
+    } else if t.duration_s > 0.0 {
+        t.duration_s.round() as i64
+    } else {
+        0
+    };
+    json!({
+        "source": t.source, "id": t.id, "name": t.name, "singer": t.singer,
+        "album": t.album, "cover": t.cover, "durationS": dur,
+    })
+}
+
+fn online_tracks_json(tracks: &[OnlineItem]) -> Vec<Value> {
+    tracks.iter().map(online_track_json).collect()
+}
+
+/// 收藏一批在线曲目（`on: true` 幂等：重复点不会把已收藏的取消掉）。
 pub async fn online_playlist_favorite(
     name: &str,
     cover: &str,
     source: &str,
     tracks: &[OnlineItem],
 ) -> Result<Value, String> {
-    let list: Vec<Value> = tracks
-        .iter()
-        .map(|t| {
-            json!({
-                "source": t.source, "id": t.id, "name": t.name, "singer": t.singer,
-                "album": t.album, "duration_s": t.duration as f64, "cover": t.cover,
-            })
-        })
-        .collect();
+    let list = online_tracks_json(tracks);
     post(
         "/api/online/playlist/favorite",
-        &json!({ "name": name, "cover": cover, "source": source, "tracks": list }),
+        &json!({ "name": name, "cover": cover, "source": source, "tracks": list, "on": true }),
     )
     .await
+}
+
+/// 把一批在线曲目加进歌单：`playlist_id` 非空时进已有歌单，否则按 `name` 新建。
+///
+/// 走服务端 `playlist.import`（不下载：`download` 缺省 false，曲目登记成虚拟
+/// Track 后立刻在歌单里可见、可播）。
+pub async fn online_add_to_playlist(
+    playlist_id: &str,
+    name: &str,
+    cover: &str,
+    tracks: &[OnlineItem],
+) -> Result<ImportJob, String> {
+    let list = online_tracks_json(tracks);
+    let mut body = json!({ "name": name, "cover": cover, "tracks": list });
+    if !playlist_id.trim().is_empty() {
+        body["playlistId"] = json!(playlist_id.trim());
+    }
+    post("/api/online/playlist/import", &body).await
 }
 
 pub async fn online_playlist_import(
@@ -1998,20 +2032,7 @@ pub async fn online_playlist_import(
     cover: &str,
     tracks: &[OnlineItem],
 ) -> Result<ImportJob, String> {
-    let list: Vec<Value> = tracks
-        .iter()
-        .map(|t| {
-            json!({
-                "source": t.source, "id": t.id, "name": t.name, "singer": t.singer,
-                "album": t.album, "duration_s": t.duration as f64, "cover": t.cover,
-            })
-        })
-        .collect();
-    post(
-        "/api/online/playlist/import",
-        &json!({ "name": name, "cover": cover, "tracks": list }),
-    )
-    .await
+    online_add_to_playlist("", name, cover, tracks).await
 }
 
 pub async fn online_import_status(id: &str) -> Result<ImportJob, String> {

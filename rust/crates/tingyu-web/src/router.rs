@@ -19,7 +19,8 @@ pub enum Route {
     Folders { root: String, path: String },
     Scrape,
     Online,
-    OnlinePlaylist(String),
+    /// 在线歌单/榜单详情：`#/online/pl/<id>?source=<source>`
+    OnlinePlaylist { source: String, id: String },
     Settings(String),
     Downloads,
     Logs,
@@ -110,7 +111,32 @@ pub fn parse(hash: &str) -> Route {
         return Route::Scrape;
     }
     if let Some(rest) = rest_after(h, "/online/pl/") {
-        return Route::OnlinePlaylist(decode(rest));
+        let (idpart, q) = match rest.split_once('?') {
+            Some((a, b)) => (a, Some(b)),
+            None => (rest, None),
+        };
+        let source = q
+            .map(query_pairs)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|(k, _)| k == "source")
+            .map(|(_, v)| v)
+            .unwrap_or_default();
+        return Route::OnlinePlaylist { source, id: decode(idpart) };
+    }
+    // 旧链接 `#/online/playlist?source=&id=`（t167 的卡片 href）
+    if let Some(rest) = rest_after(h, "/online/playlist") {
+        let q = query_pairs(rest);
+        let get = |k: &str| {
+            q.iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let id = get("id");
+        if !id.is_empty() {
+            return Route::OnlinePlaylist { source: get("source"), id };
+        }
     }
     if h.starts_with("/online") {
         return Route::Online;
@@ -176,7 +202,17 @@ pub fn hash_of(r: &Route) -> String {
         }
         Route::Scrape => "#/scrape".into(),
         Route::Online => "#/online".into(),
-        Route::OnlinePlaylist(id) => format!("#/online/pl/{}", crate::util::enc(id)),
+        Route::OnlinePlaylist { source, id } => {
+            if source.is_empty() {
+                format!("#/online/pl/{}", crate::util::enc(id))
+            } else {
+                format!(
+                    "#/online/pl/{}?source={}",
+                    crate::util::enc(id),
+                    crate::util::enc(source)
+                )
+            }
+        }
         Route::Settings(g) => format!("#/settings/{g}"),
         Route::Downloads => "#/downloads".into(),
         Route::Logs => "#/logs".into(),
@@ -200,7 +236,7 @@ pub fn nav_key(r: &Route) -> &'static str {
         Route::Genres => "#/genres",
         Route::Tracks => "#/tracks",
         Route::Folders { .. } => "#/folders",
-        Route::Online | Route::OnlinePlaylist(_) => "#/online",
+        Route::Online | Route::OnlinePlaylist { .. } => "#/online",
         Route::Downloads => "#/downloads",
         Route::Logs => "#/logs",
         Route::Scrape => "#/scrape",

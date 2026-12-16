@@ -19,7 +19,9 @@ pub fn DialogHost() -> impl IntoView {
 
     // 打开歌单选择器时拉一次列表
     Effect::new(move |_| {
-        if s.pl_pick.get().is_some() && pls.get_untracked().is_empty() && !pl_loading.get_untracked()
+        if (s.pl_pick.get().is_some() || s.pl_pick_online.get().is_some())
+            && pls.get_untracked().is_empty()
+            && !pl_loading.get_untracked()
         {
             pl_loading.set(true);
             leptos::task::spawn_local(async move {
@@ -32,6 +34,22 @@ pub fn DialogHost() -> impl IntoView {
     });
 
     let add_to = move |pid: String| {
+        // 在线曲目：走 online playlist import（服务端登记虚拟 Track 再进歌单）
+        if let Some(items) = s.pl_pick_online.get_untracked() {
+            s.pl_pick_online.set(None);
+            s.pl_pick.set(None);
+            let me = s;
+            leptos::task::spawn_local(async move {
+                match api::online_add_to_playlist(&pid, "", "", &items).await {
+                    Ok(_) => {
+                        me.toast("已加入歌单");
+                        me.reload.update(|n| *n += 1);
+                    }
+                    Err(e) => me.toast(e),
+                }
+            });
+            return;
+        }
         let Some(ids) = s.pl_pick.get_untracked() else { return };
         s.pl_pick.set(None);
         let body = serde_json::json!({ "track_ids": ids }).to_string();
@@ -119,11 +137,24 @@ pub fn DialogHost() -> impl IntoView {
         </div>
 
         // ---- 歌单选择器
-        <div class="modal" class:hidden=move || s.pl_pick.get().is_none() role="dialog" aria-modal="true">
+        <div
+            class="modal"
+            class:hidden=move || s.pl_pick.get().is_none() && s.pl_pick_online.get().is_none()
+            role="dialog"
+            aria-modal="true"
+        >
             <div class="modal-card">
                 <div class="modal-head">
                     <b>"加入歌单"</b>
-                    <button class="icon-btn" type="button" title="关闭" on:click=move |_| s.pl_pick.set(None)>
+                    <button
+                        class="icon-btn"
+                        type="button"
+                        title="关闭"
+                        on:click=move |_| {
+                            s.pl_pick.set(None);
+                            s.pl_pick_online.set(None);
+                        }
+                    >
                         <crate::components::icons::Icon name="i-close" />
                     </button>
                 </div>
@@ -139,6 +170,24 @@ pub fn DialogHost() -> impl IntoView {
                             class="btn primary small"
                             type="button"
                             on:click=move |_| {
+                                // 在线曲目：新歌单名 = 提示输入，服务端 import 时新建
+                                if let Some(items) = s.pl_pick_online.get_untracked() {
+                                    s.pl_pick_online.set(None);
+                                    s.pl_pick.set(None);
+                                    let me = s;
+                                    me.prompt("新建歌单", "给这个歌单起个名字", "", "歌单名", "创建", move |name| {
+                                        let name = name.trim().to_string();
+                                        if name.is_empty() { return; }
+                                        let items = items.clone();
+                                        leptos::task::spawn_local(async move {
+                                            match api::online_add_to_playlist("", &name, "", &items).await {
+                                                Ok(_) => { me.toast("歌单已创建并加入"); me.reload.update(|n| *n += 1); }
+                                                Err(e) => me.toast(e),
+                                            }
+                                        });
+                                    });
+                                    return;
+                                }
                                 let ids = s.pl_pick.get_untracked().unwrap_or_default();
                                 s.pl_pick.set(None);
                                 let me = s;
