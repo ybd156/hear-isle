@@ -1240,16 +1240,28 @@ def check_native(ctx):
     )
 
     # t24 新增：前端资产必须是 Leptos（trunk dist），不能是 Go 树里的旧前端。
-    # 判据取「只有 Leptos 产物才有」的三样：/tingyu-web.js、modulepreload、
-    # wasm 的 type 标注；同时断言 Go 旧前端的招牌 `style.css?v=__ASSET_V__` 不在。
+    # 判据取「只有 Leptos 产物才有」的：/tingyu-web.js、type="module" 的胶水脚本；
+    # 同时断言 Go 旧前端的招牌 `style.css?v=__ASSET_V__` 不在。
+    # 注意（t153）：原来还要求 modulepreload / `type="application/wasm"`，那两条
+    # 是 Trunk 注入的 preload 提示，已从产物里主动剥掉（pattern_preload=""），
+    # 因为它们会在 chunked 无 Content-Length 的链路上与模块请求互锁、导致首屏白屏。
+    # 判据跟着产物改，不是放宽：仍然只认 Leptos，且强约束「不许回到 preload 提示」。
     r = http.get("/", timeout=30)
     body = r.text or ""
+    # 判据只看真实标签：index.html 的注释里解释了为什么剥掉 preload 提示，
+    # 注释/兜底脚本里出现 `rel="modulepreload"` 字样不算产物真的注入了它 ——
+    # 按「<link … modulepreload … >」整条标签匹配，注释里没有 href 因此不会命中。
+    body_tags = re.sub(r"<!--.*?-->", "", body, flags=re.S)
+    injected_preload = bool(
+        re.search(r"<link[^>]*modulepreload[^>]*>", body_tags)
+        or re.search(r'<link[^>]*as="fetch"[^>]*>', body_tags)
+    )
     leptos_ok = (
         r.status == 200
         and "/tingyu-web.js" in body
-        and "modulepreload" in body
-        and 'type="application/wasm"' in body
+        and 'type="module"' in body
         and "__ASSET_V__" not in body
+        and not injected_preload
     )
     rep.add(
         "native",
@@ -1260,8 +1272,8 @@ def check_native(ctx):
         % (
             len(body),
             "/tingyu-web.js" in body,
-            "modulepreload" in body,
-            'type="application/wasm"' in body,
+            injected_preload,
+            'type="module"' in body,
             "__ASSET_V__" in body,
         ),
     )
