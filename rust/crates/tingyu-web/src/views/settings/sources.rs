@@ -69,24 +69,39 @@ pub fn Sources() -> impl IntoView {
         let _ = s.reload.get();
         loading.set(true);
         host_err.set(String::new());
+        // 设置 / 脚本 / 在线源状态 / LX 状态互不依赖，并发请求（原来串行 4 次）。
+        let bar = crate::logic::par::Barrier::new(4, move || loading.set(false));
+        let b = bar.clone();
         spawn_local(async move {
             match settings_logic::load().await {
                 Ok(v) => resp.set(Some(v)),
                 Err(e) => err.set(e),
             }
+            b.finish();
+        });
+        let b = bar.clone();
+        spawn_local(async move {
             match api::lx_scripts().await {
                 Ok(v) => lx.set(Some(v)),
                 Err(e) => err.set(e),
             }
+            b.finish();
+        });
+        let b = bar.clone();
+        spawn_local(async move {
             match api::online_setup().await {
                 Ok(v) => setup.set(Some(v)),
                 Err(e) => err.set(e),
             }
+            b.finish();
+        });
+        let b = bar.clone();
+        spawn_local(async move {
             // 状态接口是可选增强：服务端还没实现时保持默认值，不打扰主面板。
             if let Ok(v) = api::lx_status().await {
                 status.set(Some(v));
             }
-            loading.set(false);
+            b.finish();
         });
     });
 

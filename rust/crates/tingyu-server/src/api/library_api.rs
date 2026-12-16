@@ -595,6 +595,9 @@ pub async fn get_settings(
         "ffmpeg": st.play.ffmpeg_path(),
         "transcode": st.play.ffmpeg_available(),
         "online": st.online.status(),
+        // 兼容层「实际生效值」：进程用 -no-compat / SY_FNOS_COMPAT=0 强制关闭时，
+        // 设置里的 fnosCompat 即使是 true 也不会生效，前端据此提示。
+        "fnosCompatEffective": st.fnos_compat(),
         "stats": {
             "tracks": stats["tracks"].clone(),
             "albums": stats["albums"].clone(),
@@ -620,6 +623,8 @@ pub async fn put_settings(
             st.dl_queue
                 .set_concurrency(s.download_concurrency.clamp(1, 8) as usize);
             st.dl_queue.set_rate_kbps(s.download_rate_kbps.max(0) as u32);
+            // 飞牛兼容模式：保存即生效（无需重启）；启动参数强制关闭时保持关闭。
+            st.apply_settings(&s);
             Ok(ok(s))
         }
         Err(e) => Err(ApiError::bad_request(e)),

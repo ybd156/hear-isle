@@ -1,5 +1,8 @@
 //! 歌单详情页。
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
@@ -17,6 +20,13 @@ use crate::views::{Empty, ErrLine, Spinner};
 /// 一次性 `<TrackTable>` 全渲染会卡住主线程，所以详情页也走分页。
 const PER: usize = 100;
 
+thread_local! {
+    /// 歌单详情缓存：key = 歌单 id，value = (s.reload 代次, 详情)。
+    /// 离开再回到歌单页（组件重挂）且代次未变时直接用缓存，不再无条件重拉；
+    /// 重命名 / 增删曲目 / 删除歌单会 bump `s.reload`，代次不符自然失效。
+    static CACHE: RefCell<HashMap<String, (u32, PlaylistDetail)>> = RefCell::new(HashMap::new());
+}
+
 #[component]
 pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
     let s = store();
@@ -29,15 +39,36 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
     let id_play = id.clone();
     let id_ren = id.clone();
     let id_del = id.clone();
-    let id_fav = id.clone();
+    let id_pl = StoredValue::new(id.clone());
+    let id_share = StoredValue::new(id_play.clone());
 
     Effect::new(move |_| {
-        let _ = s.reload.get();
+        let gen = s.reload.get();
         let id = id_sv.get_value();
+        let cached = CACHE.with(|c| {
+            c.borrow()
+                .get(&id)
+                .filter(|(g, _)| *g == gen)
+                .map(|(_, d)| d.clone())
+        });
+        if let Some(v) = cached {
+            err.set(String::new());
+            tracks.set(v.tracks.clone());
+            detail.set(Some(v));
+            loading.set(false);
+            return;
+        }
         loading.set(true);
         spawn_local(async move {
             match library::playlist(&id).await {
                 Ok(v) => {
+                    CACHE.with(|c| {
+                        let mut m = c.borrow_mut();
+                        // 只留当前代次的条目，避免歌单删改后旧代次越攒越多。
+                        m.retain(|_, (g, _)| *g == gen);
+                        m.insert(id.clone(), (gen, v.clone()));
+                    });
+                    err.set(String::new());
                     tracks.set(v.tracks.clone());
                     detail.set(Some(v));
                 }
@@ -125,6 +156,12 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
 
     view! {
         <div class="ty-page">
+            <div class="pl-back">
+                <a class="ty-btn ghost" href="#/playlists" aria-label="返回歌单列表">
+                    <Icon name="i-arrow-left" />
+                    "返回"
+                </a>
+            </div>
             <div class="ty-hero">
                 <div class="ty-hero-cover">
                     <img src=cover alt="" />
@@ -191,21 +228,63 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
                         <button
                             class="ty-btn ghost"
                             on:click=move |_| {
-                                let pid = id_fav.clone();
+                                let all = tracks.get_untracked();
+                                if all.is_empty() {
+                                    s.toast("这个歌单还是空的");
+                                    return;
+                                }
                                 spawn_local(async move {
-                                    match library::favorites().await {
-                                        Ok(v) => {
-                                            let ids: Vec<String> = v.into_iter().map(|t| t.id).collect();
-                                            let _ = pid;
-                                            s.pl_pick.set(Some(ids));
+                                    let have = s.favs.get_untracked();
+                                    let mut seen = std::collections::HashSet::new();
+                                    let todo: Vec<String> = all
+                                        .iter()
+                                        .map(|t| t.id.clone())
+                                        .filter(|id| !have.contains(id) && seen.insert(id.clone()))
+                                        .collect();
+                                    if todo.is_empty() {
+                                        s.toast("歌单里的曲目都已收藏");
+                                        return;
+                                    }
+                                    let total = todo.len();
+                                    let mut ok_ids: Vec<String> = Vec::with_capacity(total);
+                                    let mut last_err = String::new();
+                                    for id in todo {
+                                        match crate::api::set_favorite(&id, true).await {
+                                            Ok(_) => ok_ids.push(id),
+                                            Err(e) => last_err = e,
                                         }
-                                        Err(e) => crate::state::toast_err(&e),
+                                    }
+                                    let ok = ok_ids.len();
+                                    if ok > 0 {
+                                        let mut set = s.favs.get_untracked();
+                                        for id in ok_ids {
+                                            set.insert(id);
+                                        }
+                                        s.favs.set(set);
+                                    }
+                                    if ok == total {
+                                        s.toast(format!("已收藏 {total} 首"));
+                                    } else if ok == 0 {
+                                        s.toast(format!("收藏失败：{last_err}"));
+                                    } else {
+                                        s.toast(format!("已收藏 {ok}/{total} 首：{last_err}"));
                                     }
                                 });
                             }
                         >
                             <Icon name="i-plus" />
                             "添加收藏"
+                        </button>
+                        <button
+                                class="ty-btn ghost"
+                                disabled=move || detail.get().is_none()
+                                on:click=move |_| {
+                                    let pid = id_share.get_value();
+                                    crate::components::tracklist::share_and_copy("playlist", &pid);
+                                }
+                        >
+                            <Icon name="i-share" />
+                            "分享"
                         </button>
                     </div>
                 </div>
@@ -218,7 +297,7 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
                 when=move || !tracks.get().is_empty()
                 fallback=|| view! { <Empty text="这个歌单还是空的" /> }
             >
-                <TrackTable tracks=shown removable=true remove_label="移出" />
+                <TrackTable tracks=shown playlist_id=id_pl.get_value() removable=true remove_label="移出" />
                 <Pager page=page total=total per=PER />
             </Show>
         </div>

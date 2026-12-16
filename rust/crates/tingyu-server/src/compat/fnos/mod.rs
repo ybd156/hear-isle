@@ -44,6 +44,8 @@ mod view;
 use std::sync::Arc;
 
 use axum::http::HeaderMap;
+use axum::extract::{Request, State};
+use axum::middleware::Next;
 use axum::response::Response;
 use axum::routing::{any, get, post};
 use axum::Router;
@@ -344,6 +346,30 @@ fn admin_router() -> Router<Arc<AppState>> {
         )
 }
 
+/// 带总闸的 FNOS 树：关闭兼容层时整棵 FNOS 路由统一回
+/// `{code:404,msg:"compat disabled"}` —— 包括不需要登录的 `/trimcon`、
+/// `check-update`、`initialization/state`、`sys/config`、`sys/info`、
+/// `user/logout` 与 `root_ok`，不再出现「一部分 404、一部分 401」的分叉。
+/// 只包 FNOS 树，Subsonic 不受影响。
+///
+/// 用 `from_fn_with_state` 而不是 `from_fn`：axum 0.7 的 `from_fn` 状态是 `()`，
+/// 拿不到 `Arc<AppState>`；这里由调用方（`compat::router(state)`）把 state 传进来。
+pub fn router_with_gate(state: Arc<AppState>) -> Router<Arc<AppState>> {
+    router().route_layer(axum::middleware::from_fn_with_state(state, compat_gate))
+}
+
+/// FNOS 兼容层总闸：每个已匹配的 FNOS 路由先过这里。
+async fn compat_gate(
+    State(st): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !st.fnos_compat() {
+        return envelope::fail(envelope::CODE_NOT_FOUND, "compat disabled");
+    }
+    next.run(req).await
+}
+
 /// 管理端点门禁 —— Go `compatAdmin`（`compat.go:218-227`）的等价物。
 ///
 /// 用法与 `require` 一模一样（`let Ok(who) = require_admin(&st, &headers) else { return ... }`），
@@ -486,7 +512,7 @@ mod tests {
         st.put_token(&token, "admin", 0);
         let cookie = format!("music-token={token}");
         H {
-            app: router().with_state(st.clone()),
+            app: router_with_gate(st.clone()).with_state(st.clone()),
             st,
             dir,
             cookie,
@@ -1014,5 +1040,96 @@ mod tests {
         assert_eq!(o.codec, "aac");
         assert_eq!(o.bitrate, 192, "缺省取设置里的 192k");
         assert_eq!(o.channel, 2);
+    }
+
+    /// 飞牛兼容模式（设置页 `fnosCompat` / `-no-compat`）关闭时，整棵 FNOS 树
+    /// 统一回 `{code:404,msg:"compat disabled"}`，连匿名可达的 `/trimcon`、
+    /// `check-update`、`initialization/state`、`root_ok` 也不例外 —— 不会出现
+    /// 「一部分 404、一部分 401」的分叉。
+    #[tokio::test]
+    async fn fnos_compat_disabled_returns_code_404_everywhere() {
+        let mut cfg = tmp_cfg("compat-off");
+        cfg.fnos_compat = false;
+        let dir = cfg.data_dir.clone();
+        let st = Arc::new(crate::state::AppState::boot(cfg).await.expect("boot 应成功"));
+        let token = crate::util::random_hex(16);
+        st.put_token(&token, "admin", 0);
+        let cookie = format!("music-token={token}");
+        let app: axum::Router = router_with_gate(st.clone()).with_state(st.clone());
+        let paths = [
+            "/trimcon",
+            "/music/api/v1",
+            "/music/api/v1/",
+            "/api/v1/check-update",
+            "/music/api/v1/check-update",
+            "/music/api/v1/initialization/state",
+            "/music/api/v1/sys/config",
+            "/music/api/v1/sys/info",
+            "/music/api/v1/user/logout",
+            "/music/api/v1/track/list",
+            "/music/api/v1/playlist/all",
+        ];
+        for p in paths {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(p)
+                .header("Cookie", &cookie)
+                .body(Body::empty())
+                .expect("造请求");
+            let resp = app.clone().oneshot(req).await.expect("router 应可用");
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.expect("读 body").to_bytes();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            assert_eq!(status, StatusCode::OK, "{p} 关闭后仍是 HTTP 200 信封");
+            assert_eq!(code(&v), 404, "{p} 应回 code 404，实际 {v}");
+            assert_eq!(msg(&v), "compat disabled", "{p} msg 不对：{v}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 设置页保存 `fnosCompat=false` → `ops.update_settings` 落库 → `apply_settings`
+    /// 即时生效（无需重启）；再打开立即恢复。同时验证主 API `get_settings`
+    /// 回读的是同一个键。
+    #[tokio::test]
+    async fn fnos_compat_toggle_persists_and_takes_effect_immediately() {
+        let h = harness("compat-toggle").await;
+        assert!(h.st.fnos_compat(), "默认开启");
+        assert_eq!(code(&h.get("/music/api/v1/sys/config").await), 0, "开启时 sys/config 正常");
+
+        let mut body = serde_json::Map::new();
+        body.insert("fnosCompat".into(), serde_json::json!(false));
+        let saved = h.st.ops.update_settings(&body).expect("保存 fnosCompat 应成功");
+        assert!(!saved.fnos_compat);
+        h.st.apply_settings(&saved);
+        assert!(!h.st.fnos_compat(), "apply_settings 后即时生效");
+        assert!(!h.st.settings().fnos_compat, "落库后的 settings 回读为 false");
+
+        let v = h.get("/music/api/v1/sys/config").await;
+        assert_eq!(code(&v), 404, "关闭后 sys/config 回 code 404：{v}");
+        assert_eq!(msg(&v), "compat disabled");
+        let v = h.get("/music/api/v1/track/list").await;
+        assert_eq!(code(&v), 404);
+
+        let mut body = serde_json::Map::new();
+        body.insert("fnosCompat".into(), serde_json::json!(true));
+        let saved = h.st.ops.update_settings(&body).expect("重新开启应成功");
+        h.st.apply_settings(&saved);
+        assert!(h.st.fnos_compat());
+        assert_eq!(code(&h.get("/music/api/v1/sys/config").await), 0, "重新开启后立即恢复");
+    }
+
+    /// `-no-compat`（cfg.fnos_compat=false）是硬闸：即便库里 `fnosCompat=true`，
+    /// `apply_settings` 也不能把它打开。
+    #[tokio::test]
+    async fn no_compat_cli_flag_overrides_saved_setting() {
+        let mut cfg = tmp_cfg("no-compat-flag");
+        cfg.fnos_compat = false;
+        let dir = cfg.data_dir.clone();
+        let st = Arc::new(crate::state::AppState::boot(cfg).await.expect("boot 应成功"));
+        let mut s = st.settings();
+        s.fnos_compat = true;
+        st.apply_settings(&s);
+        assert!(!st.fnos_compat(), "-no-compat 必须压过库里的 true");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

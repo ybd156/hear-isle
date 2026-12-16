@@ -77,6 +77,9 @@ pub fn General() -> impl IntoView {
     let set = move |key: &'static str, val: serde_json::Value| {
         patch(s, key, val);
     };
+    // 服务端以 `-no-compat` 启动时，兼容层被硬闸关死，设置页的开关应显示为
+    // 关闭且不可点（保存成 true 也不会生效）。
+    let fnos_forced_off = move || resp.get().map(|r| !r.fnos_compat_effective).unwrap_or(false);
 
     // t158：每个下拉的「当前值」都同时读 `settings_err`——保存被服务端拒绝时
     // 这个信号会变，`prop:value` 与选项列表随之重算，把 DOM 拉回服务端值，
@@ -254,9 +257,36 @@ pub fn General() -> impl IntoView {
                     <input id="st-general-10"
                         type="checkbox"
                         prop:checked=move || s.settings.get().autosave_preview
-                        on:change=move |ev| set("autosavePreview", serde_json::json!(event_target_checked(&ev)))
+                        on:change=move |ev| set("autosave_preview", serde_json::json!(event_target_checked(&ev)))
                     />
                 </div>
+            </section>
+
+            <section class="ty-card">
+                <h2>"飞牛（fnOS）对接"</h2>
+                <div class="ty-field">
+                    <label for="st-general-fnos">"飞牛（fnOS）兼容模式"</label>
+                    <input id="st-general-fnos"
+                        type="checkbox"
+                        disabled=move || fnos_forced_off()
+                        prop:checked=move || s.settings.get().fnos_compat && !fnos_forced_off()
+                        on:change=move |ev| {
+                            let on = event_target_checked(&ev);
+                            settings_logic::save_keyed_msg(
+                                s,
+                                "fnosCompat",
+                                serde_json::json!({ "fnosCompat": on }),
+                                "已保存，即时生效",
+                            );
+                        }
+                    />
+                </div>
+                <p class="dim small">
+                    "开启后提供飞牛 fnOS 音乐 App 的兼容接口（/music/api/v1/*、/trimcon、/api/v1/check-update 等），供飞牛 NAS 上的听鱼客户端直接连接；关闭后这些接口统一返回 404，Subsonic 与网页端不受影响。改动即时生效，无需重启；若服务以 -no-compat 启动，则此处保持关闭。"
+                </p>
+                <Show when=move || fnos_forced_off() fallback=|| ()>
+                    <p class="ty-warn">"当前服务以 -no-compat 启动，飞牛兼容模式被强制关闭，此处无法开启。"</p>
+                </Show>
             </section>
 
             <section class="ty-card">

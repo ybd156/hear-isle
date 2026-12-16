@@ -862,7 +862,7 @@ td.num,
 .tracks thead tr,
 .tracks tbody tr {
   display: grid;
-  grid-template-columns: var(--track-cols, 44px minmax(0, 2.4fr) minmax(0, 1.3fr) 64px 128px);
+  grid-template-columns: var(--track-cols, 52px minmax(0, 2.4fr) minmax(0, 1.3fr) 64px 128px);
   align-items: center;
   column-gap: 10px;
   padding-inline: 8px;
@@ -914,7 +914,12 @@ td.num,
   align-items: center;
   justify-content: flex-end;
   gap: 4px;
-  overflow: visible;
+  /* 覆盖 components.css / responsive.css 里按旧表格写的 width / padding：
+     列宽只由上面的网格轨道决定，格子不再自带宽度，否则内容被挤出轨道压到标题列。 */
+  width: auto;
+  min-width: 0;
+  padding: 0;
+  overflow: hidden;
 }
 
 .tracks .idx .icon-btn.mini {
@@ -949,9 +954,40 @@ td.num,
   align-items: center;
   justify-content: flex-end;
   gap: 2px;
-  overflow: visible;
+  /* 同上：旧规则 .tracks td.act{width:88px;padding-right:8px} 以及
+     components.css 按旧 8 列序号写的 nth-child(5/6/7){width:1%} 会把操作格压成一条，
+     按钮从格子左侧溢出盖住「时长 / 源」两列。这里把格子和按钮都收回轨道内。 */
+  width: auto;
+  min-width: 0;
+  padding: 0;
+  overflow: hidden;
   opacity: 0;
   transition: opacity var(--dur-1) var(--ease-ios);
+}
+
+.tracks-wrap:not([data-kind]) .tracks thead th:nth-child(n),
+.tracks-wrap:not([data-kind]) .tracks tbody td:nth-child(n) {
+  width: auto;
+  padding-left: 0;
+  padding-right: 0;
+}
+
+.tracks td.act .icon-btn {
+  min-width: 24px;
+  width: 24px;
+  min-height: 24px;
+  padding: 0;
+}
+
+.tracks td.act .icon-btn .ico {
+  width: 16px;
+  height: 16px;
+}
+
+.tracks td.act .btn + .btn,
+.tracks td.act .icon-btn + .btn,
+.tracks td.act .btn + .icon-btn {
+  margin-left: 0;
 }
 
 .tracks tbody tr:hover td.act,
@@ -975,7 +1011,7 @@ td.num,
 
   .tracks thead tr,
   .tracks tbody tr {
-    grid-template-columns: 40px minmax(0, 1fr) 56px 88px;
+    grid-template-columns: 52px minmax(0, 1fr) 56px 104px;
   }
 
   .tracks .col-artist,
@@ -1056,6 +1092,9 @@ mark {
   }
 }
 /* ── 歌单标签（备注里的 #hashtag / 曲目流派） ───────────────────── */
+.pl-back {
+    margin: 0 0 var(--sp-3, 12px);
+}
 .pl-tags {
     display: flex;
     flex-wrap: wrap;

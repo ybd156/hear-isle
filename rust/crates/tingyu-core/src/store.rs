@@ -619,6 +619,29 @@ impl Db {
         out
     }
 
+    /// 最近播放的**完整曲目**：在同一把读锁里把历史倒序解析成 `Track`，
+    /// 找不到的曲目（已从库中删除）直接跳过。顺序、重复与 [`Db::history`]
+    /// 完全一致（同一首歌连播多次就有多条），只是省掉了逐条按 id 再查的开销。
+    pub fn history_tracks(&self, user: &str, limit: usize) -> Vec<Track> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let inner = self.read();
+        let mut out = Vec::with_capacity(limit.min(inner.data.history.len()));
+        for h in inner.data.history.iter().rev() {
+            if !user.is_empty() && h.user != user {
+                continue;
+            }
+            if let Some(&i) = inner.by_id.get(&h.track_id) {
+                out.push(inner.data.tracks[i].clone());
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     // ---- 在线曲目 → 本地文件（Go 版 `SetOnlineRef` / `LocalTrackForOnline`
     //      / `BackfillOnlineRefs`，语义逐条对齐） ----
     //
@@ -1624,5 +1647,47 @@ mod tests {
         assert_eq!(db.plays_last_24h(now + 45 * 3600), 2, "窗口是滚动的，不是'只看最新一次'");
         // 累计口径不受窗口影响。
         assert_eq!(db.play_stat("a").map(|s| s.plays), Some(4));
+    }
+
+    /// 批量历史曲目：一次解析成完整 Track，顺序/重复/用户过滤与 `history()` 一致，
+    /// 已从库中删除的曲目跳过，limit 截断在「取到 N 首曲目」而不是「扫过 N 条记录」。
+    #[test]
+    fn history_tracks_resolves_order_duplicates_and_skips_missing() {
+        let dir = tmpdir("hist-tracks");
+        let db = Db::open(&dir).unwrap();
+        db.upsert_track(track("a", "甲", "专辑", "一", 100));
+        db.upsert_track(track("b", "乙", "专辑", "二", 100));
+        let mk = |id: &str, user: &str, at: i64| HistoryEntry {
+            track_id: id.into(),
+            at,
+            source: "web".into(),
+            user: user.into(),
+            ..Default::default()
+        };
+        db.add_history(mk("a", "admin", 1));
+        db.add_history(mk("b", "admin", 2));
+        db.add_history(mk("a", "admin", 3));
+        db.add_history(mk("b", "guest", 4));
+        db.add_history(mk("gone", "admin", 5));
+
+        let ids = |v: Vec<Track>| v.into_iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(ids(db.history_tracks("admin", 10)), vec!["a", "b", "a"]);
+        assert_eq!(ids(db.history_tracks("guest", 10)), vec!["b"]);
+        assert_eq!(ids(db.history_tracks("admin", 2)), vec!["a", "b"]);
+        assert!(db.history_tracks("admin", 0).is_empty());
+        // 空用户 = 不过滤（与 history() 的约定一致）。
+        assert_eq!(ids(db.history_tracks("", 10)), vec!["b", "a", "b", "a"]);
+        // 顺序与逐条接口完全一致。
+        let entry_ids: Vec<String> = db
+            .history("admin", 10)
+            .into_iter()
+            .map(|h| h.track_id)
+            .filter(|id| id != "gone")
+            .collect();
+        assert_eq!(entry_ids, vec!["a", "b", "a"]);
+        // 完整 Track（不是只有 id）。
+        let first = db.history_tracks("admin", 1);
+        assert_eq!(first[0].title, "一");
+        assert_eq!(first[0].artist, "甲");
     }
 }

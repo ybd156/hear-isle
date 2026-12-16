@@ -59,6 +59,9 @@ pub struct AppState {
     pub logins: LoginGuard,
     weak_admin: AtomicBool,
     restart: AtomicBool,
+    /// 飞牛（fnOS）兼容层当前是否生效：`cfg.fnos_compat && settings.fnos_compat`。
+    /// 进程配置 `-no-compat` / `SY_FNOS_COMPAT=0` 优先级最高，设置页只能在其为真时开关。
+    fnos_compat: AtomicBool,
     pub started_at: i64,
 }
 
@@ -169,6 +172,7 @@ impl AppState {
                 crate::auth::ProxyTrust::disabled()
             }
         };
+        let fnos_compat = cfg.fnos_compat && db.settings().fnos_compat;
         let st = Self {
             proxy,
             lib: Library::new(db.clone()),
@@ -187,6 +191,7 @@ impl AppState {
             logins: LoginGuard::new(),
             weak_admin: AtomicBool::new(false),
             restart: AtomicBool::new(false),
+            fnos_compat: AtomicBool::new(fnos_compat),
             started_at: crate::util::now_unix(),
             scanner,
             db,
@@ -499,6 +504,18 @@ impl AppState {
 
     pub fn settings(&self) -> Settings {
         self.db.settings()
+    }
+
+    /// 飞牛（fnOS）兼容层当前是否生效（设置页可热切换，进程配置可强制关闭）。
+    pub fn fnos_compat(&self) -> bool {
+        self.fnos_compat.load(Ordering::Relaxed)
+    }
+
+    /// 设置写入后把「飞牛兼容模式」立即作用到活着的进程。
+    /// 进程启动时用 `-no-compat` / `SY_FNOS_COMPAT=0` 关掉的情况下保持关闭。
+    pub fn apply_settings(&self, s: &Settings) {
+        self.fnos_compat
+            .store(self.cfg.fnos_compat && s.fnos_compat, Ordering::Relaxed);
     }
 
     pub fn set_weak_admin(&self, weak: bool) {

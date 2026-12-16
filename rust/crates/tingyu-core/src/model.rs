@@ -296,6 +296,12 @@ pub struct Settings {
     /// 全局限速（KB/s），0 = 不限。
     #[serde(rename = "downloadRateKbps", default)]
     pub download_rate_kbps: i32,
+
+    /// 飞牛（fnOS）音乐 App 兼容层开关（`/music/api/v1/*` 等）。
+    /// 默认开启；启动参数 `-no-compat` / 环境变量 `SY_FNOS_COMPAT=0` 仍可强制关闭
+    /// （配置层关闭时这里的值不生效，以进程配置为准）。
+    #[serde(rename = "fnosCompat", default = "default_true")]
+    pub fnos_compat: bool,
 }
 
 /// Go 侧 `applySettingsDefaults` 对缺失的 `preferFormat` 补的是 `"flac"`。
@@ -303,6 +309,10 @@ pub struct Settings {
 /// 表现为「升级后音质偏好被重置」。
 fn default_prefer_format() -> String {
     "flac".into()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// 与 `tingyu_core::online::downloads::DEFAULT_CONCURRENCY` 对齐（3）。
@@ -338,6 +348,7 @@ impl Default for Settings {
             scrape_fields: Vec::new(),
             download_concurrency: default_download_concurrency(),
             download_rate_kbps: 0,
+            fnos_compat: true,
         }
     }
 }
@@ -623,8 +634,20 @@ mod tests {
         let j = serde_json::to_string(&s).unwrap();
         assert!(j.contains("\"autosave_preview\":false"));
         assert!(j.contains("\"scanInterval\":\"0\""));
+        assert!(j.contains("\"fnosCompat\":true"), "飞牛兼容模式默认开启：{j}");
         let back: Settings = serde_json::from_str(&j).unwrap();
         assert_eq!(back.trash_days, 30);
+        assert!(back.fnos_compat);
+    }
+
+    #[test]
+    fn settings_without_fnos_compat_defaults_to_true() {
+        // 老库 / 老客户端不带该键时按默认开启处理，升级后行为不变。
+        let back: Settings = serde_json::from_str("{\"trashDays\":7}").unwrap();
+        assert!(back.fnos_compat);
+        assert_eq!(back.trash_days, 7);
+        let off: Settings = serde_json::from_str("{\"fnosCompat\":false}").unwrap();
+        assert!(!off.fnos_compat);
     }
 
     #[test]

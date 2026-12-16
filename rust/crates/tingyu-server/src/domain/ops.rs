@@ -371,6 +371,7 @@ impl Ops {
                     }
                     s.download_rate_kbps = v as i32;
                 }
+                "fnosCompat" => s.fnos_compat = truthy(val),
                 "scrapeFields" => {
                     s.scrape_fields = val
                         .as_array()

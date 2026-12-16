@@ -407,35 +407,49 @@
 
 .ty-tabs {
     display: flex;
+    flex-wrap: wrap;
     gap: var(--sp-1);
     border-bottom: 1px solid var(--line);
     overflow-x: auto;
+}
+
+/* 设置页：tab 条吸顶，滚动时也始终看得见「在哪个标签」 */
+.ty-page > .ty-tabs {
+    position: sticky;
+    top: calc(var(--sp-6) * -1);
+    z-index: var(--z-sticky);
+    background: var(--surface);
+    padding: var(--sp-2) 0;
+    margin-top: calc(var(--sp-2) * -1);
 }
 
 .ty-tab {
     display: inline-flex;
     align-items: center;
     gap: var(--sp-2);
-    height: 38px;
+    height: 36px;
     padding: 0 var(--sp-3);
-    border: 0;
-    border-bottom: 2px solid transparent;
-    background: transparent;
+    border: 1px solid var(--line);
+    border-radius: var(--r-pill);
+    background: var(--surface-raised);
     color: var(--content-secondary);
     font: inherit;
     font-size: 0.8125rem;
     text-decoration: none;
     cursor: pointer;
     white-space: nowrap;
+    transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
 .ty-tab:hover {
     color: var(--content);
+    border-color: var(--accent-ring);
 }
 
 .ty-tab.active {
     color: var(--accent);
-    border-bottom-color: var(--accent);
+    border-color: var(--accent-ring);
+    background: var(--accent-wash-strong);
     font-weight: 600;
 }
 
@@ -765,10 +779,21 @@
 /* ---------- 设置 ---------- */
 
 .ty-settings {
-    display: flex;
-    flex-direction: column;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
+    align-items: start;
     gap: var(--sp-4);
-    max-width: 760px;
+    max-width: none;
+    min-width: 0;
+}
+
+/* 非卡片子元素（错误条、加载态、日志框等）横跨整行 */
+.ty-settings > :not(.ty-card) {
+    grid-column: 1 / -1;
+}
+
+.ty-settings > .ty-card {
+    min-width: 0;
 }
 
 .ty-card {

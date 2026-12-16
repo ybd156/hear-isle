@@ -11,11 +11,33 @@ use crate::util::{enc, fmt_dur, img_src};
 use crate::components::state_view::{self, StateView, ViewState};
 use crate::views::{Empty, ErrLine, PageHead, Spinner};
 
-fn preview(url: &str) {
-    if let Some(a) = crate::player::audio() {
-        a.set_src(url);
-        let _ = a.play();
+/// 在线曲目试听：构造成虚拟 Track 交给播放队列，让播放条与队列状态一起刷新。
+fn play_online(it: &OnlineItem) {
+    let source = it.source.trim().to_string();
+    let oid = it.id.trim().to_string();
+    if source.is_empty() || oid.is_empty() {
+        crate::state::toast_err("在线曲目缺少来源或 ID");
+        return;
     }
+    let duration = if it.duration > 0 {
+        it.duration
+    } else {
+        it.duration_s.round() as i64
+    };
+    let t = crate::api::Track {
+        id: format!("online:{source}:{oid}"),
+        path: String::new(),
+        title: it.name.clone(),
+        artist: it.singer.clone(),
+        album: it.album.clone(),
+        duration,
+        format: it.ext.trim().trim_start_matches('.').to_string(),
+        online_source: source,
+        online_id: oid,
+        online_cover: it.cover.clone(),
+        ..Default::default()
+    };
+    store().play_list(vec![t], 0);
 }
 
 /// 搜索结果行上那枚「实际音质」小字。
@@ -103,7 +125,7 @@ fn OnlineRow(
                                     if let Some(msg) = r.notice() {
                                         crate::state::toast(&msg);
                                     }
-                                    preview(&r.url);
+                                    play_online(&it);
                                 }
                                 Err(e) => crate::state::toast_err(&e),
                             }

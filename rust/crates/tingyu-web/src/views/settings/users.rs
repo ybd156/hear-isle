@@ -23,16 +23,23 @@ pub fn Users() -> impl IntoView {
     let share_ttl = RwSignal::new("0".to_string());
 
     let reload = move || {
+        // 用户列表与分享列表互不依赖，并发请求。
+        let bar = crate::logic::par::Barrier::new(2, move || loading.set(false));
+        let b = bar.clone();
         spawn_local(async move {
             match api::users().await {
                 Ok(v) => users.set(v.items),
                 Err(e) => err.set(e),
             }
+            b.finish();
+        });
+        let b = bar.clone();
+        spawn_local(async move {
             match api::shares().await {
                 Ok(v) => shares.set(v.items),
                 Err(e) => err.set(e),
             }
-            loading.set(false);
+            b.finish();
         });
     };
 

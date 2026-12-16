@@ -280,6 +280,23 @@ pub async fn history(
     Ok(ok(json!({"items": items})))
 }
 
+/// `GET /api/history/tracks?limit=N` —— 最近播放的完整曲目列表。
+///
+/// 与 `/api/history` 的区别：直接带出完整 `Track`（顺序、重复一致，已删除的
+/// 曲目跳过），让「最近播放」页一次请求拿全，不再逐条打 `/api/track/{id}`。
+pub async fn history_tracks(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    let ctx = auth(&st, &headers, &method, &q)?;
+    let limit = crate::util::q_int_opt(&q, "limit").unwrap_or(50).clamp(1, 200);
+    let items = st.db.history_tracks(&ctx.user, limit as usize);
+    let total = items.len();
+    Ok(ok(json!({"items": items, "total": total})))
+}
+
 pub async fn add_history(
     State(st): State<St>,
     headers: HeaderMap,

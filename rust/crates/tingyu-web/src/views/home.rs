@@ -109,29 +109,53 @@ pub fn Home() -> impl IntoView {
         let _ = s.reload.get();
         loading.set(true);
         order.set(prefs::home_cards_shown());
+        // 6 个请求互不依赖：并发发出，全部回来后关 loading。
+        // 原来串行 await，任一接口慢都会把整页拖在「加载中」。
+        let bar = crate::logic::par::Barrier::new(6, move || loading.set(false));
+        let b = bar.clone();
         leptos::task::spawn_local(async move {
             match crate::api::stats().await {
                 Ok(v) => stats.set(v),
                 Err(e) => err.set(e),
             }
+            b.finish();
+        });
+        let b = bar.clone();
+        leptos::task::spawn_local(async move {
             match library::albums("?sort=recent&limit=12").await {
                 Ok(v) => albums.set(v),
                 Err(e) => err.set(e),
             }
+            b.finish();
+        });
+        let b = bar.clone();
+        leptos::task::spawn_local(async move {
             match crate::api::stats_recent(RAIL_N).await {
                 Ok(v) => recents.set(v),
                 Err(e) => err.set(e),
             }
+            b.finish();
+        });
+        let b = bar.clone();
+        leptos::task::spawn_local(async move {
             match crate::api::stats_top(RAIL_N, "30d").await {
                 Ok(v) => top.set(v),
                 Err(e) => err.set(e),
             }
+            b.finish();
+        });
+        let b = bar.clone();
+        leptos::task::spawn_local(async move {
             cont.set(crate::persist::saved_tracks(CONTINUE_N).await);
+            b.finish();
+        });
+        let b = bar.clone();
+        leptos::task::spawn_local(async move {
             match library::favorites().await {
                 Ok(v) => favs.set(v.into_iter().take(8).collect()),
                 Err(e) => err.set(e),
             }
-            loading.set(false);
+            b.finish();
         });
     });
 

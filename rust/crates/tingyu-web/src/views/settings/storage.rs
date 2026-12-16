@@ -24,11 +24,18 @@ pub fn Storage() -> impl IntoView {
     let min_age = RwSignal::new("60".to_string());
 
     let reload = move || {
+        // 根目录 / 回收站 / 备份 / 缓存互不依赖，并发请求（原来串行 4 次）。
+        let bar = crate::logic::par::Barrier::new(4, move || loading.set(false));
+        let b = bar.clone();
         spawn_local(async move {
             match api::roots().await {
                 Ok(v) => roots.set(v.items),
                 Err(e) => err.set(e),
             }
+            b.finish();
+        });
+        let b = bar.clone();
+        spawn_local(async move {
             match api::trash().await {
                 Ok(v) => {
                     trash_total.set(v.total_txt);
@@ -36,6 +43,10 @@ pub fn Storage() -> impl IntoView {
                 }
                 Err(e) => err.set(e),
             }
+            b.finish();
+        });
+        let b = bar.clone();
+        spawn_local(async move {
             match api::backup_list().await {
                 Ok(v) => {
                     backup_dir.set(v.dir);
@@ -43,11 +54,15 @@ pub fn Storage() -> impl IntoView {
                 }
                 Err(e) => err.set(e),
             }
+            b.finish();
+        });
+        let b = bar.clone();
+        spawn_local(async move {
             match api::cache_stats().await {
                 Ok(v) => cache.set(Some(v)),
                 Err(e) => err.set(e),
             }
-            loading.set(false);
+            b.finish();
         });
     };
 

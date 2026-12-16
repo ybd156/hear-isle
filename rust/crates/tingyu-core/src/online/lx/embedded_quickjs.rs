@@ -268,9 +268,10 @@ fn worker(rx: Receiver<Cmd>) {
                         let _ = reply.send(Ok(inited));
                     }
                     Err(e) => {
-                        // 装载失败：旧会话不可信（可能是同一 Runtime 的半初始化状态），丢掉。
-                        session = None;
-                        loaded_key.clear();
+                        // 装载失败只影响这次新脚本：`ProbeSession::load` 每次都建全新的
+                        // Runtime/Context，失败不会污染已装载的旧会话。旧会话必须保留——
+                        // 以前这里把 session 清成 None，一次坏脚本探测（list_script）或
+                        // 并发装载失败就会让下一次 invoke 报「内嵌引擎里没有已装载的脚本」。
                         let _ = reply.send(Err(e));
                     }
                 }
@@ -314,8 +315,8 @@ fn worker(rx: Receiver<Cmd>) {
                             loaded_key = key;
                         }
                         Err(e) => {
-                            session = None;
-                            loaded_key.clear();
+                            // 同 Cmd::Load：失败的只是一次全新装载，保留旧会话，
+                            // 后续同脚本的 Run 会按 loaded_key 不匹配重新装载。
                             let _ = reply.send(Err(e));
                             continue;
                         }
@@ -422,5 +423,68 @@ lx.on(lx.EVENT_NAMES.request, () => Promise.resolve('x'));
         be.load("mini.js", MINI).expect("first");
         be.load("mini.js", MINI).expect("second");
         assert!(be.inited().is_some());
+    }
+
+    /// 回归：一次失败的装载（例如 `/api/lx/scripts` 探测坏脚本）不能把已装载的
+    /// 会话清空，否则下一次 invoke 会报「内嵌引擎里没有已装载的脚本」。
+    #[test]
+    fn failed_load_keeps_previous_session() {
+        let be = RquickjsBackend::new();
+        be.load("mini.js", MINI).expect("load good");
+        let err = be.load("bad.js", "this is not js (((").unwrap_err();
+        assert!(err.contains("脚本执行失败") || err.contains("垫片"), "{err}");
+        let req = HostRequest {
+            action: "musicUrl".to_string(),
+            source: "kw".to_string(),
+            info: Some(json!({ "musicInfo": { "hash": "cafe" } })),
+            ..Default::default()
+        };
+        let out = be.invoke(&req).expect("旧会话应仍然可派发");
+        assert_eq!(out, json!("http://kw.example.test/cafe.mp3"));
+        // 坏脚本之后仍能正常换成另一份好脚本（load_and_invoke 懒装载）。
+        let alt = MINI.replace("kw.example.test", "alt.example.test");
+        let out = be
+            .load_and_invoke("alt.js", &alt, &req)
+            .expect("load_and_invoke 应重新装载");
+        assert_eq!(out, json!("http://alt.example.test/cafe.mp3"));
+    }
+
+    /// 回归：多路并发 load_and_invoke 不同脚本时，任何一路都不该拿到
+    /// 「没有已装载的脚本」或另一份脚本的结果。
+    #[test]
+    fn concurrent_load_and_invoke_keeps_scripts_isolated() {
+        let be = Arc::new(RquickjsBackend::new());
+        let alt = MINI.replace("kw.example.test", "alt.example.test");
+        let mut handles = Vec::new();
+        for t in 0..8usize {
+            let be = be.clone();
+            let alt = alt.clone();
+            handles.push(std::thread::spawn(move || {
+                let (name, code, host) = if t % 2 == 0 {
+                    ("mini.js", MINI.to_string(), "kw.example.test")
+                } else {
+                    ("alt.js", alt, "alt.example.test")
+                };
+                for i in 0..12 {
+                    let req = HostRequest {
+                        action: "musicUrl".to_string(),
+                        source: "kw".to_string(),
+                        info: Some(json!({ "musicInfo": { "hash": format!("h{t}-{i}") } })),
+                        ..Default::default()
+                    };
+                    let out = be
+                        .load_and_invoke(name, &code, &req)
+                        .unwrap_or_else(|e| panic!("线程 {t} 第 {i} 次失败：{e}"));
+                    assert_eq!(
+                        out,
+                        json!(format!("http://{host}/h{t}-{i}.mp3")),
+                        "线程 {t} 第 {i} 次拿到了别的脚本的结果"
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("并发线程 panic");
+        }
     }
 }
