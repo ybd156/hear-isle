@@ -115,7 +115,7 @@
      而它后面的 <link rel="modulepreload"> / <link rel="preload" as="fetch"> 在「chunked、无 Content-Length」的响应上
      会与那次模块请求互锁：wasm 一次也不被请求，模块永不完成，页面只剩静态骨架（线上 5/5 复现，首屏 6 秒）。
      t153 的根治是把这两条提示从 dist 产物里剥掉（Trunk.toml 的 post_build hook → strip_preloads.py）；
-     这里保留两件事：① 未挂载时提供可见占位；② 800ms / 3s 各兜底一次（兜底会打一行 `[boot] 走兜底`，
+     这里保留两件事：① 未挂载时提供可见占位；② 3.5s / 9s 各兜底一次（兜底会打一行 `[boot] 走兜底`，
      正常路径下不该看到它）：去掉残留的 preload 提示 → 用带缓存破坏参数的 URL 取字节 →
      **再 import 一份带不同 query 的胶水**（胶水内部会缓存「正在进行的 init」promise，复用同一份模块
      只会拿到那个卡住的 promise）。wasm 的 start 导出在实例化时就会挂载应用，所以新实例照样能渲染。 -->
@@ -153,8 +153,8 @@
       .then(function () { window.__tyBootRescued = tries; })
       .catch(function (e) { window.__tyBootRescueError = String((e && e.message) || e); });
   }
-  setTimeout(rescue, 800);
-  setTimeout(rescue, 3000);
+  setTimeout(rescue, 3500);
+  setTimeout(rescue, 9000);
 })();
 </script>
 </body>
