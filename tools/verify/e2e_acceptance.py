@@ -466,6 +466,81 @@ def probe_network(timeout=6.0):
     return False, "两次外网探测均失败（%s）" % last if "last" in dir() else "外网不可达"
 
 
+# ── 设置项枚举白名单（来源：rust/crates/tingyu-server/src/domain/ops.rs::update_settings）──
+#
+# 为什么要有这张表：连续两轮前端 bug 都是「前端传的取值不在服务端白名单里、保存被 400
+# 拒掉但界面看不出来」——deleteMode 传 trash/direct、previewQuality 传 flac、
+# lyricPrefer 传 local/online。服务端白名单本身是对的，缺的是机器闸门：本表把「哪些值
+# 合法、非法值该报哪句中文」固化成数据，再由 `check_settings_enum()` 逐键打一次
+# 「合法值往返」+「非法值被拒」，前端再传错也会在 e2e 里红。
+#
+# 五列依次是：(键, 一个合法值, 一个非法值, 期望 400 message 里必须出现的中文片段, 来源)
+# message 片段逐字取自 ops.rs，别改成意译——那会把「服务端文案被改」这件事漏掉。
+SETTINGS_ENUM_KEYS = [
+    ("scanInterval", "30m", "5x",
+     "扫描间隔格式不对，最小 1m，例如 30m / 2h，0 表示关闭", "ops.rs:222-232"),
+    ("transcodeBitrate", "192k", "999k",
+     "转码码率只能是 96k/128k/192k/256k/320k", "ops.rs:234-242"),
+    ("transcodeFormat", "aac", "ogg",
+     "转码格式只支持 mp3 / aac", "ops.rs:243-249"),
+    ("preferSource", "netease", "spotify",
+     "优先源只支持 netease/kuwo/migu/qq/kugou", "ops.rs:250-258"),
+    ("preferFormat", "mp3-320", "wav",
+     "音质偏好只支持 flac / mp3-320 / mp3-128 / any", "ops.rs:259-267"),
+    ("previewQuality", "320k", "flac",
+     "试听音质只能是 auto / 320k / 128k", "ops.rs:307-313"),
+    ("lyricPrefer", "netease", "local",
+     "歌词源只能是 auto/netease/qq/kugou/kuwo/migu", "ops.rs:314-325"),
+    ("deleteMode", "file", "trash",
+     "删除方式只能是 ask / lib / file", "ops.rs:326-332"),
+    ("filenameRule", "split", "regex",
+     "文件名解析规则只能是 auto / split / title", "ops.rs:343-349"),
+]
+
+
+def check_settings_enum(ctx):
+    """设置项枚举往返：合法值 PUT 200 且 GET 回读一致；非法值 400 且带该键的中文原因。
+
+    全部直连本机、**不走 `net_assert`**（一次判定）。跑完把开测前读到的原值写回去，
+    不把审计机的设置留在测试值上。
+    """
+    http, rep = ctx["http"], ctx["rep"]
+    auth = {"Authorization": "Bearer " + ctx["token"]} if ctx.get("token") else {}
+    base = (http.get("/api/settings", headers=auth).json() or {}).get("data") or {}
+    before = base.get("settings") or {}
+    try:
+        for key, ok_val, bad_val, want_msg, src in SETTINGS_ENUM_KEYS:
+            # ① 合法值：PUT 200，PUT 回包与 GET 回读都要等于该值
+            r = http.req("PUT", "/api/settings", headers=auth, body={key: ok_val})
+            put_val = ((r.json() or {}).get("data") or {}).get(key)
+            back = ((http.get("/api/settings", headers=auth).json() or {}).get("data") or {}).get("settings") or {}
+            got = back.get(key)
+            good = r.status == 200 and put_val == ok_val and got == ok_val
+            rep.add(
+                "settings",
+                "设置项 %s 合法值 %r 往返（PUT 200 + 回读一致）" % (key, ok_val),
+                PASS if good else FAIL,
+                r.status,
+                "PUT=%s 回包=%r、GET 回读=%r｜合法值清单见 %s" % (r.status, put_val, got, src),
+            )
+            # ② 非法值：400，且 message 必须带该键的中文原因（锁住服务端不被前端带偏）
+            r2 = http.req("PUT", "/api/settings", headers=auth, body={key: bad_val})
+            msg2 = (r2.json() or {}).get("message") or ""
+            bad = r2.status == 400 and want_msg in msg2
+            rep.add(
+                "settings",
+                "设置项 %s 非法值 %r 被拒（400 + 中文原因）" % (key, bad_val),
+                PASS if bad else FAIL,
+                r2.status,
+                "PUT=%s message=%r｜期望 400 且含 %r（%s）"
+                % (r2.status, brief(msg2, 120), want_msg, src),
+            )
+    finally:
+        restore = {k: before[k] for k, *_ in SETTINGS_ENUM_KEYS if k in before}
+        if restore:
+            http.req("PUT", "/api/settings", headers=auth, body=restore)
+
+
 # ---------------------------------------------------------------------------
 # 包完整性闸门（dist / purity）——必须早于所有 UI 类断言
 # ---------------------------------------------------------------------------
@@ -3468,6 +3543,7 @@ def mode_run(args):
         check_web_meta(ctx)
         check_single_instance(ctx)
         check_native(ctx)
+        check_settings_enum(ctx)
         check_login_perf(ctx)
         check_err_semantics(ctx)
         check_ssrf(ctx)

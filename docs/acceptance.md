@@ -2,7 +2,10 @@
 
 > 历史档案：本文的 Go 行号引用指向已移除的 Go 实现，原文见 3bfb1a0（归档复算命令见 docs/README.md）。
 
-> **最新（2026-12-15 15:29 出货件：`target\release\tingyu.exe` 9,766,912 B / mtime 2026-12-15 15:46:45 / sha256[:16] `3E499EBD6BC97DD8`，`BUILD_TARGET_DIR=D:\AItool\rust\target`、`-SkipBuild`）**：
+> **最新（t162：设置项枚举往返进默认断言，debug `tingyu.exe` 35,188,736 B / mtime 2026-12-16 11:23:57，`BUILD_TARGET_DIR=D:\AItool\rust\target`、`-SkipBuild`）**：
+> `TOTAL=167 PASS=162 FAIL=0 SKIP=5 RETRIED=0 FLAKY_FAIL=0`（64.3s）→ **`RESULT: PASS`**。新增 `settings` 组 **18 行**（§3.14，9 个枚举键 ×「合法值往返」+「非法值被拒」）：合法值 `PUT /api/settings` → 200 且 `GET /api/settings` 回读一致；非法值 → 400 且 message **逐字**含该键的中文原因——`deleteMode=trash`、`previewQuality=flac`、`lyricPrefer=local` 这三个正是今晚前端踩过的值，现在传错会直接红。`GIT_DIRTY_COUNT=2`。
+>
+> **前一轮（2026-12-15 15:29 出货件：`target\release\tingyu.exe` 9,766,912 B / mtime 2026-12-15 15:46:45 / sha256[:16] `3E499EBD6BC97DD8`，`BUILD_TARGET_DIR=D:\AItool\rust\target`、`-SkipBuild`）**：
 > `TOTAL=149 PASS=143 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（67.8s）→ **`RESULT: PASS`**；`web-meta` 组 `[PASS] 内嵌 dist == 磁盘 dist`（`index 14,499 / 34FCA1C177530844`、`js 54,799 / CE6BD94159BC2E7B`、`wasm 2,488,915 / 1BF1CAB65EA55227`，`trunk build --release` 15:43:12）；`PURITY|files=55|handlers=207|hits=0`；`cargo test -p tingyu-server` **336 passed / 0 failed / 4 ignored**；`cargo build --release -p tingyu-server` **0 warning**。
 > 这一版包含白天追加的 t120–t144（鉴权外壳、占位图、歌词双行与偏移、搜索历史、移动端、睡眠定时、首页三段、下载中心全局控件、曲库导出/导入、设置页重排与内联错误、Blob 预取、`/api/tracks` 序列化 19.36→6.90ms 且响应体逐字节不变）。逐项见 `docs/ui-acceptance-2026-12-15.md` §十。
 >
@@ -114,7 +117,7 @@ pwsh -NoProfile -File tools\verify\run-e2e.ps1 -SkipBuild -CleanStale
 
 ---
 
-## 3. 断言矩阵与逐项结果（t11 快照 47 条 → t33 基线 65 条 → 收口 97 条 → t37/t47 复核 102 条 → t56 复验 115 条 → t66 121 条 → t78 包完整性闸门 129 条 → t81 纯净度并入默认 128 条 → t91 恒定行 129 条 → t97 SSRF 9 条 138 条 → t97 追加 SVG 4 条 142 条 → t113 release 交付 144 条 → t136 LX 码率判据 6 条 149 条）
+## 3. 断言矩阵与逐项结果（t11 快照 47 条 → t33 基线 65 条 → 收口 97 条 → t37/t47 复核 102 条 → t56 复验 115 条 → t66 121 条 → t78 包完整性闸门 129 条 → t81 纯净度并入默认 128 条 → t91 恒定行 129 条 → t97 SSRF 9 条 138 条 → t97 追加 SVG 4 条 142 条 → t113 release 交付 144 条 → t136 LX 码率判据 6 条 149 条 → t162 设置项枚举 18 条 167 条）
 
 标记：**PASS** 契约满足；**FAIL** 契约被违反；**SKIP** 环境/素材不具备（原因见第 4 节）。
 
@@ -409,6 +412,30 @@ if ($v.Count -ne 1 -or $v[0] -ne 'nosniff') { $fail += 1 }   # 计数必须 == 1
 **为什么 fixture 是 5 MB / 声明 3600 秒**：`stream.rs` 的 `check_playable` 里**体积判据先于码率判据**——`min_bytes>0 && size < min_bytes` 会先说「直链只有 N KB，多半不是整首」（`:273`），只有体积过了才轮到 `kbps < min_kbps`（`:281`）。实测 8 KB 与 200 KB 都被体积判据拦下（`min_bytes` 在运行中的值显然是几百 KB 量级，尽管源码里默认 `0`、`with_limits` 全仓无调用点）；改成 5 MB + `duration=3600` 后 `bytes*8/(duration*1000) ≈ 11 kbps < 64`，两条判据同时满足，才落到码率那一支。**这条次序本身就是结论**：以后要给码率判据造证据，不能只调「小文件」，得同时让体积过门、时长够长。
 
 **SKIP 口径**：宿主起不来（第 3 条）或 message 仍停在查源阶段（第 4 条）时，第 5 条记 SKIP 并在 detail 写明「未命中说明探测/门槛分支没走到」；`RESULT` 不受影响，但**不许**把 SKIP 当通过。
+
+### 3.14 设置项枚举往返（settings，18 行 = 9 键 × 2；t162 落地）
+
+> **为什么加这组**：连续两轮前端 bug 都是同一形状——前端传的取值不在服务端白名单里，保存被 400 拒掉，但界面看不出来（`deleteMode` 传 `trash`/`direct`、`previewQuality` 传 `flac`、`lyricPrefer` 传 `local`/`online`）。服务端白名单一直是对的，缺的是机器闸门。
+>
+> 白名单来源：`rust/crates/tingyu-server/src/domain/ops.rs::update_settings`（`:218` 起）。脚本里固化成常量表 `SETTINGS_ENUM_KEYS`（`tools/verify/e2e_acceptance.py`，四列：键 / 合法值 / 非法值 / 期望 message 片段 + 来源行号），并由 `check_settings_enum(ctx)` 逐键执行。**全部直连本机、不走 `net_assert`**：这是本机契约，一次判定。测完把开测前 `GET /api/settings` 读到的原值写回，不留测试值。
+
+| 键 | 合法值（PUT 200 + `GET /api/settings` 回读一致） | 非法值（PUT 400 + message 逐字含中文原因） | 来源 |
+| --- | --- | --- | --- |
+| `scanInterval` | `30m` | `5x` → `扫描间隔格式不对，最小 1m，例如 30m / 2h，0 表示关闭` | `ops.rs:222-232` |
+| `transcodeBitrate` | `192k` | `999k` → `转码码率只能是 96k/128k/192k/256k/320k` | `ops.rs:234-242` |
+| `transcodeFormat` | `aac` | `ogg` → `转码格式只支持 mp3 / aac` | `ops.rs:243-249` |
+| `preferSource` | `netease` | `spotify` → `优先源只支持 netease/kuwo/migu/qq/kugou` | `ops.rs:250-258` |
+| `preferFormat` | `mp3-320` | `wav` → `音质偏好只支持 flac / mp3-320 / mp3-128 / any` | `ops.rs:259-267` |
+| `previewQuality` | `320k` | `flac` → `试听音质只能是 auto / 320k / 128k` | `ops.rs:307-313` |
+| `lyricPrefer` | `netease` | `local` → `歌词源只能是 auto/netease/qq/kugou/kuwo/migu` | `ops.rs:314-325` |
+| `deleteMode` | `file` | `trash` → `删除方式只能是 ask / lib / file` | `ops.rs:326-332` |
+| `filenameRule` | `split` | `regex` → `文件名解析规则只能是 auto / split / title` | `ops.rs:343-349` |
+
+**两条判据的写法（别改）**：
+1. 合法值必须**同时**满足「`PUT` 回包里的 `data.<key>` 等于该值」和「重新 `GET /api/settings` 的 `data.settings.<key>` 等于该值」——只验 PUT 会漏掉「写进去但没持久化/序列化改名」这类问题（`model.rs:238` 起那批字段名与 Go 逐字对齐，`autosave_preview` 还故意保持了下划线命名）。
+2. 非法值的 message 片段是**逐字**取自 `ops.rs` 的，不允许意译或只比「400」。这样服务端文案被改动时也会红——文案是前端唯一能展示给用户的原因，它退化成「参数错误」就等于没有护栏。
+>
+**`RESULT` 口径**：这 18 行是 FAIL 级别（不是 SKIP）。真跑红通常意味着两件事之一：服务端白名单被改窄/改宽（前端会跟着坏），或 `GET /api/settings` 的回读路径变了（前端设置页会读不到值）。
 
 ## 4. SKIP 项（环境/素材原因，非缺陷）
 
