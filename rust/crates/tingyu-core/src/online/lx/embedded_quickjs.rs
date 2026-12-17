@@ -303,36 +303,31 @@ fn worker(rx: Receiver<Cmd>) {
                 reply,
                 cancel,
             } => {
-                if cancel.load(Ordering::Relaxed) {
-                    continue;
-                }
-                let key = format!("{name}#{}", short_hash(&code));
-                if !(session.is_some() && key == loaded_key) {
-                    match ProbeSession::load(&code) {
-                        Ok(s) => {
+                // 每个 Run 在独立线程里建自己的 Runtime/Context：
+                // 单线程串行时一个脚本的慢 HTTP 会把后面所有脚本一起拖到外层超时，
+                // 表现成「全部自定义源超时」。独立线程 + deadline 感知的 __http
+                // 让每个脚本各自在预算内跑，超时也只影响它自己。
+                let spawned = std::thread::Builder::new()
+                    .name("tingyu-lx-run".to_string())
+                    .spawn(move || {
+                        if cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let out = (|| -> Result<Value, String> {
+                            let s = ProbeSession::load(&code)?;
                             let _ = s.pump(64);
-                            session = Some(s);
-                            loaded_key = key;
-                        }
-                        Err(e) => {
-                            // 同 Cmd::Load：失败的只是一次全新装载，保留旧会话，
-                            // 后续同脚本的 Run 会按 loaded_key 不匹配重新装载。
-                            let _ = reply.send(Err(e));
-                            continue;
-                        }
-                    }
+                            let limit = if timeout_ms == 0 {
+                                None
+                            } else {
+                                Some(Duration::from_millis(timeout_ms))
+                            };
+                            s.dispatch_with_timeout(&action, &source, &info, limit)
+                        })();
+                        let _ = reply.send(out);
+                    });
+                if let Err(e) = spawned {
+                    let _ = reply.send(Err(format!("启动内嵌引擎执行线程失败：{e}")));
                 }
-                let Some(s) = session.as_ref() else {
-                    let _ = reply.send(Err("内嵌引擎里没有已装载的脚本".to_string()));
-                    continue;
-                };
-                let limit = if timeout_ms == 0 {
-                    None
-                } else {
-                    Some(Duration::from_millis(timeout_ms))
-                };
-                let out = s.dispatch_with_timeout(&action, &source, &info, limit);
-                let _ = reply.send(out);
             }
             Cmd::Shutdown => break,
         }

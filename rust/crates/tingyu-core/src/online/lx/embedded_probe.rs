@@ -102,6 +102,9 @@ struct ProbeState {
     events: Vec<(String, String)>,
     started: Option<Instant>,
     timer_flushes: usize,
+    /// 当前派发的截止时间：原生 `__http` 据此收紧阻塞请求的超时，
+    /// 免得一个慢接口把单线程 JS 会话卡到外层取链预算之外。
+    deadline: Option<Instant>,
 }
 
 /// 一次探测的测量结果。
@@ -389,7 +392,20 @@ fn install(state: Rc<RefCell<ProbeState>>, ctx: rquickjs::Ctx<'_>) -> rquickjs::
             let timeout_ms = parsed
                 .get("timeout")
                 .and_then(Value::as_u64)
-                .unwrap_or(15_000);
+                .unwrap_or(15_000)
+                .min(15_000);
+            // 对齐外层派发截止时间：剩余预算不足时把阻塞 HTTP 超时压到剩余量，
+            // 保证 QuickJS 至少能在 deadline 附近回到中断检查。
+            let deadline = http_state.borrow().deadline;
+            let mut timeout_ms = timeout_ms;
+            if let Some(dl) = deadline {
+                let now = Instant::now();
+                if now >= dl {
+                    return json!({"error": "超出取链预算"}).to_string();
+                }
+                let rem = (dl - now).as_millis().saturating_sub(80);
+                timeout_ms = timeout_ms.min((rem as u64).max(120));
+            }
             let mut headers = Vec::new();
             if let Some(map) = parsed.get("headers").and_then(Value::as_object) {
                 for (k, v) in map {
@@ -961,7 +977,9 @@ impl ProbeSession {
         };
         let until = Instant::now() + limit;
         self.deadline.set(Some(until));
+        self.state.borrow_mut().deadline = Some(until);
         let out = self.dispatch(action, source, info);
+        self.state.borrow_mut().deadline = None;
         self.deadline.set(None);
         match out {
             Err(_e) if Instant::now() >= until => Err(format!(

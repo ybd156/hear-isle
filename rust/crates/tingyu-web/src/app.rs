@@ -390,28 +390,6 @@ fn Browse(s: Store, counts: NavCounts) -> impl IntoView {
                     on:input=move |ev| filter.set(event_target_value(&ev))
                 />
             </div>
-            <nav class="ty-nav ty-browse-nav" aria-label="资料库导航">
-                <div class="ty-nav-group">
-                    <div class="ty-nav-title">"浏览"</div>
-                    {nav_item("#/home", "i-home", "首页", s)}
-                    {nav_item_count("#/tracks", "i-music", "曲目", s, counts, |c| c.0)}
-                    {nav_item("#/favorites", "i-heart", "收藏", s)}
-                    {nav_item("#/history", "i-history", "最近播放", s)}
-                    <Show when=move || s.admin.get()>
-                        {nav_item("#/folders", "i-folder", "文件夹", s)}
-                    </Show>
-                    {nav_item("#/online", "i-cloud", "在线音乐", s)}
-                </div>
-                <Show when=move || s.admin.get()>
-                    <div class="ty-nav-group">
-                        <div class="ty-nav-title">"管理"</div>
-                        {NAV_ADMIN
-                            .iter()
-                            .map(|(href, icon, label, _)| nav_item(*href, *icon, *label, s))
-                            .collect_view()}
-                    </div>
-                </Show>
-            </nav>
             <div class="ty-browse-sec">
                 <span class="ty-browse-sec-t">
                     {move || {
@@ -465,21 +443,6 @@ fn browse_album_row(a: api::Album, s: Store) -> impl IntoView {
     }
 }
 
-/// 普通导航项。
-fn nav_item(href: &'static str, icon: &'static str, label: &'static str, s: Store) -> impl IntoView {
-    view! {
-        <a
-            class="ty-nav-item"
-            class:on=move || nav_key(&s.route.get()) == href
-            href=href
-            on:click=move |_| s.sidebar.set(false)
-        >
-            <Icon name=icon />
-            <span class="ty-nav-txt">{label}</span>
-        </a>
-    }
-}
-
 /// 图标轨导航项：只画图标，名称走 title / aria-label。
 fn rail_item(href: &'static str, icon: &'static str, label: &'static str, s: Store) -> impl IntoView {
     view! {
@@ -493,43 +456,6 @@ fn rail_item(href: &'static str, icon: &'static str, label: &'static str, s: Sto
         >
             <Icon name=icon />
         </a>
-    }
-}
-
-/// 带右侧计数的导航项（曲目 / 专辑 / 艺术家）。
-fn nav_item_count(
-    href: &'static str,
-    icon: &'static str,
-    label: &'static str,
-    s: Store,
-    counts: NavCounts,
-    pick: fn((i64, i64, i64)) -> i64,
-) -> impl IntoView {
-    let num = move || counts.get().map(|c| fmt_count(pick(c)));
-    view! {
-        <a
-            class="ty-nav-item"
-            class:on=move || nav_key(&s.route.get()) == href
-            href=href
-            on:click=move |_| s.sidebar.set(false)
-        >
-            <Icon name=icon />
-            <span class="ty-nav-txt">{label}</span>
-            <Show when=move || num().is_some() fallback=|| ()>
-                <span class="ty-nav-count">{move || num().unwrap_or_default()}</span>
-            </Show>
-        </a>
-    }
-}
-
-/// 计数显示：四位数起压成 `1.2k` / `12.3k`，百万起 `1.2M`，保持侧栏一行不溢出。
-fn fmt_count(n: i64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.1}M", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{:.1}k", n as f64 / 1000.0)
-    } else {
-        n.to_string()
     }
 }
 
