@@ -48,7 +48,7 @@ pub fn About() -> impl IntoView {
     };
 
     view! {
-        <div class="ty-settings">
+        <div class="ty-settings ty-about">
             <ErrLine err=err />
             <Show when=move || loading.get() fallback=|| ()>
                 <Spinner />
@@ -193,9 +193,11 @@ pub fn About() -> impl IntoView {
                             .unwrap_or_else(|| "空闲".to_string())
                     }}
                 </p>
-                <div class="ty-progress">
-                    <span style=move || format!("width:{:.0}%", scan_pct())></span>
-                </div>
+                <Show when=move || scan.get().map(|x| x.running).unwrap_or(false)>
+                    <div class="ty-progress">
+                        <span style=move || format!("width:{:.0}%", scan_pct())></span>
+                    </div>
+                </Show>
             </section>
 
             <section class="ty-card">

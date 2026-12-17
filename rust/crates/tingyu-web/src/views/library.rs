@@ -154,9 +154,7 @@ pub fn Albums(#[prop(default = false)] recent: bool) -> impl IntoView {
                             s.confirm(
                                 "批量删除专辑",
                                 &format!(
-                                    "将删除 {n} 张专辑下的 {tracks} 条曲目记录（磁盘文件不动）。\
-                                     只移除曲库记录，不删磁盘文件；需要删文件请到「设置 → 存储」\
-                                     切换删除模式后再逐首删除。"
+                                    "将删除 {n} 张专辑下的 {tracks} 首曲目，文件按「设置 → 存储」里的删除策略处理。"
                                 ),
                                 "删除",
                                 true,
@@ -165,10 +163,27 @@ pub fn Albums(#[prop(default = false)] recent: bool) -> impl IntoView {
                                     spawn_local(async move {
                                         let mut ok = 0usize;
                                         let mut removed = 0i64;
+                                        let mut failed = 0i64;
                                         let mut first_err = String::new();
                                         for id in &ids {
-                                            match api::delete_album(id, "lib").await {
+                                            match api::delete_album(id, "").await {
                                                 Ok(v) => {
+                                                    let f = v
+                                                        .get("failed")
+                                                        .and_then(|x| x.as_i64())
+                                                        .unwrap_or(0);
+                                                    let e = v
+                                                        .get("error")
+                                                        .and_then(|x| x.as_str())
+                                                        .unwrap_or("")
+                                                        .to_string();
+                                                    failed += f;
+                                                    if !e.is_empty() && first_err.is_empty() {
+                                                        first_err = e;
+                                                    }
+                                                    if f > 0 {
+                                                        continue;
+                                                    }
                                                     ok += 1;
                                                     removed += v
                                                         .get("removed")
@@ -184,13 +199,13 @@ pub fn Albums(#[prop(default = false)] recent: bool) -> impl IntoView {
                                         }
                                         sel_on.set(false);
                                         sel.set(Default::default());
-                                        if first_err.is_empty() {
+                                        if first_err.is_empty() && failed == 0 {
                                             s.toast(&format!(
-                                                "已删除 {ok} 张专辑，移除 {removed} 条曲目记录"
+                                                "已删除 {ok} 张专辑，移除 {removed} 首曲目"
                                             ));
                                         } else {
                                             crate::state::toast_err(&format!(
-                                                "删除 {ok} 张专辑、移除 {removed} 条记录；失败：{first_err}"
+                                                "删除 {ok} 张专辑、移除 {removed} 首；失败 {failed}：{first_err}"
                                             ));
                                         }
                                         s.reload.update(|n| *n += 1);
@@ -474,16 +489,14 @@ pub fn Tracks() -> impl IntoView {
                             s.confirm(
                                 "批量删除曲目",
                                 &format!(
-                                    "将删除 {n} 条曲目记录（磁盘文件不动）。\
-                                     只移除曲库记录，不删磁盘文件；需要删文件请到「设置 → 存储」\
-                                     切换删除模式后再逐首删除。"
+                                    "将删除 {n} 首曲目，文件按「设置 → 存储」里的删除策略处理。"
                                 ),
                                 "删除",
                                 true,
                                 move || {
                                     let ids = ids.clone();
                                     spawn_local(async move {
-                                        match api::delete_tracks(&ids, "lib").await {
+                                        match api::delete_tracks(&ids, "").await {
                                             Ok(v) => {
                                                 let removed = v
                                                     .get("removed")
@@ -493,14 +506,17 @@ pub fn Tracks() -> impl IntoView {
                                                     .get("failed")
                                                     .and_then(|x| x.as_i64())
                                                     .unwrap_or(0);
-                                                if failed > 0 {
+                                                let msg = v
+                                                    .get("error")
+                                                    .and_then(|x| x.as_str())
+                                                    .unwrap_or("")
+                                                    .to_string();
+                                                if failed > 0 || removed == 0 {
                                                     crate::state::toast_err(&format!(
-                                                        "已移除 {removed} 条曲目记录，{failed} 条失败"
+                                                        "已移除 {removed} 首，{failed} 首失败：{msg}"
                                                     ));
                                                 } else {
-                                                    s.toast(&format!(
-                                                        "已移除 {removed} 条曲目记录（磁盘文件未动）"
-                                                    ));
+                                                    s.toast(&format!("已删除 {removed} 首"));
                                                 }
                                             }
                                             Err(e) => crate::state::toast_err(&e),

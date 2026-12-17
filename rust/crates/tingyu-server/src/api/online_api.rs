@@ -22,6 +22,19 @@ fn lx_only_setting(st: &crate::AppState) -> bool {
     st.db.settings().lx_only
 }
 
+/// 用户设置的三项自定义源取链策略（优先脚本 / 固定顺序 / 只用首选脚本）。
+///
+/// 与 `lxOnly` 一样，只在这里读一次，拼进 `PlayRequest.lx_policy`；
+/// 在线试听、解析、下载都走同一个入口，保证设置页开关对全链路生效。
+fn lx_policy_setting(st: &crate::AppState) -> tingyu_core::online::LxPolicy {
+    let s = st.db.settings();
+    tingyu_core::online::LxPolicy {
+        first: s.lx_first,
+        fixed_order: s.lx_fixed_order,
+        top_only: s.lx_top_only,
+    }
+}
+
 /// 上游故障码前缀：core 侧封面/抓图的错误串写成 `"[404] 源站没有这张图（HTTP 404）"`，
 /// 与 bridge 在 `domain::core_backend` 导出的 `error_status` / `strip_status_prefix` 同一格式。
 ///
@@ -216,6 +229,7 @@ pub async fn url(
             .unwrap_or(0) as i64,
         quality: crate::util::q_trim(&q, "quality").to_string(),
         lx_only: lx_only_setting(&st),
+        lx_policy: lx_policy_setting(&st),
     };
     let budget = tingyu_core::online::Budget::new(std::time::Duration::from_secs(45));
     let played = core
@@ -367,6 +381,7 @@ pub async fn download(
         duration: input.duration,
         quality: wanted.clone(),
         lx_only: lx_only_setting(&st),
+        lx_policy: lx_policy_setting(&st),
     };
     let budget = tingyu_core::online::Budget::new(std::time::Duration::from_secs(45));
     let played = core.play(&req, &budget).await.map_err(|e| map_err(e.to_string()))?;
@@ -1321,6 +1336,7 @@ pub async fn online_resolve(
             .unwrap_or(0) as i64,
         quality: crate::util::q_trim(&q, "quality").to_string(),
         lx_only: lx_only_setting(&st),
+        lx_policy: lx_policy_setting(&st),
     };
     let budget = tingyu_core::online::Budget::new(std::time::Duration::from_secs(60));
     let played = core
@@ -1407,6 +1423,7 @@ pub async fn online_download_batch(
             duration: it.duration,
             quality: quality.clone(),
             lx_only,
+            lx_policy: lx_policy_setting(&st),
         };
         let budget = tingyu_core::online::Budget::new(std::time::Duration::from_secs(45));
         let played = match core.play(&req, &budget).await {
@@ -1573,6 +1590,7 @@ pub async fn online_stream(
             .unwrap_or(0) as i64,
         quality: crate::util::q_trim(&q, "quality").to_string(),
         lx_only: lx_only_setting(&st),
+        lx_policy: lx_policy_setting(&st),
     };
     let budget = tingyu_core::online::Budget::new(Duration::from_secs(60));
     let played = core

@@ -54,6 +54,24 @@ pub struct PlayRequest {
     /// 只走自定义源（设置里的「仅用自定义源」）。
     #[serde(default)]
     pub lx_only: bool,
+    /// 自定义源取链策略（设置页的三个开关：优先脚本 / 固定顺序 / 只用首选脚本）。
+    #[serde(default)]
+    pub lx_policy: LxPolicy,
+}
+
+/// 「在线源取链策略」三个开关（设置 → 在线源）：
+///
+/// * `first`：优先自定义脚本 —— 先试 LX 脚本，取不到再回退内置原生解析；
+///   关闭时保持旧行为：先原生，原生失败或超时才走 LX 脚本。
+/// * `fixed_order`：固定脚本顺序 —— 只用用户排序权（rank，越小越先）排，
+///   不再被成功率统计重排，脚本顺序不会自己跳来跳去。
+/// * `top_only`：只用排最前的脚本 —— 每个平台只尝试排序第 1 的脚本，后面的不参与。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LxPolicy {
+    pub first: bool,
+    pub fixed_order: bool,
+    pub top_only: bool,
 }
 
 impl PlayRequest {
@@ -89,6 +107,20 @@ impl PlayRequest {
     pub fn lx_only(mut self, on: bool) -> Self {
         self.lx_only = on;
         self
+    }
+
+    pub fn lx_policy(mut self, p: LxPolicy) -> Self {
+        self.lx_policy = p;
+        self
+    }
+
+    /// 缓存键里的策略位：lx_only / first / fixed_order / top_only 各占一位，
+    /// 不同策略的结果不能互相复用（否则改了开关仍命中旧缓存）。
+    fn mode_bits(&self) -> u8 {
+        (self.lx_only as u8)
+            | ((self.lx_policy.first as u8) << 1)
+            | ((self.lx_policy.fixed_order as u8) << 2)
+            | ((self.lx_policy.top_only as u8) << 3)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -266,7 +298,7 @@ impl Resolver {
         self.flights.len()
     }
 
-    fn memo_key(&self, req: &PlayRequest) -> (String, String, String, bool) {
+    fn memo_key(&self, req: &PlayRequest) -> (String, String, String, u8) {
         // 别名归一，避免 wy / netease 各记一份；音质归一（空=auto）。
         let source = tingyu_sources::normalize_source(&req.source)
             .map(str::to_string)
@@ -274,14 +306,14 @@ impl Resolver {
         let id = req.id.trim().to_string();
         let q = req.quality.trim().to_ascii_lowercase();
         let q = if q.is_empty() { "auto".to_string() } else { q };
-        // lx_only 必须进键：普通播放缓存的「原生直链」与「只用自定义源」的
-        // 结果语义互斥，混用会让「只用 LX 脚本源」的设置被记忆绕过。
-        (source, id, q, req.lx_only)
+        // 策略位必须进键：普通播放缓存的「原生直链」与「只用自定义源」「优先脚本」
+        // 等结果语义互斥，混用会让设置被记忆绕过。
+        (source, id, q, req.mode_bits())
     }
 
-    fn memo_get(&self, source: &str, id: &str, quality: &str, lx_only: bool) -> Option<Playable> {
+    fn memo_get(&self, source: &str, id: &str, quality: &str, mode: u8) -> Option<Playable> {
         let mut g = self.play_memo.lock().unwrap_or_else(|e| e.into_inner());
-        let exact = format!("{source}\u{0}{id}\u{0}{quality}\u{0}{}", lx_only as u8);
+        let exact = format!("{source}\u{0}{id}\u{0}{quality}\u{0}{}", mode);
         if let Some(p) = g.get(&exact) {
             if !p.is_empty() {
                 return Some(p);
@@ -290,7 +322,7 @@ impl Resolver {
         // 播放器试听常带 128k，而解析/播放用 auto（或相反）：音质不同的同一首
         // 共享同一条已取到的直链，别再打一轮上游。
         if quality != "auto" {
-            let any = format!("{source}\u{0}{id}\u{0}auto\u{0}{}", lx_only as u8);
+            let any = format!("{source}\u{0}{id}\u{0}auto\u{0}{}", mode);
             if let Some(p) = g.get(&any) {
                 if !p.is_empty() {
                     return Some(p);
@@ -300,11 +332,11 @@ impl Resolver {
         None
     }
 
-    fn memo_put(&self, source: &str, id: &str, quality: &str, lx_only: bool, p: &Playable) {
+    fn memo_put(&self, source: &str, id: &str, quality: &str, mode: u8, p: &Playable) {
         if p.is_empty() {
             return;
         }
-        let key = format!("{source}\u{0}{id}\u{0}{quality}\u{0}{}", lx_only as u8);
+        let key = format!("{source}\u{0}{id}\u{0}{quality}\u{0}{}", mode);
         self.play_memo
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -336,15 +368,15 @@ impl Resolver {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = OnlineResult<Playable>>,
     {
-        let (msrc, mid, mq, mlx) = self.memo_key(req);
-        if let Some(hit) = self.memo_get(&msrc, &mid, &mq, mlx) {
+        let (msrc, mid, mq, mmode) = self.memo_key(req);
+        if let Some(hit) = self.memo_get(&msrc, &mid, &mq, mmode) {
             return Ok(hit);
         }
         // 单飞：同一首（同源同 id 同音质）的并发请求只解析一次，其余等结果。
-        let flight_key = format!("play\u{0}{msrc}\u{0}{mid}\u{0}{mq}\u{0}{}", mlx as u8);
+        let flight_key = format!("play\u{0}{msrc}\u{0}{mid}\u{0}{mq}\u{0}{mmode}");
         let played = self.flights.run(flight_key, work).await?;
         if !played.is_empty() {
-            self.memo_put(&msrc, &mid, &mq, mlx, &played);
+            self.memo_put(&msrc, &mid, &mq, mmode, &played);
         }
         Ok(played)
     }
@@ -364,6 +396,38 @@ impl Resolver {
         let key = tingyu_sources::normalize_source(&req.source)
             .map(str::to_string)
             .unwrap_or_else(|| req.source.clone());
+        // 优先自定义脚本（设置开关）：先试 LX 脚本，取不到再回退原生解析。
+        // 默认（关闭）保持旧行为：先原生，失败或超时才走 LX 兜底。
+        if req.lx_policy.first && self.lx.is_some() {
+            match self.play_lx(req, budget).await {
+                Ok(p) => return Ok(p),
+                Err(lx_err) => {
+                    let native_ok =
+                        self.registry.is_supported(&req.source) && !self.cooling(&key);
+                    if !native_ok {
+                        return Err(lx_err);
+                    }
+                    return match self.play_native(req, budget).await {
+                        Ok(p) => Ok(p),
+                        Err(err) => {
+                            if matches!(
+                                err.kind(),
+                                ErrKind::Network
+                                    | ErrKind::Http5xx
+                                    | ErrKind::Budget
+                                    | ErrKind::Parse
+                            ) {
+                                self.cool_down(&key);
+                            }
+                            Err(err.context(format!(
+                                "自定义源也未取到（{}）",
+                                lx_err.message()
+                            )))
+                        }
+                    };
+                }
+            }
+        }
         let native_ok = self.registry.is_supported(&req.source) && !self.cooling(&key);
         if !native_ok {
             if self.lx.is_some() {
@@ -494,11 +558,20 @@ impl Resolver {
         if !req.album.trim().is_empty() {
             q.album = req.album.clone();
         }
+        q.fixed_order = req.lx_policy.fixed_order;
+        q.top_only = req.lx_policy.top_only;
         // 整链预算：`LxConfig::link_budget`（默认 12s）必须真正生效，不能拿请求
         // 的外层预算（resolve 60s / url 45s）让波浪一轮轮跑到 20–40s。
         let user_quality =
             !req.quality.trim().is_empty() && !req.quality.trim().eq_ignore_ascii_case("auto");
-        let link: Link = if !user_quality && lx.cfg.cheap_top > 0 {
+        let link: Link = if req.lx_policy.top_only {
+            // 只用排最前的脚本：一次机会，不做「廉价→全量」两段补位。
+            let cap = budget.remaining().min(lx.cfg.link_budget);
+            if cap <= Duration::from_millis(100) {
+                return Err(OnlineError::budget("取链预算用完"));
+            }
+            lx.resolve_link(&q, &Budget::new(cap)).await?
+        } else if !user_quality && lx.cfg.cheap_top > 0 {
             // 先廉价模式（前 cheap_top 个脚本）快速出结果（默认上限 5s）；
             // 失败再让全量脚本补位：廉价阶段失败的脚本已进短冷却，不会被重打。
             let fast_cap = lx
@@ -723,23 +796,23 @@ mod tests {
     #[tokio::test]
     async fn memo_normalizes_source_alias_and_quality() {
         let r = resolver();
-        let (src, id, q, lx) =
+        let (src, id, q, mode) =
             r.memo_key(&PlayRequest::new("netease", "42", "歌").with_quality("auto"));
-        assert!(!lx);
+        assert_eq!(mode, 0);
         assert_eq!((src.as_str(), id.as_str(), q.as_str()), ("wy", "42", "auto"));
-        r.memo_put("wy", "42", "auto", false, &sample_playable());
+        r.memo_put("wy", "42", "auto", 0, &sample_playable());
         assert!(
-            r.memo_get("wy", "42", "128k", false).is_some(),
+            r.memo_get("wy", "42", "128k", 0).is_some(),
             "128k 试听应复用 auto 直链"
         );
-        assert!(r.memo_get("wy", "42", "auto", false).is_some());
-        assert!(r.memo_get("wy", "99", "128k", false).is_none());
+        assert!(r.memo_get("wy", "42", "auto", 0).is_some());
+        assert!(r.memo_get("wy", "99", "128k", 0).is_none());
         assert!(
-            r.memo_get("wy", "42", "auto", true).is_none(),
+            r.memo_get("wy", "42", "auto", 1).is_none(),
             "lx_only 的结果与普通结果不共享记忆"
         );
         // 空 Playable 不写记忆
-        r.memo_put("wy", "7", "auto", false, &Playable::default());
+        r.memo_put("wy", "7", "auto", 0, &Playable::default());
         assert_eq!(r.memo_len(), 1);
     }
 

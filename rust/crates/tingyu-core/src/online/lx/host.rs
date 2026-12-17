@@ -230,17 +230,26 @@ impl LxEngine {
     /// 单飞（`Flight`）是关键：同一首歌同时被播放器和预取请求时只打一次外部接口，
     /// 其余请求等同一个结果。旧版没有这层，一首热门歌能同时起十几次取链。
     pub async fn resolve_link(&self, q: &LinkQuery, budget: &Budget) -> OnlineResult<Link> {
-        if let Some(hit) = self.memo_get(&q.source, &q.id) {
+        // 不同策略（固定顺序 / 只用首选脚本）的结果分开记：改了开关不该命中旧脚本的直链。
+        let memo_src = if q.fixed_order || q.top_only {
+            format!(
+                "{}#f{}t{}",
+                q.source, q.fixed_order as u8, q.top_only as u8
+            )
+        } else {
+            q.source.clone()
+        };
+        if let Some(hit) = self.memo_get(&memo_src, &q.id) {
             if !hit.is_empty() {
                 return Ok(hit);
             }
         }
-        let key = memo_key(&q.source, &q.id);
+        let key = memo_key(&memo_src, &q.id);
         let link = self
             .flights
             .run(key, || async {
                 let got = link_for(self, &self.cfg, q, budget).await?;
-                self.memo_put(&q.source, &q.id, got.clone());
+                self.memo_put(&memo_src, &q.id, got.clone());
                 Ok(got)
             })
             .await?;

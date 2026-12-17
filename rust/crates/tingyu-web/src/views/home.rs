@@ -273,9 +273,31 @@ pub fn Home() -> impl IntoView {
     };
 
     view! {
-        <div class="ty-page">
+        <div class="ty-page ty-home">
             <PageHead title="听屿" sub="你的私人音乐库" />
             <ErrLine err=err />
+
+            // 曲库统计条放首屏顶部：原来压在页面最底下，要滚到底才看得到。
+            <section class="ty-stat-row">
+                <div class="ty-stat">
+                    <span class="num">{move || stats.get().tracks}</span>
+                    <span class="lbl">"曲目"</span>
+                </div>
+                <div class="ty-stat">
+                    <span class="num">{move || stats.get().albums}</span>
+                    <span class="lbl">"专辑"</span>
+                </div>
+                <div class="ty-stat">
+                    <span class="num">{move || stats.get().artists}</span>
+                    <span class="lbl">"艺术家"</span>
+                </div>
+                <div class="ty-actions">
+                    <button class="ty-btn" on:click=move |_| library::shuffle_library(s)>
+                        <Icon name="i-swap" />
+                        "随机漫游"
+                    </button>
+                </div>
+            </section>
 
             // ── 三段主内容 ─────────────────────────────────────────────
             <section class="ty-sec">
@@ -367,27 +389,6 @@ pub fn Home() -> impl IntoView {
             </section>
 
             {sections}
-
-            <section class="ty-stat-row">
-                <div class="ty-stat">
-                    <span class="num">{move || stats.get().tracks}</span>
-                    <span class="lbl">"曲目"</span>
-                </div>
-                <div class="ty-stat">
-                    <span class="num">{move || stats.get().albums}</span>
-                    <span class="lbl">"专辑"</span>
-                </div>
-                <div class="ty-stat">
-                    <span class="num">{move || stats.get().artists}</span>
-                    <span class="lbl">"艺术家"</span>
-                </div>
-                <div class="ty-actions">
-                    <button class="ty-btn" on:click=move |_| library::shuffle_library(s)>
-                        <Icon name="i-swap" />
-                        "随机漫游"
-                    </button>
-                </div>
-            </section>
 
             // ── 系统状态（仅管理员，默认折叠）────────────────────────────
             <Show when=move || s.admin.get() && metrics.get().is_some()>

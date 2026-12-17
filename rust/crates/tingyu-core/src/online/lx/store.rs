@@ -455,7 +455,11 @@ impl LxStore {
     /// 平滑成功率降序 → rank 升序 → added_at → id；未启用脚本排在后面
     /// （按 rank、id）。`order` 是启用脚本的 1 基序号，未启用为 0。
     /// `native_sources` 是 registry 支持的 key 列表，用来标 `native`。
-    pub fn routing(&self, native_sources: &[&str]) -> OnlineResult<Vec<RoutingSource>> {
+    pub fn routing(
+        &self,
+        native_sources: &[&str],
+        fixed_order: bool,
+    ) -> OnlineResult<Vec<RoutingSource>> {
         let guard = self.read()?;
         let mut out = Vec::with_capacity(ROUTING_PLATFORMS.len());
         for (key, platform) in ROUTING_PLATFORMS {
@@ -492,7 +496,16 @@ impl LxStore {
                     off.push(script);
                 }
             }
-            on.sort_by(|(_, ea, sa), (_, eb, sb)| before(ea, eb, key, sa, sb));
+            if fixed_order {
+                // 固定顺序模式：与 `link_for` 同规则，只按 rank（<=0 排最后）→ id。
+                on.sort_by(|(_, a, sa), (_, b, sb)| {
+                    let ra = if sa.rank <= 0 { i32::MAX / 2 } else { sa.rank };
+                    let rb = if sb.rank <= 0 { i32::MAX / 2 } else { sb.rank };
+                    ra.cmp(&rb).then_with(|| a.id.cmp(&b.id))
+                });
+            } else {
+                on.sort_by(|(_, ea, sa), (_, eb, sb)| before(ea, eb, key, sa, sb));
+            }
             let mut scripts: Vec<RoutingScript> = on
                 .into_iter()
                 .enumerate()
@@ -1150,7 +1163,7 @@ mod tests {
             store.record_result(&c.id, "wy", false);
         }
 
-        let srcs = store.routing(&["wy", "kw"]).unwrap();
+        let srcs = store.routing(&["wy", "kw"], false).unwrap();
         let keys: Vec<&str> = srcs.iter().map(|s| s.source).collect();
         assert_eq!(keys, vec!["wy", "tx", "kw", "kg", "mg"]);
         assert!(srcs[0].native && !srcs[1].native);
@@ -1190,7 +1203,7 @@ mod tests {
         let s1 = store.add("1", Some("一号"), Some(&decl_for(&["kg"]))).unwrap();
         let s2 = store.add("2", Some("二号"), Some(&decl_for(&["kg"]))).unwrap();
         // 都未启用：rank 都是 0 → 按 id 升序
-        let kg = &store.routing(&[]).unwrap()[3].scripts;
+        let kg = &store.routing(&[], false).unwrap()[3].scripts;
         assert_eq!(kg.len(), 2);
         assert!(kg[0].order == 0 && kg[1].order == 0);
         let mut ids = vec![s1.id.clone(), s2.id.clone()];

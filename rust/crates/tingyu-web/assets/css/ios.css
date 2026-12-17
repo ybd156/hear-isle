@@ -961,7 +961,7 @@ td.num,
   min-width: 0;
   padding: 0;
   overflow: hidden;
-  opacity: 0;
+  opacity: .62;
   transition: opacity var(--dur-1) var(--ease-ios);
 }
 

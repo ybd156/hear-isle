@@ -866,10 +866,10 @@
     overflow: auto;
     border: 1px solid var(--line);
     border-radius: var(--r-md);
-    background: var(--ly-bg);
-    color: var(--ly-ink);
+    background: var(--surface-sunken);
+    color: var(--content);
     font-family: var(--font-num);
-    font-size: 0.75rem;
+    font-size: 0.8125rem;
     line-height: 1.55;
     white-space: pre-wrap;
     word-break: break-all;
@@ -1888,4 +1888,110 @@ textarea[aria-invalid="true"] {
     .now-info { max-width: none; }
     .now-online-actions { max-width: none; justify-content: center; }
     .now-online-actions .btn { min-height: 44px; }
+}
+
+/* ---------- 关于页（单列，避免双列卡片高低差留出大片空洞） ---------- */
+.ty-about {
+    grid-template-columns: minmax(0, 1fr);
+    max-width: 880px;
+}
+.ty-about .ty-stat-row {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+/* =============================================================================
+   首页紧凑化 + 在线页工具栏（搜索历史 / 标签与来源同行）
+   ============================================================================= */
+/* 首页：空态块原来上下 padding 很大（var(--sp-8)），夹在「收藏」「最近添加」之间
+   显得一大段空白；这里收紧到一行提示的高度。 */
+.ty-home .empty {
+  padding: 16px var(--sp-4);
+}
+.ty-home .ty-sec {
+  gap: var(--sp-2);
+}
+.ty-home > .ty-stat-row {
+  margin-bottom: 0;
+}
+
+/* 在线页：搜索历史一行胶囊 */
+.online-hist {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-height: 28px;
+}
+.online-hist-chip {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.online-hist-clear {
+  margin-left: auto;
+  font-size: var(--fs-label);
+  background: none;
+  border: 0;
+  color: var(--content-secondary);
+  cursor: pointer;
+  padding: 2px 6px;
+}
+.online-hist-clear:hover {
+  color: var(--content);
+}
+
+/* 在线页：模式标签 + 来源选择合并为一行（原来两行各占一条，把结果区挤下去） */
+.online-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2) var(--sp-3);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.online-bar .online-tabs {
+  margin: 0;
+  flex: 0 0 auto;
+}
+.online-bar .online-srcs {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  padding: 2px 0;
+  scrollbar-width: none;
+}
+.online-bar .online-srcs::-webkit-scrollbar {
+  display: none;
+}
+.online-bar .online-srcs .ty-chip {
+  flex: 0 0 auto;
+  min-height: 26px;
+  padding: 0 2px;
+}
+@media (max-width: 720px) {
+  .online-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
+/* =============================================================================
+   刮削页：分段放进卡片、限制最大宽度，避免宽屏下每行拉太长显得空旷
+   ============================================================================= */
+.ty-page.ty-scrape {
+  max-width: 920px;
+}
+.ty-page.ty-scrape > .ty-sec {
+  background: var(--surface-raised);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  padding: 14px 16px;
+}
+.ty-page.ty-scrape .pick-row {
+  min-height: 42px;
+  padding: 8px 12px;
+}
+.ty-page.ty-scrape .ty-sec-head {
+  min-height: 32px;
 }

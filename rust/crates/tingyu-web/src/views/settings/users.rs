@@ -21,6 +21,54 @@ pub fn Users() -> impl IntoView {
     let share_kind = RwSignal::new("album".to_string());
     let share_id = RwSignal::new(String::new());
     let share_ttl = RwSignal::new("0".to_string());
+    // 分享对象候选（按类型拉取：专辑 / 歌单 / 艺术家），代替手填目标 ID。
+    let share_opts = RwSignal::new(Vec::<(String, String)>::new());
+    let share_opts_err = RwSignal::new(String::new());
+    let share_opts_busy = RwSignal::new(false);
+
+    Effect::new(move |_| {
+        let _ = s.reload.get();
+        let kind = share_kind.get();
+        share_opts_busy.set(true);
+        share_opts_err.set(String::new());
+        spawn_local(async move {
+            let res: Result<Vec<(String, String)>, String> = match kind.as_str() {
+                "album" => api::albums("?limit=500").await.map(|l| {
+                    l.items
+                        .into_iter()
+                        .map(|a| {
+                            let label = if a.artist.trim().is_empty() {
+                                a.name.clone()
+                            } else {
+                                format!("{} — {}", a.name, a.artist)
+                            };
+                            (a.id, label)
+                        })
+                        .collect()
+                }),
+                "playlist" => api::playlists().await.map(|l| {
+                    l.items
+                        .into_iter()
+                        .map(|p| {
+                            let label = format!("{}（{} 首）", p.name, p.count());
+                            (p.id, label)
+                        })
+                        .collect()
+                }),
+                _ => api::artists().await.map(|l| {
+                    l.items.into_iter().map(|a| (a.id, a.name)).collect()
+                }),
+            };
+            match res {
+                Ok(opts) => share_opts.set(opts),
+                Err(e) => {
+                    share_opts.set(Vec::new());
+                    share_opts_err.set(e);
+                }
+            }
+            share_opts_busy.set(false);
+        });
+    });
 
     let reload = move || {
         // 用户列表与分享列表互不依赖，并发请求。
@@ -299,7 +347,10 @@ pub fn Users() -> impl IntoView {
                     <select id="st-users-4"
                         class="ty-select"
                         prop:value=move || share_kind.get()
-                        on:change=move |ev| share_kind.set(event_target_value(&ev))
+                        on:change=move |ev| {
+                            share_kind.set(event_target_value(&ev));
+                            share_id.set(String::new());
+                        }
                     >
                         <option value="album">"专辑"</option>
                         <option value="playlist">"歌单"</option>
@@ -307,13 +358,41 @@ pub fn Users() -> impl IntoView {
                     </select>
                 </div>
                 <div class="ty-field">
-                    <label for="st-users-5">"目标 ID"</label>
-                    <input id="st-users-5"
-                        type="text"
-                        placeholder="专辑 / 歌单 ID"
-                        prop:value=move || share_id.get()
-                        on:input=move |ev| share_id.set(event_target_value(&ev))
-                    />
+                    <label for="st-users-5">"分享对象"</label>
+                    <select
+                        id="st-users-5"
+                        class="ty-select"
+                        disabled=move || share_opts_busy.get()
+                        on:change=move |ev| share_id.set(event_target_value(&ev))
+                    >
+                        <option value="" selected=move || share_id.get().is_empty()>
+                            {move || if share_opts_busy.get() {
+                                "正在读取列表…"
+                            } else if share_opts.get().is_empty() {
+                                "（没有可选对象）"
+                            } else {
+                                "请选择…"
+                            }}
+                        </option>
+                        {move || {
+                            let cur = share_id.get();
+                            share_opts
+                                .get()
+                                .into_iter()
+                                .map(|(v, l)| {
+                                    let sel = cur == v;
+                                    view! {
+                                        <option value=v.clone() selected=sel>
+                                            {l}
+                                        </option>
+                                    }
+                                })
+                                .collect_view()
+                        }}
+                    </select>
+                    <Show when=move || !share_opts_err.get().is_empty() fallback=|| ()>
+                        <p class="dim small">{move || format!("读取可选对象失败：{}", share_opts_err.get())}</p>
+                    </Show>
                 </div>
                 <div class="ty-field">
                     <label for="st-users-6">"有效期（小时，0 = 永久）"</label>
@@ -332,7 +411,7 @@ pub fn Users() -> impl IntoView {
                             let id = share_id.get();
                             let ttl: i64 = share_ttl.get().parse().unwrap_or(0);
                             if id.trim().is_empty() {
-                                crate::state::toast_err("请填写目标 ID");
+                                crate::state::toast_err("请选择要分享的对象");
                                 return;
                             }
                             spawn_local(async move {

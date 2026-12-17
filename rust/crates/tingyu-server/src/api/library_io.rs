@@ -156,6 +156,9 @@ fn settings_whitelist(s: &Settings) -> Value {
         "previewQuality": s.preview_quality,
         "lyricPrefer": s.lyric_prefer,
         "lxOnly": s.lx_only,
+        "lxFirst": s.lx_first,
+        "lxFixedOrder": s.lx_fixed_order,
+        "lxTopOnly": s.lx_top_only,
         "deleteMode": s.delete_mode,
         "trashOff": s.trash_off,
         "trashDays": s.trash_days,
@@ -406,7 +409,7 @@ fn apply_settings(g: &mut tingyu_core::store::Inner, incoming: &Value) {
         Ok(Value::Object(m)) => m,
         _ => return,
     };
-    let allowed: [&str; 23] = [
+    let allowed: [&str; 26] = [
         "scanInterval",
         "dedupe",
         "transcodeBitrate",
@@ -421,6 +424,9 @@ fn apply_settings(g: &mut tingyu_core::store::Inner, incoming: &Value) {
         "previewQuality",
         "lyricPrefer",
         "lxOnly",
+        "lxFirst",
+        "lxFixedOrder",
+        "lxTopOnly",
         "deleteMode",
         "trashOff",
         "trashDays",

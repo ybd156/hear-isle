@@ -246,3 +246,118 @@
     margin-left: 0;
   }
 }
+
+/* =============================================================================
+   设置 · 在线源：整页布局重做（单列、可读性） + 取链策略开关
+   ============================================================================= */
+/* 原 `.ty-settings` 是 auto-fit 双列卡片网格，字小、卡片高低不齐显乱。
+   在线源这页信息量大、每张卡都是整行表单，改成单列纵向排布并放大字号与行距。 */
+.ty-settings.ty-sources {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  max-width: 980px;
+  min-width: 0;
+}
+.ty-settings.ty-sources .ty-card {
+  padding: 18px 20px;
+  min-width: 0;
+}
+.ty-settings.ty-sources h2 {
+  font-size: calc(var(--fs-body) + 2px);
+  letter-spacing: 0.01em;
+  margin: 0;
+}
+.ty-settings.ty-sources .ty-sec-head {
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-bottom: var(--sp-3);
+}
+.ty-settings.ty-sources .ty-sec-head .dim.small {
+  font-size: var(--fs-label);
+  line-height: var(--lh-snug);
+}
+.ty-settings.ty-sources .ty-field {
+  margin-bottom: 12px;
+}
+.ty-settings.ty-sources .ty-field > label {
+  font-size: var(--fs-body);
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+.ty-settings.ty-sources .ty-field input[type="text"],
+.ty-settings.ty-sources .ty-field input[type="number"],
+.ty-settings.ty-sources .ty-field select {
+  font-size: var(--fs-body);
+  min-height: 36px;
+}
+.ty-settings.ty-sources .dim.small {
+  font-size: var(--fs-label);
+  line-height: var(--lh-body);
+}
+.ty-settings.ty-sources .ty-check {
+  font-size: var(--fs-label);
+}
+
+/* ---- 取链策略：每项一行（标题 + 说明 + 复选框） ---- */
+.lxr-toggles {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.lxr-toggle {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  align-items: start;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-sunken);
+  cursor: pointer;
+  transition: border-color var(--dur-1) var(--ease-ios),
+    background var(--dur-1) var(--ease-ios);
+}
+.lxr-toggle:hover {
+  border-color: var(--line-strong);
+}
+.lxr-toggle:has(input:checked) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface-sunken));
+}
+.lxr-toggle:has(input:focus-visible) {
+  outline: var(--ring);
+  outline-offset: var(--ring-offset);
+}
+.lxr-toggle input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.lxr-toggle-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.lxr-toggle-text b {
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--content);
+  line-height: var(--lh-snug);
+}
+.lxr-toggle-text > span {
+  font-size: var(--fs-label);
+  line-height: var(--lh-body);
+  color: var(--content-secondary);
+}
+.lxr-policy-note {
+  margin: 10px 0 0;
+}
+@media (max-width: 640px) {
+  .ty-settings.ty-sources .ty-card {
+    padding: 14px 12px;
+  }
+}

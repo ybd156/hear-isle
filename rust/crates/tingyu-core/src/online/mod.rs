@@ -68,7 +68,7 @@ pub use lx::{LxBackend, LxConfig, LxEngine};
 pub use lx_health::{Health, HealthStatus};
 pub use memo::{Flight, Link, LinkMemo};
 pub use pending::{PendingRequest, Target};
-pub use resolve::{PlayRequest, Playable, Resolver};
+pub use resolve::{LxPolicy, PlayRequest, Playable, Resolver};
 pub use tingyu_sources::search::SearchOptions;
 pub use stream::{LinkMeta, StreamClient};
 pub use warm::{WarmKey, WarmPolicy, Warmed};

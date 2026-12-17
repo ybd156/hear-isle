@@ -347,6 +347,15 @@ pub struct Settings {
     pub lyric_prefer: String,
     #[serde(rename = "lxOnly")]
     pub lx_only: bool,
+    /// 优先自定义脚本（服务端 `lxFirst`）：先试 LX 脚本，取不到再回退原生解析。
+    #[serde(rename = "lxFirst")]
+    pub lx_first: bool,
+    /// 固定脚本顺序（服务端 `lxFixedOrder`）：忽略成功率统计，只按手动排序先后尝试。
+    #[serde(rename = "lxFixedOrder")]
+    pub lx_fixed_order: bool,
+    /// 只用排最前的脚本（服务端 `lxTopOnly`）：每个平台只尝试第 1 个脚本。
+    #[serde(rename = "lxTopOnly")]
+    pub lx_top_only: bool,
     #[serde(rename = "deleteMode")]
     pub delete_mode: String,
     #[serde(rename = "trashOff")]

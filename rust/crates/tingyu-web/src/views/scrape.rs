@@ -523,7 +523,7 @@ pub fn Scrape() -> impl IntoView {
     };
 
     view! {
-        <div class="ty-page">
+        <div class="ty-page ty-scrape">
             <PageHead title="刮削" sub="从在线源刮削曲目元数据" />
 
             <section class="ty-sec">

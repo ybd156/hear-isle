@@ -373,6 +373,9 @@ impl Ops {
                 }
                 "fnosCompat" => s.fnos_compat = truthy(val),
                 "lxAutoUpdate" => s.lx_auto_update = truthy(val),
+                "lxFirst" => s.lx_first = truthy(val),
+                "lxFixedOrder" => s.lx_fixed_order = truthy(val),
+                "lxTopOnly" => s.lx_top_only = truthy(val),
                 // 飞牛访问码：空串 = 回退环境变量 SY_FNOS_ACCESS_CODE。
                 // 限长是防「整段配置误粘贴进输入框」，不是安全边界。
                 "fnosAccessCode" => {

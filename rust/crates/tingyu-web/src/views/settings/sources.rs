@@ -93,6 +93,12 @@ struct LxRoutingConfig {
     link_budget_secs: u32,
     #[serde(rename = "memoTtlSecs")]
     memo_ttl_secs: u32,
+    #[serde(rename = "lxFirst")]
+    lx_first: bool,
+    #[serde(rename = "lxFixedOrder")]
+    lx_fixed_order: bool,
+    #[serde(rename = "lxTopOnly")]
+    lx_top_only: bool,
 }
 
 /// 某个平台下的脚本胶囊数据（尝试顺序已由后端按「平滑成功率降序 → rank 升序 → 加入时间早」排好，
@@ -667,7 +673,7 @@ pub fn Sources() -> impl IntoView {
         }
     };
 
-    // ---- 匹配机制说明（数值取自 /api/lx/routing 的 config） ----
+    // ---- 匹配机制说明（数值与开关取自 /api/lx/routing 的 config，开关改变时文案跟着变） ----
     let mech_view = move || match routing.get() {
         None => view! {
             <p class="dim small">"正在读取后端匹配配置（/api/lx/routing）…"</p>
@@ -680,26 +686,75 @@ pub fn Sources() -> impl IntoView {
             } else {
                 format!("{} 秒", c.memo_ttl_secs)
             };
+            let (k1, v1) = if c.lx_first {
+                (
+                    "自定义脚本优先",
+                    "先试 LX 自定义脚本，全部取不到才回退内置原生解析。".to_string(),
+                )
+            } else {
+                (
+                    "原生优先",
+                    "先用内置原生解析器；原生失败或超时后才走 LX 自定义源。".to_string(),
+                )
+            };
+            let (k2, v2) = if c.lx_fixed_order {
+                (
+                    "固定顺序",
+                    "忽略成功率统计，只按你手动保存的脚本排序（rank 升序）依次尝试。".to_string(),
+                )
+            } else {
+                (
+                    "同平台排序",
+                    "同一平台下的启用脚本按「平滑成功率降序 → 手动排序 rank 升序 → 加入时间早者优先」依次尝试。"
+                        .to_string(),
+                )
+            };
+            let (k3, v3) = if c.lx_top_only {
+                (
+                    "只用首选脚本",
+                    "每个平台只尝试排序第 1 的脚本；它失败或冷却中就直接报错，不换后面的脚本。"
+                        .to_string(),
+                )
+            } else {
+                (
+                    "并发分波",
+                    format!(
+                        "整链并发分波（每波最多 {} 个），每个脚本超时 {}s、整链总预算 {}s；按上述顺序最早成功的脚本胜出。",
+                        c.wave, c.attempt_timeout_secs, c.link_budget_secs
+                    ),
+                )
+            };
+            let rate_txt = if c.lx_fixed_order {
+                "已开启「固定顺序」：成功 / 失败仍会记录，但不再改变尝试顺序。".to_string()
+            } else {
+                "每次成功 / 失败都会实时记入对应脚本的平滑成功率；本面板每 10 秒自动刷新，排序随之变化。"
+                    .to_string()
+            };
+            let cheap_txt = if c.lx_top_only {
+                "已开启「只用首选脚本」：快速查询与完整取链都只试第 1 个，不再分批放宽。".to_string()
+            } else {
+                format!(
+                    "搜索类快速查询只尝试排序最前的 {} 个脚本（cheap_top）。",
+                    c.cheap_top
+                )
+            };
             view! {
                 <ul class="lxr-rules">
                     <li>
-                        <b>"原生优先"</b>
-                        <span>"先用内置原生解析器；原生失败或超时后才走 LX 自定义源。"</span>
+                        <b>{k1}</b>
+                        <span>{v1}</span>
                     </li>
                     <li>
-                        <b>"同平台排序"</b>
-                        <span>"同一平台下的启用脚本按「平滑成功率降序 → 手动排序 rank 升序 → 加入时间早者优先」依次尝试。"</span>
+                        <b>{k2}</b>
+                        <span>{v2}</span>
                     </li>
                     <li>
-                        <b>"并发分波"</b>
-                        <span>{format!(
-                            "整链并发分波（每波最多 {} 个），每个脚本超时 {}s、整链总预算 {}s；按上述顺序最早成功的脚本胜出。",
-                            c.wave, c.attempt_timeout_secs, c.link_budget_secs
-                        )}</span>
+                        <b>{k3}</b>
+                        <span>{v3}</span>
                     </li>
                     <li>
                         <b>"实时成功率"</b>
-                        <span>"每次成功 / 失败都会实时记入对应脚本的平滑成功率；本面板每 10 秒自动刷新，排序随之变化。"</span>
+                        <span>{rate_txt}</span>
                     </li>
                     <li>
                         <b>"直链缓存"</b>
@@ -710,10 +765,7 @@ pub fn Sources() -> impl IntoView {
                     </li>
                     <li>
                         <b>"快速查询"</b>
-                        <span>{format!(
-                            "搜索类快速查询只尝试排序最前的 {} 个脚本（cheap_top）。",
-                            c.cheap_top
-                        )}</span>
+                        <span>{cheap_txt}</span>
                     </li>
                 </ul>
             }
@@ -848,7 +900,7 @@ pub fn Sources() -> impl IntoView {
     };
 
     view! {
-        <div class="ty-settings">
+        <div class="ty-settings ty-sources">
             <ErrLine err=err />
             // 只在首次还没有数据时显示整页 Spinner；后台刷新（切歌写历史会 bump
             // s.reload）不清空内容、不闪。
@@ -856,8 +908,90 @@ pub fn Sources() -> impl IntoView {
                 <Spinner />
             </Show>
 
+            // ---- 取链策略（四个开关，即时生效；保存后立即刷新下方「匹配机制」「优先顺序」） ----
+            <section class="ty-card lxr-policy-card">
+                <div class="ty-sec-head">
+                    <h2>"在线取链策略"</h2>
+                    <span class="dim small">"决定一首在线歌曲先去哪里取播放地址；改动即时生效，下一首就按新策略取链"</span>
+                </div>
+                // 保存一个布尔开关：写服务端 → 同步本页设置 → 重新拉 /api/lx/routing 刷新下方说明与顺序。
+                {
+                    let save_flag = move |key: &'static str, on: bool| {
+                        let mut m = serde_json::Map::new();
+                        m.insert(key.to_string(), serde_json::json!(on));
+                        spawn_local(async move {
+                            match api::update_settings(serde_json::Value::Object(m)).await {
+                                Ok(_) => {
+                                    crate::state::toast("已保存，即时生效");
+                                    if let Ok(v) = settings_logic::load().await {
+                                        s.settings.set(v.settings.clone());
+                                        resp.set(Some(v));
+                                    }
+                                    fetch_routing();
+                                }
+                                Err(e) => crate::state::toast_err(&e),
+                            }
+                        });
+                    };
+                    view! {
+                        <div class="lxr-toggles">
+                            <label class="lxr-toggle" for="st-sources-lxOnly">
+                                <input id="st-sources-lxOnly"
+                                    type="checkbox"
+                                    prop:checked=move || resp.get().map(|r| r.settings.lx_only).unwrap_or(false)
+                                    on:change=move |ev| save_flag("lxOnly", event_target_checked(&ev))
+                                />
+                                <span class="lxr-toggle-text">
+                                    <b>"只用 LX 脚本源"</b>
+                                    <span>"完全不使用内置原生解析，所有在线歌曲只从自定义脚本取链。脚本全失败时直接报错。"</span>
+                                </span>
+                            </label>
+                            <label class="lxr-toggle" for="st-sources-lxFirst">
+                                <input id="st-sources-lxFirst"
+                                    type="checkbox"
+                                    prop:checked=move || resp.get().map(|r| r.settings.lx_first).unwrap_or(false)
+                                    on:change=move |ev| save_flag("lxFirst", event_target_checked(&ev))
+                                />
+                                <span class="lxr-toggle-text">
+                                    <b>"优先自定义脚本"</b>
+                                    <span>"先试 LX 自定义脚本，全部取不到才回退内置原生解析。关闭时相反：先原生，失败或超时才走脚本。"</span>
+                                </span>
+                            </label>
+                            <label class="lxr-toggle" for="st-sources-lxFixedOrder">
+                                <input id="st-sources-lxFixedOrder"
+                                    type="checkbox"
+                                    prop:checked=move || resp.get().map(|r| r.settings.lx_fixed_order).unwrap_or(false)
+                                    on:change=move |ev| save_flag("lxFixedOrder", event_target_checked(&ev))
+                                />
+                                <span class="lxr-toggle-text">
+                                    <b>"固定脚本顺序"</b>
+                                    <span>"按你手动排好的先后尝试，不再被成功率统计实时重排。关闭时成功率高的脚本会自动排到前面，所以顺序会变。"</span>
+                                </span>
+                            </label>
+                            <label class="lxr-toggle" for="st-sources-lxTopOnly">
+                                <input id="st-sources-lxTopOnly"
+                                    type="checkbox"
+                                    prop:checked=move || resp.get().map(|r| r.settings.lx_top_only).unwrap_or(false)
+                                    on:change=move |ev| save_flag("lxTopOnly", event_target_checked(&ev))
+                                />
+                                <span class="lxr-toggle-text">
+                                    <b>"只用排最前的脚本"</b>
+                                    <span>"每个平台只尝试排序第 1 的脚本，它失败就报错、不换后面的。想换脚本就点脚本上的「置顶」或停用当前首选。"</span>
+                                </span>
+                            </label>
+                        </div>
+                    }
+                }
+                <p class="dim small lxr-policy-note">
+                    "「只用 LX 脚本源」与「优先自定义脚本」互不冲突：前者开时后者无效（本来就不走原生）。"
+                </p>
+            </section>
+
             <section class="ty-card">
-                <h2>"跨源策略"</h2>
+                <div class="ty-sec-head">
+                    <h2>"搜索与来源偏好"</h2>
+                    <span class="dim small">"搜索时查哪些源、单个源等多久、优先哪个平台与格式"</span>
+                </div>
                 <div class="ty-field">
                     <label for="st-sources-1">"启用跨源回退"</label>
                     <input id="st-sources-1"
@@ -939,14 +1073,6 @@ pub fn Sources() -> impl IntoView {
                         {move || select_options(cur_lyric_prefer(), LYRIC_PREFERS)}
                     </select>
                     <crate::views::settings::FieldErr key="lyricPrefer" />
-                </div>
-                <div class="ty-field">
-                    <label for="st-sources-6">"只用 LX 脚本源"</label>
-                    <input id="st-sources-6"
-                        type="checkbox"
-                        prop:checked=move || resp.get().map(|r| r.settings.lx_only).unwrap_or(false)
-                        on:change=move |ev| set("lxOnly", serde_json::json!(event_target_checked(&ev)))
-                    />
                 </div>
             </section>
 
@@ -1172,7 +1298,11 @@ pub fn Sources() -> impl IntoView {
             <section class="ty-card lxr-mech-card">
                 <div class="ty-sec-head">
                     <h2>"匹配机制说明"</h2>
-                    <span class="dim small">"原生解析优先，失败/超时再走 LX 自定义源；数值取自后端实时配置"</span>
+                    <span class="dim small">{move || match routing.get() {
+                        Some(r) if r.config.lx_first =>
+                            "当前：自定义脚本优先，取不到再回退原生；数值取自后端实时配置",
+                        _ => "当前：原生解析优先，失败/超时再走 LX 自定义源；数值取自后端实时配置",
+                    }}</span>
                 </div>
                 {mech_view}
             </section>
@@ -1200,7 +1330,16 @@ pub fn Sources() -> impl IntoView {
                     </p>
                 </Show>
                 <p class="dim small lxr-hint">
-                    "序号 1、2、3… 是取直链时实际尝试的先后顺序（越小越先试）：同一平台下脚本按平滑成功率从高到低排，所以播放取链的成功/失败会实时改变顺序——它本来就会动，不是固定清单；灰色的是未启用、不参与尝试的脚本。"
+                    {move || match routing.get() {
+                        Some(r) if r.config.lx_top_only =>
+                            "当前已开启「只用排最前的脚本」：每个平台只尝试序号 1 的脚本，2、3… 排在后面但不参与；灰色的是未启用脚本。"
+                                .to_string(),
+                        Some(r) if r.config.lx_fixed_order =>
+                            "当前已开启「固定顺序」：序号 1、2、3… 只按你手动保存的排序决定（越小越先试），成功/失败不再改变顺序；灰色的是未启用脚本。"
+                                .to_string(),
+                        _ => "序号 1、2、3… 是取直链时实际尝试的先后顺序（越小越先试）：同一平台下脚本按平滑成功率从高到低排，所以播放取链的成功/失败会实时改变顺序——它本来就会动，不是固定清单；灰色的是未启用、不参与尝试的脚本。"
+                                .to_string(),
+                    }}
                 </p>
                 {routing_view}
             </section>

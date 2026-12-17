@@ -140,10 +140,12 @@ pub fn Playback() -> impl IntoView {
                     </select>
                 </div>
 
-                <div class="ty-field">
-                    <label>"剩余时间"</label>
-                    <span class="dim">{move || sleep_remain.get()}</span>
-                </div>
+                <Show when=move || sleep.get() != "0">
+                    <div class="ty-field">
+                        <label>"剩余时间"</label>
+                        <span class="dim">{move || sleep_remain.get()}</span>
+                    </div>
+                </Show>
 
                 <div class="ty-field">
                     <label for="st-playback-5">"试听片段阈值"</label>

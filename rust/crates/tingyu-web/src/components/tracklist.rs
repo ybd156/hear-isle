@@ -25,15 +25,31 @@ fn artist_of(t: &Track) -> String {
 fn del_track(s: Store, t: Track) {
     s.confirm(
         "删除曲目",
-        format!("确定删除《{}》？文件会按设置里的删除策略处理。", t.title),
+        format!("确定删除《{}》？文件会按「设置 → 存储」里的删除策略处理。", t.title),
         "删除",
         true,
         move || {
             let id = t.id.clone();
             leptos::task::spawn_local(async move {
-                match crate::api::delete_track(&id, "trash").await {
-                    Ok(_) => {
-                        s.toast("已删除");
+                // 不传 mode，让服务端按设置里的删除策略走（只出库 / 删文件 / 回收站）。
+                match crate::api::delete_track(&id, "").await {
+                    Ok(v) => {
+                        let removed = v.get("removed").and_then(|x| x.as_i64()).unwrap_or(0);
+                        let failed = v.get("failed").and_then(|x| x.as_i64()).unwrap_or(0);
+                        let msg = v
+                            .get("error")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if failed > 0 || removed == 0 {
+                            crate::state::toast_err(&if msg.is_empty() {
+                                format!("删除失败（{failed} 首未删除）")
+                            } else {
+                                format!("删除失败：{msg}")
+                            });
+                        } else {
+                            s.toast("已删除");
+                        }
                         s.reload.update(|v| *v += 1);
                     }
                     Err(e) => s.toast(e),

@@ -307,9 +307,14 @@ impl CoreBackend {
     fn lx_routing(&self) -> Result<Value, String> {
         let engine = self.core.lx.as_ref();
         let cfg = &engine.cfg;
+        let s = self
+            .deps
+            .as_ref()
+            .map(|d| d.db.settings())
+            .unwrap_or_default();
         let sources = engine
             .store
-            .routing(tingyu_sources::SUPPORTED_KEYS)
+            .routing(tingyu_sources::SUPPORTED_KEYS, s.lx_fixed_order)
             .map_err(|e| e.to_string())?;
         Ok(json!({
             "config": {
@@ -318,6 +323,9 @@ impl CoreBackend {
                 "attemptTimeoutSecs": cfg.attempt_timeout.as_secs(),
                 "linkBudgetSecs": cfg.link_budget.as_secs(),
                 "memoTtlSecs": tingyu_core::online::memo::LINK_MEMO_TTL.as_secs(),
+                "lxFirst": s.lx_first,
+                "lxFixedOrder": s.lx_fixed_order,
+                "lxTopOnly": s.lx_top_only,
             },
             "sources": sources,
         }))
@@ -1184,6 +1192,18 @@ impl CoreBackend {
                 .as_ref()
                 .map(|d| d.db.settings().lx_only)
                 .unwrap_or(false);
+        let lx_policy = self
+            .deps
+            .as_ref()
+            .map(|d| {
+                let s = d.db.settings();
+                tingyu_core::online::LxPolicy {
+                    first: s.lx_first,
+                    fixed_order: s.lx_fixed_order,
+                    top_only: s.lx_top_only,
+                }
+            })
+            .unwrap_or_default();
         let id = v_str(req, "id");
         if id.is_empty() {
             return Err("缺少 id".to_string());
@@ -1204,6 +1224,7 @@ impl CoreBackend {
                 }
             },
             lx_only,
+            lx_policy,
         };
         let budget = Budget::new(Duration::from_secs(budget_secs));
         let played = self

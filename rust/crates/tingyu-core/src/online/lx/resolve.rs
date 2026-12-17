@@ -101,6 +101,10 @@ pub struct LinkQuery {
     pub quality: String,
     /// 廉价模式：只试前几个脚本。
     pub cheap: bool,
+    /// 固定顺序：只按用户排序权（rank 升序 → id）排，忽略成功率统计。
+    pub fixed_order: bool,
+    /// 只用排最前的脚本：每个平台只尝试排序第 1 的脚本。
+    pub top_only: bool,
 }
 
 impl LinkQuery {
@@ -129,6 +133,16 @@ impl LinkQuery {
         self.cheap = true;
         self
     }
+
+    pub fn with_fixed_order(mut self, on: bool) -> Self {
+        self.fixed_order = on;
+        self
+    }
+
+    pub fn with_top_only(mut self, on: bool) -> Self {
+        self.top_only = on;
+        self
+    }
 }
 
 /// 走完整条链：没有记忆就并发试脚本。
@@ -146,6 +160,20 @@ pub async fn link_for(
             q.source
         )));
     }
+    // 固定顺序：忽略成功率统计，只按用户排序权（rank<=0 排最后）→ id 排。
+    // 这样脚本顺序不会因取链成败自己跳动（「各平台优先匹配顺序」面板也随之稳定）。
+    if q.fixed_order {
+        scripts.sort_by(|a, b| {
+            let ra = if a.rank <= 0 { i32::MAX / 2 } else { a.rank };
+            let rb = if b.rank <= 0 { i32::MAX / 2 } else { b.rank };
+            ra.cmp(&rb).then_with(|| a.id.cmp(&b.id))
+        });
+    }
+    // 只用排最前的脚本：在过滤冷却之前截断，选的就是用户看到的第 1 个脚本；
+    // 它若在失败冷却中，下面会直接报「刚失败过」，不会悄悄换成第 2 个。
+    if q.top_only {
+        scripts.truncate(1);
+    }
     // 失败短冷却：刚失败过的脚本先跳过，别让连续播放反复打同一个坏脚本。
     scripts.retain(|s| !host.script_cooling(&s.id, &q.source));
     if scripts.is_empty() {
@@ -155,7 +183,9 @@ pub async fn link_for(
             super::SCRIPT_COOLDOWN_TTL.as_secs()
         )));
     }
-    let limit = if q.cheap {
+    let limit = if q.top_only {
+        scripts.len().min(1)
+    } else if q.cheap {
         cfg.cheap_top.min(scripts.len())
     } else {
         scripts.len()
@@ -800,5 +830,62 @@ mod tests {
             "kw 的 songmid 必须到位：{mi}"
         );
         assert_eq!(mi.get("rid").and_then(|v| v.as_str()), Some("228908"));
+    }
+
+    /// 固定顺序开关：忽略成功率（甚至忽略宿主给出的顺序），只按 rank 升序选脚本。
+    #[tokio::test]
+    async fn fixed_order_picks_lowest_rank_ignoring_rate() {
+        let mut a = script("s1", "甲", "/a.js");
+        a.rank = 2;
+        a.rate = 0.9;
+        let mut b = script("s2", "乙", "/b.js");
+        b.rank = 1;
+        b.rate = 0.5;
+        let host = FakeHost::new(vec![a, b])
+            .reply("s1", "https://a.test/1.flac")
+            .reply("s2", "https://a.test/2.flac");
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(10));
+
+        // 默认（按成功率排）：宿主把 s1 排前面 → s1 胜
+        let link = link_for(&host, &cfg, &q(), &budget).await.unwrap();
+        assert_eq!(link.script, "甲");
+
+        // 固定顺序：按 rank 排，s2（rank 1）应胜出
+        let fixed = q().with_fixed_order(true);
+        let link = link_for(&host, &cfg, &fixed, &Budget::new(Duration::from_secs(10)))
+            .await
+            .unwrap();
+        assert_eq!(link.script, "乙");
+        assert_eq!(link.url, "https://a.test/2.flac");
+    }
+
+    /// 「只用排最前的脚本」：第 1 个失败时不换第 2 个，且只调用第 1 个。
+    #[tokio::test]
+    async fn top_only_never_falls_back_to_second_script() {
+        let host = FakeHost::new(vec![script("s1", "甲", "/a.js"), script("s2", "乙", "/b.js")])
+            .fail("s1", "request", "接口 403")
+            .reply("s2", "https://a.test/2.flac");
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(10));
+        let top = q().with_top_only(true);
+        let err = link_for(&host, &cfg, &top, &budget).await.unwrap_err();
+        assert!(err.message().contains("接口 403"), "{err}");
+        assert_eq!(host.invokes().len(), 1, "只该调用第 1 个脚本");
+        assert!(host.invokes()[0].starts_with("s1:"));
+    }
+
+    /// 「只用排最前的脚本」+ 第 1 个在失败冷却里：直接报「刚失败过」，不悄悄换人。
+    #[tokio::test]
+    async fn top_only_reports_cooldown_instead_of_using_next_script() {
+        let host = FakeHost::new(vec![script("s1", "甲", "/a.js"), script("s2", "乙", "/b.js")])
+            .reply("s2", "https://a.test/2.flac");
+        host.cool_script("s1", "wy");
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(10));
+        let top = q().with_top_only(true);
+        let err = link_for(&host, &cfg, &top, &budget).await.unwrap_err();
+        assert!(err.message().contains("刚失败过"), "{err}");
+        assert!(host.invokes().is_empty());
     }
 }

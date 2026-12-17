@@ -14,6 +14,40 @@ use crate::views::{Empty, ErrLine, PageHead, Spinner};
 /// 在线搜索上下文（sessionStorage）：歌单详情页返回时用它拼 `#/online?q=…`，
 /// 回到在线页能把上次的关键词填回输入框并恢复搜索。
 const SEARCH_Q_KEY: &str = "ty_online_q";
+/// 搜索历史（localStorage，最多 8 条）。
+const SEARCH_HIST_KEY: &str = "ty_online_hist";
+const SEARCH_HIST_MAX: usize = 8;
+
+thread_local! {
+    /// 当前在线页的「执行搜索」动作。`do_search` 是 `Rc<dyn Fn()>`（带取消句柄的流状态），
+    /// 不是 Send，进不了响应式 children 闭包；放线程本地后，搜索历史胶囊的
+    /// `on:click` 只调 `run_search()`，不捕获它。
+    static SEARCH_ACTION: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn run_search() {
+    let f = SEARCH_ACTION.with(|c| c.borrow().clone());
+    if let Some(f) = f {
+        f();
+    }
+}
+
+fn hist_load() -> Vec<String> {
+    crate::util::ls_get(SEARCH_HIST_KEY)
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn hist_record(term: &str) {
+    let mut list = hist_load();
+    list.retain(|x| x != term);
+    list.insert(0, term.to_string());
+    list.truncate(SEARCH_HIST_MAX);
+    if let Ok(s) = serde_json::to_string(&list) {
+        crate::util::ls_set(SEARCH_HIST_KEY, &s);
+    }
+}
 
 /// 在线曲目试听：构造成虚拟 Track 交给播放队列，让播放条与队列状态一起刷新。
 fn play_online(it: &OnlineItem) {
@@ -217,6 +251,8 @@ fn OnlineRow(
 pub fn Online() -> impl IntoView {
     let s = store();
     let kw = RwSignal::new(String::new());
+    // 搜索历史（localStorage，最多 8 条；点「搜索」/回车成功发起搜索时记入）。
+    let hist = RwSignal::new(hist_load());
     let sources = RwSignal::new(Vec::<String>::new());
     let picked = RwSignal::new(std::collections::HashSet::<String>::new());
     let items = RwSignal::new(Vec::<OnlineItem>::new());
@@ -268,7 +304,7 @@ pub fn Online() -> impl IntoView {
 
     // 搜索改走 NDJSON 流：哪个源先回就先渲染哪个源，首行到达即撤骨架屏。
     // 换关键词/再次回车会 abort 掉上一条流；流式不可用时回退到非流式接口。
-    let do_search = {
+    let do_search: std::rc::Rc<dyn Fn()> = {
         let stream = stream.clone();
         std::rc::Rc::new(move || {
             let term = kw.get_untracked().trim().to_string();
@@ -277,6 +313,8 @@ pub fn Online() -> impl IntoView {
             }
             // 记下搜索上下文：歌单详情页的「返回在线搜索」会带回去。
             crate::util::ss_set(SEARCH_Q_KEY, &term);
+            hist_record(&term);
+            hist.set(hist_load());
             // 旧流先掐掉：迟到的行不能覆盖新搜索的结果
             if let Some(h) = stream.borrow_mut().take() {
                 h.abort();
@@ -428,6 +466,8 @@ pub fn Online() -> impl IntoView {
             })
             .collect_view()
     };
+
+    SEARCH_ACTION.with(|c| *c.borrow_mut() = Some(do_search.clone()));
 
     // `do_search` 现在带 Rc（取消句柄），不是 Copy：每个用点各留一份
     let ds_enter = do_search.clone();
@@ -804,6 +844,7 @@ pub fn Online() -> impl IntoView {
                     {move || if dl_open.get() { "收起下载偏好" } else { "下载偏好" }}
                 </button>
                 <button class="ty-btn"
+                    id="online-go"
                     disabled=move || tab.get() == "pls" && pl_busy.get()
                     on:click=move |_| {
                     if tab.get_untracked() == "pls" { do_pl_search(); } else { ds_btn(); }
@@ -850,21 +891,68 @@ pub fn Online() -> impl IntoView {
                 </div>
             </Show>
 
-            <div class="ty-chips">{source_chips}</div>
+            // 搜索历史：点一条直接重搜；没有历史时整条不渲染，不占高度。
+            // 胶囊的 on:click 只调 `run_search()`（线程本地持有 do_search），
+            // 不捕获 Rc 闭包（!Send，进不了响应式 children 闭包）。
+            {move || {
+                if tab.get() == "search" && !hist.get().is_empty() && !loading.get() {
+                    view! {
+                        <div class="online-hist">
+                            <span class="dim small">"最近搜索"</span>
+                            {hist
+                                .get()
+                                .into_iter()
+                                .map(|h| {
+                                    let term = h.clone();
+                                    let hint = h.clone();
+                                    view! {
+                                        <button
+                                            class="ty-chip online-hist-chip"
+                                            title=hint
+                                            on:click=move |_| {
+                                                kw.set(term.clone());
+                                                run_search();
+                                            }
+                                        >
+                                            {h}
+                                        </button>
+                                    }
+                                })
+                                .collect_view()}
+                            <button
+                                class="ty-link online-hist-clear"
+                                on:click=move |_| {
+                                    crate::util::ls_del(SEARCH_HIST_KEY);
+                                    hist.set(Vec::new());
+                                }
+                            >
+                                "清空"
+                            </button>
+                        </div>
+                    }
+                        .into_any()
+                } else {
+                    ().into_any()
+                }
+            }}
 
-            <div class="ty-tabs">
-                <button class="ty-tab" class:active=move || tab.get() == "search" on:click=move |_| tab.set("search")>
-                    "搜索"
-                </button>
-                <button class="ty-tab" class:active=move || tab.get() == "charts" on:click=move |_| tab.set("charts")>
-                    "榜单"
-                </button>
-                <button class="ty-tab" class:active=move || tab.get() == "pls" on:click=move |_| tab.set("pls")>
-                    "搜歌单"
-                </button>
-                <button class="ty-tab" class:active=move || tab.get() == "link" on:click=move |_| tab.set("link")>
-                    "歌单链接"
-                </button>
+            // 模式标签与来源选择合成一行：原来两行各占 ~44px，把结果区往下挤。
+            <div class="online-bar">
+                <div class="ty-tabs online-tabs">
+                    <button class="ty-tab" class:active=move || tab.get() == "search" on:click=move |_| tab.set("search")>
+                        "搜索"
+                    </button>
+                    <button class="ty-tab" class:active=move || tab.get() == "charts" on:click=move |_| tab.set("charts")>
+                        "榜单"
+                    </button>
+                    <button class="ty-tab" class:active=move || tab.get() == "pls" on:click=move |_| tab.set("pls")>
+                        "搜歌单"
+                    </button>
+                    <button class="ty-tab" class:active=move || tab.get() == "link" on:click=move |_| tab.set("link")>
+                        "歌单链接"
+                    </button>
+                </div>
+                <div class="ty-chips online-srcs">{source_chips}</div>
             </div>
 
             <Show when=move || tab.get() != "search" fallback=|| ()>
