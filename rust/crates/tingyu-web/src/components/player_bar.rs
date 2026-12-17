@@ -136,14 +136,15 @@ pub fn PlayerBar() -> impl IntoView {
                     on:keydown=now_key
                 >
                     <div class="pl-title" title=title>{title}</div>
-                    <div class="pl-sub" title=sub>
-                        <Show when=move || s.loading.get() fallback=|| ()>
-                            <span class="pl-loading" role="status" aria-live="polite">
-                                "加载中… · "
-                            </span>
-                        </Show>
-                        {sub}
-                    </div>
+                    <div class="pl-sub" title=sub>{sub}</div>
+                    <crate::components::play_info::LoadingHint
+                        active=Signal::derive(move || s.loading.get())
+                        detail=Signal::derive(move || {
+                            let _ = (s.queue.get(), s.qindex.get());
+                            crate::components::play_info::loading_detail(s)
+                        })
+                    />
+                    <crate::components::play_info::NowInfoView compact=true />
                 </div>
                 <button
                     class="icon-btn fav"

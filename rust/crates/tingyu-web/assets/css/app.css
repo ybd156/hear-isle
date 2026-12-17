@@ -1767,3 +1767,125 @@ textarea[aria-invalid="true"] {
 .ty-auth-boot-txt{margin:0;color:var(--content-secondary);font-size:var(--fs-body);letter-spacing:.02em;animation:ty-auth-boot-in .18s ease-out both}
 @keyframes ty-auth-boot-in{from{opacity:0}to{opacity:1}}
 @media (prefers-reduced-motion:reduce){.ty-auth-boot-txt{animation:none}}
+
+/* ── 在线播放链路（t2-web-play）─────────────────────────────────────────────
+   1) 加载反馈 .ty-loading-hint（「正在解析音源… · 已等 Ns」+ 当前平台/曲名）
+   2) 在线播放信息 .now-info / .ni-chip（播放条 compact 一行 + #/now 完整展示）
+   3) #/now 在线操作 .now-online-actions（复制链接 / 下载）
+   4) 在线歌单详情页返回按钮 .pl-back-row / .pl-back（移动端可见、44px 触达）
+   仅追加新规则，不改动上方既有规则。 */
+.ty-loading-hint {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 8px;
+    min-width: 0;
+    font-size: var(--fs-caption);
+    line-height: var(--lh-tight);
+    color: var(--accent);
+}
+.ty-loading-main { font-weight: 600; white-space: nowrap; }
+.ty-loading-sub {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--content-secondary);
+}
+.player .ty-loading-hint { flex-wrap: nowrap; font-size: 11px; }
+.player .ty-loading-sub { flex: 0 1 auto; }
+
+.now-info {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    max-width: 560px;
+    min-width: 0;
+}
+.now-info.compact {
+    flex-wrap: nowrap;
+    gap: 4px;
+    max-width: 100%;
+    overflow: hidden;
+    font-size: 11px;
+    line-height: 1.2;
+}
+.now-info.compact .ni-chip {
+    flex: 0 0 auto;
+    display: inline-block;
+    max-width: 100%;
+    padding: 1px 6px;
+    border-radius: 6px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.now-info.compact .ni-k { display: none; }
+.now-info.compact .ni-note { flex: 0 1 auto; }
+.ni-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    max-width: 100%;
+    padding: 3px 9px;
+    border-radius: var(--r-pill, 999px);
+    border: 1px solid var(--line);
+    background: var(--surface-sunken, transparent);
+    color: var(--content-secondary);
+    font-size: var(--fs-caption);
+    line-height: 1.35;
+}
+.ni-k { color: var(--content-secondary); opacity: .8; }
+.ni-v { color: var(--content); font-weight: 500; overflow-wrap: anywhere; }
+.ni-pending { color: var(--accent); border-color: var(--accent); }
+.ni-err { color: var(--danger, #c0392b); border-color: currentColor; }
+.ni-ok .ni-v { color: var(--success, #2e7d32); }
+.ni-note { white-space: normal; overflow-wrap: anywhere; }
+
+.now-online-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-2);
+    width: 100%;
+    max-width: 520px;
+}
+.now-online-actions .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 36px;
+}
+.now-online-actions .btn[disabled] { opacity: .5; cursor: not-allowed; }
+.now-online-actions .ico { display: inline-flex; width: 16px; height: 16px; }
+
+.pl-back-row { display: flex; align-items: center; margin: 0 0 var(--sp-3); }
+.pl-back {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 40px;
+    padding: 0 var(--sp-3);
+    text-decoration: none;
+    font-size: var(--fs-label);
+}
+.pl-back .ico { width: 18px; height: 18px; }
+
+@media (max-width: 700px) {
+    /* 移动端返回按钮可见且好点：吸顶在详情页最上方，触达区 44px */
+    .pl-back-row {
+        position: sticky;
+        top: 0;
+        z-index: var(--z-sticky, 5);
+        padding: 6px 0;
+        margin-bottom: var(--sp-2);
+        background: var(--surface, transparent);
+    }
+    .pl-back { min-height: 44px; padding: 0 var(--sp-4); }
+    .now-info { max-width: none; }
+    .now-online-actions { max-width: none; justify-content: center; }
+    .now-online-actions .btn { min-height: 44px; }
+}

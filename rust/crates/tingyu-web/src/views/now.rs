@@ -10,11 +10,57 @@
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
+use crate::api::{OnlineItem, Track};
 use crate::components::icons::Icon;
+use crate::components::play_info::{LoadingHint, NowInfoView};
 use crate::lyrics;
 use crate::player;
 use crate::state::{store, PlayMode};
 use crate::util::{current_hash, fmt_dur, navigate, track_cover, ss_del, ss_get, ss_set};
+
+/// 把当前在线曲目还原成 `OnlineItem`，供下载队列复用现有入队接口。
+fn track_as_online_item(t: &Track) -> OnlineItem {
+    OnlineItem {
+        source: t.online_source.trim().to_string(),
+        id: t.online_id.trim().to_string(),
+        name: t.title.clone(),
+        singer: t.artist.clone(),
+        album: t.album.clone(),
+        cover: t.online_cover.clone(),
+        ext: t.format.trim().trim_start_matches('.').to_string(),
+        duration: t.duration,
+        duration_s: t.duration as f64,
+        ..Default::default()
+    }
+}
+
+/// 复制当前在线曲目的可播放链接：优先解析出的直链，解析未完成时退回复制
+/// 带 token 的试听地址（绝对地址，便于直接发给别人/浏览器打开）。
+fn copy_current_link(s: crate::state::Store) {
+    let Some(t) = s.current() else { return };
+    if !crate::util::is_online_track(&t) {
+        let link = crate::util::play_src(&t);
+        crate::util::copy_text(&link);
+        return;
+    }
+    let resolved = {
+        let _ = (s.queue.get(), s.qindex.get());
+        s.now_info
+            .get_untracked()
+            .filter(|ni| ni.track_id == t.id)
+            .map(|ni| ni.url)
+            .unwrap_or_default()
+    };
+    if !resolved.trim().is_empty() {
+        crate::util::copy_text(resolved.trim());
+        return;
+    }
+    let origin = web_sys::window()
+        .and_then(|w| w.location().origin().ok())
+        .unwrap_or_default();
+    let url = format!("{origin}{}", crate::util::play_src(&t));
+    crate::util::copy_text(&url);
+}
 
 /// 进入前所在页的 hash（sessionStorage）。
 pub const FROM_KEY: &str = "ty_now_from";
@@ -117,6 +163,19 @@ pub fn NowPage() -> impl IntoView {
     };
     let vol_pct = move || (s.volume.get() * 100.0).clamp(0.0, 100.0);
     let muted = move || s.muted.get() || s.volume.get() <= 0.001;
+    let is_online = move || cur().map(|t| crate::util::is_online_track(&t)).unwrap_or(false);
+    // 下载按钮：在线曲目解析中或明确不可下载时置灰（本地曲目不显示这一行）。
+    let dl_blocked = move || {
+        let _ = (s.queue.get(), s.qindex.get());
+        let Some(t) = s.current() else { return true };
+        if !crate::util::is_online_track(&t) {
+            return true;
+        }
+        match s.now_info.get() {
+            Some(ni) if ni.track_id == t.id => ni.pending || !ni.downloadable,
+            _ => false,
+        }
+    };
 
     let seek = move |ev: web_sys::Event| {
         let v = event_target_value(&ev).parse::<f64>().unwrap_or(0.0);
@@ -242,6 +301,47 @@ pub fn NowPage() -> impl IntoView {
                         <p class="now-sub" title=sub>
                             {sub}
                         </p>
+
+                        // 加载反馈：正在解析音源时显示计时 + 当前平台/曲名，不让人干等
+                        <LoadingHint
+                            active=Signal::derive(move || s.loading.get())
+                            detail=Signal::derive(move || {
+                                let _ = (s.queue.get(), s.qindex.get());
+                                crate::components::play_info::loading_detail(s)
+                            })
+                        />
+                        // 在线播放信息：平台 / LX 脚本与版本 / 音质 / 大小 / 链接形态 / 可下载
+                        <NowInfoView />
+                        <Show when=is_online fallback=|| ()>
+                            <div class="now-online-actions">
+                                <button
+                                    class="btn ghost small"
+                                    title="复制可播放链接"
+                                    on:click=move |_| copy_current_link(s)
+                                >
+                                    <span class="ico"><Icon name="i-share" /></span>
+                                    <span>"复制链接"</span>
+                                </button>
+                                <button
+                                    class="btn ghost small"
+                                    title=move || if dl_blocked() { "解析中或该曲目不可下载" } else { "加入下载队列" }
+                                    disabled=move || dl_blocked()
+                                    on:click=move |_| {
+                                        if let Some(t) = s.current() {
+                                            if !crate::util::is_online_track(&t) {
+                                                return;
+                                            }
+                                            let it = track_as_online_item(&t);
+                                            let f = s.settings.get_untracked().prefer_format;
+                                            crate::logic::online::download(s, &it, &f);
+                                        }
+                                    }
+                                >
+                                    <span class="ico"><Icon name="i-download" /></span>
+                                    <span>"下载"</span>
+                                </button>
+                            </div>
+                        </Show>
 
                         <div class="now-seek">
                             <span class="t num">{move || fmt_dur(s.pos.get())}</span>

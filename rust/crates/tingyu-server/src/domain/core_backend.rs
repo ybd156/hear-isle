@@ -297,6 +297,32 @@ impl CoreBackend {
         }))
     }
 
+    /// `/api/lx/routing`：设置页展示「每个平台优先匹配哪个脚本」的实时路由表。
+    ///
+    /// 严格契约（web 端并行开发）：
+    /// `{"config":{"wave":32,"cheapTop":4,"attemptTimeoutSecs":8,"linkBudgetSecs":12,
+    /// "memoTtlSecs":900},"sources":[{"source":"wy","platform":"网易云音乐",
+    /// "native":true,"scripts":[{"id","name","version","enabled","rank","ok","fail",
+    /// "rate","order"}]}]}`
+    fn lx_routing(&self) -> Result<Value, String> {
+        let engine = self.core.lx.as_ref();
+        let cfg = &engine.cfg;
+        let sources = engine
+            .store
+            .routing(tingyu_sources::SUPPORTED_KEYS)
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "config": {
+                "wave": cfg.wave,
+                "cheapTop": cfg.cheap_top,
+                "attemptTimeoutSecs": cfg.attempt_timeout.as_secs(),
+                "linkBudgetSecs": cfg.link_budget.as_secs(),
+                "memoTtlSecs": tingyu_core::online::memo::LINK_MEMO_TTL.as_secs(),
+            },
+            "sources": sources,
+        }))
+    }
+
     /// `/api/lx/scripts` POST：导入脚本。body `{name, script}` 或 `{name, url}`。
     ///
     /// 带 `url` 的一律把来源链接存进脚本（`{name, url}` 是拉取后入库，
@@ -3273,6 +3299,7 @@ impl OnlineBackend for CoreBackend {
         Box::pin(async move {
             match op {
                 "lx.scripts" => self.lx_scripts(),
+                "lx.routing" => self.lx_routing(),
                 "lx.scripts.save" => self.lx_save(req).await,
                 "lx.scripts.delete" => {
                     let id = req.get("id").and_then(Value::as_str).unwrap_or("");
@@ -5833,6 +5860,7 @@ mod dispatch_table_tests {
     const DISPATCH_OPS: &[&str] = &[
         // 洛雪脚本宿主
         "lx.scripts",
+        "lx.routing",
         "lx.scripts.save",
         "lx.scripts.delete",
         "lx.scripts.enable",

@@ -241,6 +241,7 @@ pub fn router() -> Router<St> {
         .route("/api/lx/order", post(online_api::lx_order))
         .route("/api/lx/host/start", post(online_api::lx_host_start))
         .route("/api/lx/status", get(online_api::lx_status))
+        .route("/api/lx/routing", get(online_api::lx_routing))
         .route("/api/lx/search", post(online_api::lx_search))
         .route("/api/lx/play", post(online_api::lx_play))
         .route(

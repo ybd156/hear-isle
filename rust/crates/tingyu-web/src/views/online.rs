@@ -11,6 +11,10 @@ use crate::util::{enc, fmt_dur, img_src};
 use crate::components::state_view::{self, StateView, ViewState};
 use crate::views::{Empty, ErrLine, PageHead, Spinner};
 
+/// 在线搜索上下文（sessionStorage）：歌单详情页返回时用它拼 `#/online?q=…`，
+/// 回到在线页能把上次的关键词填回输入框并恢复搜索。
+const SEARCH_Q_KEY: &str = "ty_online_q";
+
 /// 在线曲目试听：构造成虚拟 Track 交给播放队列，让播放条与队列状态一起刷新。
 fn play_online(it: &OnlineItem) {
     let source = it.source.trim().to_string();
@@ -271,6 +275,8 @@ pub fn Online() -> impl IntoView {
             if term.is_empty() {
                 return;
             }
+            // 记下搜索上下文：歌单详情页的「返回在线搜索」会带回去。
+            crate::util::ss_set(SEARCH_Q_KEY, &term);
             // 旧流先掐掉：迟到的行不能覆盖新搜索的结果
             if let Some(h) = stream.borrow_mut().take() {
                 h.abort();
@@ -433,17 +439,32 @@ pub fn Online() -> impl IntoView {
         let ds = do_search.clone();
         Effect::new(move |_| {
             let h = crate::util::current_hash();
-            let Some((_, tail)) = h.split_once("?q=") else {
-                return;
-            };
-            let raw = tail.split('&').next().unwrap_or("");
-            let term = crate::util::dec(raw).trim().to_string();
-            if term.is_empty() || kw.get_untracked() == term {
-                return;
+            let hash_q = h.split_once("?q=").map(|(_, tail)| {
+                let raw = tail.split('&').next().unwrap_or("");
+                crate::util::dec(raw).trim().to_string()
+            });
+            match hash_q {
+                Some(term) if !term.is_empty() => {
+                    if kw.get_untracked() == term {
+                        return;
+                    }
+                    kw.set(term);
+                    tab.set("search");
+                    ds();
+                }
+                _ => {
+                    // 没有深链关键词：回填上次搜索上下文（只填输入框，不自动发请求）
+                    if kw.get_untracked().is_empty() {
+                        if let Some(prev) = crate::util::ss_get(SEARCH_Q_KEY)
+                            .map(|v| v.trim().to_string())
+                            .filter(|v| !v.is_empty())
+                        {
+                            kw.set(prev);
+                            tab.set("search");
+                        }
+                    }
+                }
             }
-            kw.set(term);
-            tab.set("search");
-            ds();
         });
     }
 
@@ -1088,9 +1109,31 @@ pub fn OnlinePlaylistPage(
             .map(|it| view! { <OnlineRow item=it format=f.clone() quality=q.clone() /> })
             .collect_view()
     };
+    // 返回在线搜索：有上次搜索关键词就带 `?q=` 回去，没有就回在线页默认面板。
+    // 用真实 <a href="#/...">，在移动端也天然可点（触达区在 CSS 里抬到 44px）。
+    let back_href = move || {
+        match crate::util::ss_get(SEARCH_Q_KEY)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            Some(q) => format!("#/online?q={}", enc(&q)),
+            None => "#/online".to_string(),
+        }
+    };
 
     view! {
-        <div class="ty-page">
+        <div class="ty-page online-pl-page">
+            <div class="pl-back-row">
+                <a
+                    class="ty-btn ghost pl-back"
+                    href=back_href
+                    title="返回在线搜索"
+                    aria-label="返回在线搜索"
+                >
+                    <Icon name="i-arrow-left" />
+                    <span>"返回在线搜索"</span>
+                </a>
+            </div>
             <div class="ty-hero">
                 <div class="ty-hero-cover">
                     <img src=move || img_src(&cover.get()) alt="" />

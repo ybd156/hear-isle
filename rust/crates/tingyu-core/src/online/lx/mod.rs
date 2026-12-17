@@ -34,8 +34,9 @@ pub mod resolve;
 pub mod store;
 pub mod types;
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::Client;
 
@@ -48,7 +49,8 @@ use crate::online::stream::StreamClient;
 pub use host_script::{HostScript, HostSource};
 pub use resolve::{link_for, LinkQuery, LxHost};
 pub use store::{
-    EnabledScript, LxStat, LxStore, ScriptEntry, ScriptUpdateItem, ScriptUpdateReport,
+    EnabledScript, LxStat, LxStore, RoutingScript, RoutingSource, ScriptEntry, ScriptUpdateItem,
+    ScriptUpdateReport, ROUTING_PLATFORMS,
 };
 pub use types::{
     join_singer, music_aliases, normalize_quality, pick_quality, source_key, LxAction, LxItem,
@@ -252,7 +254,12 @@ pub struct LxEngine {
     memo: Mutex<LinkMemo>,
     /// 同源同曲的并发取链只打一次外部接口。
     flights: Flight<Link>,
+    /// 失败脚本的短冷却：key = `source\0script_id`，避免一首歌反复重打刚失败的脚本。
+    script_cooldown: Mutex<BTreeMap<String, Instant>>,
 }
+
+/// 失败脚本的冷却时长：短冷却（20s）足够挡住连续重试，又不至于让脚本长时间不可用。
+pub const SCRIPT_COOLDOWN_TTL: Duration = Duration::from_secs(20);
 
 impl LxEngine {
     pub fn new(store: Arc<LxStore>, cfg: LxConfig) -> OnlineResult<LxEngine> {
@@ -331,6 +338,7 @@ impl LxEngine {
             embedded,
             memo: Mutex::new(LinkMemo::default_sized()),
             flights: Flight::new(),
+            script_cooldown: Mutex::new(BTreeMap::new()),
         })
     }
 

@@ -489,6 +489,26 @@ pub async fn lx_status(
     Ok(ok(shape_lx_status(raw.ok().as_ref())))
 }
 
+/// `GET /api/lx/routing`：每个在线平台当前的脚本尝试顺序 + 调度参数。
+///
+/// 鉴权与 `/api/lx/status` 相同（有效登录 token 即可）。回执形状：
+/// `{"config":{wave,cheapTop,attemptTimeoutSecs,linkBudgetSecs,memoTtlSecs},
+/// "sources":[{source,platform,native,scripts:[{id,name,version,enabled,
+/// rank,ok,fail,rate,order}]}]}`。
+pub async fn lx_routing(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    st.online
+        .call("lx.routing", &json!({}))
+        .await
+        .map(ok)
+        .map_err(map_err)
+}
+
 /// 把 `/api/lx/scripts` 的原始回执照成 `LxStatus`。
 ///
 /// `raw=None` 表示后端没装（`lx.scripts` 直接报 NOT_CONFIGURED）：此时如实给
@@ -1951,7 +1971,21 @@ impl PreviewFault {
     fn into_result(self, url: &str) -> Result<Response, ApiError> {
         self.log(url);
         match self {
-            PreviewFault::Upstream(f) => f.into_result(),
+            PreviewFault::Upstream(f) => {
+                // 上游 CDN 常对过期直链 / 防盗链回 401/403。若把这两码原样透传，
+                // 浏览器 <audio> 会把它当成「听鱼未登录」，播不了且看不出原因；
+                // 折成 502 并给出中文原因（与「源站坏」同层，不再冒充鉴权失败）。
+                if f.status == StatusCode::UNAUTHORIZED || f.status == StatusCode::FORBIDDEN {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_GATEWAY,
+                        format!(
+                            "源站拒绝访问直链（HTTP {}）：直链可能已过期或受防盗链限制，请重新解析或换源",
+                            f.status.as_u16()
+                        ),
+                    ));
+                }
+                f.into_result()
+            }
             PreviewFault::Internal(e) => Err(ApiError::internal(format!("试听响应构造失败：{e}"))),
             PreviewFault::HeadersSent { status, reason, .. } => {
                 // 走到这里说明调用方用错了 API（头已发出就不该再要响应）；

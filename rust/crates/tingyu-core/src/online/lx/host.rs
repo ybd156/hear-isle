@@ -56,9 +56,30 @@ impl LxHost for LxEngine {
                 // 不会出现「刚装载的脚本被另一路换掉」的竞态。
                 let inline = tokio::task::spawn_blocking(move || {
                     rt.load_and_invoke(&path, &body, &payload)
-                })
-                .await
-                .map_err(|e| OnlineError::internal(format!("内嵌引擎任务失败：{e}")))?;
+                });
+                // 进程内引擎是同步阻塞的：外层必须也套一次超时，否则一个卡死的
+                // 脚本会拖满整个取链预算（之前只有 HostRequest.timeout 透传给 JS，
+                // 调度层拿不到超时结果，单曲能拖到 20–40s）。
+                // 注意：超时只是让调用方按预算放手，spawn_blocking 里的 JS 线程
+                // 仍会跑完当前调用（QuickJS 中断靠 payload 的 timeout 先触发，且
+                // 下次 Load/Invoke 会重新进 worker 队列）；最坏情况是后续调用排队
+                // 到同一 worker，此时各自的外层 timeout 仍会按预算超时，不会无限挂。
+                let inline = match tokio::time::timeout(timeout, inline).await {
+                    Ok(joined) => joined
+                        .map_err(|e| OnlineError::internal(format!("内嵌引擎任务失败：{e}")))?,
+                    Err(_) => {
+                        tracing::warn!(
+                            target: "tingyu::lx",
+                            script = %script.id,
+                            timeout_ms = timeout.as_millis() as u64,
+                            "内嵌引擎脚本超时，放弃本次调用"
+                        );
+                        return Err(OnlineError::budget(format!(
+                            "自定义源超时（{}ms）",
+                            timeout.as_millis()
+                        )));
+                    }
+                };
                 return match inline {
                     Ok(value) => Ok(HostResponse::ok(super::host_api::stage::REQUEST, value)),
                     // auto 的**唯一**回落条件：嵌后端缺能力（判据只有 host_api::is_gap）。
@@ -125,6 +146,14 @@ impl LxHost for LxEngine {
     fn record(&self, script_id: &str, source: &str, ok: bool) {
         self.store.record_result(script_id, source, ok);
     }
+
+    fn script_cooling(&self, script_id: &str, source: &str) -> bool {
+        LxEngine::script_in_cooldown(self, script_id, source)
+    }
+
+    fn cool_script(&self, script_id: &str, source: &str) {
+        LxEngine::mark_script_failed(self, script_id, source);
+    }
 }
 
 /// 换后端要重启，文案必须说清这一点（改环境变量不会热切）。
@@ -154,6 +183,48 @@ fn annotate_backend_hint(msg: String) -> String {
 }
 
 impl LxEngine {
+    fn script_cooldown_key(source: &str, script_id: &str) -> String {
+        let src = super::types::source_key(source).unwrap_or(source);
+        format!("{src}\u{0}{}", script_id.trim())
+    }
+
+    /// 这个脚本在这个源上是否刚失败过（短冷却内）。
+    pub fn script_in_cooldown(&self, script_id: &str, source: &str) -> bool {
+        let key = Self::script_cooldown_key(source, script_id);
+        let mut g = self
+            .script_cooldown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match g.get(&key) {
+            Some(at) => {
+                if at.elapsed() >= super::SCRIPT_COOLDOWN_TTL {
+                    g.remove(&key);
+                    false
+                } else {
+                    true
+                }
+            }
+            None => false,
+        }
+    }
+
+    /// 记一次脚本失败（短冷却）。
+    pub fn mark_script_failed(&self, script_id: &str, source: &str) {
+        let key = Self::script_cooldown_key(source, script_id);
+        self.script_cooldown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, std::time::Instant::now());
+    }
+
+    /// 清空脚本失败冷却（测试/换脚本配置后用）。
+    pub fn clear_script_cooldowns(&self) {
+        self.script_cooldown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
     /// 对外统一入口：记忆 → 单飞 → 脚本链。
     ///
     /// 单飞（`Flight`）是关键：同一首歌同时被播放器和预取请求时只打一次外部接口，

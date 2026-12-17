@@ -1,0 +1,157 @@
+//! 播放反馈与在线曲目信息展示组件：
+//! - `LoadingHint`：`s.loading` 时显示「正在解析音源… · 已等 Ns」+ 当前平台/曲名，
+//!   每秒自增，结束（`active` 变假）时由 Effect 清理定时器；
+//! - `NowInfoView`：展示 `/api/online/resolve` 的结果（平台 / LX 脚本名与版本 /
+//!   音质 / 大小 / 直链或代理 / 能否下载），解析中显示「解析中…」，失败显示原因。
+
+use leptos::leptos_dom::helpers::set_interval_with_handle;
+use leptos::prelude::*;
+
+use crate::state::store;
+
+/// 当前加载中要显示的「平台 · 曲名 - 歌手」。
+pub fn loading_detail(s: crate::state::Store) -> String {
+    let Some(t) = s.current() else {
+        return String::new();
+    };
+    let title = if t.title.trim().is_empty() {
+        "未知曲目"
+    } else {
+        t.title.trim()
+    };
+    let who = if t.artist.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" - {}", t.artist.trim())
+    };
+    if crate::util::is_online_track(&t) {
+        let plat = crate::source::label(t.online_source.trim());
+        format!("{plat} · {title}{who}")
+    } else {
+        format!("{title}{who}")
+    }
+}
+
+#[component]
+pub fn LoadingHint(
+    #[prop(into)] active: Signal<bool>,
+    #[prop(into)] detail: Signal<String>,
+) -> impl IntoView {
+    let secs = RwSignal::new(0u64);
+    Effect::new(move |_| {
+        if !active.get() {
+            secs.set(0);
+            return;
+        }
+        secs.set(0);
+        let handle = set_interval_with_handle(
+            move || secs.update(|n| *n += 1),
+            std::time::Duration::from_secs(1),
+        );
+        on_cleanup(move || {
+            if let Ok(h) = handle {
+                h.clear();
+            }
+        });
+    });
+    view! {
+        <span
+            class="ty-loading-hint"
+            role="status"
+            aria-live="polite"
+            class:hidden=move || !active.get()
+        >
+            <span class="ty-loading-main">
+                {move || format!("正在解析音源… · 已等 {}s", secs.get())}
+            </span>
+            <span class="ty-loading-sub" class:hidden=move || detail.get().is_empty()>
+                {move || detail.get()}
+            </span>
+        </span>
+    }
+}
+
+/// 在线曲目播放信息块（本地曲目 / 尚无信息时不渲染）。
+#[component]
+pub fn NowInfoView(#[prop(default = false)] compact: bool) -> impl IntoView {
+    let s = store();
+    let info = move || {
+        let _ = (s.queue.get(), s.qindex.get());
+        let t = s.current()?;
+        if !crate::util::is_online_track(&t) {
+            return None;
+        }
+        let ni = s.now_info.get()?;
+        if ni.track_id == t.id {
+            Some(ni)
+        } else {
+            None
+        }
+    };
+    let has_info = move || info().is_some();
+    let body = move || {
+        let ni = info()?;
+        if ni.pending {
+            return Some(view! {
+                <span class="ni-chip ni-pending" role="status" aria-live="polite">"解析中…"</span>
+            }.into_any());
+        }
+        if let Some(err) = ni.error.clone() {
+            return Some(view! {
+                <span class="ni-chip ni-err" role="alert">"解析失败：" {err}</span>
+            }.into_any());
+        }
+        let platform = ni.platform_label();
+        let script = crate::online_info::script_text(&ni);
+        let quality = crate::online_info::quality_text(&ni);
+        let has_quality = !quality.is_empty();
+        let size = crate::online_info::size_text(&ni);
+        let has_size = !size.is_empty();
+        let link = crate::online_info::link_kind_text(&ni);
+        let dl = if ni.downloadable { "可下载" } else { "不可下载" };
+        let note = ni.note.clone();
+        let has_note = !note.is_empty();
+        Some(view! {
+            <span class="ni-chip" title="播放平台">
+                <span class="ni-k">"平台"</span>
+                <span class="ni-v">{platform}</span>
+            </span>
+            <span class="ni-chip" title="命中的源脚本（原生源 = 未走 LX 脚本）">
+                <span class="ni-k">"LX 脚本"</span>
+                <span class="ni-v">{script}</span>
+            </span>
+            <Show when=move || has_quality fallback=|| ()>
+                <span class="ni-chip" title="实际音质 / 格式">
+                    <span class="ni-k">"音质"</span>
+                    <span class="ni-v">{quality.clone()}</span>
+                </span>
+            </Show>
+            <Show when=move || has_size fallback=|| ()>
+                <span class="ni-chip" title="文件大小">
+                    <span class="ni-k">"大小"</span>
+                    <span class="ni-v">{size.clone()}</span>
+                </span>
+            </Show>
+            <span class="ni-chip" title="链接形态">
+                <span class="ni-k">"链接"</span>
+                <span class="ni-v">{link}</span>
+            </span>
+            <span class="ni-chip" class:ni-ok=ni.downloadable title="能否下载">
+                <span class="ni-v">{dl}</span>
+            </span>
+            <Show when=move || has_note fallback=|| ()>
+                <span class="ni-chip ni-note" title="服务端备注">{note.clone()}</span>
+            </Show>
+        }.into_any())
+    };
+    view! {
+        <div
+            class="now-info"
+            class:compact=compact
+            class:hidden=move || !has_info()
+            aria-label="在线播放信息"
+        >
+            {body}
+        </div>
+    }
+}

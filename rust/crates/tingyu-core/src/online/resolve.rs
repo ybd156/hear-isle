@@ -20,10 +20,17 @@ use tingyu_sources::{Ctx, Registry, ResolveRequest};
 use crate::online::budget::{within_budget, Budget};
 use crate::online::error::{ErrKind, OnlineError, OnlineResult};
 use crate::online::lx::{LinkQuery, LxEngine};
-use crate::online::memo::Link;
+use crate::online::memo::{Flight, Link, LINK_MEMO_TTL};
+use crate::online::LruTtl;
 
 /// 默认冷却时长：源刚挂的时候，5 分钟内不再优先试它。
 pub const DEFAULT_COOLDOWN: Duration = Duration::from_secs(300);
+/// 整首 `Playable` 的记忆容量（15 分钟 TTL，见 [`LINK_MEMO_TTL`]）。
+pub const PLAY_MEMO_CAP: usize = 1024;
+/// 廉价阶段（前 `cheap_top` 个脚本）的预算上限：快速出结果，失败再由全量补位。
+const FAST_LINK_BUDGET: Duration = Duration::from_secs(5);
+/// 低于这个剩余预算就不再进入全量阶段。
+const MIN_WAVE_BUDGET: Duration = Duration::from_millis(500);
 
 /// 取链请求。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -168,6 +175,10 @@ pub struct Resolver {
     lx: Option<Arc<LxEngine>>,
     cooldown: Mutex<BTreeMap<String, Instant>>,
     cooldown_ttl: Duration,
+    /// 整首取链结果（原生 + 自定义源）的 15 分钟记忆：重复播放同一首秒回。
+    play_memo: Mutex<LruTtl<String, Playable>>,
+    /// 同一 `source:id+音质` 的并发请求只解析一次（single-flight）。
+    flights: Flight<Playable>,
 }
 
 impl Resolver {
@@ -178,6 +189,8 @@ impl Resolver {
             lx: None,
             cooldown: Mutex::new(BTreeMap::new()),
             cooldown_ttl: DEFAULT_COOLDOWN,
+            play_memo: Mutex::new(LruTtl::new(PLAY_MEMO_CAP, LINK_MEMO_TTL)),
+            flights: Flight::new(),
         }
     }
 
@@ -240,6 +253,64 @@ impl Resolver {
         self.cool().remove(source);
     }
 
+    /// 整首结果记忆的命中次数（观测/测试用）。
+    pub fn memo_len(&self) -> usize {
+        self.play_memo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// 当前在飞的整首取链数（观测/测试用）。
+    pub fn in_flight(&self) -> usize {
+        self.flights.len()
+    }
+
+    fn memo_key(&self, req: &PlayRequest) -> (String, String, String, bool) {
+        // 别名归一，避免 wy / netease 各记一份；音质归一（空=auto）。
+        let source = tingyu_sources::normalize_source(&req.source)
+            .map(str::to_string)
+            .unwrap_or_else(|| req.source.trim().to_ascii_lowercase());
+        let id = req.id.trim().to_string();
+        let q = req.quality.trim().to_ascii_lowercase();
+        let q = if q.is_empty() { "auto".to_string() } else { q };
+        // lx_only 必须进键：普通播放缓存的「原生直链」与「只用自定义源」的
+        // 结果语义互斥，混用会让「只用 LX 脚本源」的设置被记忆绕过。
+        (source, id, q, req.lx_only)
+    }
+
+    fn memo_get(&self, source: &str, id: &str, quality: &str, lx_only: bool) -> Option<Playable> {
+        let mut g = self.play_memo.lock().unwrap_or_else(|e| e.into_inner());
+        let exact = format!("{source}\u{0}{id}\u{0}{quality}\u{0}{}", lx_only as u8);
+        if let Some(p) = g.get(&exact) {
+            if !p.is_empty() {
+                return Some(p);
+            }
+        }
+        // 播放器试听常带 128k，而解析/播放用 auto（或相反）：音质不同的同一首
+        // 共享同一条已取到的直链，别再打一轮上游。
+        if quality != "auto" {
+            let any = format!("{source}\u{0}{id}\u{0}auto\u{0}{}", lx_only as u8);
+            if let Some(p) = g.get(&any) {
+                if !p.is_empty() {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    fn memo_put(&self, source: &str, id: &str, quality: &str, lx_only: bool, p: &Playable) {
+        if p.is_empty() {
+            return;
+        }
+        let key = format!("{source}\u{0}{id}\u{0}{quality}\u{0}{}", lx_only as u8);
+        self.play_memo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put(key, p.clone());
+    }
+
     /// 冷却中的源列表（观测用）。
     pub fn cooling_sources(&self) -> Vec<String> {
         let mut g = self.cool();
@@ -252,6 +323,38 @@ impl Resolver {
         if req.is_empty() {
             return Err(OnlineError::validation("在线曲目缺少 source 或 id"));
         }
+        self.play_via(req, || self.play_uncached(req, budget))
+            .await
+    }
+
+    /// `play` 的骨架：记忆 → 单飞 → 取链 → 回写记忆。
+    ///
+    /// 抽出来是为了让「记忆命中秒回 / 同曲并发只解析一次」这两条不变量能脱离
+    /// 网络被单测直接锁死（`work` 可注入慢取链）。
+    async fn play_via<F, Fut>(&self, req: &PlayRequest, work: F) -> OnlineResult<Playable>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = OnlineResult<Playable>>,
+    {
+        let (msrc, mid, mq, mlx) = self.memo_key(req);
+        if let Some(hit) = self.memo_get(&msrc, &mid, &mq, mlx) {
+            return Ok(hit);
+        }
+        // 单飞：同一首（同源同 id 同音质）的并发请求只解析一次，其余等结果。
+        let flight_key = format!("play\u{0}{msrc}\u{0}{mid}\u{0}{mq}\u{0}{}", mlx as u8);
+        let played = self.flights.run(flight_key, work).await?;
+        if !played.is_empty() {
+            self.memo_put(&msrc, &mid, &mq, mlx, &played);
+        }
+        Ok(played)
+    }
+
+    /// 未命中记忆/单飞时的真实取链（原 `play` 逻辑）。
+    async fn play_uncached(
+        &self,
+        req: &PlayRequest,
+        budget: &Budget,
+    ) -> OnlineResult<Playable> {
         // 只走自定义源
         if req.lx_only {
             return self.play_lx(req, budget).await;
@@ -391,7 +494,46 @@ impl Resolver {
         if !req.album.trim().is_empty() {
             q.album = req.album.clone();
         }
-        let link: Link = lx.resolve_link(&q, budget).await?;
+        // 整链预算：`LxConfig::link_budget`（默认 12s）必须真正生效，不能拿请求
+        // 的外层预算（resolve 60s / url 45s）让波浪一轮轮跑到 20–40s。
+        let user_quality =
+            !req.quality.trim().is_empty() && !req.quality.trim().eq_ignore_ascii_case("auto");
+        let link: Link = if !user_quality && lx.cfg.cheap_top > 0 {
+            // 先廉价模式（前 cheap_top 个脚本）快速出结果（默认上限 5s）；
+            // 失败再让全量脚本补位：廉价阶段失败的脚本已进短冷却，不会被重打。
+            let fast_cap = lx
+                .cfg
+                .link_budget
+                .min(FAST_LINK_BUDGET)
+                .min(budget.remaining());
+            let fast = lx.resolve_link(&q.clone().cheap(), &Budget::new(fast_cap)).await;
+            match fast {
+                Ok(l) => l,
+                Err(first) => {
+                    let remain = budget.remaining().min(lx.cfg.link_budget);
+                    if remain <= MIN_WAVE_BUDGET {
+                        return Err(first);
+                    }
+                    let full = lx.resolve_link(&q, &Budget::new(remain)).await;
+                    match full {
+                        Ok(l) => l,
+                        Err(second) => {
+                            // 全量阶段若因「刚失败过」被冷却挡下，返回廉价阶段带明细的错。
+                            if second.message().contains("刚失败过") {
+                                return Err(first);
+                            }
+                            return Err(second);
+                        }
+                    }
+                }
+            }
+        } else {
+            let cap = budget.remaining().min(lx.cfg.link_budget);
+            if cap <= Duration::from_millis(100) {
+                return Err(OnlineError::budget("取链预算用完"));
+            }
+            lx.resolve_link(&q, &Budget::new(cap)).await?
+        };
         if link.url.trim().is_empty() {
             return Err(OnlineError::not_found("自定义源没有返回直链"));
         }
@@ -542,5 +684,128 @@ mod tests {
         p.headers = vec![("Referer".into(), "https://x".into())];
         assert!(!p.is_empty());
         assert_eq!(p.download_headers().len(), 1);
+    }
+
+    fn sample_playable() -> Playable {
+        Playable {
+            source: "wy".into(),
+            id: "42".into(),
+            name: "歌".into(),
+            singer: "某人".into(),
+            album: "专辑".into(),
+            url: "https://m10.music.126.net/a.mp3".into(),
+            quality: "320k".into(),
+            ext: "mp3".into(),
+            size: 1024,
+            script: "星海音乐源".into(),
+            direct: true,
+            headers: vec![],
+        }
+    }
+
+    /// 整首结果 15 分钟记忆：seed 之后 play 直接秒回，不打网络、不碰自定义源。
+    #[tokio::test]
+    async fn play_hits_memo_before_any_source() {
+        let r = resolver();
+        let (src, id, q, lx) =
+            r.memo_key(&PlayRequest::new("wy", "42", "歌").with_quality("320k"));
+        r.memo_put(&src, &id, &q, lx, &sample_playable());
+        let b = Budget::new(Duration::from_secs(1));
+        let p = r
+            .play(&PlayRequest::new("wy", "42", "歌").with_quality("320k"), &b)
+            .await
+            .expect("应命中记忆");
+        assert_eq!(p.url, sample_playable().url);
+        assert_eq!(r.memo_len(), 1);
+    }
+
+    /// 别名归一 + 音质兜底：auto 记住的直链，128k 试听请求也能命中（反之亦然）。
+    #[tokio::test]
+    async fn memo_normalizes_source_alias_and_quality() {
+        let r = resolver();
+        let (src, id, q, lx) =
+            r.memo_key(&PlayRequest::new("netease", "42", "歌").with_quality("auto"));
+        assert!(!lx);
+        assert_eq!((src.as_str(), id.as_str(), q.as_str()), ("wy", "42", "auto"));
+        r.memo_put("wy", "42", "auto", false, &sample_playable());
+        assert!(
+            r.memo_get("wy", "42", "128k", false).is_some(),
+            "128k 试听应复用 auto 直链"
+        );
+        assert!(r.memo_get("wy", "42", "auto", false).is_some());
+        assert!(r.memo_get("wy", "99", "128k", false).is_none());
+        assert!(
+            r.memo_get("wy", "42", "auto", true).is_none(),
+            "lx_only 的结果与普通结果不共享记忆"
+        );
+        // 空 Playable 不写记忆
+        r.memo_put("wy", "7", "auto", false, &Playable::default());
+        assert_eq!(r.memo_len(), 1);
+    }
+
+    /// lx_only 隔离：普通播放缓存的（原生）结果，不能被「只用自定义源」的请求复用。
+    #[tokio::test]
+    async fn memo_does_not_leak_between_lx_only_modes() {
+        let r = resolver();
+        let normal = PlayRequest::new("wy", "888", "歌").with_quality("320k");
+        let lx_req = normal.clone().lx_only(true);
+
+        let p = r
+            .play_via(&normal, || async {
+                Ok(Playable {
+                    script: String::new(),
+                    direct: false,
+                    ..sample_playable()
+                })
+            })
+            .await
+            .expect("普通播放");
+        assert!(!p.direct);
+        // lx_only=true 不得命中上一份缓存：这里不装 LxEngine，走真实 play 会报
+        // Unsupported（没有自定义源），证明没有复用普通结果。
+        let b = Budget::new(Duration::from_secs(1));
+        let err = r.play(&lx_req, &b).await.unwrap_err();
+        assert_eq!(err.kind(), ErrKind::Unsupported, "{err}");
+        // 而普通请求仍然命中记忆
+        let again = r
+            .play(&normal, &b)
+            .await
+            .expect("普通请求命中记忆");
+        assert_eq!(again.url, sample_playable().url);
+    }
+
+    /// 同一首（同源同 id 同音质）并发请求只解析一次；之后的请求直接命中记忆。
+    #[tokio::test]
+    async fn concurrent_play_resolves_once_and_then_memoizes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let r = Arc::new(resolver());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let req = PlayRequest::new("wy", "777", "并发").with_quality("320k");
+
+        let mk = |calls: Arc<AtomicUsize>| {
+            move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    Ok(sample_playable())
+                }
+            }
+        };
+
+        let (a, b) = tokio::join!(
+            r.play_via(&req, mk(calls.clone())),
+            r.play_via(&req, mk(calls.clone()))
+        );
+        assert_eq!(a.unwrap().url, sample_playable().url);
+        assert_eq!(b.unwrap().url, sample_playable().url);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "并发同曲只应解析一次");
+        assert_eq!(r.in_flight(), 0);
+
+        let third = r
+            .play_via(&req, mk(calls.clone()))
+            .await
+            .expect("第三次应走记忆");
+        assert_eq!(third.url, sample_playable().url);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "命中记忆后不再打上游");
     }
 }

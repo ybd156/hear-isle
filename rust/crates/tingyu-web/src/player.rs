@@ -435,7 +435,8 @@ fn swap_to_prefetched(s: Store, aux: HtmlAudioElement, ni: i32) {
     if let Some(t) = s.current() {
         s.dur.set(t.duration as f64);
         s.lyric_for.set(t.id.clone());
-        crate::lyrics::load(s, t.id.clone());
+        crate::lyrics::load(s, &t);
+        crate::online_info::load(s, &t);
         install_media_session(s);
         report_history(s, &t);
     }
@@ -793,6 +794,9 @@ pub fn restore_current(s: Store, pos: f64) {
     s.loading.set(false);
     s.dur.set(t.duration as f64);
     s.lyric_for.set(t.id.clone());
+    // 恢复会话同样要有歌词与在线播放信息（之前只设了 lyric_for，刷新后歌词一直空着）
+    crate::lyrics::load(s, &t);
+    crate::online_info::load(s, &t);
     if pos > 0.0 {
         // metadata 到位前 seek 会被丢掉，等 `loadedmetadata` 再跳
         let a2 = a.clone();
@@ -868,7 +872,8 @@ pub fn load_current(s: Store) {
     let _ = a.play();
     s.playing.set(true);
     s.lyric_for.set(t.id.clone());
-    crate::lyrics::load(s, t.id.clone());
+    crate::lyrics::load(s, &t);
+    crate::online_info::load(s, &t);
     install_media_session(s);
     // 切歌了：立刻把「当前是哪首」落盘，别等 5 秒节流
     crate::persist::save(s);
@@ -1034,6 +1039,7 @@ pub fn clear_queue(s: Store) {
     s.qindex.set(-1);
     s.playing.set(false);
     s.loading.set(false);
+    s.now_info.set(None);
     if let Some(a) = audio() {
         a.pause().ok();
         a.set_src("");

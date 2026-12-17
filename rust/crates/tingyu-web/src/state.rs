@@ -86,6 +86,59 @@ impl PlayMode {
     }
 }
 
+/// 在线曲目播放信息（`/api/online/resolve` 的结果）。
+///
+/// 点击播放只负责把曲目交给 `<audio>`（点击即播）；这份信息是并行解析回来
+/// 之后补上的，让用户知道「到底是哪个平台 / 哪个 LX 脚本 / 什么音质 / 多大 /
+/// 直链还是代理 / 能不能下载」。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NowInfo {
+    pub track_id: String,
+    /// 实际解析成功的源 key（`item.source`）
+    pub platform: String,
+    /// 用户点的源 key（用于显示回退）
+    pub source: String,
+    /// 命中的 LX 脚本名（空 = 原生源）
+    pub script: String,
+    /// LX 脚本版本（从脚本列表补齐；拿不到为空）
+    pub script_version: String,
+    pub quality: String,
+    pub ext: String,
+    pub size: u64,
+    /// 是否来自 LX 自定义源
+    pub direct: bool,
+    pub has_url: bool,
+    pub note: String,
+    pub url: String,
+    pub downloadable: bool,
+    /// 解析请求进行中
+    pub pending: bool,
+    /// 解析失败原因（None = 成功或进行中）
+    pub error: Option<String>,
+}
+
+impl NowInfo {
+    pub fn pending_for(t: &crate::api::Track) -> Self {
+        NowInfo {
+            track_id: t.id.clone(),
+            platform: t.online_source.trim().to_string(),
+            source: t.online_source.trim().to_string(),
+            pending: true,
+            ..Default::default()
+        }
+    }
+
+    /// 平台中文名（实际解析到的源；拿不到时退回请求源）。
+    pub fn platform_label(&self) -> String {
+        let p = if self.platform.trim().is_empty() {
+            &self.source
+        } else {
+            &self.platform
+        };
+        crate::source::label(p)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Store {
     pub user: RwSignal<Option<String>>,
@@ -141,6 +194,8 @@ pub struct Store {
     pub sleep: RwSignal<crate::sleep::Kind>,
     /// 播放条「睡眠定时」菜单是否展开
     pub sleep_open: RwSignal<bool>,
+    /// 当前曲目的在线播放信息（本地曲目为 None）
+    pub now_info: RwSignal<Option<NowInfo>>,
 }
 
 impl Store {
@@ -183,6 +238,7 @@ impl Store {
             reload: RwSignal::new(0),
             sleep: RwSignal::new(crate::sleep::Kind::Off),
             sleep_open: RwSignal::new(false),
+            now_info: RwSignal::new(None),
         }
     }
 

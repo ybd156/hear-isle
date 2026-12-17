@@ -130,10 +130,24 @@ pub fn take_login_target() -> Option<String> {
 
 // ------------------------------------------------------------ 字符串
 
+/// 与 JS `encodeURIComponent` 等价：保留 `A-Za-z0-9 - _ . ! ~ * ' ( )`，
+/// 其余字节（含 UTF-8 多字节）按 `%XX`（大写十六进制）编码。
+/// 纯 Rust 实现：不依赖 wasm 绑定，单测在宿主上也能跑。
 pub fn enc(s: &str) -> String {
-    js_sys::encode_uri_component(s)
-        .as_string()
-        .unwrap_or_default()
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')');
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
 }
 
 /// `enc` 的逆运算（hash 里带的中文关键词要能还原）。
@@ -317,7 +331,21 @@ pub fn play_src(t: &crate::api::Track) -> String {
     if id.is_empty() {
         return stream_url(&t.id);
     }
-    format!("/api/online/preview?source={}&id={}", enc(src), enc(id))
+    // 音频元素拿不到自定义请求头，同源播放过去只靠 `ty_token` Cookie；
+    // Cookie 缺失/过期/被浏览器拦掉时，`/api/online/preview` 直接 401，
+    // 用户看到的就是「在线歌曲根本播放不了」。服务端鉴权支持 `?token=`，
+    // 这里把当前会话 token 一并带上（为空则保持原 URL，不加空参数）。
+    let token = crate::api::token();
+    online_preview_url(src, id, token.as_deref())
+}
+
+/// 拼在线试听地址（纯函数便于单测）：有非空 token 才追加 `&token=`。
+pub(crate) fn online_preview_url(src: &str, id: &str, token: Option<&str>) -> String {
+    let base = format!("/api/online/preview?source={}&id={}", enc(src), enc(id));
+    match token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!("{base}&token={}", enc(t)),
+        None => base,
+    }
 }
 
 #[cfg(test)]
@@ -350,6 +378,18 @@ mod play_src_tests {
     fn track_without_path_is_online() {
         let t = track("x", "", "", "");
         assert!(is_online_track(&t));
+    }
+
+    #[test]
+    fn preview_url_appends_token_only_when_present() {
+        let base = super::online_preview_url("kuwo", "abc/1", None);
+        assert_eq!(base, "/api/online/preview?source=kuwo&id=abc%2F1");
+        assert_eq!(
+            super::online_preview_url("kuwo", "abc/1", Some("   ")),
+            base
+        );
+        let with = super::online_preview_url("kuwo", "abc/1", Some("t k"));
+        assert_eq!(with, format!("{base}&token=t%20k"));
     }
 }
 

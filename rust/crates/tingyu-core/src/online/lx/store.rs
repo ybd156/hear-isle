@@ -178,6 +178,44 @@ pub struct EnabledScript {
     pub rate: f64,
 }
 
+/// 设置页「各平台优先匹配顺序」的固定平台表：key 与展示名。
+///
+/// 顺序固定为 wy/tx/kw/kg/mg（与 web 设置页 `ROUTING_PLATFORMS` 一致）。
+pub const ROUTING_PLATFORMS: [(&str, &str); 5] = [
+    ("wy", "网易云音乐"),
+    ("tx", "QQ音乐"),
+    ("kw", "酷我"),
+    ("kg", "酷狗"),
+    ("mg", "咪咕"),
+];
+
+/// `/api/lx/routing` 里单个脚本在某平台上的匹配顺序与成功率统计。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingScript {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub enabled: bool,
+    pub rank: i32,
+    pub ok: i64,
+    pub fail: i64,
+    /// 平滑成功率，四舍五入到 3 位小数。
+    pub rate: f64,
+    /// 启用脚本的 1 基尝试序号；未启用脚本为 0（排在启用脚本之后）。
+    pub order: usize,
+}
+
+/// `/api/lx/routing` 里单个平台（sources 数组元素）。
+#[derive(Debug, Clone, Serialize)]
+pub struct RoutingSource {
+    pub source: &'static str,
+    pub platform: &'static str,
+    /// 是否有原生解析器（由调用方按 registry 支持列表标出）。
+    pub native: bool,
+    pub scripts: Vec<RoutingScript>,
+}
+
 /// 单个脚本在线更新的结果（批量更新的 `items` 元素）。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -409,6 +447,74 @@ impl LxStore {
         }
         out.sort_by(|(a, ea), (b, eb)| before(ea, eb, key, a, b));
         Ok(out.into_iter().map(|(s, _)| s).collect())
+    }
+
+    /// 每个在线平台的**真实尝试顺序**（供设置页「实时每平台优先顺序」面板）。
+    ///
+    /// 顺序与取链链 `enabled_for` + [`before`] 完全一致：启用脚本按
+    /// 平滑成功率降序 → rank 升序 → added_at → id；未启用脚本排在后面
+    /// （按 rank、id）。`order` 是启用脚本的 1 基序号，未启用为 0。
+    /// `native_sources` 是 registry 支持的 key 列表，用来标 `native`。
+    pub fn routing(&self, native_sources: &[&str]) -> OnlineResult<Vec<RoutingSource>> {
+        let guard = self.read()?;
+        let mut out = Vec::with_capacity(ROUTING_PLATFORMS.len());
+        for (key, platform) in ROUTING_PLATFORMS {
+            let mut on: Vec<(RoutingScript, &ScriptEntry, EnabledScript)> = Vec::new();
+            let mut off: Vec<RoutingScript> = Vec::new();
+            for entry in guard.iter() {
+                // 只列**声明了**该平台的脚本（含未启用的）。
+                if !entry.sources.contains_key(key) {
+                    continue;
+                }
+                let st = entry.stat_of(key);
+                let rate = (st.rate() * 1000.0).round() / 1000.0;
+                let script = RoutingScript {
+                    id: entry.id.clone(),
+                    name: entry.name.clone(),
+                    version: entry.version.clone(),
+                    enabled: entry.is_enabled(key),
+                    rank: entry.rank_of(key),
+                    ok: st.ok,
+                    fail: st.fail,
+                    rate,
+                    order: 0,
+                };
+                if script.enabled {
+                    let es = EnabledScript {
+                        id: entry.id.clone(),
+                        name: entry.name.clone(),
+                        path: String::new(),
+                        rank: entry.rank_of(key),
+                        rate: st.rate(),
+                    };
+                    on.push((script, entry, es));
+                } else {
+                    off.push(script);
+                }
+            }
+            on.sort_by(|(_, ea, sa), (_, eb, sb)| before(ea, eb, key, sa, sb));
+            let mut scripts: Vec<RoutingScript> = on
+                .into_iter()
+                .enumerate()
+                .map(|(i, (mut s, _, _))| {
+                    s.order = i + 1;
+                    s
+                })
+                .collect();
+            off.sort_by(|a, b| {
+                let ra = if a.rank <= 0 { i32::MAX / 2 } else { a.rank };
+                let rb = if b.rank <= 0 { i32::MAX / 2 } else { b.rank };
+                ra.cmp(&rb).then(a.id.cmp(&b.id))
+            });
+            scripts.extend(off);
+            out.push(RoutingSource {
+                source: key,
+                platform,
+                native: native_sources.contains(&key),
+                scripts,
+            });
+        }
+        Ok(out)
     }
 
     /// 重排某个源上的脚本顺序（`ids` 之外的一律排到后面）。
@@ -1018,5 +1124,78 @@ mod tests {
         };
         assert_eq!(err.kind(), ErrKind::Internal);
         assert!(err.message().contains("LX 索引格式损坏"));
+    }
+
+    #[test]
+    fn routing_lists_platforms_in_attempt_order() {
+        let tmp = TempDir::new("routing");
+        let store = LxStore::open(&tmp.path()).unwrap();
+        let a = store.add("a", Some("甲"), Some(&decl_for(&["wy"]))).unwrap();
+        let b = store.add("b", Some("乙"), Some(&decl_for(&["wy"]))).unwrap();
+        let c = store.add("c", Some("丙"), Some(&decl_for(&["wy"]))).unwrap();
+        let d = store.add("d", Some("丁"), Some(&decl_for(&["wy"]))).unwrap();
+        let _tx = store.add("t", Some("QQ"), Some(&decl_for(&["tx"]))).unwrap();
+
+        // 先把四个脚本都启用（rank 依次 1/2/3/4），再拨回 a 为未启用。
+        for s in [&a, &b, &c, &d] {
+            store.set_enabled(&s.id, "wy", true).unwrap();
+        }
+        store.set_enabled(&a.id, "wy", false).unwrap();
+        // b：3 次成功 → 4/5 = 0.8，排第一（尽管 rank 是 2）
+        for _ in 0..3 {
+            store.record_result(&b.id, "wy", true);
+        }
+        // c：5 次失败 → 1/7 ≈ 0.142857 → 0.143
+        for _ in 0..5 {
+            store.record_result(&c.id, "wy", false);
+        }
+
+        let srcs = store.routing(&["wy", "kw"]).unwrap();
+        let keys: Vec<&str> = srcs.iter().map(|s| s.source).collect();
+        assert_eq!(keys, vec!["wy", "tx", "kw", "kg", "mg"]);
+        assert!(srcs[0].native && !srcs[1].native);
+        assert_eq!(srcs[0].platform, "网易云音乐");
+
+        let wy = &srcs[0].scripts;
+        // 启用脚本按 rate 降序：b(0.8) → d(0.5，rank 4) → c(0.143)
+        // 未启用（a 与从未启用的）排在后面，order=0。
+        let on: Vec<&RoutingScript> = wy.iter().filter(|s| s.enabled).collect();
+        assert_eq!(on.len(), 3);
+        assert_eq!(on[0].id, b.id);
+        assert_eq!(on[0].order, 1);
+        assert_eq!(on[0].rate, 0.8);
+        assert_eq!(on[0].ok, 3);
+        assert_eq!(on[1].id, d.id);
+        assert_eq!(on[1].order, 2);
+        assert_eq!(on[2].id, c.id);
+        assert_eq!(on[2].order, 3);
+        assert_eq!(on[2].fail, 5);
+        assert_eq!(on[2].rate, 0.143, "rate 四舍五入 3 位");
+
+        assert_eq!(wy.len(), 4);
+        let off: Vec<&RoutingScript> = wy.iter().filter(|s| !s.enabled).collect();
+        assert_eq!(off.len(), 1);
+        assert_eq!(off[0].id, a.id);
+        assert_eq!(off[0].order, 0);
+        assert!(off[0].rank >= 1, "被禁用的脚本保留原 rank");
+
+        // 只声明了 tx 的脚本不出现在 wy 下
+        assert!(wy.iter().all(|s| s.name != "QQ"));
+    }
+
+    #[test]
+    fn routing_disabled_sorted_by_rank_then_id() {
+        let tmp = TempDir::new("routing-off");
+        let store = LxStore::open(&tmp.path()).unwrap();
+        let s1 = store.add("1", Some("一号"), Some(&decl_for(&["kg"]))).unwrap();
+        let s2 = store.add("2", Some("二号"), Some(&decl_for(&["kg"]))).unwrap();
+        // 都未启用：rank 都是 0 → 按 id 升序
+        let kg = &store.routing(&[]).unwrap()[3].scripts;
+        assert_eq!(kg.len(), 2);
+        assert!(kg[0].order == 0 && kg[1].order == 0);
+        let mut ids = vec![s1.id.clone(), s2.id.clone()];
+        ids.sort();
+        assert_eq!(kg[0].id, ids[0]);
+        assert_eq!(kg[1].id, ids[1]);
     }
 }

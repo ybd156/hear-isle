@@ -108,21 +108,77 @@ pub fn parse_lrc(raw: &str) -> Vec<(f64, String)> {
     out
 }
 
-pub fn load(s: Store, track_id: String) {
-    let id = track_id;
+/// 从 `/api/online/lyric` 的响应（`{lyric, trans, source, has_lyric}`）里挑出歌词文本。
+pub(crate) fn pick_online_lyric(v: &serde_json::Value) -> String {
+    let pick = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let lyric = pick("lyric");
+    if !lyric.is_empty() {
+        return lyric;
+    }
+    let trans = pick("trans");
+    if !trans.is_empty() {
+        return trans;
+    }
+    // 个别服务端版本用 `lrc` 键
+    pick("lrc")
+}
+
+/// 在线曲目歌词地址（纯函数便于单测）：有 token 就带上，Cookie 丢了也能取。
+pub(crate) fn online_lyric_path(
+    source: &str,
+    name: &str,
+    singer: &str,
+    token: Option<&str>,
+) -> String {
+    let base = format!(
+        "/api/online/lyric?source={}&name={}&singer={}",
+        crate::util::enc(source.trim()),
+        crate::util::enc(name.trim()),
+        crate::util::enc(singer.trim())
+    );
+    match token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!("{base}&token={}", crate::util::enc(t)),
+        None => base,
+    }
+}
+
+/// 加载当前曲目的歌词。
+/// - 在线曲目走 `GET /api/online/lyric?source=&name=&singer=`（服务端按平台抓 LRC）；
+/// - 本地曲目走 `GET /api/lyric/{id}`。
+/// 两条路都走现有 LRC 解析/渲染；切歌后旧请求的结果按 `lyric_for`（曲目 id）丢弃。
+pub fn load(s: Store, track: &crate::api::Track) {
+    let id = track.id.clone();
+    let online = crate::util::is_online_track(track);
+    let src = track.online_source.trim().to_string();
+    let name = track.title.trim().to_string();
+    let singer = track.artist.trim().to_string();
     leptos::task::spawn_local(async move {
-        let path = format!("/api/lyric/{}", crate::util::enc(&id));
         let mut raw = String::new();
-        if let Ok(r) = api::get_json::<LyricResp>(&path).await {
-            raw = [r.lyric, r.lrc, r.text]
-                .into_iter()
-                .find(|x| !x.trim().is_empty())
-                .unwrap_or_default();
-            if raw.trim().is_empty() {
-                raw = [r.translated, r.tlyric]
+        if online {
+            let token = api::token();
+            let path = online_lyric_path(&src, &name, &singer, token.as_deref());
+            if let Ok(v) = api::get::<serde_json::Value>(&path).await {
+                raw = pick_online_lyric(&v);
+            }
+        } else {
+            let path = format!("/api/lyric/{}", crate::util::enc(&id));
+            if let Ok(r) = api::get_json::<LyricResp>(&path).await {
+                raw = [r.lyric, r.lrc, r.text]
                     .into_iter()
                     .find(|x| !x.trim().is_empty())
                     .unwrap_or_default();
+                if raw.trim().is_empty() {
+                    raw = [r.translated, r.tlyric]
+                        .into_iter()
+                        .find(|x| !x.trim().is_empty())
+                        .unwrap_or_default();
+                }
             }
         }
         if s.lyric_for.get_untracked() != id {
@@ -179,4 +235,32 @@ fn scroll_to_active(idx: i32) {
     let target = (top - box_h / 2.0 + h / 2.0).max(0.0);
     box_el.set_scroll_top(target as i32);
     let _ = idx;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn picks_lyric_or_trans() {
+        let v = json!({"lyric": "[00:01.00]晴天", "trans": "", "has_lyric": true});
+        assert_eq!(pick_online_lyric(&v), "[00:01.00]晴天");
+        let v2 = json!({"lyric": "", "trans": "[00:01.00]sunny"});
+        assert_eq!(pick_online_lyric(&v2), "[00:01.00]sunny");
+        let v3 = json!({"lyric": "", "trans": "", "has_lyric": false});
+        assert_eq!(pick_online_lyric(&v3), "");
+    }
+
+    #[test]
+    fn online_lyric_path_encodes_and_adds_token() {
+        let p = online_lyric_path("kuwo", "晴天 A&B", "周杰伦", None);
+        assert_eq!(
+            p,
+            "/api/online/lyric?source=kuwo&name=%E6%99%B4%E5%A4%A9%20A%26B&singer=%E5%91%A8%E6%9D%B0%E4%BC%A6"
+        );
+        let t = online_lyric_path("kuwo", "晴天", "周杰伦", Some("tok"));
+        assert!(t.ends_with("&token=tok"));
+        assert!(!online_lyric_path("kuwo", "x", "y", Some("  ")).contains("token="));
+    }
 }

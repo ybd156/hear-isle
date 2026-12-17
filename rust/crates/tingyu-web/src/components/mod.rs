@@ -2,6 +2,7 @@ pub mod cards;
 pub mod dialog;
 pub mod icons;
 pub mod pager;
+pub mod play_info;
 pub mod drawers;
 pub mod highlight;
 pub mod player_bar;

@@ -69,6 +69,14 @@ pub trait LxHost: Send + Sync {
     /// 记一次成功/失败。
     fn record(&self, script_id: &str, source: &str, ok: bool);
 
+    /// 该脚本在这个源上是否处于失败冷却期（默认不冷却，测试宿主用）。
+    fn script_cooling(&self, _script_id: &str, _source: &str) -> bool {
+        false
+    }
+
+    /// 记一次脚本失败冷却（只对真正计入失败统计的失败调用；超时不算）。
+    fn cool_script(&self, _script_id: &str, _source: &str) {}
+
     /// 直链码率门槛（kbps，`0` = 不判）。
     ///
     /// 判据本身放在 `try_script` 里用 [`super::preview_verdict`] 判一次，
@@ -130,11 +138,21 @@ pub async fn link_for(
     q: &LinkQuery,
     budget: &Budget,
 ) -> OnlineResult<Link> {
-    let scripts = host.enabled_for(&q.source)?;
-    if scripts.is_empty() {
+    let mut scripts = host.enabled_for(&q.source)?;
+    let total = scripts.len();
+    if total == 0 {
         return Err(OnlineError::not_found(format!(
             "{} 上没有启用的自定义源脚本",
             q.source
+        )));
+    }
+    // 失败短冷却：刚失败过的脚本先跳过，别让连续播放反复打同一个坏脚本。
+    scripts.retain(|s| !host.script_cooling(&s.id, &q.source));
+    if scripts.is_empty() {
+        return Err(OnlineError::network(format!(
+            "{} 的自定义源脚本刚失败过，稍后再试（{} 秒内不重复尝试）",
+            q.source,
+            super::SCRIPT_COOLDOWN_TTL.as_secs()
         )));
     }
     let limit = if q.cheap {
@@ -189,6 +207,7 @@ pub async fn link_for(
                 Err((msg, count)) => {
                     if count {
                         host.record(&script.id, &q.source, false);
+                        host.cool_script(&script.id, &q.source);
                     }
                     errors.push(msg);
                 }
@@ -389,6 +408,8 @@ mod tests {
         playable: BTreeMap<String, bool>,
         records: Mutex<Vec<(String, bool)>>,
         invokes: Mutex<Vec<String>>,
+        /// 失败冷却表（`source\0script_id`），与 LxEngine 的短冷却同构。
+        cooling: Mutex<Vec<String>>,
         /// 每次 invoke 收到的 `info` 原文（验协议形状用）
         infos: Mutex<Vec<serde_json::Value>>,
         /// 码率门槛（kbps，`0` = 不判）。默认不判：这些用例验的是调度与降级，
@@ -405,6 +426,7 @@ mod tests {
                 playable: BTreeMap::new(),
                 records: Mutex::new(Vec::new()),
                 invokes: Mutex::new(Vec::new()),
+                cooling: Mutex::new(Vec::new()),
                 infos: Mutex::new(Vec::new()),
                 floor: 0.0,
             }
@@ -493,6 +515,21 @@ mod tests {
         fn record(&self, script_id: &str, _source: &str, ok: bool) {
             if let Ok(mut v) = self.records.lock() {
                 v.push((script_id.to_string(), ok));
+            }
+        }
+        fn script_cooling(&self, script_id: &str, source: &str) -> bool {
+            let key = format!("{source}\u{0}{script_id}");
+            self.cooling
+                .lock()
+                .map(|v| v.iter().any(|k| k == &key))
+                .unwrap_or(false)
+        }
+        fn cool_script(&self, script_id: &str, source: &str) {
+            let key = format!("{source}\u{0}{script_id}");
+            if let Ok(mut v) = self.cooling.lock() {
+                if !v.iter().any(|k| k == &key) {
+                    v.push(key);
+                }
             }
         }
     }
@@ -670,6 +707,43 @@ mod tests {
         let err = link_for(&host, &cfg, &q(), &budget).await.unwrap_err();
         assert!(err.message().contains(ERR_NO_BUDGET), "{err}");
         assert!(host.invokes().is_empty());
+    }
+
+    /// 失败脚本进短冷却：下一首不再重打它，其余脚本照常接管。
+    #[tokio::test]
+    async fn failed_script_is_cooled_and_skipped_next_time() {
+        let host = FakeHost::new(vec![script("s1", "甲", "/a.js"), script("s2", "乙", "/b.js")])
+            .fail("s1", "request", "接口 403")
+            .reply("s2", "https://a.test/2.flac");
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(10));
+        let first = link_for(&host, &cfg, &q(), &budget).await.expect("s2 应接管");
+        assert_eq!(first.script_id, "s2");
+        assert!(host.script_cooling("s1", "wy"), "失败脚本应被冷却");
+        assert!(!host.script_cooling("s2", "wy"), "成功脚本不冷却");
+
+        // 换一首（不同 id）：s1 在冷却中被跳过，只有 s2 被调用。
+        let q2 = LinkQuery::new("wy", "456", "另一首", "某人").with_duration(200);
+        let budget = Budget::new(Duration::from_secs(10));
+        link_for(&host, &cfg, &q2, &budget).await.unwrap();
+        let s1_calls = host.invokes().iter().filter(|i| i.starts_with("s1:")).count();
+        assert_eq!(s1_calls, 1, "冷却中的 s1 不该被重打：{:?}", host.invokes());
+    }
+
+    /// 所有脚本都在冷却里：直接给中文原因，不打网络。
+    #[tokio::test]
+    async fn all_scripts_cooled_reports_short_cooldown() {
+        let host = FakeHost::new(vec![script("s1", "甲", "/a.js")])
+            .fail("s1", "request", "网络错误");
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(10));
+        let err = link_for(&host, &cfg, &q(), &budget).await.unwrap_err();
+        assert!(err.message().contains("网络错误"), "{err}");
+        let budget = Budget::new(Duration::from_secs(10));
+        let err = link_for(&host, &cfg, &q(), &budget).await.unwrap_err();
+        assert_eq!(err.kind(), ErrKind::Network);
+        assert!(err.message().contains("刚失败过"), "{err}");
+        assert_eq!(host.invokes().len(), 1, "冷却期内不该再次调用脚本");
     }
 
     #[tokio::test]

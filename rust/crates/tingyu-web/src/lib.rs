@@ -7,6 +7,7 @@ pub mod keys;
 pub mod logic;
 pub mod lyrics;
 pub mod motion;
+pub mod online_info;
 pub mod perf;
 pub mod player;
 pub mod persist;

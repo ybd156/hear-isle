@@ -1,0 +1,248 @@
+/* =============================================================================
+   设置 · 在线源（lx-sources.css）
+   -----------------------------------------------------------------------------
+   仅承载本页新增的「合并添加脚本卡片」「匹配机制说明」「各平台优先匹配顺序」
+   三块样式；全部类名带 lxr- 前缀，避免与 app.css / views.css 冲突。
+   色值 / 间距 / 圆角一律引用 tokens.css 变量，浅色与深色档自动跟随。
+   ============================================================================= */
+
+/* ---- 合并后的「添加脚本」卡片 ------------------------------------------- */
+.lxr-add-card .lxr-mode {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px;
+  margin-bottom: var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: var(--surface-sunken);
+}
+.lxr-mode-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--content-secondary);
+  font: inherit;
+  font-size: var(--fs-label);
+  line-height: var(--lh-snug);
+  min-height: 30px;
+  padding: 0 var(--sp-3);
+  border-radius: var(--r-pill);
+  cursor: pointer;
+  transition: background var(--dur-1) var(--ease-ios),
+    color var(--dur-1) var(--ease-ios);
+}
+.lxr-mode-btn:hover {
+  color: var(--content);
+  background: var(--row-hover);
+}
+.lxr-mode-btn.active {
+  background: var(--accent-fill);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.lxr-mode-btn:focus-visible {
+  outline: var(--ring);
+  outline-offset: var(--ring-offset);
+}
+.lxr-add-input {
+  width: 100%;
+  min-height: 120px;
+  resize: vertical;
+  font-family: var(--font-num);
+  font-size: var(--fs-caption);
+  line-height: var(--lh-snug);
+}
+.lxr-add-hint {
+  margin: 6px 0 0;
+  font-size: var(--fs-caption);
+  color: var(--content-secondary);
+}
+
+/* ---- 匹配机制说明 -------------------------------------------------------- */
+.lxr-rules {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--sp-2);
+}
+.lxr-rules li {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  gap: var(--sp-2);
+  align-items: start;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  font-size: var(--fs-label);
+  line-height: var(--lh-snug);
+}
+.lxr-rules li b {
+  color: var(--accent);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.lxr-rules li span {
+  color: var(--content);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* ---- 各平台优先匹配顺序 -------------------------------------------------- */
+.lxr-plats {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+.lxr-plat {
+  padding: var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+.lxr-plat-empty {
+  border-color: var(--warn);
+  background: var(--warn-wash);
+}
+.lxr-plat-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-2);
+}
+.lxr-plat-name {
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--content);
+}
+.lxr-plat-key {
+  font-family: var(--font-num);
+  font-size: var(--fs-caption);
+  color: var(--content-secondary);
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-xs);
+}
+.lxr-native {
+  font-size: var(--fs-caption);
+  font-weight: 600;
+  color: var(--success);
+  background: var(--success-wash);
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  white-space: nowrap;
+}
+.lxr-count {
+  margin-left: auto;
+  font-size: var(--fs-caption);
+  color: var(--content-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.lxr-warn {
+  margin: 0 0 var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--warn);
+  border-radius: var(--r-sm);
+  background: var(--surface-raised);
+  color: var(--warn);
+  font-size: var(--fs-label);
+  font-weight: 600;
+  line-height: var(--lh-snug);
+}
+.lxr-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+.lxr-pill {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 6px 10px;
+  border: 1px solid var(--accent-soft);
+  border-radius: var(--r-pill);
+  background: var(--accent-wash);
+  color: var(--content);
+  font-size: var(--fs-caption);
+  line-height: var(--lh-snug);
+}
+.lxr-pill-off {
+  border-color: var(--line);
+  background: var(--surface-sunken);
+  color: var(--content-secondary);
+  opacity: 0.72;
+}
+.lxr-seq {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: var(--r-pill);
+  background: var(--accent-fill);
+  color: var(--accent-ink);
+  font-family: var(--font-num);
+  font-size: var(--fs-caption);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.lxr-pill-off .lxr-seq {
+  background: var(--line-strong);
+  color: var(--surface-raised);
+}
+.lxr-pill .lxr-name {
+  font-weight: 600;
+  color: inherit;
+  overflow-wrap: anywhere;
+}
+.lxr-ver {
+  font-family: var(--font-num);
+  color: var(--content-secondary);
+}
+.lxr-rate {
+  font-family: var(--font-num);
+  font-weight: 700;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+.lxr-pill-off .lxr-rate {
+  color: var(--content-secondary);
+}
+.lxr-rate-new {
+  color: var(--warn);
+}
+.lxr-stats {
+  font-family: var(--font-num);
+  color: var(--content-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.lxr-off {
+  font-size: var(--fs-caption);
+  font-weight: 600;
+  color: var(--content-secondary);
+  padding: 1px 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-xs);
+  white-space: nowrap;
+}
+.lxr-err {
+  margin: 0 0 var(--sp-2);
+  color: var(--warn);
+}
+
+@media (max-width: 640px) {
+  .lxr-rules li {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+  .lxr-count {
+    margin-left: 0;
+  }
+}
