@@ -61,6 +61,13 @@ pub fn General() -> impl IntoView {
     let loading = RwSignal::new(true);
     let old_pw = RwSignal::new(String::new());
     let new_pw = RwSignal::new(String::new());
+    // t170：飞牛对接访问码（空 = 不校验）。用户正在输入时不被服务端值覆盖。
+    let fnos_code = RwSignal::new(String::new());
+    let fnos_dirty = RwSignal::new(false);
+    // 对接地址 = 当前访问源 + 三个兼容接口路径（飞牛客户端要填的就是这几个）。
+    let fnos_origin = web_sys::window()
+        .map(|w| w.location().origin().unwrap_or_default())
+        .unwrap_or_default();
 
     Effect::new(move |_| {
         let _ = s.reload.get();
@@ -80,6 +87,21 @@ pub fn General() -> impl IntoView {
     // 服务端以 `-no-compat` 启动时，兼容层被硬闸关死，设置页的开关应显示为
     // 关闭且不可点（保存成 true 也不会生效）。
     let fnos_forced_off = move || resp.get().map(|r| !r.fnos_compat_effective).unwrap_or(false);
+
+    // 服务端值变化（首次加载 / 别处改过）时同步到输入框；编辑中不覆盖用户输入。
+    Effect::new(move |_| {
+        let v = s.settings.get().fnos_access_code;
+        if !fnos_dirty.get_untracked() && fnos_code.get_untracked() != v {
+            fnos_code.set(v);
+        }
+    });
+
+    let fnos_urls = || {
+        ["/music/api/v1", "/trimcon", "/api/v1/check-update"]
+            .iter()
+            .map(|p| format!("{fnos_origin}{p}"))
+            .collect::<Vec<String>>()
+    };
 
     // t158：每个下拉的「当前值」都同时读 `settings_err`——保存被服务端拒绝时
     // 这个信号会变，`prop:value` 与选项列表随之重算，把 DOM 拉回服务端值，
@@ -284,6 +306,68 @@ pub fn General() -> impl IntoView {
                 <p class="dim small">
                     "开启后提供飞牛 fnOS 音乐 App 的兼容接口（/music/api/v1/*、/trimcon、/api/v1/check-update 等），供飞牛 NAS 上的听鱼客户端直接连接；关闭后这些接口统一返回 404，Subsonic 与网页端不受影响。改动即时生效，无需重启；若服务以 -no-compat 启动，则此处保持关闭。"
                 </p>
+                <div class="ty-field">
+                    <label for="st-general-fnos-code">"访问码（可选）"</label>
+                    <input id="st-general-fnos-code"
+                        type="text"
+                        autocomplete="off"
+                        placeholder="留空 = 不校验"
+                        aria-invalid=move || if crate::views::settings::bad(s, "fnosAccessCode") { "true" } else { "false" }
+                        prop:value=move || fnos_code.get()
+                        on:input=move |ev| {
+                            fnos_dirty.set(true);
+                            fnos_code.set(event_target_value(&ev));
+                        }
+                    />
+                    <crate::views::settings::FieldErr key="fnosAccessCode" />
+                    <p class="hint">
+                        "飞牛客户端连接时校验的访问码；留空表示不校验。保存后即时生效。"
+                    </p>
+                </div>
+                <div class="ty-actions">
+                    <button
+                        class="ty-btn"
+                        on:click=move |_| {
+                            let code = fnos_code.get().trim().to_string();
+                            fnos_dirty.set(false);
+                            settings_logic::save_keyed_msg(
+                                s,
+                                "fnosAccessCode",
+                                serde_json::json!({ "fnosAccessCode": code }),
+                                "已保存，即时生效",
+                            );
+                        }
+                    >
+                        <Icon name="i-check" />
+                        "保存访问码"
+                    </button>
+                </div>
+                <div class="ty-field">
+                    <label>"对接地址"</label>
+                    <div class="ty-list">
+                        {fnos_urls()
+                            .into_iter()
+                            .map(|u| {
+                                let u2 = u.clone();
+                                view! {
+                                    <div class="ty-row">
+                                        <span class="small">{u}</span>
+                                        <button
+                                            class="ty-link-btn"
+                                            title="复制这个地址"
+                                            on:click=move |_| crate::util::copy_text(&u2)
+                                        >
+                                            "复制"
+                                        </button>
+                                    </div>
+                                }
+                            })
+                            .collect_view()}
+                    </div>
+                    <p class="hint">
+                        "在飞牛客户端里填上面这三个地址即可（同一台 NAS 用当前访问地址）。"
+                    </p>
+                </div>
                 <Show when=move || fnos_forced_off() fallback=|| ()>
                     <p class="ty-warn">"当前服务以 -no-compat 启动，飞牛兼容模式被强制关闭，此处无法开启。"</p>
                 </Show>

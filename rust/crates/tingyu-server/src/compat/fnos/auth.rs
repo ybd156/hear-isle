@@ -138,7 +138,7 @@ pub fn session(st: &AppState, headers: &HeaderMap) -> Option<Who> {
     if !st.fnos_compat() {
         return None;
     }
-    if !access_code_ok(headers) {
+    if !access_code_ok(st, headers) {
         return None;
     }
     // 逐个来源试，命中即算登录 —— 与 Go `compatTokenUser` 的短路顺序一致：
@@ -158,21 +158,43 @@ pub fn session(st: &AppState, headers: &HeaderMap) -> Option<Who> {
 /// 安全码（可选）：客户端可能追加 `x-access-code: base64(utf8(code))` + `x-access-source: app`。
 ///
 /// FNOS 侧的安全码是账号级设置，本服务没有这个概念，所以：
-/// - 配了 `SY_FNOS_ACCESS_CODE`：必须带、且解码后等于配置值；
+/// - 配了访问码（网页设置 `fnosAccessCode` 优先，空则回退 `SY_FNOS_ACCESS_CODE`）：
+///   必须带、且解码后等于配置值；
 /// - 没配：带了只做形态校验（base64 → UTF-8 解得出来才认），不带也放行。
-pub fn access_code_ok(headers: &HeaderMap) -> bool {
-    let want = std::env::var("SY_FNOS_ACCESS_CODE").unwrap_or_default();
+pub fn access_code_ok(st: &AppState, headers: &HeaderMap) -> bool {
+    let want = effective_access_code(&st.settings().fnos_access_code);
+    access_code_matches(&want, headers)
+}
+
+/// 生效的访问码：运行时设置非空时优先，空则回退环境变量。
+pub fn effective_access_code(configured: &str) -> String {
+    pick_access_code(
+        configured,
+        &std::env::var("SY_FNOS_ACCESS_CODE").unwrap_or_default(),
+    )
+}
+
+/// 纯选择逻辑（便于单测）：设置里填了就用设置，没填才看环境变量。
+pub fn pick_access_code(configured: &str, env_value: &str) -> String {
+    let c = configured.trim();
+    if !c.is_empty() {
+        return c.to_string();
+    }
+    env_value.trim().to_string()
+}
+
+/// 按给定期望访问码校验请求头（纯逻辑，便于单测）。
+pub fn access_code_matches(want: &str, headers: &HeaderMap) -> bool {
+    let want = want.trim();
     let raw = headers
         .get("x-access-code")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
-        .trim()
-        .to_string();
-    let want = want.trim().to_string();
+        .trim();
     if want.is_empty() {
         return raw.is_empty() || decode_access_code(&raw).is_some();
     }
-    decode_access_code(&raw).is_some_and(|code| code == want)
+    decode_access_code(raw).is_some_and(|code| code == want)
 }
 
 fn decode_access_code(raw: &str) -> Option<String> {
@@ -278,4 +300,53 @@ pub async fn password_login(
         resp.headers_mut().append(header::SET_COOKIE, v);
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hdr(code: Option<&str>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        if let Some(c) = code {
+            h.insert("x-access-code", HeaderValue::from_str(c).unwrap());
+        }
+        h
+    }
+
+    fn b64(s: &str) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(s.as_bytes())
+    }
+
+    #[test]
+    fn access_code_prefers_runtime_setting_over_env() {
+        assert_eq!(pick_access_code(" 123456 ", "env-code"), "123456");
+        assert_eq!(pick_access_code("", " env-code "), "env-code");
+        assert_eq!(pick_access_code("   ", "env-code"), "env-code");
+        assert_eq!(pick_access_code("", ""), "");
+        assert_eq!(pick_access_code("  ", "  "), "");
+    }
+
+    #[test]
+    fn access_code_matches_configured_value() {
+        let want = "123456";
+        assert!(access_code_matches(want, &hdr(Some(&b64("123456")))));
+        assert!(!access_code_matches(want, &hdr(Some(&b64("654321")))));
+        assert!(!access_code_matches(want, &hdr(None)), "配了访问码就必须带");
+        assert!(!access_code_matches(want, &hdr(Some("not-base64!!"))));
+        assert!(
+            !access_code_matches(want, &hdr(Some("123456"))),
+            "必须是 base64(utf8(code))，明文不算"
+        );
+    }
+
+    #[test]
+    fn access_code_unset_keeps_legacy_behavior() {
+        // 没配访问码：不带放行；带了解得出来也放行；带垃圾拒绝
+        assert!(access_code_matches("", &hdr(None)));
+        assert!(access_code_matches("", &hdr(Some(&b64("anything")))));
+        assert!(!access_code_matches("", &hdr(Some("!!!"))));
+        assert!(access_code_matches("  ", &hdr(None)));
+    }
 }

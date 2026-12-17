@@ -47,7 +47,9 @@ use crate::online::stream::StreamClient;
 
 pub use host_script::{HostScript, HostSource};
 pub use resolve::{link_for, LinkQuery, LxHost};
-pub use store::{EnabledScript, LxStat, LxStore, ScriptEntry};
+pub use store::{
+    EnabledScript, LxStat, LxStore, ScriptEntry, ScriptUpdateItem, ScriptUpdateReport,
+};
 pub use types::{
     join_singer, music_aliases, normalize_quality, pick_quality, source_key, LxAction, LxItem,
     MusicAliases, MusicInfo, ScriptDecl, ScriptMeta, ScriptSource,
@@ -438,7 +440,7 @@ impl LxEngine {
         })
     }
 
-    /// 从 URL 抓脚本 → 探测声明 → 入库。
+    /// 从 URL 抓脚本 → 探测声明 → 入库（记住来源链接，之后可在线更新）。
     pub async fn add_from_url(&self, url: &str) -> OnlineResult<ScriptEntry> {
         let (body, used) = fetch::fetch_script(
             &self.http,
@@ -447,6 +449,8 @@ impl LxEngine {
             self.cfg.fetch_timeout,
         )
         .await?;
+        // 存「用户给的地址」而不是镜像地址：镜像只是加速手段，下次更新还要重新选路。
+        let origin = fetch::script_url(url).unwrap_or_else(|_| url.trim().to_string());
         let hint = used
             .rsplit('/')
             .next()
@@ -461,7 +465,107 @@ impl LxEngine {
                 None
             }
         };
-        self.store.add(&body, Some(&hint), decl.as_ref())
+        self.store
+            .add_with_url(&body, Some(&hint), decl.as_ref(), &origin)
+    }
+
+    /// 用脚本里存下的 `url` 重新拉取：内容有变化就替换正文并刷新声明/版本/mtime。
+    ///
+    /// 返回 `(entry, changed)`；`changed = false` 表示线上内容与本地一致（只刷了检查时间）。
+    /// 拉取失败时也会记一次检查时间，让自动更新按间隔重试而不是每个 tick 都打源站。
+    pub async fn update_from_url(&self, id: &str) -> OnlineResult<(ScriptEntry, bool)> {
+        let entry = self
+            .store
+            .get(id)?
+            .ok_or_else(|| OnlineError::not_found(format!("脚本 {} 不存在", id.trim())))?;
+        let url = entry.url.trim().to_string();
+        if url.is_empty() {
+            return Err(OnlineError::new(
+                ErrKind::Validation,
+                "该脚本不是从 URL 添加的，无法在线更新",
+            ));
+        }
+        let fetched = fetch::fetch_script(
+            &self.http,
+            &url,
+            self.cfg.max_script_bytes,
+            self.cfg.fetch_timeout,
+        )
+        .await;
+        let (body, used) = match fetched {
+            Ok(v) => v,
+            Err(e) => {
+                self.store.mark_checked(&entry.id, store::now_secs());
+                return Err(e);
+            }
+        };
+        // 声明探测失败不阻塞更新：正文照样换，源声明保留旧的（别把源清空）。
+        let decl = match self.list_script(None, Some(&body)).await {
+            Ok(d) => Some(d),
+            Err(e) => {
+                tracing::warn!(url = %used, error = %e, "脚本声明探测失败，仅更新正文");
+                None
+            }
+        };
+        self.store.replace_body(&entry.id, &body, decl.as_ref())
+    }
+
+    /// 批量更新所有「从 URL 添加」的脚本（手动「全部更新」）。
+    pub async fn update_all(&self) -> ScriptUpdateReport {
+        self.update_many(false, 0).await
+    }
+
+    /// 自动更新：只处理「带 url 且距上次检查 ≥ `min_interval_secs`」的脚本。
+    pub async fn auto_update_due(&self, min_interval_secs: i64) -> ScriptUpdateReport {
+        self.update_many(true, min_interval_secs.max(0)).await
+    }
+
+    async fn update_many(&self, only_due: bool, min_interval_secs: i64) -> ScriptUpdateReport {
+        let mut report = ScriptUpdateReport::default();
+        let entries = match self.store.list() {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(error = %e, "读取 LX 脚本库失败，跳过在线更新");
+                return report;
+            }
+        };
+        let now = store::now_secs();
+        for entry in entries {
+            if entry.url.trim().is_empty() {
+                continue;
+            }
+            if only_due && now.saturating_sub(entry.checked_at) < min_interval_secs {
+                continue;
+            }
+            match self.update_from_url(&entry.id).await {
+                Ok((script, changed)) => {
+                    report.updated += 1;
+                    if changed {
+                        report.changed += 1;
+                        tracing::info!(script = %script.name, url = %script.url, "LX 脚本已在线更新");
+                    }
+                    report.items.push(ScriptUpdateItem {
+                        id: script.id,
+                        name: script.name,
+                        ok: true,
+                        changed,
+                        error: String::new(),
+                    });
+                }
+                Err(e) => {
+                    report.failed += 1;
+                    tracing::debug!(script = %entry.name, url = %entry.url, error = %e, "LX 脚本在线更新失败");
+                    report.items.push(ScriptUpdateItem {
+                        id: entry.id.clone(),
+                        name: entry.name.clone(),
+                        ok: false,
+                        changed: false,
+                        error: e.to_string(),
+                    });
+                }
+            }
+        }
+        report
     }
 
     /// 重新探测库里某个脚本的声明。
@@ -721,5 +825,139 @@ mod tests {
         println!("FLOOR=0    : {}", show(&loose));
         assert_eq!(loose, None, "SY_PREVIEW_MIN_KBPS=0 时低码率必须放行");
         assert_eq!(meta.size, 1228800, "探测到的总长度要能算码率");
+    }
+
+    // ── 在线更新（URL 订阅 / 批量 / 自动）────────────────────────────
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        use rand::Rng;
+        let mut rng = rand::thread_rng();
+        let bytes: [u8; 6] = rng.gen();
+        let p = std::env::temp_dir().join(format!("tingyu-lx-{tag}-{}", hex::encode(bytes)));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    /// 测试用引擎：把宿主指到一个不存在的 node 可执行文件——`NodeBackend::ensure`
+    /// 在 `spawn` 时立刻失败，`list_script` 直接回 Err（不起真子进程、不等超时），
+    /// 正好覆盖「探不到声明也能更新正文」这条分支。
+    fn engine_for(dir: &std::path::Path) -> LxEngine {
+        let store = Arc::new(LxStore::open(dir).unwrap());
+        let mut cfg = LxConfig::default();
+        cfg.backend = LxBackend::Node;
+        cfg.node_path = "tingyu-no-such-node-binary".to_string();
+        cfg.fetch_timeout = Duration::from_secs(5);
+        LxEngine::new(store, cfg).unwrap()
+    }
+
+    fn js(body: &str) -> Vec<u8> {
+        crate::online::mock::full_body("application/javascript", body.as_bytes())
+    }
+
+    #[tokio::test]
+    async fn add_from_url_records_url_and_update_replaces_body() {
+        let dir = tmp_dir("lxupd");
+        let v1 = "// v1\nvar a = 1;\n";
+        let v2 = "// v2\nvar a = 2;\n";
+        let srv = crate::online::mock::MockServer::start(vec![js(v1), js(v2), js(v2)]).await;
+        let url = format!("{}/script.js", srv.base());
+        let engine = engine_for(&dir);
+        let entry = engine.add_from_url(&url).await.unwrap();
+        assert_eq!(entry.url, url, "入库时要记住来源链接");
+        assert_eq!(
+            std::fs::read_to_string(engine.store.script_path(&entry.id))
+                .unwrap()
+                .trim(),
+            v1.trim()
+        );
+
+        // 第一次更新：线上变了 → 换正文、changed = true
+        let (got, changed) = engine.update_from_url(&entry.id).await.unwrap();
+        assert!(changed);
+        assert_eq!(got.url, url);
+        assert_eq!(got.id, entry.id);
+        assert_eq!(
+            std::fs::read_to_string(engine.store.script_path(&entry.id))
+                .unwrap()
+                .trim(),
+            v2.trim()
+        );
+
+        // 第二次更新：内容一致 → changed = false
+        let (_, changed) = engine.update_from_url(&entry.id).await.unwrap();
+        assert!(!changed);
+        assert_eq!(srv.request_count(), 3);
+
+        // 本地粘贴的脚本没有 url → 明确拒绝（400）
+        let local = engine.store.add("var b = 1;", Some("local"), None).unwrap();
+        let err = engine.update_from_url(&local.id).await.unwrap_err();
+        assert_eq!(err.kind(), ErrKind::Validation);
+        assert!(err.to_string().contains("该脚本不是从 URL 添加的"), "{err}");
+        assert!(engine.update_from_url("nope").await.unwrap_err().kind() == ErrKind::NotFound);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn update_all_skips_local_and_auto_update_respects_interval() {
+        let dir = tmp_dir("lxauto");
+        let v1 = "// v1\n";
+        let v2 = "// v2\n";
+        let srv =
+            crate::online::mock::MockServer::start(vec![js(v1), js(v2), js(v2)]).await;
+        let url = format!("{}/a.js", srv.base());
+        let engine = engine_for(&dir);
+        let entry = engine.add_from_url(&url).await.unwrap();
+        let local = engine.store.add("var b = 1;", Some("local"), None).unwrap();
+
+        // 刚入库（checked_at = now）→ 24h 门槛内，自动更新不发请求
+        let rep = engine.auto_update_due(24 * 3600).await;
+        assert_eq!((rep.updated, rep.changed, rep.failed), (0, 0, 0));
+        assert!(rep.items.is_empty());
+        assert_eq!(srv.request_count(), 1, "未到期不该再打源站");
+
+        // 手动全量：只更新带 url 的，本地脚本不参与
+        let rep = engine.update_all().await;
+        assert_eq!((rep.updated, rep.changed, rep.failed), (1, 1, 0));
+        assert_eq!(rep.items.len(), 1);
+        assert_eq!(rep.items[0].id, entry.id);
+        assert!(rep.items[0].ok && rep.items[0].changed);
+        assert!(rep.items.iter().all(|i| i.id != local.id));
+        assert_eq!(srv.request_count(), 2);
+
+        // 把检查时间拨回 2 天前 → 到期；这次线上还是 v2（未变）
+        engine
+            .store
+            .mark_checked(&entry.id, store::now_secs() - 2 * 24 * 3600);
+        let rep = engine.auto_update_due(24 * 3600).await;
+        assert_eq!((rep.updated, rep.changed, rep.failed), (1, 0, 0));
+        assert_eq!(srv.request_count(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn update_failure_marks_checked_and_waits_for_next_interval() {
+        let dir = tmp_dir("lxfail");
+        let srv = crate::online::mock::MockServer::start(vec![
+            js("// v1\n"),
+            crate::online::mock::status(404, "Not Found"),
+        ])
+        .await;
+        let url = format!("{}/b.js", srv.base());
+        let engine = engine_for(&dir);
+        let entry = engine.add_from_url(&url).await.unwrap();
+        engine.store.mark_checked(&entry.id, 1);
+
+        let rep = engine.update_all().await;
+        assert_eq!((rep.updated, rep.failed), (0, 1));
+        assert!(!rep.items[0].ok);
+        assert!(rep.items[0].error.contains("404"), "{}", rep.items[0].error);
+        // 失败不影响现有脚本，并且记下了检查时间 → 24h 内自动更新不再重试
+        let after = engine.store.get(&entry.id).unwrap().unwrap();
+        assert!(after.checked_at > 1);
+        assert!(engine.store.script_path(&entry.id).exists());
+        let rep = engine.auto_update_due(24 * 3600).await;
+        assert!(rep.items.is_empty());
+        assert_eq!(srv.request_count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

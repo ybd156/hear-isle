@@ -232,6 +232,9 @@ impl CoreBackend {
     }
 
     /// `/api/lx/scripts` POST：导入脚本。body `{name, script}` 或 `{name, url}`。
+    ///
+    /// 带 `url` 的一律把来源链接存进脚本（`{name, url}` 是拉取后入库，
+    /// `{name, script, url}` 是粘贴正文但注明来源）——之后才能在线更新。
     async fn lx_save(&self, req: &Value) -> Result<Value, String> {
         let engine = self.core.lx.as_ref();
         let name = req
@@ -248,7 +251,7 @@ impl CoreBackend {
             let decl = engine.list_script(None, Some(code)).await.ok();
             engine
                 .store
-                .add(code, Some(&name), decl.as_ref())
+                .add_with_url(code, Some(&name), decl.as_ref(), url)
                 .map_err(|e| e.to_string())?
         } else if !url.trim().is_empty() {
             engine.add_from_url(url).await.map_err(|e| e.to_string())?
@@ -256,6 +259,31 @@ impl CoreBackend {
             return Err("缺少 script 或 url".to_string());
         };
         Ok(json!({ "ok": true, "script": entry }))
+    }
+
+    /// `/api/lx/scripts/{id}/update`：用脚本存下的 url 重新拉取。
+    ///
+    /// 返回 `{script, changed}`；脚本不是从 URL 添加的时错误文案直出给前端。
+    async fn lx_update(&self, id: &str) -> Result<Value, String> {
+        let engine = self.core.lx.as_ref();
+        let (script, changed) = engine
+            .update_from_url(id)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json!({ "ok": true, "script": script, "changed": changed }))
+    }
+
+    /// `/api/lx/scripts/update`：批量更新所有带 url 的脚本。
+    async fn lx_update_all(&self) -> Result<Value, String> {
+        let engine = self.core.lx.as_ref();
+        let report = engine.update_all().await;
+        Ok(json!({
+            "ok": true,
+            "updated": report.updated,
+            "changed": report.changed,
+            "failed": report.failed,
+            "items": report.items,
+        }))
     }
 
     /// `/api/lx/scripts/{id}` DELETE。
@@ -3181,6 +3209,11 @@ impl OnlineBackend for CoreBackend {
                     let id = req.get("id").and_then(Value::as_str).unwrap_or("");
                     self.lx_test(id).await
                 }
+                "lx.scripts.update" => {
+                    let id = req.get("id").and_then(Value::as_str).unwrap_or("");
+                    self.lx_update(id).await
+                }
+                "lx.scripts.update.all" => self.lx_update_all().await,
                 "lx.order" => self.lx_order(req),
                 "lx.host.start" => self.lx_host_start().await,
                 // 流式搜索是 HTTP 层语义（边搜边吐 NDJSON），拿不到 `Stream` 的地方
@@ -5584,6 +5617,8 @@ mod dispatch_table_tests {
         "lx.scripts.delete",
         "lx.scripts.enable",
         "lx.scripts.test",
+        "lx.scripts.update",
+        "lx.scripts.update.all",
         "lx.order",
         "lx.host.start",
         // 搜索 / 试听 / 增强

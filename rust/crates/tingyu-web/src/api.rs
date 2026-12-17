@@ -371,6 +371,12 @@ pub struct Settings {
     /// 默认开启；启动参数 `-no-compat` 时服务端强制关闭（`fnosCompatEffective=false`）。
     #[serde(rename = "fnosCompat")]
     pub fnos_compat: bool,
+    /// 在线源脚本自动更新（服务端 `lxAutoUpdate`）：开启后服务端定时检查带 URL 的脚本并拉新版。
+    #[serde(rename = "lxAutoUpdate")]
+    pub lx_auto_update: bool,
+    /// 飞牛（fnOS）对接访问码（服务端 `fnosAccessCode`）：空串 = 不校验。
+    #[serde(rename = "fnosAccessCode")]
+    pub fnos_access_code: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -704,6 +710,12 @@ pub struct LxScript {
     pub stats: std::collections::HashMap<String, LxStat>,
     pub version: String,
     pub author: String,
+    /// 脚本来源 URL（`POST /api/lx/scripts {name,url}` 导入时记下的地址）。
+    /// 老服务端/手工粘贴的脚本没有这个键 —— 空串表示「无来源，不能一键更新」。
+    pub url: String,
+    /// 上一次从 URL 更新的 unix 秒（0 = 从未更新过）。
+    #[serde(rename = "updatedAt", deserialize_with = "de_ts")]
+    pub updated_at: i64,
     /// 脚本入库时间；core 的 `ScriptEntry` 用的键是 `addedAt`（不是 `createdAt`）。
     #[serde(rename = "addedAt")]
     pub added_at: i64,
@@ -1664,6 +1676,22 @@ pub async fn lx_delete(id: &str) -> Result<Value, String> {
 
 pub async fn lx_add(name: &str, script: &str) -> Result<Value, String> {
     post("/api/lx/scripts", &json!({ "name": name, "script": script })).await
+}
+
+/// 从 URL 导入脚本（服务端 `core_backend::lx_save` 的 `{name, url}` 分支）。
+/// `name` 可空：服务端会退回脚本自身的 meta 里的名字。
+pub async fn lx_add_url(name: &str, url: &str) -> Result<Value, String> {
+    post("/api/lx/scripts", &json!({ "name": name, "url": url })).await
+}
+
+/// 更新单个脚本（POST /api/lx/scripts/:id/update）。只对带 url 的脚本有意义。
+pub async fn lx_update(id: &str) -> Result<Value, String> {
+    post_empty(&format!("/api/lx/scripts/{}/update", crate::util::enc(id))).await
+}
+
+/// 更新全部带 url 的脚本（POST /api/lx/scripts/update）。
+pub async fn lx_update_all() -> Result<Value, String> {
+    post_empty("/api/lx/scripts/update").await
 }
 
 // ---- 在线 ----

@@ -1429,6 +1429,8 @@ online_op!(lx_scripts_save, "lx.scripts.save", admin);
 online_op!(lx_scripts_delete, "lx.scripts.delete", admin, id);
 online_op!(lx_scripts_enable, "lx.scripts.enable", admin, id);
 online_op!(lx_scripts_test, "lx.scripts.test", admin, id);
+online_op!(lx_scripts_update, "lx.scripts.update", admin, id);
+online_op!(lx_scripts_update_all, "lx.scripts.update.all", admin);
 online_op!(lx_order, "lx.order", admin);
 online_op!(lx_host_start, "lx.host.start", admin);
 

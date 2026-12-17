@@ -51,6 +51,56 @@ const PREFER_FORMATS: &[(&str, &str)] = &[
     ("any", "任意（不挑格式）"),
 ];
 
+/// 把「更新脚本」接口的返回折成一句人话（t170）。
+///
+/// 三个端点（单脚本 / 全部 / 加 URL）返回形状可能略有差异，这里按「能读到的
+/// 就先用」的顺序拼：`message` 原话 → `changed` 布尔 → 计数（updated/upToDate/
+/// failed）→ `state` 字符串；都读不到才退回「更新完成」。**不猜服务端字段**，
+/// 读不到就少说一句，不编数字。
+fn update_summary(v: &serde_json::Value) -> String {
+    if let Some(m) = v.get("message").and_then(|x| x.as_str()) {
+        let m = m.trim();
+        if !m.is_empty() && m != "ok" {
+            return m.to_string();
+        }
+    }
+    if let Some(b) = v.get("changed").and_then(|x| x.as_bool()) {
+        return if b { "已更新" } else { "已是最新" }.to_string();
+    }
+    let n = |k: &str| v.get(k).and_then(|x| x.as_i64()).unwrap_or(0);
+    let updated = n("updated").max(n("changed"));
+    let latest = n("upToDate").max(n("unchanged")).max(n("latest"));
+    let failed = n("failed");
+    let mut parts: Vec<String> = Vec::new();
+    if updated > 0 {
+        parts.push(format!("{updated} 个已更新"));
+    }
+    if latest > 0 {
+        parts.push(format!("{latest} 个已是最新"));
+    }
+    if failed > 0 {
+        parts.push(format!("{failed} 个失败"));
+    }
+    if parts.is_empty() {
+        match v.get("state").and_then(|x| x.as_str()).unwrap_or("") {
+            "updated" => parts.push("已更新".into()),
+            "latest" | "up-to-date" | "uptodate" => parts.push("已是最新".into()),
+            "failed" | "error" => parts.push("更新失败".into()),
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        if let Some(arr) = v.get("items").and_then(|x| x.as_array()) {
+            parts.push(format!("已处理 {} 个脚本", arr.len()));
+        }
+    }
+    if parts.is_empty() {
+        "更新完成".to_string()
+    } else {
+        parts.join("，")
+    }
+}
+
 #[component]
 pub fn Sources() -> impl IntoView {
     let s = store();
@@ -60,6 +110,10 @@ pub fn Sources() -> impl IntoView {
     let loading = RwSignal::new(true);
     let new_name = RwSignal::new(String::new());
     let new_code = RwSignal::new(String::new());
+    // t170：从 URL 添加脚本 + 单脚本/全部更新。
+    let new_url = RwSignal::new(String::new());
+    let new_url_name = RwSignal::new(String::new());
+    let busy = RwSignal::new(false);
     // 宿主真值来自 `/api/online/setup` 的 host 段；`/api/lx/status` 负责计数。
     let setup = RwSignal::new(Option::<api::OnlineSetup>::None);
     let status = RwSignal::new(Option::<api::LxStatus>::None);
@@ -115,6 +169,7 @@ pub fn Sources() -> impl IntoView {
                     .map(|sc| {
                         let id_sv = StoredValue::new(sc.id.clone());
                         let id_del = sc.id.clone();
+                        let id_upd = StoredValue::new(sc.id.clone());
                         let sources: Vec<String> = sc.sources.keys().cloned().collect();
                         let mut flags: Vec<(String, bool)> = Vec::new();
                         for src in &sources {
@@ -124,6 +179,15 @@ pub fn Sources() -> impl IntoView {
                         let version = sc.version.clone();
                         let author = sc.author.clone();
                         let ver = version.clone();
+                        // t170：脚本来源地址。空 = 手工粘贴进来的脚本，没有可更新的源。
+                        let url = sc.url.trim().to_string();
+                        let has_url = !url.is_empty();
+                        let url_sv = StoredValue::new(url.clone());
+                        let hint = if has_url {
+                            format!("来源：{url}")
+                        } else {
+                            String::new()
+                        };
                         // 作者行空时整行不渲染 —— 否则空 div 会在「来源 chips」下面
                         // 撑出一段没内容的间隙。
                         let byline = if author.trim().is_empty() {
@@ -144,6 +208,20 @@ pub fn Sources() -> impl IntoView {
                                             <em class="tag">{version.clone()}</em>
                                         </Show>
                                     </div>
+                                    <Show when=move || has_url fallback=|| ()>
+                                        <div class="lx-url" title=hint.clone()>
+                                            <span>{url.clone()}</span>
+                                            <button
+                                                class="lx-mini"
+                                                title="复制脚本地址"
+                                                on:click=move |_| {
+                                                    crate::util::copy_text(&url_sv.get_value())
+                                                }
+                                            >
+                                                "复制"
+                                            </button>
+                                        </div>
+                                    </Show>
                                     <div class="lx-srcs">
                                         {flags
                                             .into_iter()
@@ -175,28 +253,59 @@ pub fn Sources() -> impl IntoView {
                                         <div class="lx-by">{byline.clone()}</div>
                                     </Show>
                                 </div>
-                                <button
-                                    class="icon-btn lx-script-del"
-                                    title="删除脚本"
-                                    on:click=move |_| {
-                                        let id = id_del.clone();
-                                        s.confirm(
-                                            "删除脚本",
-                                            "删除后该脚本提供的源将不可用。",
-                                            "删除",
-                                            true,
-                                            move || {
-                                                let id = id.clone();
+                                <div class="lx-script-acts">
+                                    <Show when=move || has_url fallback=|| ()>
+                                        <button
+                                            class="icon-btn"
+                                            title="从来源地址更新这个脚本"
+                                            disabled=move || busy.get()
+                                            on:click=move |_| {
+                                                if busy.get() {
+                                                    return;
+                                                }
+                                                let id = id_upd.get_value();
+                                                busy.set(true);
                                                 spawn_local(async move {
-                                                    let _ = api::lx_delete(&id).await;
+                                                    match api::lx_update(&id).await {
+                                                        Ok(v) => {
+                                                            let msg = update_summary(&v);
+                                                            crate::state::toast(&format!("脚本更新：{msg}"));
+                                                            if let Ok(list) = api::lx_scripts().await {
+                                                                lx.set(Some(list));
+                                                            }
+                                                        }
+                                                        Err(e) => crate::state::toast_err(&e),
+                                                    }
+                                                    busy.set(false);
                                                 });
-                                                s.reload.update(|n| *n += 1);
-                                            },
-                                        );
-                                    }
-                                >
-                                    <Icon name="i-trash" />
-                                </button>
+                                            }
+                                        >
+                                            <Icon name="i-swap" />
+                                        </button>
+                                    </Show>
+                                    <button
+                                        class="icon-btn lx-script-del"
+                                        title="删除脚本"
+                                        on:click=move |_| {
+                                            let id = id_del.clone();
+                                            s.confirm(
+                                                "删除脚本",
+                                                "删除后该脚本提供的源将不可用。",
+                                                "删除",
+                                                true,
+                                                move || {
+                                                    let id = id.clone();
+                                                    spawn_local(async move {
+                                                        let _ = api::lx_delete(&id).await;
+                                                    });
+                                                    s.reload.update(|n| *n += 1);
+                                                },
+                                            );
+                                        }
+                                    >
+                                        <Icon name="i-trash" />
+                                    </button>
+                                </div>
                             </div>
                         }
                     })
@@ -532,8 +641,120 @@ pub fn Sources() -> impl IntoView {
 
             <section class="ty-card">
                 <div class="ty-sec-head">
+                    <h2>"从 URL 添加脚本"</h2>
+                    <span class="dim small">"填脚本地址（.js / raw 链接），服务端下载入库后可一键更新"</span>
+                </div>
+                <div class="ty-field">
+                    <label for="st-sources-url">"脚本地址"</label>
+                    <input id="st-sources-url"
+                        type="url"
+                        placeholder="https://example.com/lx-music-source.js"
+                        prop:value=move || new_url.get()
+                        on:input=move |ev| new_url.set(event_target_value(&ev))
+                    />
+                </div>
+                <div class="ty-field">
+                    <label for="st-sources-url-name">"名称（可选）"</label>
+                    <input id="st-sources-url-name"
+                        type="text"
+                        placeholder="留空则用脚本自带的名称"
+                        prop:value=move || new_url_name.get()
+                        on:input=move |ev| new_url_name.set(event_target_value(&ev))
+                    />
+                </div>
+                <div class="ty-actions">
+                    <button
+                        class="ty-btn"
+                        disabled=move || busy.get()
+                        on:click=move |_| {
+                            let url = new_url.get().trim().to_string();
+                            let name = new_url_name.get().trim().to_string();
+                            if url.is_empty() {
+                                crate::state::toast_err("请填写脚本地址");
+                                return;
+                            }
+                            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                                crate::state::toast_err("脚本地址必须以 http:// 或 https:// 开头");
+                                return;
+                            }
+                            if busy.get() {
+                                return;
+                            }
+                            busy.set(true);
+                            spawn_local(async move {
+                                match api::lx_add_url(&name, &url).await {
+                                    Ok(v) => {
+                                        let msg = update_summary(&v);
+                                        crate::state::toast(&format!("已添加脚本（{msg}）"));
+                                        new_url.set(String::new());
+                                        new_url_name.set(String::new());
+                                        if let Ok(list) = api::lx_scripts().await {
+                                            lx.set(Some(list));
+                                        }
+                                    }
+                                    Err(e) => crate::state::toast_err(&e),
+                                }
+                                busy.set(false);
+                            });
+                        }
+                    >
+                        <Icon name="i-plus" />
+                        "从 URL 添加"
+                    </button>
+                </div>
+                <p class="dim small">
+                    "带地址的脚本会显示来源，并可「更新」或「全部更新」；开启自动更新后服务端会定期拉取新版。"
+                </p>
+            </section>
+
+            <section class="ty-card">
+                <div class="ty-sec-head">
                     <h2>"已安装脚本"</h2>
-                    <span class="dim small">{lib_counts}</span>
+                    <div class="ty-actions">
+                        <label class="ty-check" title="开启后服务端定期检查带 URL 的脚本并拉取新版">
+                            <input
+                                type="checkbox"
+                                prop:checked=move || s.settings.get().lx_auto_update
+                                on:change=move |ev| {
+                                    let on = event_target_checked(&ev);
+                                    settings_logic::save_keyed_msg(
+                                        s,
+                                        "lxAutoUpdate",
+                                        serde_json::json!({ "lxAutoUpdate": on }),
+                                        "已保存，即时生效",
+                                    );
+                                }
+                            />
+                            <span>"自动更新脚本源"</span>
+                        </label>
+                        <button
+                            class="ty-btn ghost"
+                            disabled=move || busy.get()
+                            on:click=move |_| {
+                                if busy.get() {
+                                    return;
+                                }
+                                busy.set(true);
+                                spawn_local(async move {
+                                    match api::lx_update_all().await {
+                                        Ok(v) => {
+                                            let msg = update_summary(&v);
+                                            crate::state::toast(&format!("脚本更新：{msg}"));
+                                            if let Ok(list) = api::lx_scripts().await {
+                                                lx.set(Some(list));
+                                            }
+                                        }
+                                        Err(e) => crate::state::toast_err(&e),
+                                    }
+                                    busy.set(false);
+                                });
+                            }
+                        >
+                            <Icon name="i-swap" />
+                            "全部更新"
+                        </button>
+                        <span class="dim small">{lib_counts}</span>
+                    </div>
                 </div>
                 <Show
                     when=move || lx.get().map(|v| !v.scripts.is_empty()).unwrap_or(false)

@@ -273,6 +273,10 @@ pub struct Settings {
     pub lyric_prefer: String,
     #[serde(rename = "lxOnly")]
     pub lx_only: bool,
+    /// 自定义源（LX）脚本自动更新：开启后服务端每小时检查一次带 url 的脚本，
+    /// 距上次检查超过 24h 的才真的去拉。默认开启。
+    #[serde(rename = "lxAutoUpdate", default = "default_true")]
+    pub lx_auto_update: bool,
 
     #[serde(rename = "deleteMode")]
     pub delete_mode: String,
@@ -302,6 +306,9 @@ pub struct Settings {
     /// （配置层关闭时这里的值不生效，以进程配置为准）。
     #[serde(rename = "fnosCompat", default = "default_true")]
     pub fnos_compat: bool,
+    /// 飞牛（fnOS）兼容层的访问码：非空时优先于环境变量 `SY_FNOS_ACCESS_CODE`。
+    #[serde(rename = "fnosAccessCode", default)]
+    pub fnos_access_code: String,
 }
 
 /// Go 侧 `applySettingsDefaults` 对缺失的 `preferFormat` 补的是 `"flac"`。
@@ -339,6 +346,7 @@ impl Default for Settings {
             preview_quality: "auto".into(),
             lyric_prefer: "auto".into(),
             lx_only: false,
+            lx_auto_update: true,
             delete_mode: "ask".into(),
             trash_off: false,
             trash_days: 30,
@@ -349,6 +357,7 @@ impl Default for Settings {
             download_concurrency: default_download_concurrency(),
             download_rate_kbps: 0,
             fnos_compat: true,
+            fnos_access_code: String::new(),
         }
     }
 }

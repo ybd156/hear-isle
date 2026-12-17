@@ -236,6 +236,8 @@ pub fn router() -> Router<St> {
         .route("/api/lx/scripts/:id", delete(online_api::lx_scripts_delete))
         .route("/api/lx/scripts/:id/enable", post(online_api::lx_scripts_enable))
         .route("/api/lx/scripts/:id/test", post(online_api::lx_scripts_test))
+        .route("/api/lx/scripts/:id/update", post(online_api::lx_scripts_update))
+        .route("/api/lx/scripts/update", post(online_api::lx_scripts_update_all))
         .route("/api/lx/order", post(online_api::lx_order))
         .route("/api/lx/host/start", post(online_api::lx_host_start))
         .route("/api/lx/status", get(online_api::lx_status))
@@ -739,5 +741,19 @@ mod router_tests {
             );
             one_nosniff(&headers, &format!("静态资源 {uri}"));
         }
+    }
+}
+
+/// 路由表本身的守卫：axum 在 `.route()` 插入时就校验路径冲突——同一层
+/// 「静态段 vs `:param`」写重了会当场 panic（不是在首个请求时才炸）。
+/// 新增 `/api/lx/scripts/update` 与既有的 `/api/lx/scripts/:id/...` 就是这种
+/// 同层兄弟，所以把「表能建出来」当成不变量守一下。
+#[cfg(test)]
+mod route_table_tests {
+    use super::*;
+
+    #[test]
+    fn route_table_builds_without_path_conflicts() {
+        let _ = router();
     }
 }

@@ -470,6 +470,34 @@ fn spawn_maintenance(state: Arc<AppState>) {
             }
         });
     }
+
+    // LX 自定义源脚本自动更新：每小时看一次，只更新「带 url 且距上次检查
+    // 超过 24h」的脚本（间隔判断在 core 里，靠持久化的 checked_at）。
+    // 开关 `settings.lxAutoUpdate` 默认开；失败只在 debug 记一笔，不刷屏。
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(3600));
+            loop {
+                tick.tick().await;
+                if !st.settings().lx_auto_update {
+                    continue;
+                }
+                let Some(core) = st.core_online.as_ref() else {
+                    continue;
+                };
+                let report = core.lx.auto_update_due(24 * 3600).await;
+                if report.updated > 0 || report.failed > 0 {
+                    tracing::info!(
+                        updated = report.updated,
+                        changed = report.changed,
+                        failed = report.failed,
+                        "LX 脚本自动更新完成"
+                    );
+                }
+            }
+        });
+    }
 }
 
 /// `30m` / `2h` / `0` → 分钟数。

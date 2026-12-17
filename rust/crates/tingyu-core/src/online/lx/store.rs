@@ -87,6 +87,15 @@ pub struct ScriptEntry {
     pub mtime: i64,
     #[serde(default)]
     pub size: i64,
+    /// 脚本来源链接（`add_from_url` 存下来的原始地址）。
+    ///
+    /// 空串表示「本地粘贴/添加」的脚本——这种脚本没法在线更新。
+    #[serde(default)]
+    pub url: String,
+    /// 上次在线检查拉取的时间戳（秒）；自动更新按它算间隔，
+    /// 拉取失败时也会刷新，避免每小时重打同一个挂掉的源站。
+    #[serde(default)]
+    pub checked_at: i64,
 }
 
 impl ScriptEntry {
@@ -128,6 +137,22 @@ impl ScriptEntry {
         }
         now - st.at < DEAD_WINDOW_SECS
     }
+
+    /// 用 `/list` 探到的声明覆盖「源 + 元信息」。
+    ///
+    /// 名字为空时保留原名：更新时宿主偶发探不到 `name`，不该把用户看到的名字刷没。
+    pub fn apply_decl(&mut self, decl: &ScriptDecl) {
+        self.sources = decl.sources.clone();
+        if let Some(meta) = &decl.meta {
+            if !meta.name.trim().is_empty() {
+                self.name = meta.name.trim().to_string();
+            }
+            self.version = meta.version.trim().to_string();
+            self.author = meta.author.trim().to_string();
+            self.description = meta.description.trim().to_string();
+            self.homepage = meta.homepage.trim().to_string();
+        }
+    }
 }
 
 /// 索引文件外壳。
@@ -151,6 +176,32 @@ pub struct EnabledScript {
     pub path: String,
     pub rank: i32,
     pub rate: f64,
+}
+
+/// 单个脚本在线更新的结果（批量更新的 `items` 元素）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptUpdateItem {
+    pub id: String,
+    pub name: String,
+    /// 这次拉取/写入是否成功。
+    pub ok: bool,
+    /// 成功时：线上正文与本地是否不同（`false` = 已是最新）。
+    pub changed: bool,
+    /// 失败原因（`ok = false` 时非空）。
+    pub error: String,
+}
+
+/// 批量在线更新（手动全量 / 每小时自动）的汇总。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptUpdateReport {
+    /// 成功处理（含内容未变）的脚本数。
+    pub updated: usize,
+    /// 其中正文真的变了的脚本数。
+    pub changed: usize,
+    pub failed: usize,
+    pub items: Vec<ScriptUpdateItem>,
 }
 
 /// 脚本库。
@@ -230,6 +281,17 @@ impl LxStore {
         name_hint: Option<&str>,
         decl: Option<&ScriptDecl>,
     ) -> OnlineResult<ScriptEntry> {
+        self.add_with_url(content, name_hint, decl, "")
+    }
+
+    /// 新增脚本并记住来源链接（`url` 为空等价于本地添加）。
+    pub fn add_with_url(
+        &self,
+        content: &str,
+        name_hint: Option<&str>,
+        decl: Option<&ScriptDecl>,
+        url: &str,
+    ) -> OnlineResult<ScriptEntry> {
         let content = content.trim();
         if content.is_empty() {
             return Err(OnlineError::new(ErrKind::Validation, "脚本内容为空"));
@@ -240,17 +302,12 @@ impl LxStore {
             added_at: now,
             mtime: now,
             size: content.len() as i64,
+            url: url.trim().to_string(),
+            checked_at: now,
             ..Default::default()
         };
         if let Some(d) = decl {
-            entry.sources = d.sources.clone();
-            if let Some(meta) = &d.meta {
-                entry.name = meta.name.trim().to_string();
-                entry.version = meta.version.trim().to_string();
-                entry.author = meta.author.trim().to_string();
-                entry.description = meta.description.trim().to_string();
-                entry.homepage = meta.homepage.trim().to_string();
-            }
+            entry.apply_decl(d);
         }
         if entry.name.is_empty() {
             entry.name = name_hint.unwrap_or("").trim().to_string();
@@ -461,16 +518,7 @@ impl LxStore {
         let snapshot = guard[idx].clone();
         {
             let entry = &mut guard[idx];
-            entry.sources = decl.sources.clone();
-            if let Some(meta) = &decl.meta {
-                if !meta.name.trim().is_empty() {
-                    entry.name = meta.name.trim().to_string();
-                }
-                entry.version = meta.version.trim().to_string();
-                entry.author = meta.author.trim().to_string();
-                entry.description = meta.description.trim().to_string();
-                entry.homepage = meta.homepage.trim().to_string();
-            }
+            entry.apply_decl(decl);
             entry.normalize();
         }
         if let Err(e) = self.save_locked(&guard) {
@@ -478,6 +526,77 @@ impl LxStore {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// 用新拉到的脚本文本替换某个脚本的正文（在线更新走这里）。
+    ///
+    /// 保留 `enabled` / `rank` / `stats` / `added_at` / `url`：用户在这些上的选择与
+    /// 成功率统计不该因为一次更新被清掉。内容没变时只刷新 `checked_at`
+    /// （返回 `changed = false`），既不重写文件也不动 `mtime`。
+    pub fn replace_body(
+        &self,
+        id: &str,
+        content: &str,
+        decl: Option<&ScriptDecl>,
+    ) -> OnlineResult<(ScriptEntry, bool)> {
+        let content = content.trim();
+        if content.is_empty() {
+            return Err(OnlineError::new(ErrKind::Validation, "脚本内容为空"));
+        }
+        let mut guard = self.write()?;
+        let idx = guard
+            .iter()
+            .position(|s| s.id == id.trim())
+            .ok_or_else(|| OnlineError::not_found(format!("脚本 {} 不存在", id.trim())))?;
+        let snapshot = guard[idx].clone();
+        let path = self.script_path(&snapshot.id);
+        let old = fs::read_to_string(&path).unwrap_or_default();
+        let changed = old.trim() != content;
+        let now = now_secs();
+        {
+            let entry = &mut guard[idx];
+            entry.checked_at = now;
+            if changed {
+                entry.mtime = now;
+                entry.size = content.len() as i64;
+                // 探不到声明（宿主起不来等）时保留旧声明，别把源清空。
+                if let Some(d) = decl {
+                    entry.apply_decl(d);
+                }
+                entry.normalize();
+            }
+        }
+        if changed {
+            if let Err(e) = fs::write(&path, content.as_bytes()) {
+                guard[idx] = snapshot;
+                return Err(OnlineError::internal(format!("写入脚本失败：{e}")));
+            }
+        }
+        if let Err(e) = self.save_locked(&guard) {
+            guard[idx] = snapshot;
+            if changed {
+                let _ = fs::write(&path, old.as_bytes());
+            }
+            return Err(e);
+        }
+        let entry = guard[idx].clone();
+        Ok((entry, changed))
+    }
+
+    /// 只记一次「检查过了」（拉取失败时用：仍按间隔重试，不打爆源站）。
+    pub fn mark_checked(&self, id: &str, at: i64) {
+        let id = id.trim().to_string();
+        let mut guard = match self.write() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let Some(entry) = guard.iter_mut().find(|s| s.id == id) else {
+            return;
+        };
+        entry.checked_at = at;
+        if let Err(e) = self.save_locked(&guard) {
+            tracing::warn!(error = %e, script = id, "记录 LX 脚本检查时间失败");
+        }
     }
 
     fn save_locked(&self, scripts: &[ScriptEntry]) -> OnlineResult<()> {
@@ -605,6 +724,105 @@ mod tests {
         let store = LxStore::open(&tmp.path()).unwrap();
         let err = store.add("   ", None, None).unwrap_err();
         assert_eq!(err.kind(), ErrKind::Validation);
+    }
+
+    /// 把索引里某个脚本的 `mtime` / `checkedAt` 拨回过去（同一次测试里时间戳
+    /// 都是「秒」，不拨回去没法断言更新真的刷新了它们）。
+    fn backdate(store: &LxStore, id: &str, mtime: i64, checked_at: i64) {
+        let raw = fs::read_to_string(store.index_path()).unwrap();
+        let mut file: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        if let Some(list) = file.get_mut("scripts").and_then(|v| v.as_array_mut()) {
+            for s in list.iter_mut() {
+                if s.get("id").and_then(|v| v.as_str()) == Some(id) {
+                    s["mtime"] = serde_json::json!(mtime);
+                    s["checkedAt"] = serde_json::json!(checked_at);
+                }
+            }
+        }
+        fs::write(store.index_path(), serde_json::to_string_pretty(&file).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn url_and_checked_at_are_persisted() {
+        let tmp = TempDir::new("url");
+        let store = LxStore::open(&tmp.path()).unwrap();
+        let e = store
+            .add_with_url(
+                "console.log(1)",
+                Some("a"),
+                None,
+                "  https://example.com/a.js  ",
+            )
+            .unwrap();
+        assert_eq!(e.url, "https://example.com/a.js");
+        assert!(e.checked_at > 0);
+        // 老入口（本地粘贴）不带 url
+        assert!(store.add("x=1", None, None).unwrap().url.is_empty());
+
+        let reopened = LxStore::open(&tmp.path()).unwrap();
+        let got = reopened.get(&e.id).unwrap().unwrap();
+        assert_eq!(got.url, "https://example.com/a.js");
+        assert_eq!(got.checked_at, e.checked_at);
+    }
+
+    #[test]
+    fn replace_body_updates_content_and_keeps_user_state() {
+        let tmp = TempDir::new("replace");
+        let store = LxStore::open(&tmp.path()).unwrap();
+        let base = store
+            .add_with_url(
+                "@1",
+                Some("a"),
+                Some(&decl_for(&["kw"])),
+                "https://example.com/a.js",
+            )
+            .unwrap();
+        store.set_enabled(&base.id, "kw", true).unwrap();
+        store
+            .set_order("kw", std::slice::from_ref(&base.id))
+            .unwrap();
+        store.record_result(&base.id, "kw", true);
+        backdate(&store, &base.id, 1, 0);
+
+        let store = LxStore::open(&tmp.path()).unwrap();
+        let before = store.get(&base.id).unwrap().unwrap();
+        assert_eq!(before.checked_at, 0);
+        assert_eq!(before.rank_of("kw"), 1);
+
+        // 内容没变：只刷 checked_at，不动 mtime、不重写文件
+        let (same, changed) = store.replace_body(&base.id, " @1 \n", None).unwrap();
+        assert!(!changed);
+        assert_eq!(same.mtime, 1);
+        assert!(same.checked_at > 0);
+
+        // 内容变了：正文/大小/mtime/声明都更新，用户状态与 url 保留
+        let body = format!("@2\n{}\n", "x".repeat(40));
+        let (after, changed) = store
+            .replace_body(&base.id, &body, Some(&decl_for(&["kw", "tx"])))
+            .unwrap();
+        assert!(changed);
+        assert!(after.mtime > 1);
+        assert_eq!(after.size, body.trim().len() as i64);
+        assert_eq!(after.url, "https://example.com/a.js");
+        assert_eq!(after.added_at, before.added_at);
+        assert!(after.is_enabled("kw"));
+        assert_eq!(after.rank_of("kw"), 1);
+        assert_eq!(after.stat_of("kw").ok, 1);
+        assert!(after.sources.contains_key("tx"));
+        assert_eq!(after.version, "1.0.0");
+        assert_eq!(
+            fs::read_to_string(store.script_path(&base.id)).unwrap().trim(),
+            body.trim()
+        );
+
+        assert_eq!(
+            store.replace_body("nope", "x=1", None).unwrap_err().kind(),
+            ErrKind::NotFound
+        );
+        assert_eq!(
+            store.replace_body(&base.id, "  ", None).unwrap_err().kind(),
+            ErrKind::Validation
+        );
     }
 
     #[test]

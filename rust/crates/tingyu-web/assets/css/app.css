@@ -1652,6 +1652,25 @@ textarea[aria-invalid="true"] {
 .lx-script .lx-srcs .ty-chip{min-height:26px;padding:0 8px;font-size:var(--fs-caption)}
 .lx-script .lx-by{color:var(--content-secondary);font-size:var(--fs-caption);font-variant-numeric:tabular-nums}
 .lx-script-del{grid-area:del;justify-self:end}
+/* t170：脚本卡右上角动作区（更新 + 删除并排）。 */
+.lx-script-acts{grid-area:del;justify-self:end;display:flex;align-items:center;gap:2px}
+/* t170：脚本来源地址：单行省略，超出宽度不撑破卡片。 */
+.lx-script .lx-url{
+    display:flex;align-items:center;gap:6px;min-width:0;
+    font-size:var(--fs-caption);color:var(--content-secondary);
+}
+.lx-script .lx-url span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.lx-mini{
+    flex:0 0 auto;background:none;border:0;padding:0 2px;cursor:pointer;
+    color:var(--accent);font:inherit;font-size:var(--fs-caption);
+}
+.lx-mini:hover{text-decoration:underline}
+/* t170：通用「复制」小按钮（设置页的对接地址等）。 */
+.ty-link-btn{
+    flex:0 0 auto;background:none;border:0;padding:0 2px;cursor:pointer;
+    color:var(--accent);font:inherit;font-size:var(--fs-caption);
+}
+.ty-link-btn:hover{text-decoration:underline}
 
 /* ---- t156：在线页「下载偏好」面板 --------------------------------------
  * 音质/格式不再是搜索前置条件：默认「自动」，只在下载/试听时生效。

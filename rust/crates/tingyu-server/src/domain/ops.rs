@@ -372,6 +372,20 @@ impl Ops {
                     s.download_rate_kbps = v as i32;
                 }
                 "fnosCompat" => s.fnos_compat = truthy(val),
+                "lxAutoUpdate" => s.lx_auto_update = truthy(val),
+                // 飞牛访问码：空串 = 回退环境变量 SY_FNOS_ACCESS_CODE。
+                // 限长是防「整段配置误粘贴进输入框」，不是安全边界。
+                "fnosAccessCode" => {
+                    let v = match val {
+                        Value::Null => "",
+                        Value::String(s) => s.trim(),
+                        _ => return Err("访问码必须是文本".to_string()),
+                    };
+                    if v.chars().count() > 128 {
+                        return Err("访问码最长 128 个字符".to_string());
+                    }
+                    s.fnos_access_code = v.to_string();
+                }
                 "scrapeFields" => {
                     s.scrape_fields = val
                         .as_array()
