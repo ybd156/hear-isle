@@ -628,8 +628,14 @@ impl Db {
         }
         let inner = self.read();
         let mut out = Vec::with_capacity(limit.min(inner.data.history.len()));
+        // 同一首曲目只保留最近一次（倒序遍历时首次遇到即最新），避免反复播放同一首
+        // 把「最近播放」刷成一整页重复行。
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for h in inner.data.history.iter().rev() {
             if !user.is_empty() && h.user != user {
+                continue;
+            }
+            if !seen.insert(h.track_id.as_str()) {
                 continue;
             }
             if let Some(&i) = inner.by_id.get(&h.track_id) {
@@ -1671,12 +1677,13 @@ mod tests {
         db.add_history(mk("gone", "admin", 5));
 
         let ids = |v: Vec<Track>| v.into_iter().map(|t| t.id).collect::<Vec<_>>();
-        assert_eq!(ids(db.history_tracks("admin", 10)), vec!["a", "b", "a"]);
+        // 同一首只保留最近一次（最近播放页不应出现重复行）。
+        assert_eq!(ids(db.history_tracks("admin", 10)), vec!["a", "b"]);
         assert_eq!(ids(db.history_tracks("guest", 10)), vec!["b"]);
         assert_eq!(ids(db.history_tracks("admin", 2)), vec!["a", "b"]);
         assert!(db.history_tracks("admin", 0).is_empty());
         // 空用户 = 不过滤（与 history() 的约定一致）。
-        assert_eq!(ids(db.history_tracks("", 10)), vec!["b", "a", "b", "a"]);
+        assert_eq!(ids(db.history_tracks("", 10)), vec!["b", "a"]);
         // 顺序与逐条接口完全一致。
         let entry_ids: Vec<String> = db
             .history("admin", 10)
