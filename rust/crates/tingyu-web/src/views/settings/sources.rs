@@ -1,4 +1,14 @@
-//! 设置 · 源：跨源策略 + LX 脚本管理。
+//! 设置 · 在线源：取链调度台。
+//!
+//! 这一页讲清楚一件事：一首在线歌曲的播放地址**先问谁、后问谁、怎么换人**。
+//!
+//! 信息层级（heige-ui 编年体）：
+//! 冷开场（调度总览：策略读谱 + 四格计数）→ 01 取链策略 → 02 取链跑道 →
+//! 03 匹配机制 → 04 已安装脚本 → 05 添加脚本 → 06 搜索与来源偏好 → 07 运行环境。
+//!
+//! 逻辑与接口调用沿用旧版（`/api/lx/routing` 每 10 秒刷新、`lx_order` 调序、
+//! `lx_enable` 启用、设置键走 `patch` / `save_keyed`），这里只重写视图与样式。
+//! 样式全部在 `assets/css/lx-sources.css` 的 `lxs-*` 命名空间下（只有本文件用）。
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -9,11 +19,9 @@ use crate::components::icons::Icon;
 use crate::logic::settings as settings_logic;
 use crate::state::store;
 use crate::views::settings::{patch, select_options};
-use crate::views::{Empty, ErrLine, Spinner};
+use crate::views::{ErrLine, Spinner};
 
 /// 试听音质（t161）：服务端 `previewQuality` 只收 `auto` / `320k` / `128k`。
-/// 之前前端写的是 `128k` / `320k` / `flac`——既没有 `auto`（库里默认值，于是下拉空白），
-/// 又有服务端不认的 `flac`（选了就 400「试听音质只能是 auto / 320k / 128k」）。
 const PREVIEW_QUALITIES: &[(&str, &str)] = &[
     ("auto", "自动（按音源可用）"),
     ("320k", "320k"),
@@ -22,7 +30,6 @@ const PREVIEW_QUALITIES: &[(&str, &str)] = &[
 
 /// 歌词优先级（t161）：服务端 `lyricPrefer` 只收
 /// `auto` / `netease` / `qq` / `kugou` / `kuwo` / `migu`。
-/// 之前前端写的是 `local` / `online` / `auto`，前两个服务端不认（选了就 400）。
 const LYRIC_PREFERS: &[(&str, &str)] = &[
     ("auto", "自动（本地歌词优先）"),
     ("netease", "网易云优先"),
@@ -33,7 +40,6 @@ const LYRIC_PREFERS: &[(&str, &str)] = &[
 ];
 
 /// 优先源（t161）：单值枚举，空串 = 不限（服务端 `preferSource` 允许空串）。
-/// 原来是个文本框（placeholder「例如 netease,qq」），而服务端只收单值，填了就 400。
 const PREFER_SOURCES: &[(&str, &str)] = &[
     ("", "自动（不限）"),
     ("netease", "网易云音乐"),
@@ -52,7 +58,7 @@ const PREFER_FORMATS: &[(&str, &str)] = &[
     ("any", "任意（不挑格式）"),
 ];
 
-/// 「各平台优先匹配顺序」固定展示五个平台；后端没返回的平台补空项（显示无启用脚本提示）。
+/// 「取链跑道」固定展示五个平台；后端没返回的平台补空项（显示无启用脚本提示）。
 const ROUTING_PLATFORMS: &[(&str, &str)] = &[
     ("wy", "网易云音乐"),
     ("tx", "QQ音乐"),
@@ -101,17 +107,14 @@ struct LxRoutingConfig {
     lx_top_only: bool,
 }
 
-/// 某个平台下的脚本胶囊数据（尝试顺序已由后端按「平滑成功率降序 → rank 升序 → 加入时间早」排好，
-/// 这里仍按 `order` 兜底排序）。
+/// 某个平台下的一个脚本（尝试顺序已由后端排好，这里按 `order` 兜底排序）。
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 struct LxRoutingScript {
-    #[allow(dead_code)]
     id: String,
     name: String,
     version: String,
     enabled: bool,
-    #[allow(dead_code)]
     rank: i64,
     ok: i64,
     fail: i64,
@@ -294,6 +297,113 @@ pub fn Sources() -> impl IntoView {
 
     let set = move |key: &'static str, val: serde_json::Value| patch(s, key, val);
 
+    // 保存一个布尔开关：写服务端 → 同步本页设置 → 重新拉 /api/lx/routing 刷新说明与顺序。
+    let save_flag = move |key: &'static str, on: bool| {
+        let mut m = serde_json::Map::new();
+        m.insert(key.to_string(), serde_json::json!(on));
+        spawn_local(async move {
+            match api::update_settings(serde_json::Value::Object(m)).await {
+                Ok(_) => {
+                    crate::state::toast("已保存，即时生效");
+                    if let Ok(v) = settings_logic::load().await {
+                        s.settings.set(v.settings.clone());
+                        resp.set(Some(v));
+                    }
+                    fetch_routing();
+                }
+                Err(e) => crate::state::toast_err(&e),
+            }
+        });
+    };
+
+    // ---- 调度总览（hero）用的读数：全部来自 routing / status / setup ----
+    let lx_only = move || resp.get().map(|r| r.settings.lx_only).unwrap_or(false);
+    let lx_first = move || resp.get().map(|r| r.settings.lx_first).unwrap_or(false);
+
+    let total_scripts = move || {
+        let st = status.get().unwrap_or_default();
+        if st.scripts > 0 {
+            st.scripts
+        } else {
+            lx.get().map(|v| v.scripts.len() as i64).unwrap_or(0)
+        }
+    };
+    let enabled_total = move || {
+        let st = status.get().unwrap_or_default();
+        if st.scripts > 0 || st.enabled_scripts > 0 {
+            st.enabled_scripts
+        } else {
+            lx.get()
+                .map(|v| {
+                    v.scripts
+                        .iter()
+                        .filter(|sc| sc.enabled.values().any(|b| *b))
+                        .count() as i64
+                })
+                .unwrap_or(0)
+        }
+    };
+    // 覆盖平台：至少有一个启用脚本的平台数（来自跑道数据）。
+    let platform_total = move || {
+        routing
+            .get()
+            .map(|r| {
+                r.sources
+                    .iter()
+                    .filter(|src| src.scripts.iter().any(|x| x.enabled))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+
+    // 宿主真值以 setup.host 为准（路径/来源/node/是否在跑都在这里）。
+    let host_info = move || setup.get().map(|v| v.host).unwrap_or_default();
+
+    let host_text = move || {
+        if setup.get().is_none() {
+            return "读取中".to_string();
+        }
+        let h = host_info();
+        if h.running {
+            "运行中".to_string()
+        } else if h.can_start {
+            "未启动".to_string()
+        } else {
+            "不适用".to_string()
+        }
+    };
+
+    // ---- 01 取链策略：四张模式卡（原生 checkbox 隐藏，标签承载点击与焦点环） ----
+    let policy_card = move |id: &'static str,
+                            key: &'static str,
+                            title: &'static str,
+                            desc: &'static str,
+                            cur: fn(&api::Settings) -> bool|
+          -> AnyView {
+        let on = move || resp.get().map(|r| cur(&r.settings)).unwrap_or(false);
+        view! {
+            <label class="lxs-policy">
+                <input
+                    id=id
+                    class="lxs-policy-input"
+                    type="checkbox"
+                    prop:checked=move || on()
+                    on:change=move |ev| save_flag(key, event_target_checked(&ev))
+                />
+                <span class="lxs-policy-head">
+                    <b>{title}</b>
+                    <span class="lxs-policy-state">
+                        {move || if on() { "已开启" } else { "关闭" }}
+                    </span>
+                </span>
+                <span class="lxs-policy-desc">{desc}</span>
+                <span class="lxs-policy-key">{key}</span>
+            </label>
+        }
+        .into_any()
+    };
+
+    // ---- 04 已安装脚本：每行含平台开关（点一下启用/停用该源）、更新、删除 ----
     let script_rows = move || {
         lx.get()
             .map(|v| {
@@ -329,24 +439,25 @@ pub fn Sources() -> impl IntoView {
                             format!("by {}", author.trim())
                         };
                         let has_by = !byline.is_empty();
+                        let by = byline.clone();
                         view! {
-                            // 注意：这里**不能**用 `.lx-line`。那个类属于歌词抽屉
-                            // （app.css 的 `.lx-line{padding/cursor/color}`），套上来之后
-                            // 卡片里的删除按钮会掉到下一行，标题右边空出一大片。
-                            <div class="lx-script">
-                                <div class="lx-main">
-                                    <div class="lx-name">
-                                        <span>{name.clone()}</span>
+                            <article class="lxs-script">
+                                <div class="lxs-script-main">
+                                    <div class="lxs-script-title">
+                                        <b class="lxs-script-name">{name}</b>
                                         <Show when=move || !ver.is_empty() fallback=|| ()>
-                                            <em class="tag">{version.clone()}</em>
+                                            <span class="lxs-script-ver">{version.clone()}</span>
+                                        </Show>
+                                        <Show when=move || has_by fallback=|| ()>
+                                            <span class="lxs-script-by">{by.clone()}</span>
                                         </Show>
                                     </div>
                                     <Show when=move || has_url fallback=|| ()>
-                                        <div class="lx-url" title=hint.clone()>
-                                            <span>{url.clone()}</span>
+                                        <div class="lxs-script-url" title=hint.clone()>
+                                            <span class="lxs-mono">{url.clone()}</span>
                                             <button
-                                                class="lx-mini"
-                                                title="复制脚本地址"
+                                                type="button"
+                                                class="lxs-link"
                                                 on:click=move |_| {
                                                     crate::util::copy_text(&url_sv.get_value())
                                                 }
@@ -355,7 +466,7 @@ pub fn Sources() -> impl IntoView {
                                             </button>
                                         </div>
                                     </Show>
-                                    <div class="lx-srcs">
+                                    <div class="lxs-script-srcs">
                                         {flags
                                             .into_iter()
                                             .map(|(src, on)| {
@@ -363,7 +474,8 @@ pub fn Sources() -> impl IntoView {
                                                 let id = id_sv.get_value();
                                                 view! {
                                                     <button
-                                                        class="ty-chip"
+                                                        type="button"
+                                                        class="lxs-chip"
                                                         class:active=on
                                                         title=src2.clone()
                                                         on:click=move |_| {
@@ -375,29 +487,25 @@ pub fn Sources() -> impl IntoView {
                                                             s.reload.update(|n| *n += 1);
                                                         }
                                                     >
-                                                        // 芯片显示中文源名，raw key 留在 title 里方便排查
                                                         {crate::source::label(&src)}
                                                     </button>
                                                 }
                                             })
                                             .collect_view()}
                                     </div>
-                                    <Show when=move || has_by fallback=|| ()>
-                                        <div class="lx-by">{byline.clone()}</div>
-                                    </Show>
                                 </div>
-                                <div class="lx-script-acts">
+                                <div class="lxs-script-ops">
                                     <Show when=move || has_url fallback=|| ()>
                                         <button
-                                            class="icon-btn"
+                                            type="button"
+                                            class="lxs-icon"
                                             title="从来源地址更新这个脚本"
+                                            aria-label="更新脚本"
                                             disabled=move || busy.get()
                                             on:click=move |_| {
-                                                if busy.get() {
-                                                    return;
-                                                }
-                                                let id = id_upd.get_value();
-                                                busy.set(true);
+                                                if !busy.get() {
+                                                    let id = id_upd.get_value();
+                                                    busy.set(true);
                                                 spawn_local(async move {
                                                     match api::lx_update(&id).await {
                                                         Ok(v) => {
@@ -411,14 +519,17 @@ pub fn Sources() -> impl IntoView {
                                                     }
                                                     busy.set(false);
                                                 });
+                                                }
                                             }
                                         >
                                             <Icon name="i-swap" />
                                         </button>
                                     </Show>
                                     <button
-                                        class="icon-btn lx-script-del"
+                                        type="button"
+                                        class="lxs-icon lxs-icon--danger"
                                         title="删除脚本"
+                                        aria-label="删除脚本"
                                         on:click=move |_| {
                                             let id = id_del.clone();
                                             s.confirm(
@@ -439,7 +550,7 @@ pub fn Sources() -> impl IntoView {
                                         <Icon name="i-trash" />
                                     </button>
                                 </div>
-                            </div>
+                            </article>
                         }
                     })
                     .collect_view()
@@ -447,24 +558,21 @@ pub fn Sources() -> impl IntoView {
             .unwrap_or_default()
     };
 
-    // 宿主真值以 setup.host 为准（路径/来源/node/是否在跑都在这里）。
-    let host_info = move || setup.get().map(|v| v.host).unwrap_or_default();
-
     let host_state = move || {
         if setup.get().is_none() {
-            return view! { <span class="dim">"读取中…"</span> }.into_any();
+            return view! { <span class="lxs-badge">"读取中"</span> }.into_any();
         }
         let h = host_info();
         if h.running {
             view! {
-                <span class="tag ok">"运行中"</span>
-                <span class="dim small">{h.base.clone()}</span>
+                <span class="lxs-badge lxs-badge--ok">"运行中"</span>
+                <span class="lxs-dim lxs-mono">{h.base.clone()}</span>
             }
             .into_any()
         } else if h.can_start {
-            view! { <span class="tag">"未启动"</span> }.into_any()
+            view! { <span class="lxs-badge lxs-badge--warn">"未启动"</span> }.into_any()
         } else {
-            view! { <span class="tag">"不适用"</span> }.into_any()
+            view! { <span class="lxs-badge">"不适用"</span> }.into_any()
         }
     };
 
@@ -475,7 +583,8 @@ pub fn Sources() -> impl IntoView {
         }
         view! {
             <button
-                class="ty-btn ghost"
+                type="button"
+                class="lxs-btn"
                 on:click=move |_| {
                     host_err.set(String::new());
                     spawn_local(async move {
@@ -519,8 +628,11 @@ pub fn Sources() -> impl IntoView {
             "" => "未知".to_string(),
             other => other.to_string(),
         };
-        let node = h.node.clone().unwrap_or_else(|| "未检测到".to_string());
-        // 空值不再显示「—」占位：整行不渲染，避免一排「—」占据版面。
+        let node = h
+            .node
+            .clone()
+            .unwrap_or_else(|| "未检测到".to_string());
+        // 空值不显示占位：整行不渲染，避免一排「—」占据版面。
         let backend = h.backend.clone();
         let path = h.path.clone();
         let has_backend = !backend.is_empty();
@@ -528,28 +640,30 @@ pub fn Sources() -> impl IntoView {
         let note = h.note.clone().unwrap_or_default();
         let has_note = !note.is_empty();
         view! {
-            <div class="ty-field">
-                <label>"脚本来源"</label>
-                <span>{src}</span>
-            </div>
-            <div class="ty-field">
-                <label>"Node"</label>
-                <span>{node}</span>
-            </div>
-            <Show when=move || has_backend fallback=|| ()>
-                <div class="ty-field">
-                    <label>"宿主后端"</label>
-                    <span>{backend.clone()}</span>
+            <dl class="lxs-kv">
+                <div class="lxs-kv-row">
+                    <dt>"脚本来源"</dt>
+                    <dd>{src}</dd>
                 </div>
-            </Show>
-            <Show when=move || has_path fallback=|| ()>
-                <div class="ty-field">
-                    <label>"宿主脚本"</label>
-                    <span class="dim small">{path.clone()}</span>
+                <div class="lxs-kv-row">
+                    <dt>"Node"</dt>
+                    <dd>{node}</dd>
                 </div>
-            </Show>
+                <Show when=move || has_backend fallback=|| ()>
+                    <div class="lxs-kv-row">
+                        <dt>"宿主后端"</dt>
+                        <dd>{backend.clone()}</dd>
+                    </div>
+                </Show>
+                <Show when=move || has_path fallback=|| ()>
+                    <div class="lxs-kv-row">
+                        <dt>"宿主脚本"</dt>
+                        <dd class="lxs-mono">{path.clone()}</dd>
+                    </div>
+                </Show>
+            </dl>
             <Show when=move || has_note fallback=|| ()>
-                <p class="dim small">{note.clone()}</p>
+                <p class="lxs-note">{note.clone()}</p>
             </Show>
         }
     };
@@ -565,13 +679,13 @@ pub fn Sources() -> impl IntoView {
             .map(|m| {
                 let soft = m.contains("宿主脚本") || m.starts_with("Node");
                 let (tag, cls) = if soft {
-                    ("可自动", "tag")
+                    ("可自动", "lxs-badge")
                 } else {
-                    ("待处理", "tag bad")
+                    ("待处理", "lxs-badge lxs-badge--bad")
                 };
-                let text_cls = if soft { "dim small" } else { "small" };
+                let text_cls = if soft { "lxs-dim" } else { "" };
                 view! {
-                    <div class="ty-row">
+                    <div class="lxs-check-row">
                         <span class=cls>{tag}</span>
                         <span class=text_cls>{m}</span>
                     </div>
@@ -586,10 +700,10 @@ pub fn Sources() -> impl IntoView {
                 .take(4)
                 .map(|h| view! { <li>{h}</li> })
                 .collect_view();
-            view! { <ul class="ty-hints dim small">{hint_items}</ul> }.into_any()
+            view! { <ul class="lxs-hints">{hint_items}</ul> }.into_any()
         };
         view! {
-            <div class="ty-list">{rows}</div>
+            <div class="lxs-checklist">{rows}</div>
             {hints_view}
         }
         .into_any()
@@ -598,10 +712,10 @@ pub fn Sources() -> impl IntoView {
     let ready_tag = move || {
         let ready = setup.get().map(|v| v.ready).unwrap_or(false);
         if ready {
-            view! { <span class="tag ok">"就绪"</span> }.into_any()
+            view! { <span class="lxs-badge lxs-badge--ok">"就绪"</span> }.into_any()
         } else {
             let n = setup.get().map(|v| v.missing.len()).unwrap_or(0);
-            view! { <span class="tag">{format!("{n} 项待处理")}</span> }.into_any()
+            view! { <span class="lxs-badge lxs-badge--warn">{format!("{n} 项待处理")}</span> }.into_any()
         }
     };
 
@@ -619,8 +733,8 @@ pub fn Sources() -> impl IntoView {
             st.sources.len()
         );
         let note = st.note.clone();
-        let show_note = !note.is_empty()
-            && (st.enabled || st.scripts > 0 || !st.sources.is_empty());
+        let show_note =
+            !note.is_empty() && (st.enabled || st.scripts > 0 || !st.sources.is_empty());
         if show_note {
             text.push_str(&format!(" · {note}"));
         }
@@ -658,88 +772,110 @@ pub fn Sources() -> impl IntoView {
         let v = new_input.get();
         let t = v.trim();
         match add_mode.get() {
-            "url" => "当前模式：脚本地址（走 URL 添加，服务端下载入库后可一键更新）".to_string(),
-            "code" => "当前模式：粘贴源码（直接按脚本内容入库）".to_string(),
+            "url" => "按脚本地址添加（服务端下载入库，之后可一键更新）".to_string(),
+            "code" => "按脚本源码添加（直接按内容入库）".to_string(),
             _ => {
                 if t.is_empty() {
-                    "自动识别：以 http:// 或 https:// 开头按「脚本地址」添加，否则按「脚本源码」添加；也可手动切换模式。"
+                    "自动识别：http(s):// 开头按地址处理，其余按源码处理；也可以手动指定。"
                         .to_string()
                 } else if looks_like_url(t) {
-                    "已识别为脚本地址 → 将走 URL 添加".to_string()
+                    "识别为脚本地址 → 将按 URL 添加".to_string()
                 } else {
-                    "已识别为脚本源码 → 将按源码添加".to_string()
+                    "识别为脚本源码 → 将按源码添加".to_string()
                 }
             }
         }
     };
 
-    // ---- 匹配机制说明（数值与开关取自 /api/lx/routing 的 config，开关改变时文案跟着变） ----
+    // ---- 03 匹配机制：数值与开关取自 /api/lx/routing 的 config，开关改变时文案跟着变 ----
     let mech_view = move || match routing.get() {
         None => view! {
-            <p class="dim small">"正在读取后端匹配配置（/api/lx/routing）…"</p>
+            <p class="lxs-dim lxs-small">"正在读取后端匹配配置（/api/lx/routing）…"</p>
         }
         .into_any(),
         Some(r) => {
             let c = r.config;
-            let ttl = if c.memo_ttl_secs > 0 && c.memo_ttl_secs % 60 == 0 {
-                format!("{} 分钟", c.memo_ttl_secs / 60)
+            let (ttl_num, ttl_unit) = if c.memo_ttl_secs > 0 && c.memo_ttl_secs % 60 == 0 {
+                (c.memo_ttl_secs / 60, "分钟")
             } else {
-                format!("{} 秒", c.memo_ttl_secs)
+                (c.memo_ttl_secs, "秒")
             };
             let (k1, v1) = if c.lx_first {
                 (
-                    "自定义脚本优先",
-                    "先试 LX 自定义脚本，全部取不到才回退内置原生解析。".to_string(),
+                    "脚本优先",
+                    "先试 LX 自定义脚本，全部取不到才回退内置原生解析。",
                 )
             } else {
                 (
                     "原生优先",
-                    "先用内置原生解析器；原生失败或超时后才走 LX 自定义源。".to_string(),
+                    "先用内置原生解析器；原生失败或超时后才走 LX 自定义源。",
                 )
             };
             let (k2, v2) = if c.lx_fixed_order {
                 (
                     "固定顺序",
-                    "忽略成功率统计，只按你手动保存的脚本排序（rank 升序）依次尝试。".to_string(),
+                    "忽略成功率统计，只按你手动保存的顺序（rank 升序）依次尝试。",
                 )
             } else {
                 (
-                    "同平台排序",
-                    "同一平台下的启用脚本按「平滑成功率降序 → 手动排序 rank 升序 → 加入时间早者优先」依次尝试。"
-                        .to_string(),
+                    "自动排序",
+                    "同一平台下的启用脚本按「平滑成功率降序 → 手动排序 rank 升序 → 加入时间早者优先」依次尝试。",
                 )
             };
             let (k3, v3) = if c.lx_top_only {
                 (
-                    "只用首选脚本",
-                    "每个平台只尝试排序第 1 的脚本；它失败或冷却中就直接报错，不换后面的脚本。"
-                        .to_string(),
+                    "只用首选",
+                    "每个平台只尝试排序第 1 的脚本；它失败或冷却中就直接报错，不换后面的脚本。",
                 )
             } else {
                 (
                     "并发分波",
-                    format!(
-                        "整链并发分波（每波最多 {} 个），每个脚本超时 {}s、整链总预算 {}s；按上述顺序最早成功的脚本胜出。",
-                        c.wave, c.attempt_timeout_secs, c.link_budget_secs
-                    ),
+                    "整链并发分波：同一波内按排序同时尝试，按顺序最早成功的脚本胜出。",
                 )
             };
             let rate_txt = if c.lx_fixed_order {
-                "已开启「固定顺序」：成功 / 失败仍会记录，但不再改变尝试顺序。".to_string()
+                "已开启「固定顺序」：成功 / 失败仍会记录，但不再改变尝试顺序。"
             } else {
-                "每次成功 / 失败都会实时记入对应脚本的平滑成功率；本面板每 10 秒自动刷新，排序随之变化。"
-                    .to_string()
+                "每次成功 / 失败都会实时记入对应脚本的平滑成功率；跑道每 10 秒自动刷新，顺序随之变化。"
             };
             let cheap_txt = if c.lx_top_only {
-                "已开启「只用首选脚本」：快速查询与完整取链都只试第 1 个，不再分批放宽。".to_string()
+                format!(
+                    "已开启「只用排最前的脚本」：快速查询与完整取链都只试第 1 个，不再分批放宽。"
+                )
             } else {
                 format!(
-                    "搜索类快速查询只尝试排序最前的 {} 个脚本（cheap_top）。",
-                    c.cheap_top
+                    "搜索类快速查询只尝试排序最前的 {} 个脚本（cheapTop = {}）。",
+                    c.cheap_top, c.cheap_top
                 )
             };
+            let wave_txt = format!(
+                "整链并发分波（每波最多 {} 个），每个脚本超时 {}s、整链总预算 {}s。",
+                c.wave, c.attempt_timeout_secs, c.link_budget_secs
+            );
             view! {
-                <ul class="lxr-rules">
+                <dl class="lxs-gauges">
+                    <div class="lxs-gauge">
+                        <dt>"并发波次"</dt>
+                        <dd>{c.wave}<small>"个/波"</small></dd>
+                    </div>
+                    <div class="lxs-gauge">
+                        <dt>"单脚本超时"</dt>
+                        <dd>{c.attempt_timeout_secs}<small>"秒"</small></dd>
+                    </div>
+                    <div class="lxs-gauge">
+                        <dt>"整链预算"</dt>
+                        <dd>{c.link_budget_secs}<small>"秒"</small></dd>
+                    </div>
+                    <div class="lxs-gauge">
+                        <dt>"直链缓存"</dt>
+                        <dd>{ttl_num}<small>{ttl_unit}</small></dd>
+                    </div>
+                    <div class="lxs-gauge">
+                        <dt>"快速查询"</dt>
+                        <dd>{c.cheap_top}<small>"个脚本"</small></dd>
+                    </div>
+                </dl>
+                <ul class="lxs-rules">
                     <li>
                         <b>{k1}</b>
                         <span>{v1}</span>
@@ -750,7 +886,7 @@ pub fn Sources() -> impl IntoView {
                     </li>
                     <li>
                         <b>{k3}</b>
-                        <span>{v3}</span>
+                        <span>{if c.lx_top_only { v3.to_string() } else { format!("{wave_txt}{v3}") }}</span>
                     </li>
                     <li>
                         <b>"实时成功率"</b>
@@ -759,8 +895,13 @@ pub fn Sources() -> impl IntoView {
                     <li>
                         <b>"直链缓存"</b>
                         <span>{format!(
-                            "命中的直链缓存 {}（{} 秒，memoTtlSecs），重复播放同一首歌可直接秒开。",
-                            ttl, c.memo_ttl_secs
+                            "命中的直链缓存 {}（{} 秒），重复播放同一首歌可直接秒开。",
+                            if ttl_unit == "秒" {
+                                format!("{ttl_num} 秒")
+                            } else {
+                                format!("{ttl_num} {ttl_unit}")
+                            },
+                            c.memo_ttl_secs
                         )}</span>
                     </li>
                     <li>
@@ -773,17 +914,18 @@ pub fn Sources() -> impl IntoView {
         }
     };
 
-    // ---- 各平台优先匹配顺序实时面板 ----
+    // ---- 02 取链跑道：每个平台一条跑道，序号 + 成功率条 + ↑↓ 调序 ----
     let routing_view = move || match routing.get() {
         None => {
             let e = routing_err.get();
             if e.is_empty() {
-                view! { <p class="dim small">"读取中…"</p> }.into_any()
+                view! { <p class="lxs-dim lxs-small">"正在读取各平台顺序…"</p> }.into_any()
             } else {
-                view! { <p class="tag bad small">{e}</p> }.into_any()
+                view! { <p class="lxs-bad" role="alert">{e}</p> }.into_any()
             }
         }
         Some(r) => {
+            let top_only = r.config.lx_top_only;
             let mut list = r.sources;
             // 契约里的五个平台固定全部展示；后端没返回的补空项。
             for (key, label) in ROUTING_PLATFORMS {
@@ -798,451 +940,446 @@ pub fn Sources() -> impl IntoView {
             }
             list.sort_by_key(|s| platform_order(&s.source));
 
-            let rows = list
+            let lanes = list
                 .into_iter()
-                .map(|src| {
+                .map(move |src| {
                     let label = platform_label(&src.source, &src.platform);
                     let key = src.source.clone();
                     let native = src.native;
 
-                    // 启用脚本按尝试顺序（order）在前，未启用的灰显在后。
-                    let mut scripts = src.scripts;
-                    scripts.sort_by(|a, b| {
-                        let ka = (if a.enabled { 0u8 } else { 1u8 }, a.order);
-                        let kb = (if b.enabled { 0u8 } else { 1u8 }, b.order);
-                        ka.cmp(&kb).then_with(|| a.name.cmp(&b.name))
-                    });
-                    let total = scripts.len();
-                    let enabled_n = scripts.iter().filter(|s| s.enabled).count();
+                    // 启用与未启用拆开：启用按 order 排（跑道），未启用按名字排（待命区）。
+                    let (mut on, mut off): (Vec<LxRoutingScript>, Vec<LxRoutingScript>) =
+                        src.scripts.into_iter().partition(|s| s.enabled);
+                    on.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
+                    off.sort_by(|a, b| a.name.cmp(&b.name));
+                    let total = on.len() + off.len();
+                    let enabled_n = on.len();
+                    let empty_warn = enabled_n == 0;
+                    let has_idle = !off.is_empty();
 
-                    let pills = scripts
+                    // 调序用：当前启用脚本的完整 id 序列（StoredValue 可 Copy 进每个按钮）。
+                    let ids_sv =
+                        StoredValue::new(on.iter().map(|s| s.id.clone()).collect::<Vec<_>>());
+                    let key_sv = StoredValue::new(key.clone());
+                    let key_en = StoredValue::new(key.clone());
+                    let run_len = on.len();
+
+                    let runners = on
                         .into_iter()
                         .enumerate()
-                        .map(|(i, sc)| {
-                            let enabled = sc.enabled;
+                        .map(move |(i, sc)| {
                             let seq = if sc.order > 0 { sc.order } else { (i + 1) as i64 };
                             let tries = sc.ok + sc.fail;
                             let is_new = tries <= 0;
+                            let rate_pct = (sc.rate * 100.0).clamp(0.0, 100.0);
                             let rate_txt = if is_new {
-                                "新".to_string()
+                                "新脚本 · 暂无样本".to_string()
                             } else {
-                                format!("{:.0}%", (sc.rate * 100.0).clamp(0.0, 100.0))
+                                format!("{rate_pct:.0}%")
                             };
-                            let stats = format!("ok {} · fail {}", sc.ok, sc.fail);
+                            let width = if is_new {
+                                String::from("0%")
+                            } else {
+                                format!("{rate_pct:.1}%")
+                            };
                             let version = sc.version.trim().to_string();
                             let has_ver = !version.is_empty();
+                            let name = sc.name.clone();
+                            let is_lead = seq == 1;
+                            let muted = top_only && seq > 1;
                             let tip = format!(
-                                "{}｜排序序号 {}｜rank {}｜成功率 {}{}｜{}",
-                                sc.name,
+                                "{}｜序号 {}｜rank {}｜成功率 {}｜ok {} · fail {}",
+                                name,
                                 seq,
                                 sc.rank,
                                 if is_new {
                                     "新（暂无样本）".to_string()
                                 } else {
-                                    format!("{:.1}%", sc.rate * 100.0)
+                                    format!("{:.1}%", rate_pct)
                                 },
-                                if has_ver {
-                                    format!("｜版本 {version}")
-                                } else {
-                                    String::new()
-                                },
-                                stats
+                                sc.ok,
+                                sc.fail
                             );
+                            let name_up = format!("{name} 上移");
+                            let name_down = format!("{name} 下移");
                             view! {
-                                <div
-                                    class="lxr-pill"
-                                    class:lxr-pill-off=!enabled
+                                <li
+                                    class="lxs-runner"
+                                    class:lxs-runner--lead=is_lead
+                                    class:lxs-runner--muted=muted
                                     title=tip
                                 >
-                                    <span class="lxr-seq">{seq}</span>
-                                    <span class="lxr-name">{sc.name}</span>
-                                    <Show when=move || has_ver fallback=|| ()>
-                                        <span class="lxr-ver">{version.clone()}</span>
-                                    </Show>
-                                    <span class="lxr-rate" class:lxr-rate-new=is_new>
-                                        {rate_txt}
-                                    </span>
-                                    <span class="lxr-stats">{stats}</span>
-                                    <Show when=move || !enabled fallback=|| ()>
-                                        <span class="lxr-off">"未启用"</span>
-                                    </Show>
-                                </div>
+                                    <span class="lxs-runner-no">{format!("{seq:02}")}</span>
+                                    <div class="lxs-runner-body">
+                                        <div class="lxs-runner-name">
+                                            <b>{name.clone()}</b>
+                                            <Show when=move || has_ver fallback=|| ()>
+                                                <span class="lxs-runner-ver">{version.clone()}</span>
+                                            </Show>
+                                            <Show when=move || muted fallback=|| ()>
+                                                <span class="lxs-runner-skip">"不参与"</span>
+                                            </Show>
+                                        </div>
+                                        <div class="lxs-meter" aria-hidden="true">
+                                            <span style:width=width.clone()></span>
+                                        </div>
+                                        <div class="lxs-runner-meta">
+                                            <span
+                                                class="lxs-runner-rate"
+                                                class:lxs-runner-rate--new=is_new
+                                            >
+                                                {rate_txt.clone()}
+                                            </span>
+                                            <span class="lxs-runner-count">
+                                                {format!("ok {} · fail {}", sc.ok, sc.fail)}
+                                            </span>
+                                        </div>
+                                    </div>
+                                    <div class="lxs-runner-ops">
+                                        <button
+                                            type="button"
+                                            class="lxs-move"
+                                            title="上移（更优先尝试）"
+                                            aria-label=name_up
+                                            disabled=move || i == 0
+                                            on:click=move |_| {
+                                                if i > 0 {
+                                                    let mut v = ids_sv.get_value();
+                                                    v.swap(i - 1, i);
+                                                    let k = key_sv.get_value();
+                                                    spawn_local(async move {
+                                                        match api::lx_order(&k, &v).await {
+                                                            Ok(_) => {
+                                                                crate::state::toast(
+                                                                    "顺序已保存（该源的成功率统计已清零）",
+                                                                );
+                                                                fetch_routing();
+                                                            }
+                                                            Err(e) => crate::state::toast_err(&e),
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        >
+                                            <span aria-hidden="true">"↑"</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="lxs-move"
+                                            title="下移（更晚尝试）"
+                                            aria-label=name_down
+                                            disabled=move || i + 1 >= run_len
+                                            on:click=move |_| {
+                                                if i + 1 < run_len {
+                                                    let mut v = ids_sv.get_value();
+                                                    v.swap(i, i + 1);
+                                                    let k = key_sv.get_value();
+                                                    spawn_local(async move {
+                                                        match api::lx_order(&k, &v).await {
+                                                            Ok(_) => {
+                                                                crate::state::toast(
+                                                                    "顺序已保存（该源的成功率统计已清零）",
+                                                                );
+                                                                fetch_routing();
+                                                            }
+                                                            Err(e) => crate::state::toast_err(&e),
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        >
+                                            <span aria-hidden="true">"↓"</span>
+                                        </button>
+                                    </div>
+                                </li>
                             }
                         })
                         .collect_view();
 
-                    let empty_warn = enabled_n == 0;
+                    // 未启用脚本放进 StoredValue：`idle` 是闭包，每次渲染现场构造 view
+                    // （直接持有 `collect_view()` 的结果会在 <Show> 的子闭包里变成 FnOnce）。
+                    let off_sv = StoredValue::new(off);
+                    let idle = move || {
+                        off_sv.with_value(|items| {
+                            items
+                                .iter()
+                                .map(|sc| {
+                                    let name = sc.name.clone();
+                                    let id_sv = StoredValue::new(sc.id.clone());
+                                    let k = key_en.get_value();
+                                    let tip = format!("启用 {name}");
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class="lxs-idle-chip"
+                                            title=tip
+                                            on:click=move |_| {
+                                                let id = id_sv.get_value();
+                                                let src = k.clone();
+                                                spawn_local(async move {
+                                                    match api::lx_enable(&id, &src, true).await {
+                                                        Ok(_) => {
+                                                            s.reload.update(|n| *n += 1);
+                                                        }
+                                                        Err(e) => crate::state::toast_err(&e),
+                                                    }
+                                                });
+                                            }
+                                        >
+                                            {name.clone()}
+                                        </button>
+                                    }
+                                })
+                                .collect_view()
+                        })
+                    };
+
                     view! {
-                        <div class="lxr-plat" class:lxr-plat-empty=empty_warn>
-                            <div class="lxr-plat-head">
-                                <span class="lxr-plat-name">{label}</span>
-                                <span class="lxr-plat-key">{key}</span>
-                                <Show when=move || native fallback=|| ()>
-                                    <span class="lxr-native">"原生可用"</span>
-                                </Show>
-                                <span class="lxr-count">
-                                    {format!("启用 {enabled_n} / 共 {total} 个脚本")}
-                                </span>
-                            </div>
+                        <article class="lxs-lane" class:lxs-lane--empty=empty_warn>
+                            <header class="lxs-lane-head">
+                                <div class="lxs-lane-plat">
+                                    <span class="lxs-lane-key">{key.to_uppercase()}</span>
+                                    <h3>{label}</h3>
+                                </div>
+                                <div class="lxs-lane-badges">
+                                    <Show when=move || native fallback=|| ()>
+                                        <span class="lxs-badge lxs-badge--ok">"原生可用"</span>
+                                    </Show>
+                                    <span class="lxs-badge lxs-badge--count">
+                                        {format!("启用 {enabled_n} / {total}")}
+                                    </span>
+                                </div>
+                            </header>
                             <Show when=move || empty_warn fallback=|| ()>
-                                <div class="lxr-warn">
-                                    "当前没有启用脚本，该平台只能靠原生解析"
+                                <p class="lxs-lane-warn">
+                                    "这个平台没有启用任何脚本 —— 只能靠原生解析。"
+                                </p>
+                            </Show>
+                            <ol class="lxs-runlist">{runners}</ol>
+                            <Show when=move || has_idle fallback=|| ()>
+                                <div class="lxs-idle">
+                                    <span class="lxs-idle-k">"未启用"</span>
+                                    <div class="lxs-idle-chips">{idle}</div>
                                 </div>
                             </Show>
-                            <div class="lxr-pills">{pills}</div>
-                        </div>
+                        </article>
                     }
                 })
                 .collect_view();
 
-            view! { <div class="lxr-plats">{rows}</div> }.into_any()
+            view! { <div class="lxs-runway">{lanes}</div> }.into_any()
         }
     };
 
     view! {
-        <div class="ty-settings ty-sources">
+        <div class="lxs">
             <ErrLine err=err />
-            // 只在首次还没有数据时显示整页 Spinner；后台刷新（切歌写历史会 bump
-            // s.reload）不清空内容、不闪。
+            // 只在首次还没有数据时显示整页 Spinner；后台刷新不清空内容、不闪。
             <Show when=move || loading.get() && resp.get().is_none() fallback=|| ()>
                 <Spinner />
             </Show>
 
-            // ---- 取链策略（四个开关，即时生效；保存后立即刷新下方「匹配机制」「优先顺序」） ----
-            <section class="ty-card lxr-policy-card">
-                <div class="ty-sec-head">
-                    <h2>"在线取链策略"</h2>
-                    <span class="dim small">"决定一首在线歌曲先去哪里取播放地址；改动即时生效，下一首就按新策略取链"</span>
+            // ============ 冷开场：调度总览 ============
+            <header class="lxs-hero">
+                <div class="lxs-hero-top">
+                    <span class="lxs-kicker">"SOURCE ROUTER · 在线源"</span>
+                    <span class="lxs-live">
+                        <i class="lxs-live-dot"></i>
+                        "实时"
+                    </span>
                 </div>
-                // 保存一个布尔开关：写服务端 → 同步本页设置 → 重新拉 /api/lx/routing 刷新下方说明与顺序。
-                {
-                    let save_flag = move |key: &'static str, on: bool| {
-                        let mut m = serde_json::Map::new();
-                        m.insert(key.to_string(), serde_json::json!(on));
-                        spawn_local(async move {
-                            match api::update_settings(serde_json::Value::Object(m)).await {
-                                Ok(_) => {
-                                    crate::state::toast("已保存，即时生效");
-                                    if let Ok(v) = settings_logic::load().await {
-                                        s.settings.set(v.settings.clone());
-                                        resp.set(Some(v));
-                                    }
-                                    fetch_routing();
-                                }
-                                Err(e) => crate::state::toast_err(&e),
-                            }
-                        });
-                    };
-                    view! {
-                        <div class="lxr-toggles">
-                            <label class="lxr-toggle" for="st-sources-lxOnly">
-                                <input id="st-sources-lxOnly"
-                                    type="checkbox"
-                                    prop:checked=move || resp.get().map(|r| r.settings.lx_only).unwrap_or(false)
-                                    on:change=move |ev| save_flag("lxOnly", event_target_checked(&ev))
-                                />
-                                <span class="lxr-toggle-text">
-                                    <b>"只用 LX 脚本源"</b>
-                                    <span>"完全不使用内置原生解析，所有在线歌曲只从自定义脚本取链。脚本全失败时直接报错。"</span>
-                                </span>
-                            </label>
-                            <label class="lxr-toggle" for="st-sources-lxFirst">
-                                <input id="st-sources-lxFirst"
-                                    type="checkbox"
-                                    prop:checked=move || resp.get().map(|r| r.settings.lx_first).unwrap_or(false)
-                                    on:change=move |ev| save_flag("lxFirst", event_target_checked(&ev))
-                                />
-                                <span class="lxr-toggle-text">
-                                    <b>"优先自定义脚本"</b>
-                                    <span>"先试 LX 自定义脚本，全部取不到才回退内置原生解析。关闭时相反：先原生，失败或超时才走脚本。"</span>
-                                </span>
-                            </label>
-                            <label class="lxr-toggle" for="st-sources-lxFixedOrder">
-                                <input id="st-sources-lxFixedOrder"
-                                    type="checkbox"
-                                    prop:checked=move || resp.get().map(|r| r.settings.lx_fixed_order).unwrap_or(false)
-                                    on:change=move |ev| save_flag("lxFixedOrder", event_target_checked(&ev))
-                                />
-                                <span class="lxr-toggle-text">
-                                    <b>"固定脚本顺序"</b>
-                                    <span>"按你手动排好的先后尝试，不再被成功率统计实时重排。关闭时成功率高的脚本会自动排到前面，所以顺序会变。"</span>
-                                </span>
-                            </label>
-                            <label class="lxr-toggle" for="st-sources-lxTopOnly">
-                                <input id="st-sources-lxTopOnly"
-                                    type="checkbox"
-                                    prop:checked=move || resp.get().map(|r| r.settings.lx_top_only).unwrap_or(false)
-                                    on:change=move |ev| save_flag("lxTopOnly", event_target_checked(&ev))
-                                />
-                                <span class="lxr-toggle-text">
-                                    <b>"只用排最前的脚本"</b>
-                                    <span>"每个平台只尝试排序第 1 的脚本，它失败就报错、不换后面的。想换脚本就点脚本上的「置顶」或停用当前首选。"</span>
-                                </span>
-                            </label>
-                        </div>
-                    }
-                }
-                <p class="dim small lxr-policy-note">
-                    "「只用 LX 脚本源」与「优先自定义脚本」互不冲突：前者开时后者无效（本来就不走原生）。"
+                <h1 class="lxs-title">"取链调度台"</h1>
+                <p class="lxs-lede">
+                    "一首在线歌曲能不能播，取决于播放地址从谁那里来。先问谁、失败了怎么换人，都在这一页。"
                 </p>
-            </section>
 
-            <section class="ty-card">
-                <div class="ty-sec-head">
-                    <h2>"搜索与来源偏好"</h2>
-                    <span class="dim small">"搜索时查哪些源、单个源等多久、优先哪个平台与格式"</span>
-                </div>
-                <div class="ty-field">
-                    <label for="st-sources-1">"启用跨源回退"</label>
-                    <input id="st-sources-1"
-                        type="checkbox"
-                        prop:checked=move || !resp.get().map(|r| r.settings.cross_off).unwrap_or(true)
-                        on:change=move |ev| set("crossOff", serde_json::json!(!event_target_checked(&ev)))
-                    />
-                </div>
-                <div class="ty-field">
-                    <label for="st-sources-sourceTimeout">"单源超时（秒）"</label>
-                    <input
-                        id="st-sources-sourceTimeout"
-                        type="number"
-                        min="1"
-                        aria-invalid=move || if crate::views::settings::bad(s, "sourceTimeout") { "true" } else { "false" }
-                        prop:value=move || resp.get().map(|r| r.settings.source_timeout.to_string()).unwrap_or_default()
-                        on:change=move |ev| {
-                            let n: i64 = event_target_value(&ev).parse().unwrap_or(8);
-                            set("sourceTimeout", serde_json::json!(n));
-                        }
-                    />
-                    <crate::views::settings::FieldErr key="sourceTimeout" />
-                </div>
-                <div class="ty-field">
-                    <label for="st-sources-sourceLimit">"单源结果上限"</label>
-                    <input
-                        id="st-sources-sourceLimit"
-                        type="number"
-                        min="1"
-                        aria-invalid=move || if crate::views::settings::bad(s, "sourceLimit") { "true" } else { "false" }
-                        prop:value=move || resp.get().map(|r| r.settings.source_limit.to_string()).unwrap_or_default()
-                        on:change=move |ev| {
-                            let n: i64 = event_target_value(&ev).parse().unwrap_or(20);
-                            set("sourceLimit", serde_json::json!(n));
-                        }
-                    />
-                    <crate::views::settings::FieldErr key="sourceLimit" />
-                </div>
-                <div class="ty-field">
-                    <label for="st-sources-2">"优先源"</label>
-                    <select id="st-sources-2"
-                        class="ty-select"
-                        prop:value=move || cur_prefer_source()
-                        on:change=move |ev| set("preferSource", serde_json::json!(event_target_value(&ev)))
+                // 签名时刻：策略读谱 —— 原生解析与 LX 脚本谁站前面，一眼可见。
+                <div class="lxs-score" class:lxs-score--flip=move || lx_first() && !lx_only()>
+                    <div
+                        class="lxs-station"
+                        class:lxs-station--off=move || lx_only()
+                        class:lxs-station--on=move || !lx_only()
                     >
-                        {move || select_options(cur_prefer_source(), PREFER_SOURCES)}
-                    </select>
-                    <crate::views::settings::FieldErr key="preferSource" />
-                </div>
-                <div class="ty-field">
-                    <label for="st-sources-3">"优先格式"</label>
-                    <select id="st-sources-3"
-                        class="ty-select"
-                        prop:value=move || cur_prefer_format()
-                        on:change=move |ev| set("preferFormat", serde_json::json!(event_target_value(&ev)))
+                        <span class="lxs-station-tag">
+                            {move || if lx_only() {
+                                "停用"
+                            } else if lx_first() {
+                                "回退"
+                            } else {
+                                "先试"
+                            }}
+                        </span>
+                        <b>"内置原生解析"</b>
+                        <span class="lxs-station-desc">
+                            "网易云 · QQ · 酷我 · 酷狗 · 咪咕 直连接口"
+                        </span>
+                    </div>
+                    <span class="lxs-arrow" aria-hidden="true"></span>
+                    <div
+                        class="lxs-station"
+                        class:lxs-station--on=move || lx_first() || lx_only()
                     >
-                        {move || select_options(cur_prefer_format(), PREFER_FORMATS)}
-                    </select>
-                    <crate::views::settings::FieldErr key="preferFormat" />
-                </div>
-                <div class="ty-field">
-                    <label for="st-sources-4">"试听音质"</label>
-                    <select id="st-sources-4"
-                        class="ty-select"
-                        prop:value=move || cur_preview_quality()
-                        on:change=move |ev| set("previewQuality", serde_json::json!(event_target_value(&ev)))
-                    >
-                        {move || select_options(cur_preview_quality(), PREVIEW_QUALITIES)}
-                    </select>
-                    <crate::views::settings::FieldErr key="previewQuality" />
-                </div>
-                <div class="ty-field">
-                    <label for="st-sources-5">"歌词优先级"</label>
-                    <select id="st-sources-5"
-                        class="ty-select"
-                        prop:value=move || cur_lyric_prefer()
-                        on:change=move |ev| set("lyricPrefer", serde_json::json!(event_target_value(&ev)))
-                    >
-                        {move || select_options(cur_lyric_prefer(), LYRIC_PREFERS)}
-                    </select>
-                    <crate::views::settings::FieldErr key="lyricPrefer" />
-                </div>
-            </section>
-
-            <section class="ty-card">
-                <div class="ty-sec-head">
-                    <h2>"脚本宿主"</h2>
-                    <div class="ty-actions">
-                        {host_state}
-                        {host_actions}
+                        <span class="lxs-station-tag">
+                            {move || if lx_only() {
+                                "唯一"
+                            } else if lx_first() {
+                                "先试"
+                            } else {
+                                "回退"
+                            }}
+                        </span>
+                        <b>"LX 自定义脚本"</b>
+                        <span class="lxs-station-desc">
+                            {move || format!(
+                                "已装 {} 个 · 启用 {} 个",
+                                total_scripts(),
+                                enabled_total()
+                            )}
+                        </span>
                     </div>
                 </div>
-                <Show when=move || !host_err.get().is_empty() fallback=|| ()>
-                    <p class="tag bad small">{move || host_err.get()}</p>
-                </Show>
-                {host_meta}
-            </section>
 
-            <section class="ty-card">
-                <div class="ty-sec-head">
-                    <h2>"自检"</h2>
-                    <div class="ty-actions">{ready_tag}</div>
-                </div>
-                {check_rows}
-            </section>
+                <dl class="lxs-kpis">
+                    <div class="lxs-kpi">
+                        <dt>"已装脚本"</dt>
+                        <dd>{move || total_scripts().to_string()}</dd>
+                    </div>
+                    <div class="lxs-kpi">
+                        <dt>"已启用"</dt>
+                        <dd>{move || enabled_total().to_string()}</dd>
+                    </div>
+                    <div class="lxs-kpi">
+                        <dt>"覆盖平台"</dt>
+                        <dd>{move || platform_total().to_string()}</dd>
+                    </div>
+                    <div class="lxs-kpi">
+                        <dt>"脚本宿主"</dt>
+                        <dd class="lxs-kpi-text">{move || host_text()}</dd>
+                    </div>
+                </dl>
+            </header>
 
-            <section class="ty-card lxr-add-card">
-                <div class="ty-sec-head">
-                    <h2>"添加脚本"</h2>
-                    <span class="dim small">"粘贴脚本源码，或直接填脚本地址（.js / raw 链接），自动识别；服务端下载/入库后可一键更新"</span>
+            // ============ 01 取链策略 ============
+            <section class="lxs-sec" aria-labelledby="lxs-h-policy">
+                <header class="lxs-sec-head">
+                    <span class="lxs-no" aria-hidden="true">"01"</span>
+                    <div class="lxs-sec-tt">
+                        <h2 id="lxs-h-policy">"取链策略"</h2>
+                        <p>"决定先问谁。四个开关改完立即生效，下一首歌就按新规则取链。"</p>
+                    </div>
+                </header>
+                <div class="lxs-policy-grid">
+                    {policy_card(
+                        "st-sources-lxOnly",
+                        "lxOnly",
+                        "只用 LX 脚本源",
+                        "完全不使用内置原生解析，所有在线歌曲只从自定义脚本取链；脚本全失败时直接报错。",
+                        |st| st.lx_only,
+                    )}
+                    {policy_card(
+                        "st-sources-lxFirst",
+                        "lxFirst",
+                        "优先自定义脚本",
+                        "先试 LX 自定义脚本，全部取不到才回退内置原生解析。关闭时相反：先原生，失败或超时才走脚本。",
+                        |st| st.lx_first,
+                    )}
+                    {policy_card(
+                        "st-sources-lxFixedOrder",
+                        "lxFixedOrder",
+                        "固定脚本顺序",
+                        "按你排好的先后尝试，不再被成功率统计实时重排。关闭时成功率高的脚本会自动排到前面，所以顺序会变。",
+                        |st| st.lx_fixed_order,
+                    )}
+                    {policy_card(
+                        "st-sources-lxTopOnly",
+                        "lxTopOnly",
+                        "只用排最前的脚本",
+                        "每个平台只尝试序号 01 的脚本；它失败或冷却中就直接报错，不换后面的。想换就把别的脚本挪到 01。",
+                        |st| st.lx_top_only,
+                    )}
                 </div>
-                <div class="lxr-mode" role="group" aria-label="添加方式">
-                    <button
-                        type="button"
-                        class="lxr-mode-btn"
-                        class:active=move || add_mode.get() == "auto"
-                        aria-pressed=move || add_mode.get() == "auto"
-                        on:click=move |_| add_mode.set("auto")
-                    >
-                        "自动识别"
-                    </button>
-                    <button
-                        type="button"
-                        class="lxr-mode-btn"
-                        class:active=move || add_mode.get() == "url"
-                        aria-pressed=move || add_mode.get() == "url"
-                        on:click=move |_| add_mode.set("url")
-                    >
-                        "URL"
-                    </button>
-                    <button
-                        type="button"
-                        class="lxr-mode-btn"
-                        class:active=move || add_mode.get() == "code"
-                        aria-pressed=move || add_mode.get() == "code"
-                        on:click=move |_| add_mode.set("code")
-                    >
-                        "粘贴源码"
-                    </button>
-                </div>
-                <div class="ty-field">
-                    <label for="st-sources-add">"脚本源码或地址"</label>
-                    <textarea
-                        id="st-sources-add"
-                        class="ty-textarea lxr-add-input"
-                        rows="6"
-                        placeholder="粘贴 LX 脚本源码，或填 https://example.com/lx-music-source.js（自动识别）"
-                        prop:value=move || new_input.get()
-                        on:input=move |ev| new_input.set(event_target_value(&ev))
-                    ></textarea>
-                    <p class="dim small lxr-add-hint" aria-live="polite">{add_hint}</p>
-                </div>
-                <div class="ty-field">
-                    <label for="st-sources-add-name">"名称（可选）"</label>
-                    <input id="st-sources-add-name"
-                        type="text"
-                        placeholder="留空则用脚本自带的名称"
-                        prop:value=move || new_name.get()
-                        on:input=move |ev| new_name.set(event_target_value(&ev))
-                    />
-                </div>
-                <div class="ty-actions">
-                    <button
-                        class="ty-btn"
-                        disabled=move || busy.get()
-                        on:click=move |_| {
-                            let raw = new_input.get().trim().to_string();
-                            let name = new_name.get().trim().to_string();
-                            let mode = add_mode.get();
-                            // URL 模式保留原有校验与语义；源码模式保持原「脚本内容为空」提示；
-                            // 自动模式按内容识别：http(s):// 开头走 URL 添加，否则走源码添加。
-                            let is_url = match mode {
-                                "url" => {
-                                    if raw.is_empty() {
-                                        crate::state::toast_err("请填写脚本地址");
-                                        return;
-                                    }
-                                    if !looks_like_url(&raw) {
-                                        crate::state::toast_err("脚本地址必须以 http:// 或 https:// 开头");
-                                        return;
-                                    }
-                                    true
-                                }
-                                "code" => {
-                                    if raw.is_empty() {
-                                        crate::state::toast_err("脚本内容为空");
-                                        return;
-                                    }
-                                    false
-                                }
-                                _ => {
-                                    if raw.is_empty() {
-                                        crate::state::toast_err("请填写脚本地址或粘贴脚本源码");
-                                        return;
-                                    }
-                                    looks_like_url(&raw)
-                                }
-                            };
-                            if busy.get() {
-                                return;
-                            }
-                            busy.set(true);
-                            spawn_local(async move {
-                                if is_url {
-                                    match api::lx_add_url(&name, &raw).await {
-                                        Ok(v) => {
-                                            let msg = update_summary(&v);
-                                            crate::state::toast(&format!("已添加脚本（{msg}）"));
-                                            new_input.set(String::new());
-                                            new_name.set(String::new());
-                                            if let Ok(list) = api::lx_scripts().await {
-                                                lx.set(Some(list));
-                                            }
-                                            fetch_routing();
-                                        }
-                                        Err(e) => crate::state::toast_err(&e),
-                                    }
-                                } else {
-                                    match api::lx_add(&name, &raw).await {
-                                        Ok(_) => {
-                                            crate::state::toast("已添加脚本");
-                                            new_input.set(String::new());
-                                            new_name.set(String::new());
-                                            if let Ok(list) = api::lx_scripts().await {
-                                                lx.set(Some(list));
-                                            }
-                                            fetch_routing();
-                                            // 与原来一致：新增源码脚本后刷新设置/状态/脚本库计数。
-                                            s.reload.update(|n| *n += 1);
-                                        }
-                                        Err(e) => crate::state::toast_err(&e),
-                                    }
-                                }
-                                busy.set(false);
-                            });
-                        }
-                    >
-                        <Icon name="i-plus" />
-                        "添加"
-                    </button>
-                </div>
-                <p class="dim small">
-                    "带地址的脚本会显示来源，并可「更新」或「全部更新」；开启自动更新后服务端会定期拉取新版。"
+                <p class="lxs-note">
+                    "「只用 LX 脚本源」开启时「优先自定义脚本」自动失效 —— 本来就不走原生。"
                 </p>
             </section>
 
-            <section class="ty-card">
-                <div class="ty-sec-head">
-                    <h2>"已安装脚本"</h2>
-                    <div class="ty-actions">
-                        <label class="ty-check" title="开启后服务端定期检查带 URL 的脚本并拉取新版">
+            // ============ 02 取链跑道 ============
+            <section class="lxs-sec" aria-labelledby="lxs-h-lanes">
+                <header class="lxs-sec-head">
+                    <span class="lxs-no" aria-hidden="true">"02"</span>
+                    <div class="lxs-sec-tt">
+                        <h2 id="lxs-h-lanes">"取链跑道"</h2>
+                        <p>
+                            "每个平台一条跑道：序号 01、02、03… 是实际尝试顺序，成功率条越满越靠前。用 ↑ ↓ 调序会立刻保存，该源的成功率统计也会清零。"
+                        </p>
+                    </div>
+                    <div class="lxs-sec-aside">
+                        <span class="lxs-dim lxs-small">"每 10 秒自动刷新"</span>
+                        <button
+                            type="button"
+                            class="lxs-btn"
+                            disabled=move || routing_busy.get()
+                            on:click=move |_| fetch_routing()
+                        >
+                            <Icon name="i-swap" />
+                            "刷新"
+                        </button>
+                    </div>
+                </header>
+                <p class="lxs-hint">
+                    {move || match routing.get() {
+                        Some(r) if r.config.lx_top_only =>
+                            "「只用排最前的脚本」已开启：每个平台只尝试 01，02 起标「不参与」；虚线框里是未启用的脚本，点一下可启用。"
+                                .to_string(),
+                        Some(r) if r.config.lx_fixed_order =>
+                            "「固定顺序」已开启：序号只由你手动排的先后决定，成功 / 失败不再改变它；虚线框里是未启用的脚本，点一下可启用。"
+                                .to_string(),
+                        _ => "顺序由成功率实时决定：成功多、失败少的脚本自动往前站，所以序号会自己变 —— 想钉死请打开 01 里的「固定脚本顺序」，或直接用 ↑ ↓ 手动排。虚线框里是未启用的脚本，点一下可启用。"
+                                .to_string(),
+                    }}
+                </p>
+                <Show
+                    when=move || routing.get().is_some() && !routing_err.get().is_empty()
+                    fallback=|| ()
+                >
+                    <p class="lxs-bad" role="status">
+                        {move || format!("最近一次刷新失败：{}（保留上次数据）", routing_err.get())}
+                    </p>
+                </Show>
+                {routing_view}
+            </section>
+
+            // ============ 03 匹配机制 ============
+            <section class="lxs-sec" aria-labelledby="lxs-h-mech">
+                <header class="lxs-sec-head">
+                    <span class="lxs-no" aria-hidden="true">"03"</span>
+                    <div class="lxs-sec-tt">
+                        <h2 id="lxs-h-mech">"匹配机制"</h2>
+                        <p>
+                            {move || match routing.get() {
+                                Some(r) if r.config.lx_first =>
+                                    "当前：自定义脚本优先，取不到再回退原生；数值取自后端实时配置。",
+                                _ => "当前：原生解析优先，失败 / 超时再走 LX 自定义源；数值取自后端实时配置。",
+                            }}
+                        </p>
+                    </div>
+                </header>
+                <div class="lxs-mech">{mech_view}</div>
+            </section>
+
+            // ============ 04 已安装脚本 ============
+            <section class="lxs-sec" aria-labelledby="lxs-h-scripts">
+                <header class="lxs-sec-head">
+                    <span class="lxs-no" aria-hidden="true">"04"</span>
+                    <div class="lxs-sec-tt">
+                        <h2 id="lxs-h-scripts">"已安装脚本"</h2>
+                        <p>{lib_counts}</p>
+                    </div>
+                    <div class="lxs-sec-aside">
+                        <label
+                            class="lxs-check"
+                            title="开启后服务端定期检查带 URL 的脚本并拉取新版"
+                        >
                             <input
                                 type="checkbox"
                                 prop:checked=move || s.settings.get().lx_auto_update
@@ -1259,13 +1396,12 @@ pub fn Sources() -> impl IntoView {
                             <span>"自动更新脚本源"</span>
                         </label>
                         <button
-                            class="ty-btn ghost"
+                            type="button"
+                            class="lxs-btn"
                             disabled=move || busy.get()
                             on:click=move |_| {
-                                if busy.get() {
-                                    return;
-                                }
-                                busy.set(true);
+                                if !busy.get() {
+                                    busy.set(true);
                                 spawn_local(async move {
                                     match api::lx_update_all().await {
                                         Ok(v) => {
@@ -1279,69 +1415,324 @@ pub fn Sources() -> impl IntoView {
                                     }
                                     busy.set(false);
                                 });
+                                }
                             }
                         >
                             <Icon name="i-swap" />
                             "全部更新"
                         </button>
-                        <span class="dim small">{lib_counts}</span>
                     </div>
-                </div>
+                </header>
                 <Show
                     when=move || lx.get().map(|v| !v.scripts.is_empty()).unwrap_or(false)
-                    fallback=|| view! { <Empty text="还没有安装源脚本" /> }
+                    fallback=|| view! {
+                        <p class="lxs-empty">
+                            "还没有安装任何脚本 —— 把脚本地址或源码贴到下面「添加脚本」里就行。"
+                        </p>
+                    }
                 >
-                    <div class="lx-list">{script_rows}</div>
+                    <div class="lxs-scripts">{script_rows}</div>
                 </Show>
             </section>
 
-            <section class="ty-card lxr-mech-card">
-                <div class="ty-sec-head">
-                    <h2>"匹配机制说明"</h2>
-                    <span class="dim small">{move || match routing.get() {
-                        Some(r) if r.config.lx_first =>
-                            "当前：自定义脚本优先，取不到再回退原生；数值取自后端实时配置",
-                        _ => "当前：原生解析优先，失败/超时再走 LX 自定义源；数值取自后端实时配置",
-                    }}</span>
-                </div>
-                {mech_view}
-            </section>
-
-            <section class="ty-card lxr-routing-card">
-                <div class="ty-sec-head">
-                    <h2>"各平台优先匹配顺序"</h2>
-                    <div class="ty-actions">
-                        <span class="dim small">"每 10 秒自动刷新"</span>
+            // ============ 05 添加脚本 ============
+            <section class="lxs-sec" aria-labelledby="lxs-h-add">
+                <header class="lxs-sec-head">
+                    <span class="lxs-no" aria-hidden="true">"05"</span>
+                    <div class="lxs-sec-tt">
+                        <h2 id="lxs-h-add">"添加脚本"</h2>
+                        <p>"粘贴脚本源码，或填脚本地址（.js / raw 链接）—— 以 http(s):// 开头就按地址处理，不用切模式。"</p>
+                    </div>
+                </header>
+                <div class="lxs-add">
+                    <div class="lxs-add-top">
+                        <div class="lxs-seg" role="group" aria-label="添加方式">
+                            <button
+                                type="button"
+                                class="lxs-seg-btn"
+                                class:active=move || add_mode.get() == "auto"
+                                aria-pressed=move || add_mode.get() == "auto"
+                                on:click=move |_| add_mode.set("auto")
+                            >
+                                "自动识别"
+                            </button>
+                            <button
+                                type="button"
+                                class="lxs-seg-btn"
+                                class:active=move || add_mode.get() == "url"
+                                aria-pressed=move || add_mode.get() == "url"
+                                on:click=move |_| add_mode.set("url")
+                            >
+                                "URL"
+                            </button>
+                            <button
+                                type="button"
+                                class="lxs-seg-btn"
+                                class:active=move || add_mode.get() == "code"
+                                aria-pressed=move || add_mode.get() == "code"
+                                on:click=move |_| add_mode.set("code")
+                            >
+                                "粘贴源码"
+                            </button>
+                        </div>
+                        <span class="lxs-add-hint" aria-live="polite">
+                            {add_hint}
+                        </span>
+                    </div>
+                    <textarea
+                        id="st-sources-add"
+                        class="lxs-textarea"
+                        rows="6"
+                        aria-label="脚本源码或地址"
+                        placeholder="粘贴 LX 脚本源码，或填 https://example.com/lx-music-source.js（自动识别）"
+                        prop:value=move || new_input.get()
+                        on:input=move |ev| new_input.set(event_target_value(&ev))
+                    ></textarea>
+                    <div class="lxs-add-foot">
+                        <input
+                            id="st-sources-add-name"
+                            class="lxs-input"
+                            type="text"
+                            aria-label="名称（可选）"
+                            placeholder="名称（可选）—— 留空沿用脚本自带的名称"
+                            prop:value=move || new_name.get()
+                            on:input=move |ev| new_name.set(event_target_value(&ev))
+                        />
                         <button
-                            class="ty-btn ghost"
-                            disabled=move || routing_busy.get()
-                            on:click=move |_| fetch_routing()
+                            type="button"
+                            class="lxs-btn lxs-btn--primary"
+                            disabled=move || busy.get()
+                            on:click=move |_| {
+                                let raw = new_input.get().trim().to_string();
+                                let name = new_name.get().trim().to_string();
+                                let mode = add_mode.get();
+                                // URL 模式保留原有校验与语义；源码模式保持原「脚本内容为空」提示；
+                                // 自动模式按内容识别：http(s):// 开头走 URL 添加，否则走源码添加。
+                                // 校验通过得到 Some(是否 URL)；校验失败已提示，得到 None。
+                                let planned: Option<bool> = match mode {
+                                    "url" => {
+                                        if raw.is_empty() {
+                                            crate::state::toast_err("请填写脚本地址");
+                                            None
+                                        } else if !looks_like_url(&raw) {
+                                            crate::state::toast_err(
+                                                "脚本地址必须以 http:// 或 https:// 开头",
+                                            );
+                                            None
+                                        } else {
+                                            Some(true)
+                                        }
+                                    }
+                                    "code" => {
+                                        if raw.is_empty() {
+                                            crate::state::toast_err("脚本内容为空");
+                                            None
+                                        } else {
+                                            Some(false)
+                                        }
+                                    }
+                                    _ => {
+                                        if raw.is_empty() {
+                                            crate::state::toast_err(
+                                                "请填写脚本地址或粘贴脚本源码",
+                                            );
+                                            None
+                                        } else {
+                                            Some(looks_like_url(&raw))
+                                        }
+                                    }
+                                };
+                                if let Some(is_url) = planned {
+                                    if busy.get() {
+                                        // 正在提交：忽略重复点击。
+                                    } else {
+                                busy.set(true);
+                                spawn_local(async move {
+                                    if is_url {
+                                        match api::lx_add_url(&name, &raw).await {
+                                            Ok(v) => {
+                                                let msg = update_summary(&v);
+                                                crate::state::toast(&format!("已添加脚本（{msg}）"));
+                                                new_input.set(String::new());
+                                                new_name.set(String::new());
+                                                if let Ok(list) = api::lx_scripts().await {
+                                                    lx.set(Some(list));
+                                                }
+                                                fetch_routing();
+                                            }
+                                            Err(e) => crate::state::toast_err(&e),
+                                        }
+                                    } else {
+                                        match api::lx_add(&name, &raw).await {
+                                            Ok(_) => {
+                                                crate::state::toast("已添加脚本");
+                                                new_input.set(String::new());
+                                                new_name.set(String::new());
+                                                if let Ok(list) = api::lx_scripts().await {
+                                                    lx.set(Some(list));
+                                                }
+                                                fetch_routing();
+                                                // 与原来一致：新增源码脚本后刷新设置/状态/脚本库计数。
+                                                s.reload.update(|n| *n += 1);
+                                            }
+                                            Err(e) => crate::state::toast_err(&e),
+                                        }
+                                    }
+                                    busy.set(false);
+                                });
+                                    }
+                                }
+                            }
                         >
-                            <Icon name="i-swap" />
-                            "刷新"
+                            <Icon name="i-plus" />
+                            "添加脚本"
                         </button>
                     </div>
                 </div>
-                <Show when=move || {
-                    routing.get().is_some() && !routing_err.get().is_empty()
-                } fallback=|| ()>
-                    <p class="dim small lxr-err">
-                        {move || format!("最近一次刷新失败：{}（保留上次数据）", routing_err.get())}
-                    </p>
-                </Show>
-                <p class="dim small lxr-hint">
-                    {move || match routing.get() {
-                        Some(r) if r.config.lx_top_only =>
-                            "当前已开启「只用排最前的脚本」：每个平台只尝试序号 1 的脚本，2、3… 排在后面但不参与；灰色的是未启用脚本。"
-                                .to_string(),
-                        Some(r) if r.config.lx_fixed_order =>
-                            "当前已开启「固定顺序」：序号 1、2、3… 只按你手动保存的排序决定（越小越先试），成功/失败不再改变顺序；灰色的是未启用脚本。"
-                                .to_string(),
-                        _ => "序号 1、2、3… 是取直链时实际尝试的先后顺序（越小越先试）：同一平台下脚本按平滑成功率从高到低排，所以播放取链的成功/失败会实时改变顺序——它本来就会动，不是固定清单；灰色的是未启用、不参与尝试的脚本。"
-                                .to_string(),
-                    }}
+                <p class="lxs-note">
+                    "带地址的脚本会显示来源，可单独「更新」或「全部更新」；开启自动更新后由服务端定期拉取新版。"
                 </p>
-                {routing_view}
+            </section>
+
+            // ============ 06 搜索与来源偏好 ============
+            <section class="lxs-sec" aria-labelledby="lxs-h-prefs">
+                <header class="lxs-sec-head">
+                    <span class="lxs-no" aria-hidden="true">"06"</span>
+                    <div class="lxs-sec-tt">
+                        <h2 id="lxs-h-prefs">"搜索与来源偏好"</h2>
+                        <p>"搜索时查哪些源、单个源等多久、优先哪个平台与格式。改动即时保存。"</p>
+                    </div>
+                </header>
+                <div class="lxs-form">
+                    <label class="lxs-form-wide lxs-check">
+                        <input
+                            id="st-sources-1"
+                            type="checkbox"
+                            prop:checked=move || !resp.get().map(|r| r.settings.cross_off).unwrap_or(true)
+                            on:change=move |ev| set(
+                                "crossOff",
+                                serde_json::json!(!event_target_checked(&ev)),
+                            )
+                        />
+                        <span>"启用跨源回退"</span>
+                        <em>"一个源取不到时换下一个源"</em>
+                    </label>
+                    <div class="lxs-field">
+                        <label for="st-sources-sourceTimeout">"单源超时（秒）"</label>
+                        <input
+                            id="st-sources-sourceTimeout"
+                            class="lxs-input"
+                            type="number"
+                            min="1"
+                            aria-invalid=move || if crate::views::settings::bad(s, "sourceTimeout") { "true" } else { "false" }
+                            prop:value=move || resp.get().map(|r| r.settings.source_timeout.to_string()).unwrap_or_default()
+                            on:change=move |ev| {
+                                let n: i64 = event_target_value(&ev).parse().unwrap_or(8);
+                                set("sourceTimeout", serde_json::json!(n));
+                            }
+                        />
+                        <crate::views::settings::FieldErr key="sourceTimeout" />
+                    </div>
+                    <div class="lxs-field">
+                        <label for="st-sources-sourceLimit">"单源结果上限"</label>
+                        <input
+                            id="st-sources-sourceLimit"
+                            class="lxs-input"
+                            type="number"
+                            min="1"
+                            aria-invalid=move || if crate::views::settings::bad(s, "sourceLimit") { "true" } else { "false" }
+                            prop:value=move || resp.get().map(|r| r.settings.source_limit.to_string()).unwrap_or_default()
+                            on:change=move |ev| {
+                                let n: i64 = event_target_value(&ev).parse().unwrap_or(20);
+                                set("sourceLimit", serde_json::json!(n));
+                            }
+                        />
+                        <crate::views::settings::FieldErr key="sourceLimit" />
+                    </div>
+                    <div class="lxs-field">
+                        <label for="st-sources-2">"优先源"</label>
+                        <select
+                            id="st-sources-2"
+                            class="lxs-select"
+                            prop:value=move || cur_prefer_source()
+                            on:change=move |ev| set("preferSource", serde_json::json!(event_target_value(&ev)))
+                        >
+                            {move || select_options(cur_prefer_source(), PREFER_SOURCES)}
+                        </select>
+                        <crate::views::settings::FieldErr key="preferSource" />
+                    </div>
+                    <div class="lxs-field">
+                        <label for="st-sources-3">"优先格式"</label>
+                        <select
+                            id="st-sources-3"
+                            class="lxs-select"
+                            prop:value=move || cur_prefer_format()
+                            on:change=move |ev| set("preferFormat", serde_json::json!(event_target_value(&ev)))
+                        >
+                            {move || select_options(cur_prefer_format(), PREFER_FORMATS)}
+                        </select>
+                        <crate::views::settings::FieldErr key="preferFormat" />
+                    </div>
+                    <div class="lxs-field">
+                        <label for="st-sources-4">"试听音质"</label>
+                        <select
+                            id="st-sources-4"
+                            class="lxs-select"
+                            prop:value=move || cur_preview_quality()
+                            on:change=move |ev| set("previewQuality", serde_json::json!(event_target_value(&ev)))
+                        >
+                            {move || select_options(cur_preview_quality(), PREVIEW_QUALITIES)}
+                        </select>
+                        <crate::views::settings::FieldErr key="previewQuality" />
+                    </div>
+                    <div class="lxs-field">
+                        <label for="st-sources-5">"歌词优先级"</label>
+                        <select
+                            id="st-sources-5"
+                            class="lxs-select"
+                            prop:value=move || cur_lyric_prefer()
+                            on:change=move |ev| set("lyricPrefer", serde_json::json!(event_target_value(&ev)))
+                        >
+                            {move || select_options(cur_lyric_prefer(), LYRIC_PREFERS)}
+                        </select>
+                        <crate::views::settings::FieldErr key="lyricPrefer" />
+                    </div>
+                </div>
+            </section>
+
+            // ============ 07 运行环境 ============
+            <section class="lxs-sec" aria-labelledby="lxs-h-env">
+                <header class="lxs-sec-head">
+                    <span class="lxs-no" aria-hidden="true">"07"</span>
+                    <div class="lxs-sec-tt">
+                        <h2 id="lxs-h-env">"运行环境"</h2>
+                        <p>"脚本宿主跑在哪里、能不能启动，以及自检还缺什么。"</p>
+                    </div>
+                </header>
+                <div class="lxs-env">
+                    <article class="lxs-env-card">
+                        <header class="lxs-env-head">
+                            <h3>"脚本宿主"</h3>
+                            <div class="lxs-env-acts">
+                                {host_state}
+                                {host_actions}
+                            </div>
+                        </header>
+                        <Show when=move || !host_err.get().is_empty() fallback=|| ()>
+                            <p class="lxs-bad" role="alert">
+                                {move || host_err.get()}
+                            </p>
+                        </Show>
+                        {host_meta}
+                    </article>
+                    <article class="lxs-env-card">
+                        <header class="lxs-env-head">
+                            <h3>"自检"</h3>
+                            <div class="lxs-env-acts">{ready_tag}</div>
+                        </header>
+                        {check_rows}
+                    </article>
+                </div>
             </section>
         </div>
     }
