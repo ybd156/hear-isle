@@ -91,6 +91,49 @@ pub fn NowInfoView(#[prop(default = false)] compact: bool) -> impl IntoView {
     let has_info = move || info().is_some();
     let body = move || {
         let ni = info()?;
+        // 播放条（compact）：只给一行摘要——长错误/多枚 chip 会撑破 64px 的底栏被裁掉。
+        if compact {
+            if ni.pending {
+                // 解析中由同栏的 LoadingHint 负责，这里不重复占行。
+                return None;
+            }
+            if let Some(err) = ni.error.clone() {
+                let short: String = err.chars().take(42).collect();
+                let cut = short.len() < err.chars().count();
+                return Some(view! {
+                    <span class="ni-chip ni-err ni-one" role="alert" title=err.clone()>
+                        {format!("解析失败：{}{}", short, if cut { "…" } else { "" })}
+                    </span>
+                }.into_any());
+            }
+            let mut parts: Vec<String> = Vec::new();
+            parts.push(ni.platform_label());
+            let script = crate::online_info::script_text(&ni);
+            if !script.is_empty() && script != "原生" {
+                parts.push(script);
+            }
+            let q = crate::online_info::quality_text(&ni);
+            if !q.is_empty() {
+                parts.push(q);
+            }
+            let sz = crate::online_info::size_text(&ni);
+            if !sz.is_empty() {
+                parts.push(sz);
+            }
+            let line = parts.join(" · ");
+            let full = format!(
+                "{} | {} | {} | {}",
+                line,
+                crate::online_info::link_kind_text(&ni),
+                if ni.downloadable { "可下载" } else { "不可下载" },
+                ni.note
+            );
+            return Some(view! {
+                <span class="ni-chip ni-one" title=full>
+                    <span class="ni-v">{line}</span>
+                </span>
+            }.into_any());
+        }
         if ni.pending {
             return Some(view! {
                 <span class="ni-chip ni-pending" role="status" aria-live="polite">"解析中…"</span>

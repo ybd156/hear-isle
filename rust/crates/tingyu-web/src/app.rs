@@ -143,18 +143,29 @@ pub fn App() -> impl IntoView {
                     </a>
                 </div>
                 <div class="ty-rail-nav">
-                    // 导航只在 browse 栏出现一次（两栏都摆同一套导航就是重复）。
-                    // rail 只留一个「正在播放」入口，其余空间给主区。
-                    <a
-                        class="ty-rail-item"
-                        class:on=move || matches!(s.route.get(), Route::Now)
-                        href="#/now"
-                        title="正在播放"
-                        aria-label="正在播放"
-                        on:click=move |_| s.sidebar.set(false)
-                    >
-                        <Icon name="i-play" />
-                    </a>
+                    // 图标轨：资料库 + 在线 的全部入口（线框图标 + title 提示），
+                    // 管理员项收在分隔线下。
+                    {NAV_LIB
+                        .iter()
+                        .filter(|(_, _, _, admin)| !*admin)
+                        .map(|(href, icon, label, _)| rail_item(*href, *icon, *label, s))
+                        .collect_view()}
+                    {NAV_ONLINE
+                        .iter()
+                        .map(|(href, icon, label, _)| rail_item(*href, *icon, *label, s))
+                        .collect_view()}
+                    <Show when=move || s.admin.get()>
+                        <div class="ty-rail-sep" aria-hidden="true"></div>
+                        {NAV_LIB
+                            .iter()
+                            .filter(|(_, _, _, admin)| *admin)
+                            .map(|(href, icon, label, _)| rail_item(*href, *icon, *label, s))
+                            .collect_view()}
+                        {NAV_ADMIN
+                            .iter()
+                            .map(|(href, icon, label, _)| rail_item(*href, *icon, *label, s))
+                            .collect_view()}
+                    </Show>
                 </div>
                 <div class="ty-rail-foot">
                     <button
@@ -336,12 +347,44 @@ fn Browse(s: Store, counts: NavCounts) -> impl IntoView {
         <aside class="ty-browse" aria-label="资料库浏览器">
             <div class="ty-browse-head">
                 <span class="ty-browse-title">"资料库"</span>
+                <button
+                    class="ty-browse-add"
+                    title="新建歌单"
+                    aria-label="新建歌单"
+                    on:click=move |_| {
+                        s.prompt(
+                            "新建歌单",
+                            "给新歌单起个名字",
+                            "",
+                            "歌单名称",
+                            "创建",
+                            move |name| {
+                                let name = name.trim().to_string();
+                                if name.is_empty() {
+                                    crate::state::toast_err("歌单名称不能为空");
+                                    return;
+                                }
+                                leptos::task::spawn_local(async move {
+                                    match api::create_playlist(&name, &[]).await {
+                                        Ok(_) => {
+                                            crate::state::toast("歌单已创建");
+                                            s.reload.update(|n| *n += 1);
+                                        }
+                                        Err(e) => crate::state::toast_err(&e),
+                                    }
+                                });
+                            },
+                        );
+                    }
+                >
+                    <Icon name="i-plus" />
+                </button>
             </div>
             <div class="ty-browse-filter">
                 <Icon name="i-search" />
                 <input
                     type="search"
-                    placeholder="筛选专辑"
+                    placeholder="筛选…"
                     aria-label="筛选专辑"
                     prop:value=move || filter.get()
                     on:input=move |ev| filter.set(event_target_value(&ev))
@@ -349,55 +392,15 @@ fn Browse(s: Store, counts: NavCounts) -> impl IntoView {
             </div>
             <nav class="ty-nav ty-browse-nav" aria-label="资料库导航">
                 <div class="ty-nav-group">
-                    <div class="ty-nav-title">"资料库"</div>
-                    {NAV_LIB
-                        .iter()
-                        .filter(|(_, _, _, admin)| !*admin)
-                        .map(|(href, icon, label, _)| match *href {
-                            "#/albums" => nav_item_count(
-                                *href,
-                                *icon,
-                                *label,
-                                s,
-                                counts,
-                                |c| c.1,
-                            )
-                            .into_any(),
-                            "#/artists" => nav_item_count(
-                                *href,
-                                *icon,
-                                *label,
-                                s,
-                                counts,
-                                |c| c.2,
-                            )
-                            .into_any(),
-                            "#/tracks" => nav_item_count(
-                                *href,
-                                *icon,
-                                *label,
-                                s,
-                                counts,
-                                |c| c.0,
-                            )
-                            .into_any(),
-                            _ => nav_item(*href, *icon, *label, s).into_any(),
-                        })
-                        .collect_view()}
+                    <div class="ty-nav-title">"浏览"</div>
+                    {nav_item("#/home", "i-home", "首页", s)}
+                    {nav_item_count("#/tracks", "i-music", "曲目", s, counts, |c| c.0)}
+                    {nav_item("#/favorites", "i-heart", "收藏", s)}
+                    {nav_item("#/history", "i-history", "最近播放", s)}
                     <Show when=move || s.admin.get()>
-                        {NAV_LIB
-                            .iter()
-                            .filter(|(_, _, _, admin)| *admin)
-                            .map(|(href, icon, label, _)| nav_item(*href, *icon, *label, s))
-                            .collect_view()}
+                        {nav_item("#/folders", "i-folder", "文件夹", s)}
                     </Show>
-                </div>
-                <div class="ty-nav-group">
-                    <div class="ty-nav-title">"在线"</div>
-                    {NAV_ONLINE
-                        .iter()
-                        .map(|(href, icon, label, _)| nav_item(*href, *icon, *label, s))
-                        .collect_view()}
+                    {nav_item("#/online", "i-cloud", "在线音乐", s)}
                 </div>
                 <Show when=move || s.admin.get()>
                     <div class="ty-nav-group">
@@ -410,7 +413,17 @@ fn Browse(s: Store, counts: NavCounts) -> impl IntoView {
                 </Show>
             </nav>
             <div class="ty-browse-sec">
-                <span class="ty-browse-sec-t">"专辑"</span>
+                <span class="ty-browse-sec-t">
+                    {move || {
+                        let f = filter.get();
+                        let f = f.trim();
+                        if f.is_empty() {
+                            "专辑".to_string()
+                        } else {
+                            format!("专辑 · {}", f)
+                        }
+                    }}
+                </span>
                 <span class="ty-browse-sec-n">{album_count}</span>
             </div>
             <div class="ty-browse-albums">{rows}</div>
@@ -463,6 +476,22 @@ fn nav_item(href: &'static str, icon: &'static str, label: &'static str, s: Stor
         >
             <Icon name=icon />
             <span class="ty-nav-txt">{label}</span>
+        </a>
+    }
+}
+
+/// 图标轨导航项：只画图标，名称走 title / aria-label。
+fn rail_item(href: &'static str, icon: &'static str, label: &'static str, s: Store) -> impl IntoView {
+    view! {
+        <a
+            class="ty-rail-item"
+            class:on=move || nav_key(&s.route.get()) == href
+            href=href
+            title=label
+            aria-label=label
+            on:click=move |_| s.sidebar.set(false)
+        >
+            <Icon name=icon />
         </a>
     }
 }

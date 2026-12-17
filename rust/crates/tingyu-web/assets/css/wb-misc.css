@@ -2782,3 +2782,52 @@
         min-height: 34px;
     }
 }
+
+/* 播放条内的单行摘要：解析中走 LoadingHint，结果/失败压成一行省略 */
+.ty-shell .player .wb-m-ni.compact {
+    flex-wrap: nowrap;
+    overflow: hidden;
+    min-width: 0;
+}
+
+.ty-shell .player .wb-m-ni.compact .ni-one {
+    display: block;
+    min-height: 0;
+    max-width: 100%;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--content-secondary);
+    font-size: 11.5px;
+    line-height: 1.4;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ty-shell .player .wb-m-ni.compact .ni-one.ni-err {
+    color: var(--signal);
+}
+
+.ty-shell .player .wb-m-ni.compact .ni-one .ni-v {
+    max-width: none;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: inherit;
+    font-weight: 400;
+}
+
+.ty-shell .player .wb-m-loadhint {
+    flex-wrap: nowrap;
+    overflow: hidden;
+    min-width: 0;
+    white-space: nowrap;
+}
+
+.ty-shell .player .wb-m-loadhint .ty-loading-sub {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
