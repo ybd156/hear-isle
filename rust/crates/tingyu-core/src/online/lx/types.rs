@@ -49,9 +49,21 @@ pub fn normalize_quality(raw: &str) -> Option<&'static str> {
 /// 规则（照 LX 生态的实际行为）：想要的那档声明了就照要；没声明就按
 /// flac24bit → flac → 320k → 128k 降级；一个都没声明就把「想要」原样传下去，
 /// 让脚本自己决定（有些脚本不填 qualitys，但确实能返回 flac）。
+///
+/// `auto`（含空串）表示「按音源可用」：有声明时优先选脚本声明的最高档
+/// （flac24bit → flac → 320k → 128k），不再固定压到 320k；没有声明时仍按
+/// 320k 下发，避免让不认识高档位的脚本直接报错。
 pub fn pick_quality(declared: &[String], want: &str) -> String {
-    let want = normalize_quality(want).unwrap_or("320k");
+    let explicit = normalize_quality(want);
+    let want = explicit.unwrap_or("320k");
     let norm: Vec<&str> = declared.iter().filter_map(|q| normalize_quality(q)).collect();
+    if explicit.is_none() && !norm.is_empty() {
+        for cand in ["flac24bit", "flac", "320k", "128k"] {
+            if norm.contains(&cand) {
+                return cand.to_string();
+            }
+        }
+    }
     if norm.contains(&want) {
         return want.to_string();
     }
@@ -384,9 +396,15 @@ mod tests {
         let declared = vec!["128k".to_string(), "320k".to_string(), "flac".to_string()];
         assert_eq!(pick_quality(&declared, "320k"), "320k");
         assert_eq!(pick_quality(&declared, "flac24bit"), "flac", "没 24bit 就降到 flac");
+        assert_eq!(pick_quality(&declared, "auto"), "flac", "auto 选脚本声明的最高档");
+        assert_eq!(pick_quality(&declared, ""), "flac", "空音质等同 auto");
+        let hires = vec!["128k".to_string(), "flac".to_string(), "flac24bit".to_string()];
+        assert_eq!(pick_quality(&hires, "auto"), "flac24bit");
         let only128 = vec!["128k".to_string()];
         assert_eq!(pick_quality(&only128, "flac"), "128k");
+        assert_eq!(pick_quality(&only128, "auto"), "128k");
         assert_eq!(pick_quality(&[], "flac"), "flac", "脚本没声明就原样传下去");
+        assert_eq!(pick_quality(&[], "auto"), "320k", "没声明时 auto 仍按 320k 下发");
     }
 
     #[test]

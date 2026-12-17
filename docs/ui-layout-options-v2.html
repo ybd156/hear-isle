@@ -1,0 +1,422 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>听屿 · 全新布局方向（3 选 1）</title>
+<style>
+  * { box-sizing: border-box; }
+  html { color-scheme: dark; }
+  body { margin: 0; background: #111214; color: #cfd3d9; font: 14px/1.6 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif; -webkit-font-smoothing: antialiased; }
+  .top { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; padding: 12px 28px; background: rgba(17,18,20,.94); backdrop-filter: blur(8px); border-bottom: 1px solid #25272b; }
+  .top h1 { margin: 0; font-size: 14.5px; font-weight: 650; color: #eef1f5; }
+  .top .hint { font-size: 12px; color: #848b95; }
+  .tabs { display: flex; gap: 6px; margin-left: auto; }
+  .tab { padding: 6px 13px; border: 1px solid #2d3036; background: #191b1e; color: #cfd3d9; border-radius: 6px; cursor: pointer; font-size: 13px; font-family: inherit; }
+  .tab:hover { border-color: #454a52; }
+  .tab.on { background: #e8ebef; color: #111214; border-color: #e8ebef; font-weight: 650; }
+  .wrap { max-width: 1280px; margin: 0 auto; padding: 24px 24px 70px; }
+  .opt { display: none; }
+  .opt.on { display: block; }
+  .odesc { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin: 0 0 12px; }
+  .odesc h2 { margin: 0; font-size: 19px; font-weight: 650; color: #eef1f5; }
+  .odesc .tag { font-size: 11px; letter-spacing: .08em; color: #8a919c; border: 1px solid #2d3036; border-radius: 4px; padding: 2px 8px; }
+  .odesc .lead { font-size: 11px; letter-spacing: .06em; color: #111214; background: #e9b44c; border-radius: 4px; padding: 2px 8px; font-weight: 700; }
+  .odesc p { flex-basis: 100%; margin: 0; color: #9aa1ab; font-size: 13px; max-width: 920px; }
+  .wlab { font-size: 11.5px; letter-spacing: .1em; color: #8a919c; margin: 14px 0 8px; font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; }
+
+  /* ===== shared ===== */
+  .win { --bg: #f4f5f7; --side: #ebedf1; --panel: #ffffff; --ink: #171a1f; --sec: #5b6472; --line: #dde1e7; --line2: #b4bcc8; --head: #eceef2; --acc: #2563eb; --accink: #ffffff; --wash: rgba(37,99,235,.085);
+    position: relative; display: grid; width: 100%; height: 740px; overflow: hidden; border: 1px solid #2a2c30; border-radius: 10px; box-shadow: 0 26px 60px rgba(0,0,0,.5);
+    background: var(--bg); color: var(--ink); font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif; font-size: 13px; line-height: 1.45; text-align: left; }
+  .win *, .win *::before, .win *::after { box-sizing: border-box; }
+  .win svg { display: block; }
+  .win h2, .win h3 { margin: 0; font-family: inherit; }
+  .mark { width: 24px; height: 24px; border-radius: 5px; background: var(--acc); color: var(--accink); display: grid; place-items: center; font-size: 12.5px; font-weight: 750; flex: none; }
+  .search { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 10px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); color: var(--sec); font-size: 12.5px; white-space: nowrap; overflow: hidden; }
+  .search svg { width: 14px; height: 14px; flex: none; }
+  .tbr { margin-left: auto; display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--sec); white-space: nowrap; }
+  .av { width: 22px; height: 22px; border-radius: 50%; background: var(--wash); color: var(--acc); display: grid; place-items: center; font-size: 11px; font-weight: 700; flex: none; }
+  .btn { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 11px; border: 1px solid var(--line2); border-radius: 5px; background: var(--panel); color: var(--ink); font: inherit; font-size: 12.5px; white-space: nowrap; }
+  .btn.pri { background: var(--acc); border-color: var(--acc); color: #fff; font-weight: 650; }
+  .btn svg { width: 12px; height: 12px; }
+  .num { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-variant-numeric: tabular-nums; }
+  .pillq { border: 1px solid var(--line); border-radius: 4px; padding: 1px 6px; font-size: 11px; font-family: ui-monospace, Consolas, monospace; color: var(--sec); }
+  .player { display: grid; grid-template-columns: minmax(0,1fr) minmax(260px,400px) minmax(0,1fr); align-items: center; gap: 14px; padding: 0 16px; background: var(--panel); border-top: 1px solid var(--line); min-width: 0; }
+  .pl-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .pl-cv { width: 40px; height: 40px; border-radius: 3px; flex: none; display: flex; align-items: center; justify-content: center; font-size: 16px; font-weight: 700; color: rgba(255,255,255,.88); border: 1px solid rgba(0,0,0,.12); }
+  .pl-tx { min-width: 0; }
+  .pl-t { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pl-s { font-size: 11.5px; color: var(--sec); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pl-ico { width: 26px; height: 26px; display: grid; place-items: center; color: var(--sec); flex: none; }
+  .pl-ico svg { width: 15px; height: 15px; }
+  .pl-ico.on { color: var(--acc); }
+  .pl-center { display: flex; flex-direction: column; align-items: center; gap: 5px; min-width: 0; }
+  .ctrls { display: flex; align-items: center; gap: 16px; color: var(--sec); }
+  .ctrls svg { width: 15px; height: 15px; }
+  .ctrls .play { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; background: var(--acc); color: #fff; flex: none; }
+  .ctrls .play svg { width: 12px; height: 12px; }
+  .prog { display: flex; align-items: center; gap: 8px; width: 100%; font-size: 10.5px; color: var(--sec); font-family: ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  .bar { position: relative; flex: 1; height: 3px; border-radius: 2px; background: var(--line); overflow: hidden; }
+  .bar i { position: absolute; left: 0; top: 0; bottom: 0; width: 38%; background: var(--acc); border-radius: 2px; }
+  .pl-right { display: flex; align-items: center; justify-content: flex-end; gap: 9px; font-size: 11.5px; color: var(--sec); white-space: nowrap; }
+  .vol { width: 66px; height: 3px; border-radius: 2px; background: var(--line); overflow: hidden; }
+  .vol i { display: block; width: 62%; height: 100%; background: var(--acc); }
+  .rail { background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; align-items: center; padding: 10px 0; gap: 3px; min-height: 0; }
+  .rbtn { position: relative; width: 38px; height: 38px; border-radius: 6px; display: grid; place-items: center; color: var(--sec); flex: none; }
+  .rbtn svg { width: 17px; height: 17px; }
+  .rbtn.on { background: var(--wash); color: var(--acc); }
+  .rbtn.on::before { content: ""; position: absolute; left: -5px; top: 9px; bottom: 9px; width: 2px; border-radius: 1px; background: var(--acc); }
+  .rbtn.sep { margin-top: 10px; }
+  .rbtn.sep::after { content: ""; position: absolute; top: -6px; left: 8px; right: 8px; height: 1px; background: var(--line); }
+  .rsp { margin-top: auto; }
+
+  /* ===== N1 封面墙 ===== */
+  .wN1 { grid-template-columns: 56px minmax(0,1fr); grid-template-rows: minmax(0,1fr) 64px; grid-template-areas: "rail main" "rail player"; }
+  .wN1 .rail { grid-area: rail; }
+  .wN1 .rail .mark { margin-bottom: 10px; }
+  .cwmain { grid-area: main; display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+  .cwtop { flex: none; height: 52px; display: flex; align-items: center; gap: 10px; padding: 0 22px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  .cwtop .search { width: 320px; height: 30px; }
+  .chip { height: 26px; padding: 0 11px; border: 1px solid var(--line); border-radius: 4px; font-size: 12px; display: inline-flex; align-items: center; color: var(--sec); white-space: nowrap; }
+  .chip.on { background: var(--wash); color: var(--acc); border-color: transparent; font-weight: 650; }
+  .cwacts { margin-left: auto; display: flex; gap: 6px; align-items: center; }
+  .cwbody { flex: 1; min-height: 0; overflow: hidden; padding: 14px 22px 0; display: flex; flex-direction: column; gap: 4px; }
+  .shelf-head { display: flex; align-items: center; gap: 8px; padding-bottom: 6px; border-bottom: 1px solid var(--line); font-size: 13.5px; font-weight: 650; flex: none; }
+  .shelf-head .cnt { font-size: 11.5px; font-weight: 500; color: var(--sec); }
+  .shelf-head .more { margin-left: auto; font-size: 12px; font-weight: 500; color: var(--acc); }
+  .wall { display: grid; grid-template-columns: repeat(6, minmax(0,1fr)); gap: 14px 12px; padding: 12px 0 6px; flex: none; }
+  .wc { min-width: 0; }
+  .wc .cover { position: relative; aspect-ratio: 1 / 1; border-radius: 5px; display: grid; place-items: center; border: 1px solid rgba(0,0,0,.12); overflow: hidden; }
+  .wc .cover span { font-size: 40px; font-weight: 700; color: rgba(255,255,255,.86); line-height: 1; }
+  .wc.on .cover { outline: 2px solid var(--acc); outline-offset: 2px; }
+  .wc .wt { margin-top: 6px; font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .wc.on .wt { color: var(--acc); }
+  .wc .wa { font-size: 11px; color: var(--sec); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .wN1 .player { grid-area: player; }
+
+  /* ===== N2 四栏工作台 ===== */
+  .wN2 { grid-template-columns: 48px 214px minmax(0,1fr) 284px; grid-template-rows: 44px minmax(0,1fr) 60px; grid-template-areas: "rail brw top insp" "rail brw main insp" "rail brw player player"; }
+  .wN2 .rail { grid-area: rail; padding: 8px 0; }
+  .wN2 .rail .mark { margin-bottom: 8px; }
+  .pbrw { grid-area: brw; background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; overflow: hidden; padding: 11px 8px 8px; }
+  .pbrw .btop { display: flex; align-items: center; gap: 6px; padding: 0 6px 8px; font-size: 12.5px; font-weight: 650; }
+  .pbrw .btop .badd { margin-left: auto; color: var(--sec); font-weight: 400; }
+  .pbrw .bsearch { height: 26px; margin: 0 2px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); display: flex; align-items: center; gap: 6px; padding: 0 7px; font-size: 11.5px; color: var(--sec); }
+  .pbrw .bsearch svg { width: 12px; height: 12px; }
+  .bsg { font-size: 10px; letter-spacing: .1em; color: var(--sec); font-weight: 650; padding: 8px 6px 3px; }
+  .brow { display: flex; align-items: center; gap: 8px; height: 27px; padding: 0 6px; border-radius: 4px; font-size: 12.5px; white-space: nowrap; min-width: 0; }
+  .brow svg { width: 14px; height: 14px; opacity: .65; flex: none; }
+  .brow span.lbl { overflow: hidden; text-overflow: ellipsis; }
+  .brow .cnt { margin-left: auto; font-size: 10.5px; color: var(--sec); font-family: ui-monospace, Consolas, monospace; flex: none; }
+  .brow.on { background: var(--wash); color: var(--acc); font-weight: 650; }
+  .brow.on svg { opacity: 1; }
+  .brow .dot { width: 14px; height: 14px; border-radius: 2px; flex: none; border: 1px solid rgba(0,0,0,.12); }
+  .pbrw .bfoot { margin-top: auto; display: flex; justify-content: space-between; border-top: 1px solid var(--line); padding: 6px 6px 0; font-size: 10.5px; color: var(--sec); }
+  .ptop { grid-area: top; background: var(--panel); border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 10px; padding: 0 18px; min-width: 0; }
+  .crumb { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--sec); white-space: nowrap; }
+  .crumb b { color: var(--ink); font-weight: 650; }
+  .ptop .search { margin-left: auto; width: 220px; height: 28px; }
+  .pmain { grid-area: main; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .pmain .ph { display: flex; align-items: center; gap: 10px; padding: 12px 18px 9px; min-width: 0; }
+  .pmain .ph h2 { font-size: 17px; font-weight: 650; white-space: nowrap; }
+  .pmain .ph .sub { font-size: 12px; color: var(--sec); white-space: nowrap; }
+  .pmain .ph .pacts { margin-left: auto; display: flex; gap: 6px; }
+  .ptbl { flex: 1; min-height: 0; margin: 0 18px; border: 1px solid var(--line); border-bottom: 0; border-radius: 6px 6px 0 0; background: var(--panel); overflow: hidden; }
+  .ptr { display: grid; grid-template-columns: 30px minmax(0,2fr) minmax(0,1.1fr) minmax(0,1.15fr) 42px 66px 72px; align-items: center; height: 30px; gap: 8px; padding: 0 10px 0 4px; border-top: 1px solid var(--line); font-size: 12.5px; }
+  .ptr.th { height: 26px; border-top: 0; background: var(--head); font-size: 10px; letter-spacing: .07em; color: var(--sec); font-weight: 650; }
+  .ptr .n { text-align: right; padding-right: 4px; color: var(--sec); font-size: 11px; font-family: ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  .ptr .tt { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .ptr .tt b { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ptr .mini { width: 20px; height: 20px; border-radius: 3px; flex: none; border: 1px solid rgba(0,0,0,.1); }
+  .ptr .ar, .ptr .al { color: var(--sec); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ptr .du { text-align: right; color: var(--sec); font-size: 11.5px; font-family: ui-monospace, Consolas, monospace; }
+  .ptr .sz { text-align: right; color: var(--sec); font-size: 11.5px; font-family: ui-monospace, Consolas, monospace; }
+  .ptr .fm { font-size: 10.5px; font-family: ui-monospace, Consolas, monospace; color: var(--sec); border: 1px solid var(--line); border-radius: 3px; padding: 1px 4px; text-align: center; white-space: nowrap; }
+  .ptr.play { background: var(--wash); }
+  .ptr.play .tt b, .ptr.play .n { color: var(--acc); font-weight: 650; }
+  .eq { display: inline-flex; align-items: flex-end; gap: 2px; height: 10px; flex: none; }
+  .eq i { width: 2px; background: var(--acc); }
+  .eq i:nth-child(1) { height: 60%; } .eq i:nth-child(2) { height: 100%; } .eq i:nth-child(3) { height: 40%; }
+  .pins { grid-area: insp; background: var(--panel); border-left: 1px solid var(--line); padding: 14px 14px 12px; display: flex; flex-direction: column; gap: 11px; min-height: 0; overflow: hidden; }
+  .ihead { display: flex; gap: 10px; align-items: center; min-width: 0; }
+  .icv { width: 68px; height: 68px; border-radius: 4px; flex: none; display: grid; place-items: center; font-size: 24px; font-weight: 700; color: rgba(255,255,255,.86); border: 1px solid rgba(0,0,0,.12); }
+  .ihead .it { font-size: 14px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ihead .is { font-size: 11.5px; color: var(--sec); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ihead .ipath { font-size: 11px; color: var(--sec); margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, Consolas, monospace; }
+  .itabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); flex: none; }
+  .itab { height: 28px; padding: 0 9px; font-size: 12px; display: inline-flex; align-items: center; color: var(--sec); border-bottom: 2px solid transparent; margin-bottom: -1px; white-space: nowrap; }
+  .itab.on { color: var(--acc); border-bottom-color: var(--acc); font-weight: 650; }
+  .ikv { display: grid; grid-template-columns: 60px minmax(0,1fr); row-gap: 7px; font-size: 12px; margin: 0; }
+  .ikv dt { color: var(--sec); margin: 0; }
+  .ikv dd { margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .inkbar { border: 1px solid var(--line); border-radius: 4px; background: var(--bg); padding: 7px 9px; display: flex; flex-direction: column; gap: 6px; }
+  .inkbar .row { display: flex; justify-content: space-between; font-size: 11.5px; font-family: ui-monospace, Consolas, monospace; color: var(--sec); }
+  .inkbar .row b { color: var(--ink); font-weight: 600; }
+  .itags { display: flex; gap: 5px; flex-wrap: wrap; }
+  .tagx { border: 1px solid var(--line); border-radius: 3px; padding: 1px 6px; font-size: 11px; color: var(--sec); white-space: nowrap; }
+  .iacts { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .iacts .btn { justify-content: center; font-size: 12px; height: 27px; }
+  .wN2 .player { grid-area: player; }
+
+  /* ===== N3 左置播放器 ===== */
+  .wN3 { grid-template-columns: 336px minmax(0,1fr); grid-template-rows: minmax(0,1fr); }
+  .np { position: relative; display: flex; flex-direction: column; min-height: 0; overflow: hidden; background: #171a1f; color: #eef1f5; padding: 15px 20px 14px;
+    --ink: #eef1f5; --sec: #9aa4b1; --line: #2a3139; --line2: #3d4650; --panel: #1e242b; --bg: #12151a; --acc: #7aa7ff; --accink: #0d1220; --wash: rgba(122,167,255,.16); }
+  .np-top { display: flex; align-items: center; gap: 8px; flex: none; padding-bottom: 12px; }
+  .np-top b { font-size: 14px; font-weight: 650; letter-spacing: .01em; }
+  .np-top em { font-style: normal; font-size: 10.5px; letter-spacing: .1em; color: var(--sec); margin-left: 4px; font-weight: 650; }
+  .np-top .np-mini { margin-left: auto; display: flex; gap: 2px; color: var(--sec); }
+  .np-mini span { width: 26px; height: 26px; display: grid; place-items: center; border-radius: 5px; }
+  .np-mini svg { width: 14px; height: 14px; }
+  .npbody { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 0; overflow: hidden; }
+  .npcv { width: 196px; height: 196px; align-self: center; margin: 8px 0 16px; border-radius: 7px; display: grid; place-items: center; font-size: 70px; font-weight: 700; color: rgba(255,255,255,.88); box-shadow: 0 20px 44px rgba(0,0,0,.5); border: 1px solid rgba(255,255,255,.09); flex: none; }
+  .npt { font-size: 20px; font-weight: 650; letter-spacing: -.01em; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .nps { font-size: 12.5px; color: var(--sec); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .npbar { position: relative; height: 3px; border-radius: 2px; background: var(--line); margin-top: 14px; flex: none; }
+  .npbar i { position: absolute; left: 0; top: 0; bottom: 0; width: 38%; border-radius: 2px; background: var(--acc); }
+  .nptime { display: flex; justify-content: space-between; margin-top: 5px; font-size: 10.5px; color: var(--sec); font-family: ui-monospace, Consolas, monospace; }
+  .npctrls { display: flex; align-items: center; justify-content: center; gap: 22px; margin-top: 10px; color: var(--sec); flex: none; }
+  .npctrls svg { width: 18px; height: 18px; }
+  .npctrls .play { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; background: var(--acc); color: var(--accink); flex: none; }
+  .npctrls .play svg { width: 15px; height: 15px; }
+  .npx { display: flex; align-items: center; justify-content: space-between; margin-top: 10px; color: var(--sec); flex: none; }
+  .npx span { width: 30px; height: 28px; display: grid; place-items: center; border-radius: 5px; }
+  .npx svg { width: 15px; height: 15px; }
+  .npx .on { color: var(--acc); }
+  .npqueue { flex: 1; min-height: 0; overflow: hidden; margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px; }
+  .nq-h { display: flex; align-items: center; gap: 6px; font-size: 10.5px; letter-spacing: .1em; color: var(--sec); font-weight: 650; margin-bottom: 5px; }
+  .nq-h .num { font-size: 10.5px; letter-spacing: 0; }
+  .nq { display: flex; align-items: center; gap: 8px; height: 29px; font-size: 12px; min-width: 0; }
+  .nq .qmini { width: 20px; height: 20px; border-radius: 2px; flex: none; border: 1px solid rgba(255,255,255,.08); }
+  .nq .qt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+  .nq .qd { margin-left: auto; font-size: 10.5px; color: var(--sec); font-family: ui-monospace, Consolas, monospace; flex: none; }
+  .nq.on .qt { color: var(--acc); font-weight: 650; }
+  .lib { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; background: var(--bg); }
+  .libtop { flex: none; height: 50px; display: flex; align-items: center; gap: 12px; padding: 0 20px; background: var(--panel); border-bottom: 1px solid var(--line); min-width: 0; }
+  .libnav { display: flex; gap: 2px; min-width: 0; }
+  .lnav { height: 30px; padding: 0 10px; border-radius: 5px; font-size: 12.5px; display: inline-flex; align-items: center; gap: 5px; color: var(--sec); white-space: nowrap; }
+  .lnav .c { font-size: 10.5px; font-family: ui-monospace, Consolas, monospace; opacity: .8; }
+  .lnav.on { background: var(--wash); color: var(--acc); font-weight: 650; }
+  .libtop .search { margin-left: auto; width: 210px; height: 28px; }
+  .libmain { flex: 1; min-height: 0; overflow: hidden; padding: 15px 22px 12px; display: flex; flex-direction: column; gap: 12px; }
+  .phead { display: flex; align-items: flex-end; gap: 12px; padding-bottom: 10px; border-bottom: 1px solid var(--line); flex: none; }
+  .phead h2 { font-size: 20px; line-height: 1.2; font-weight: 650; }
+  .phead .sub { font-size: 12px; color: var(--sec); padding-bottom: 2px; white-space: nowrap; }
+  .phead .pacts { margin-left: auto; display: flex; gap: 6px; align-self: center; }
+  .stats3 { display: grid; grid-template-columns: repeat(3, 1fr); flex: none; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); overflow: hidden; }
+  .stats3 .stat { padding: 7px 13px 8px; border-left: 1px solid var(--line); }
+  .stats3 .stat:first-child { border-left: 0; }
+  .stats3 .k { font-size: 10.5px; letter-spacing: .09em; color: var(--sec); font-weight: 650; }
+  .stats3 .v { font-size: 18px; font-weight: 650; font-variant-numeric: tabular-nums; font-family: ui-monospace, Consolas, monospace; line-height: 1.3; }
+  .tbl { flex: none; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); overflow: hidden; }
+  .tr { display: grid; grid-template-columns: 36px minmax(0,2.1fr) minmax(0,1.1fr) minmax(0,1.3fr) 50px 74px; align-items: center; height: 30px; gap: 8px; padding: 0 12px 0 6px; border-top: 1px solid var(--line); font-size: 12.5px; }
+  .tr.th { height: 26px; border-top: 0; background: var(--head); font-size: 10.5px; font-weight: 650; letter-spacing: .07em; color: var(--sec); }
+  .tr .n { text-align: right; padding-right: 6px; color: var(--sec); font-size: 11px; font-family: ui-monospace, Consolas, monospace; }
+  .tr .tt { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .tr .tt b { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tr .mini { width: 21px; height: 21px; border-radius: 3px; flex: none; border: 1px solid rgba(0,0,0,.1); }
+  .tr .ar, .tr .al { color: var(--sec); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tr .du { text-align: right; color: var(--sec); font-size: 11.5px; font-family: ui-monospace, Consolas, monospace; }
+  .tr .fm { font-size: 10.5px; font-family: ui-monospace, Consolas, monospace; color: var(--sec); border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; text-align: center; white-space: nowrap; }
+  .tr.play { background: var(--wash); }
+  .tr.play .tt b, .tr.play .n { color: var(--acc); font-weight: 650; }
+</style>
+</head>
+<body>
+<div class="top">
+  <h1>听屿 · 全新布局方向</h1>
+  <span class="hint">三个和现在完全不同的骨架 · 同一套石墨配色（A） · 点标签切换 N1 / N2 / N3</span>
+  <div class="tabs" id="tabs"></div>
+</div>
+<div class="wrap" id="wrap"></div>
+<script>
+(function () {
+  var IC = {
+    search: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="7" cy="7" r="4.2"/><path d="M10.4 10.4 13.6 13.6"/></svg>',
+    home: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M2.4 7.6 8 3l5.6 4.6V13H9.8V9.6H6.2V13H2.4z"/></svg>',
+    album: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><circle cx="8" cy="8" r="5.4"/><circle cx="8" cy="8" r="1.5"/></svg>',
+    artist: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><circle cx="8" cy="5.6" r="2.4"/><path d="M3.4 13c.4-2.6 2.2-4 4.6-4s4.2 1.4 4.6 4"/></svg>',
+    tracks: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><path d="M5.6 12V4.2l6-1.2V10"/><circle cx="4.2" cy="12" r="1.5"/><circle cx="10.2" cy="10" r="1.5"/></svg>',
+    heart: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M8 13.2C4.3 10.6 2.4 8.6 2.4 6.2A2.9 2.9 0 0 1 8 4.6a2.9 2.9 0 0 1 5.6 1.6c0 2.4-1.9 4.4-5.6 7z"/></svg>',
+    playlist: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><path d="M2.6 4.2h8M2.6 8h8M2.6 11.8h5"/><path d="M11.2 9.4v4.2l2.6-2.1z" fill="currentColor" stroke="none"/></svg>',
+    clock: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><circle cx="8" cy="8" r="5.3"/><path d="M8 5.2V8l2 1.3"/></svg>',
+    folder: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M2.2 4.2h4l1.4 1.5h6.2v6.1H2.2z"/></svg>',
+    globe: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><circle cx="8" cy="8" r="5.3"/><path d="M2.8 8h10.4M8 2.7c1.7 1.5 2.5 3.3 2.5 5.3S9.7 12.8 8 13.3C6.3 12.8 5.5 11 5.5 8s.8-3.8 2.5-5.3z"/></svg>',
+    scrape: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12.6 11.8 3.8l1.6 1.6L4.6 14.2H3z"/><path d="M10 5.6l1.6 1.6"/></svg>',
+    download: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.8v6.6M5.4 7l2.6 2.6L10.6 7M3 12.8h10"/></svg>',
+    logs: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 4.4 6.8 8l-3.6 3.6M8.4 12h4.4"/></svg>',
+    settings: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><path d="M2.6 4.6h10.8M2.6 8h10.8M2.6 11.4h10.8"/><circle cx="5.6" cy="4.6" r="1.4" fill="currentColor"/><circle cx="10.4" cy="8" r="1.4" fill="currentColor"/><circle cx="6.2" cy="11.4" r="1.4" fill="currentColor"/></svg>',
+    prev: '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M3 3.5h1.6v9H3zM12.6 3.6v8.8L5.4 8z"/></svg>',
+    next: '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M11.4 3.5H13v9h-1.6zM3.4 3.6v8.8L10.6 8z"/></svg>',
+    play: '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M5 3.2v9.6L13 8z"/></svg>',
+    loop: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7.2V6a1.6 1.6 0 0 1 1.6-1.6h6.6M9.4 2.6 11.3 4.4 9.4 6.2M13 8.8V10a1.6 1.6 0 0 1-1.6 1.6H4.8M6.6 13.4 4.7 11.6l1.9-1.8"/></svg>',
+    vol: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 6.2h2.4L7.8 3.8v8.4L5 9.8H2.6zM10.2 5.8a3.2 3.2 0 0 1 0 4.4M12 4a5.8 5.8 0 0 1 0 8"/></svg>',
+    shuffle: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M2.4 4.8h2.2l2.8 6.4h2.4M2.4 11.2h2.2l1-2.2M8.6 6.4 9.8 4.8h2.6M10.8 3.2l1.8 1.6-1.8 1.6M10.8 9.8l1.8 1.6-1.8 1.6"/></svg>',
+    lyrics: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 12.6V4.2h6.4v6.6l3-1.4V3l-3 1.2M3.2 4.2l6.4 1.2"/></svg>',
+    queue: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><path d="M3 4.4h10M3 8h10M3 11.6h6"/></svg>',
+    more: '<svg viewBox="0 0 16 16" fill="currentColor"><circle cx="3.4" cy="8" r="1.1"/><circle cx="8" cy="8" r="1.1"/><circle cx="12.6" cy="8" r="1.1"/></svg>'
+  };
+  function ic(n) { return IC[n] || ''; }
+
+  var ALBUMS = [
+    { t: '七里香', a: '周杰伦 · 2004', bg: '#b85a34', ch: '七' },
+    { t: '叶惠美', a: '周杰伦 · 2003', bg: '#2f4763', ch: '叶', on: true },
+    { t: '八度空间', a: '周杰伦 · 2002', bg: '#3f6d55', ch: '八' },
+    { t: '魔杰座', a: '周杰伦 · 2008', bg: '#6b4a7d', ch: '魔' },
+    { t: '我很忙', a: '周杰伦 · 2007', bg: '#8a6a2f', ch: '我' },
+    { t: '十一月的萧邦', a: '周杰伦 · 2005', bg: '#5a3b2e', ch: '十' },
+    { t: '范特西', a: '周杰伦 · 2001', bg: '#7b6b4a', ch: '范' },
+    { t: '八度空间 Live', a: '周杰伦 · 2003', bg: '#445a4c', ch: '八' },
+    { t: '跨时代', a: '周杰伦 · 2010', bg: '#3d4f6a', ch: '跨' },
+    { t: '惊叹号', a: '周杰伦 · 2011', bg: '#7a4a4a', ch: '惊' },
+    { t: '十二新作', a: '周杰伦 · 2012', bg: '#4f5d3f', ch: '十' },
+    { t: '哎呦，不错哦', a: '周杰伦 · 2014', bg: '#5c4b7a', ch: '哎' }
+  ];
+  var ROWS = [
+    { t: '七里香', ar: '周杰伦', al: '七里香', du: '4:59', fm: 'FLAC', sz: '35.2 MB', bg: '#b85a34', ch: '七' },
+    { t: '晴天', ar: '周杰伦', al: '叶惠美', du: '4:29', fm: 'FLAC', sz: '36.4 MB', bg: '#2f4763', ch: '叶', play: true },
+    { t: '稻香', ar: '周杰伦', al: '魔杰座', du: '3:43', fm: 'MP3', sz: '8.5 MB', bg: '#6b4a7d', ch: '魔' },
+    { t: '夜曲', ar: '周杰伦', al: '十一月的萧邦', du: '3:48', fm: 'FLAC', sz: '29.8 MB', bg: '#5a3b2e', ch: '十' },
+    { t: '半岛铁盒', ar: '周杰伦', al: '八度空间', du: '4:34', fm: 'MP3', sz: '10.4 MB', bg: '#3f6d55', ch: '八' },
+    { t: '青花瓷', ar: '周杰伦', al: '我很忙', du: '3:59', fm: 'FLAC', sz: '31.7 MB', bg: '#8a6a2f', ch: '我' },
+    { t: '蒲公英的约定', ar: '周杰伦', al: '我很忙', du: '4:14', fm: 'FLAC', sz: '33.0 MB', bg: '#8a6a2f', ch: '我' },
+    { t: '简单爱', ar: '周杰伦', al: '范特西', du: '4:32', fm: 'FLAC', sz: '34.1 MB', bg: '#7b6b4a', ch: '范' },
+    { t: '珊瑚海', ar: '周杰伦 / 梁心颐', al: '十一月的萧邦', du: '4:16', fm: 'FLAC', sz: '32.9 MB', bg: '#5a3b2e', ch: '十' },
+    { t: '以父之名', ar: '周杰伦', al: '叶惠美', du: '5:42', fm: 'FLAC', sz: '43.7 MB', bg: '#2f4763', ch: '叶' }
+  ];
+  function player() {
+    var h = '<footer class="player"><div class="pl-left"><div class="pl-cv" style="background:#2f4763">叶</div><div class="pl-tx"><div class="pl-t">晴天</div><div class="pl-s">周杰伦 · 叶惠美</div></div><span class="pl-ico on">' + ic('heart') + '</span></div>';
+    h += '<div class="pl-center"><div class="ctrls">' + ic('prev') + '<span class="play">' + ic('play') + '</span>' + ic('next') + ic('loop') + '</div><div class="prog"><span>1:42</span><div class="bar"><i></i></div><span>4:29</span></div></div>';
+    h += '<div class="pl-right"><span class="pillq">词</span><span class="pillq">队列 12</span>' + ic('vol') + '<div class="vol"><i></i></div></div></footer>';
+    return h;
+  }
+  function rail(active) {
+    var h = '<div class="rail"><span class="mark">听</span>';
+    h += '<span class="rbtn' + (active === 'home' ? ' on' : '') + '">' + ic('home') + '</span>';
+    h += '<span class="rbtn' + (active === 'album' ? ' on' : '') + '">' + ic('album') + '</span>';
+    h += '<span class="rbtn">' + ic('artist') + '</span>';
+    h += '<span class="rbtn' + (active === 'tracks' ? ' on' : '') + '">' + ic('tracks') + '</span>';
+    h += '<span class="rbtn">' + ic('heart') + '</span>';
+    h += '<span class="rbtn">' + ic('playlist') + '</span>';
+    h += '<span class="rbtn">' + ic('clock') + '</span>';
+    h += '<span class="rbtn sep">' + ic('globe') + '</span>';
+    h += '<span class="rbtn rsp">' + ic('settings') + '</span>';
+    h += '</div>';
+    return h;
+  }
+
+  /* ===== N1 封面墙 ===== */
+  function N1() {
+    var h = '<div class="win wN1">' + rail('album');
+    h += '<div class="cwmain">';
+    h += '<div class="cwtop"><div class="search">' + ic('search') + '<span>搜索专辑、艺术家、曲目…</span></div>';
+    h += '<span class="chip on">专辑</span><span class="chip">艺术家</span><span class="chip">曲目</span><span class="chip">歌单</span>';
+    h += '<div class="cwacts"><button class="btn">排序：添加时间 ↓</button><button class="btn pri">' + ic('play') + '随机漫游</button></div></div>';
+    h += '<div class="cwbody">';
+    h += '<div class="shelf-head">最近添加<span class="cnt">12</span><span class="more">查看全部 →</span></div>';
+    h += '<div class="wall">';
+    ALBUMS.slice(0, 6).forEach(function (a) {
+      h += '<div class="wc' + (a.on ? ' on' : '') + '"><div class="cover" style="background:' + a.bg + '"><span>' + a.ch + '</span></div><div class="wt">' + a.t + '</div><div class="wa">' + a.a + '</div></div>';
+    });
+    h += '</div>';
+    h += '<div class="shelf-head">全部专辑 · A–F<span class="cnt">1,284 张 · 第 1 / 108 页</span><span class="more">按字母浏览 →</span></div>';
+    h += '<div class="wall">';
+    ALBUMS.slice(6, 12).forEach(function (a) {
+      h += '<div class="wc"><div class="cover" style="background:' + a.bg + '"><span>' + a.ch + '</span></div><div class="wt">' + a.t + '</div><div class="wa">' + a.a + '</div></div>';
+    });
+    h += '</div></div></div>' + player() + '</div>';
+    return h;
+  }
+
+  /* ===== N2 四栏工作台 ===== */
+  function N2() {
+    var h = '<div class="win wN2">' + rail('tracks');
+    // browser
+    h += '<aside class="pbrw"><div class="btop"><span>资料库</span><span class="badd">＋</span></div><div class="bsearch">' + ic('search') + '<span>筛选…</span></div>';
+    h += '<div class="bsg">浏览</div>';
+    h += '<div class="brow">' + ic('home') + '<span class="lbl">首页</span></div>';
+    h += '<div class="brow on">' + ic('tracks') + '<span class="lbl">曲目</span><span class="cnt">12,480</span></div>';
+    h += '<div class="brow">' + ic('heart') + '<span class="lbl">收藏</span><span class="cnt">236</span></div>';
+    h += '<div class="brow">' + ic('clock') + '<span class="lbl">最近播放</span></div>';
+    h += '<div class="brow">' + ic('folder') + '<span class="lbl">文件夹</span></div>';
+    h += '<div class="brow">' + ic('globe') + '<span class="lbl">在线音乐</span></div>';
+    h += '<div class="bsg">专辑 · 周杰伦</div>';
+    [['七里香', '#b85a34', '7'], ['叶惠美', '#2f4763', '6', 'on'], ['八度空间', '#3f6d55', '10'], ['魔杰座', '#6b4a7d', '11'], ['我很忙', '#8a6a2f', '10'], ['十一月的萧邦', '#5a3b2e', '12'], ['范特西', '#7b6b4a', '9'], ['跨时代', '#3d4f6a', '11']].forEach(function (b) {
+      h += '<div class="brow' + (b[3] ? ' on' : '') + '"><span class="dot" style="background:' + b[1] + '"></span><span class="lbl">' + b[0] + '</span><span class="cnt">' + b[2] + '</span></div>';
+    });
+    h += '<div class="bfoot"><span>412 位艺术家</span><span>1,284 张专辑</span></div></aside>';
+    // topbar
+    h += '<header class="ptop"><div class="crumb">资料库 <span>/</span> <b>曲目</b> <span>/</span> 全部</div><div class="search">' + ic('search') + '<span>在曲目中搜索…</span></div><div class="tbr"><span>admin</span><span class="av">A</span></div></header>';
+    // main table
+    h += '<main class="pmain"><div class="ph"><h2>曲目</h2><span class="sub">12,480 首 · 892 小时</span><div class="pacts"><button class="btn">筛选</button><button class="btn">导入</button><button class="btn pri">' + ic('play') + '随机播放</button></div></div>';
+    h += '<div class="ptbl"><div class="ptr th"><div class="n">#</div><div>标题</div><div>艺术家</div><div>专辑</div><div class="du" style="text-align:right">时长</div><div style="text-align:center">格式</div><div class="sz" style="text-align:right">大小</div></div>';
+    ROWS.forEach(function (r, i) {
+      h += '<div class="ptr' + (r.play ? ' play' : '') + '"><div class="n">' + (i + 1) + '</div><div class="tt"><span class="mini" style="background:' + r.bg + '"></span>' + (r.play ? '<span class="eq"><i></i><i></i><i></i></span>' : '') + '<b>' + r.t + '</b></div><div class="ar">' + r.ar + '</div><div class="al">' + r.al + '</div><div class="du">' + r.du + '</div><div class="fm">' + r.fm + '</div><div class="sz">' + r.sz + '</div></div>';
+    });
+    h += '</div></main>';
+    // inspector
+    h += '<aside class="pins"><div class="ihead"><div class="icv" style="background:#2f4763">叶</div><div style="min-width:0"><div class="it">晴天</div><div class="is">周杰伦 · 叶惠美</div><div class="ipath">/music/周杰伦/叶惠美/03.flac</div></div></div>';
+    h += '<div class="itabs"><span class="itab on">信息</span><span class="itab">标签</span><span class="itab">歌词</span></div>';
+    h += '<dl class="ikv"><dt>格式</dt><dd>FLAC · 16bit / 44.1kHz</dd><dt>码率</dt><dd class="num">1,411 kbps</dd><dt>大小</dt><dd class="num">36.4 MB</dd><dt>时长</dt><dd class="num">4:29</dd><dt>曲目号</dt><dd class="num">03 / 06</dd><dt>年份</dt><dd class="num">2003</dd><dt>唱片</dt><dd>叶惠美</dd><dt>添加于</dt><dd class="num">2026-12-16 21:04</dd></dl>';
+    h += '<div class="inkbar"><div class="row"><span>音量</span><b>-8.6 LUFS</b></div><div class="row"><span>峰值</span><b>-0.3 dBFS</b></div></div>';
+    h += '<div class="itags"><span class="tagx">流行</span><span class="tagx">华语</span><span class="tagx">2003</span><span class="tagx">周杰伦</span></div>';
+    h += '<div class="iacts"><button class="btn">刮削元数据</button><button class="btn">编辑标签</button><button class="btn">' + ic('heart') + '收藏</button><button class="btn">定位文件</button></div>';
+    h += '</aside>' + player() + '</div>';
+    return h;
+  }
+
+  /* ===== N3 左置播放器 ===== */
+  function N3() {
+    var h = '<div class="win wN3">';
+    h += '<aside class="np"><div class="np-top"><span class="mark" style="background:#7aa7ff;color:#0d1220">听</span><b>听屿</b><em>正在播放</em><span class="np-mini">' + ic('queue') + '</span></div>';
+    h += '<div class="npbody">';
+    h += '<div class="npcv" style="background:#2f4763">叶</div>';
+    h += '<div class="npt">晴天</div><div class="nps">周杰伦 · 叶惠美 · 2003</div>';
+    h += '<div class="npbar"><i></i></div><div class="nptime"><span>1:42</span><span>4:29</span></div>';
+    h += '<div class="npctrls">' + ic('shuffle') + ic('prev') + '<span class="play">' + ic('play') + '</span>' + ic('next') + ic('loop') + '</div>';
+    h += '<div class="npx"><span class="on">' + ic('heart') + '</span><span>' + ic('lyrics') + '</span><span>' + ic('vol') + '</span><span>' + ic('queue') + '</span><span>' + ic('more') + '</span></div>';
+    h += '<div class="npqueue"><div class="nq-h">接下来 · 叶惠美 <span class="num" style="margin-left:auto">6 首</span></div>';
+    [['以父之名', '5:42', '#2f4763', 0], ['懦夫', '3:51', '#2f4763', 0], ['晴天', '4:29', '#2f4763', 1], ['三年二班', '4:43', '#2f4763', 0], ['东风破', '5:15', '#2f4763', 0]].forEach(function (q) {
+      h += '<div class="nq' + (q[3] ? ' on' : '') + '"><span class="qmini" style="background:' + q[2] + '"></span><span class="qt">' + q[0] + '</span><span class="qd">' + q[1] + '</span></div>';
+    });
+    h += '</div></div></aside>';
+    // right
+    h += '<div class="lib"><header class="libtop"><nav class="libnav"><span class="lnav">首页</span><span class="lnav">专辑<span class="c">1,284</span></span><span class="lnav">艺术家</span><span class="lnav on">曲目</span><span class="lnav">收藏</span><span class="lnav">歌单</span><span class="lnav">最近</span><span class="lnav">在线</span></nav><div class="search">' + ic('search') + '<span>搜索…</span></div><div class="tbr" style="margin-left:0"><span class="av">A</span></div></header>';
+    h += '<div class="libmain"><div class="phead"><h2>曲目</h2><span class="sub">资料库 · 共 12,480 首 · 总时长 892 小时</span><div class="pacts"><button class="btn">筛选</button><button class="btn">导入</button><button class="btn pri">' + ic('play') + '随机播放</button></div></div>';
+    h += '<div class="stats3"><div class="stat"><div class="k">曲目</div><div class="v">12,480</div></div><div class="stat"><div class="k">专辑</div><div class="v">1,284</div></div><div class="stat"><div class="k">艺术家</div><div class="v">412</div></div></div>';
+    h += '<div class="tbl"><div class="tr th"><div class="n">#</div><div>标题</div><div>艺术家</div><div>专辑</div><div class="du" style="text-align:right">时长</div><div>格式</div></div>';
+    ROWS.forEach(function (r, i) {
+      h += '<div class="tr' + (r.play ? ' play' : '') + '"><div class="n">' + (i + 1) + '</div><div class="tt"><span class="mini" style="background:' + r.bg + '"></span>' + (r.play ? '<span class="eq"><i></i><i></i><i></i></span>' : '') + '<b>' + r.t + '</b></div><div class="ar">' + r.ar + '</div><div class="al">' + r.al + '</div><div class="du">' + r.du + '</div><div class="fm">' + r.fm + '</div></div>';
+    });
+    h += '</div></div></div></div>';
+    return h;
+  }
+
+  var OPTS = [
+    { id: 'N1', name: '封面墙', tag: 'ICON RAIL + COVER WALL', lead: '最直观、最「唱片架」', desc: '没有文字侧栏，只有 56px 的图标轨；整个主区是一面大封面墙（每张专辑一张方形唱片封套，按「最近添加 / 全部专辑」分组），点封面选中；顶部一排搜索与「专辑 / 艺术家 / 曲目 / 歌单」筛选。底部播放条不变。适合「看着封面挑碟」的浏览方式。', fn: N1 },
+    { id: 'N2', name: '四栏工作台', tag: 'RAIL | BROWSER | TABLE | INSPECTOR', lead: '最像专业管理工具', desc: '图标轨 + 资料库浏览器（导航和专辑列表带小封面、按专辑筛选）+ 中间紧凑曲目表（多了「大小」列）+ 右侧 284px 检查器（封面缩略图、文件信息、码率/峰值、标签、刮削/编辑按钮）。像 Picard / 资料库管理软件：一屏看全「目录树 → 列表 → 详情」。', fn: N2 },
+    { id: 'N3', name: '左置播放器', tag: 'NOW PLAYING CONSOLE + LIBRARY', lead: '播放与浏览一体', desc: '彻底去掉底部播放条：左边 336px 是一条固定的深色「播放台」——大封面、曲名、进度、控制键和「接下来」队列；右边是资料库主体（顶部横向标签导航 + 表格）。听着歌翻库时最顺手，屏幕左下角永远有正在播放的东西。', fn: N3 }
+  ];
+
+  var tabs = document.getElementById('tabs'), wrap = document.getElementById('wrap');
+  OPTS.forEach(function (o, i) {
+    var b = document.createElement('button');
+    b.className = 'tab' + (i === 0 ? ' on' : '');
+    b.textContent = o.id + ' ' + o.name;
+    b.onclick = function () { pick(i); };
+    tabs.appendChild(b);
+    var sec = document.createElement('section');
+    sec.className = 'opt' + (i === 0 ? ' on' : '');
+    sec.innerHTML = '<div class="odesc"><h2>' + o.id + ' · ' + o.name + '</h2><span class="tag">' + o.tag + '</span><span class="lead">' + o.lead + '</span><p>' + o.desc + '</p></div><div class="wlab">LIGHT · 石墨配色（仅示意骨架）</div>' + o.fn();
+    wrap.appendChild(sec);
+  });
+  function pick(i) {
+    var ts = tabs.querySelectorAll('.tab'), os = wrap.querySelectorAll('.opt');
+    for (var k = 0; k < ts.length; k++) ts[k].className = 'tab' + (k === i ? ' on' : '');
+    for (var j = 0; j < os.length; j++) os[j].className = 'opt' + (j === i ? ' on' : '');
+  }
+})();
+</script>
+</body>
+</html>

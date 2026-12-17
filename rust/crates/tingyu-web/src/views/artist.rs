@@ -1,4 +1,4 @@
-//! 艺术家详情页。
+//! 艺术家详情页：紧凑头部 + 专辑网格 + 曲目表。
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -6,11 +6,12 @@ use leptos::task::spawn_local;
 use crate::api::ArtistDetail;
 use crate::components::cards::AlbumCard;
 use crate::components::icons::Icon;
+use crate::components::state_view::{self, StateView};
 use crate::components::tracklist::TrackTable;
 use crate::logic::library;
 use crate::state::store;
 use crate::util::artist_cover;
-use crate::views::{Empty, ErrLine, Spinner};
+use crate::views::Empty;
 
 #[component]
 pub fn ArtistPage(#[prop(into)] id: String) -> impl IntoView {
@@ -20,15 +21,13 @@ pub fn ArtistPage(#[prop(into)] id: String) -> impl IntoView {
     let loading = RwSignal::new(true);
     let tracks = RwSignal::new(Vec::new());
     let id_sv = StoredValue::new(id.clone());
-    // Show 的 children 必须可重复渲染（Fn），id 放 StoredValue 里按需取值（避免 E0525）。
-    let id_play = StoredValue::new(id.clone());
-    // 404 / 数据缺失时：只渲染空态 + 返回，不渲染任何可执行按钮。
     let has_detail = move || detail.get().is_some();
 
     Effect::new(move |_| {
         let _ = s.reload.get();
         let id = id_sv.get_value();
         loading.set(true);
+        err.set(String::new());
         spawn_local(async move {
             match library::artist(&id).await {
                 Ok(v) => {
@@ -47,11 +46,20 @@ pub fn ArtistPage(#[prop(into)] id: String) -> impl IntoView {
             .map(|d| d.artist.name)
             .unwrap_or_else(|| "艺术家".into())
     };
-    let sub = move || {
-        detail
-            .get()
-            .map(|d| format!("{} 张专辑 · {} 首曲目", d.artist.album_count, d.artist.track_count))
-            .unwrap_or_default()
+    let meta = move || match detail.get() {
+        Some(d) => {
+            let a = d.artist;
+            let mut parts: Vec<AnyView> = Vec::new();
+            parts.push(view! { <span>{format!("{} 张专辑", a.album_count)}</span> }.into_any());
+            parts.push(
+                view! { <span>{format!("{} 首曲目", a.track_count)}</span> }.into_any(),
+            );
+            if !a.cover_key.is_empty() {
+                // cover_key 只用于拼封面地址，元数据行不直接展示它。
+            }
+            parts.into_iter().collect_view().into_any()
+        }
+        None => ().into_any(),
     };
     let cover = move || {
         detail
@@ -70,56 +78,71 @@ pub fn ArtistPage(#[prop(into)] id: String) -> impl IntoView {
             })
             .unwrap_or_default()
     };
+    let album_count = Signal::derive(move || detail.get().map(|d| d.albums.len()).unwrap_or(0));
+    let track_count = Signal::derive(move || tracks.get().len());
+    let has_detail_sig = Signal::derive(move || if has_detail() { 1 } else { 0 });
+    let retry = Callback::new(move |_| s.reload.update(|n| *n += 1));
+    let vs = state_view::derive_state(loading, err, has_detail_sig, "没有找到这位艺术家", retry);
 
     view! {
         <div class="ty-page">
-            <div class="ty-hero">
-                <div class="ty-hero-cover round">
-                    <img src=cover alt="" />
-                </div>
-                <div class="ty-hero-body">
-                    <p class="eyebrow">"艺术家"</p>
-                    <h1>{name}</h1>
-                    <p class="dim">{sub}</p>
-                    <Show when=has_detail fallback=|| ()>
-                        <div class="ty-actions">
-                            <button class="ty-btn" on:click=move |_| library::play_artist(s, id_play.get_value())>
+            <div class="wb-l-crumbs">
+                <a class="wb-l-back" href="#/artists">
+                    <Icon name="i-arrow-left" />
+                    <span>"艺术家"</span>
+                </a>
+            </div>
+            <StateView state=vs rows=6 />
+            <Show when=move || has_detail() fallback=|| ()>
+                <header class="wb-l-hero">
+                    <div class="wb-l-hero-cover">
+                        <Show
+                            when=move || !cover().is_empty()
+                            fallback=move || view! { <Icon name="i-artist" /> }
+                        >
+                            <img src=cover alt="" />
+                        </Show>
+                    </div>
+                    <div class="wb-l-hero-body">
+                        <p class="wb-l-eyebrow">"艺术家"</p>
+                        <h1>{name}</h1>
+                        <p class="wb-l-meta">{meta}</p>
+                        <div class="wb-l-hero-actions">
+                            <button
+                                class="ty-btn primary"
+                                on:click=move |_| {
+                                    let list = tracks.get_untracked();
+                                    library::play(s, list, 0);
+                                }
+                            >
                                 <Icon name="i-play" />
                                 "播放全部"
                             </button>
                         </div>
-                    </Show>
-                </div>
-            </div>
-            <Show
-                when=move || !loading.get() && !has_detail() && !err.get().is_empty()
-                fallback=move || view! { <ErrLine err=err /> }
-            >
-                <div class="empty">
-                    <p class="hint">{move || err.get()}</p>
-                    <a class="ty-btn ghost" href="#/artists">"返回艺术家列表"</a>
-                </div>
-            </Show>
-            <Show when=move || loading.get() fallback=|| ()>
-                <Spinner />
-            </Show>
-            <section class="ty-sec">
-                <div class="ty-sec-head">
-                    <h2>"专辑"</h2>
-                </div>
-                <div class="grid-cards">{albums}</div>
-            </section>
-            <section class="ty-sec">
-                <div class="ty-sec-head">
-                    <h2>"曲目"</h2>
-                </div>
-                <Show
-                    when=move || !tracks.get().is_empty()
-                    fallback=|| view! { <Empty text="没有曲目" /> }
-                >
-                    <TrackTable tracks=tracks />
+                    </div>
+                </header>
+                <Show when=move || { album_count.get() > 0 } fallback=|| ()>
+                    <section class="ty-sec">
+                        <div class="ty-sec-head">
+                            <h2>"专辑"</h2>
+                            <span class="wb-l-count">{move || format!("{} 张", album_count.get())}</span>
+                        </div>
+                        <div class="grid-cards">{albums}</div>
+                    </section>
                 </Show>
-            </section>
+                <section class="ty-sec">
+                    <div class="ty-sec-head">
+                        <h2>"曲目"</h2>
+                        <span class="wb-l-count">{move || format!("{} 首", track_count.get())}</span>
+                    </div>
+                    <Show
+                        when=move || { track_count.get() > 0 }
+                        fallback=|| view! { <Empty text="没有曲目" /> }
+                    >
+                        <TrackTable tracks=tracks />
+                    </Show>
+                </section>
+            </Show>
         </div>
     }
 }

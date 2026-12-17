@@ -1,25 +1,59 @@
-//! 根组件与布局壳：侧栏 / 顶栏 / 主区 / 播放条 / 抽屉 / 全局弹层。
+//! 根组件与布局壳：四栏工作台（DESIGN.md §7）。
+//!
+//! ```text
+//! ┌────┬──────────┬───────────────────────────────┬───────────────┐
+//! │ 48 │ 216      │ 顶栏 44px（面包屑 · 搜索 · 用户）│               │
+//! │rail│ browse   ├───────────────────────────────┤  inspector    │
+//! │图标│ 资料库导航 │ 主区（根内容滚动）               │  284px        │
+//! │    │ + 专辑列表 │                               │  正在播放      │
+//! ├────┴──────────┴───────────────────────────────┴───────────────┤
+//! │ 播放条 64px（fixed，left = 48 + 216）                             │
+//! └───────────────────────────────────────────────────────────────┘
+//! ```
+//!
+//! - 侧栏只放图标（32×32，title + aria-label 作提示），资料库导航与其计数移到
+//!   browse 栏；管理员段仅在 `s.admin` 为真时渲染，普通用户看不到任何管理痕迹。
+//! - 顶栏：面包屑（父 / 当前）+ 全局搜索 + 用户区。
+//! - 检查器：`components::inspector::Inspector`。
 
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
+use crate::api;
 use crate::components::dialog::DialogHost;
 use crate::components::drawers::{LyricsDrawer, QueueDrawer};
 use crate::components::icons::{BrandDot, Icon};
+use crate::components::inspector::Inspector;
 use crate::components::player_bar::PlayerBar;
 use crate::components::toast::Toast;
 use crate::router::{admin_only, nav_key, Route};
 use crate::state::{store, Auth, Store};
 use crate::theme;
-use crate::util::navigate;
+use crate::util::{self, navigate};
 use crate::views;
 
-/// 侧栏导航项：(路由, 图标, 文案, 仅管理员)
-///
-/// 「仅管理员」的口径见 `router::admin_only`：改库 / 动磁盘 / 调在线源 / 看服务端
-/// 日志的页面归管理，纯播放与浏览（首页…在线搜索）归所有人。普通用户的侧栏里
-/// 不会出现任何管理痕迹（连分组标题都不渲染）。
-const NAV: &[(&str, &str, &str, bool)] = &[
+/// 左侧 rail：常驻快捷入口（图标按钮）。
+const RAIL_QUICK: &[(&str, &str, &str)] = &[
+    ("#/home", "i-home", "首页"),
+    ("#/albums", "i-album", "专辑"),
+    ("#/artists", "i-artist", "艺术家"),
+    ("#/tracks", "i-music", "曲目"),
+    ("#/favorites", "i-heart", "收藏"),
+    ("#/playlists", "i-queue", "歌单"),
+    ("#/online", "i-cloud", "在线"),
+];
+
+/// rail 下段：仅管理员可见。
+const RAIL_ADMIN: &[(&str, &str, &str)] = &[
+    ("#/folders", "i-folder", "文件夹"),
+    ("#/scrape", "i-sparkle", "刮削"),
+    ("#/downloads", "i-download", "下载"),
+    ("#/logs", "i-log", "日志"),
+    ("#/settings", "i-settings", "设置"),
+];
+
+/// 资料库分组导航项：(路由, 图标, 文案, 仅管理员)
+const NAV_LIB: &[(&str, &str, &str, bool)] = &[
     ("#/home", "i-home", "首页", false),
     ("#/albums", "i-album", "专辑", false),
     ("#/artists", "i-artist", "艺术家", false),
@@ -27,13 +61,22 @@ const NAV: &[(&str, &str, &str, bool)] = &[
     ("#/favorites", "i-heart", "收藏", false),
     ("#/playlists", "i-queue", "歌单", false),
     ("#/history", "i-history", "最近播放", false),
-    ("#/online", "i-cloud", "在线", false),
     ("#/folders", "i-folder", "文件夹", true),
+];
+
+/// 在线分组导航项
+const NAV_ONLINE: &[(&str, &str, &str, bool)] = &[("#/online", "i-cloud", "在线", false)];
+
+/// 管理分组导航项（仅管理员段可见）
+const NAV_ADMIN: &[(&str, &str, &str, bool)] = &[
     ("#/scrape", "i-sparkle", "刮削", true),
     ("#/downloads", "i-download", "下载", true),
     ("#/logs", "i-log", "日志", true),
     ("#/settings", "i-settings", "设置", true),
 ];
+
+/// 侧栏数量信号：(曲目数, 专辑数, 艺术家数)；未加载 / 失败时为 None。
+type NavCounts = RwSignal<Option<(i64, i64, i64)>>;
 
 #[component]
 pub fn App() -> impl IntoView {
@@ -45,6 +88,22 @@ pub fn App() -> impl IntoView {
     // 不再从 `user` 是否有值推断——那会让「还没判定完」被当成「未登录」，
     // 刷新时先画登录页再切主界面（闪一下）。
     let logged = move || s.auth.get() == Auth::LoggedIn;
+
+    // 侧栏计数：登录后拉一次 /api/stats，s.reload 变化（入库 / 删除 / 刮削等）后刷新。
+    // 失败静默——计数只是辅助信息，不弹 toast、不写任何错误态。
+    let counts: NavCounts = RwSignal::new(None);
+    Effect::new(move |_| {
+        let _ = s.reload.get();
+        if s.auth.get() != Auth::LoggedIn {
+            counts.set(None);
+            return;
+        }
+        leptos::task::spawn_local(async move {
+            if let Ok(st) = api::stats().await {
+                counts.set(Some((st.tracks, st.albums, st.artists)));
+            }
+        });
+    });
 
     // 非管理员手敲管理类 hash（`#/settings`、`#/logs` …）：踢回首页并提示一次。
     // 必须等登录态判定完成（`/api/auth/me` 已给结论）再判，否则管理员深链会在
@@ -61,11 +120,7 @@ pub fn App() -> impl IntoView {
     });
 
     // 顶栏「滚动后加阴影」：监听 .ty-main 的 scroll（被动 + 100ms 节流）。
-    // 用自由函数而不是在 view! 里直接 dyn_into —— 事件处理器纯净性闸门
-    // (tools/verify/probe_purity_check.py) 禁止在视图宏里做 DOM 类型转换。
     let scrolled = RwSignal::new(false);
-    // 必须用 Copy 的 `RwSignal` 而不是 `Rc<Cell<f64>>`：外层 `<Show>` 的 children
-    // 要求 `Fn`，move 一个 Rc 进去就成了 `FnOnce`（E0525），且 Rc 不是 Send/Sync。
     let last_ms = RwSignal::new(0.0f64);
     // 路由变化回到内容区顶部：.ty-main 是滚动容器，不 reset 会让新页面停在半腰
     let main_ref = NodeRef::<leptos::html::Main>::new();
@@ -94,55 +149,74 @@ pub fn App() -> impl IntoView {
             class:side-open=move || s.sidebar.get()
             class:now-open=move || matches!(s.route.get(), Route::Now)
         >
-            <aside class="ty-rail">
-                <a class="ty-brand" href="#/home" on:click=move |_| s.sidebar.set(false)>
-                    <BrandDot />
-                    <span class="ty-brand-txt">"听屿"</span>
-                </a>
-                <nav class="ty-nav">
-                    {NAV
+            // ---- 1. rail：48px 图标栏 ------------------------------------
+            <nav class="ty-rail" aria-label="主导航">
+                <div class="ty-rail-head">
+                    <a
+                        class="ty-brand"
+                        href="#/home"
+                        title="听屿 · 音乐库"
+                        aria-label="听屿 · 音乐库"
+                        on:click=move |_| s.sidebar.set(false)
+                    >
+                        <BrandDot />
+                    </a>
+                </div>
+                <div class="ty-rail-nav">
+                    {RAIL_QUICK
                         .iter()
-                        .filter(|(_, _, _, admin)| !*admin)
-                        .map(|(href, icon, label, _)| nav_item(*href, *icon, *label, s))
+                        .map(|(href, icon, label)| rail_item(*href, *icon, *label, s))
                         .collect_view()}
                     <Show when=move || s.admin.get()>
-                        <div class="ty-nav-sep">"管理"</div>
-                        {NAV
+                        <div class="ty-rail-sep" aria-hidden="true"></div>
+                        {RAIL_ADMIN
                             .iter()
-                            .filter(|(_, _, _, admin)| *admin)
-                            .map(|(href, icon, label, _)| nav_item(*href, *icon, *label, s))
+                            .map(|(href, icon, label)| rail_item(*href, *icon, *label, s))
                             .collect_view()}
                     </Show>
-                </nav>
+                </div>
                 <div class="ty-rail-foot">
                     <button
-                        class="ty-nav-item as-btn"
+                        class="ty-rail-item as-btn"
                         on:click=move |_| {
                             theme_label.set(theme::cycle());
                         }
                         title=move || format!("{}（点击切换）", theme_label.get())
                         aria-label=move || theme_label.get()
                     >
-                        <Icon name="i-theme-auto" />
-                        <span>{move || theme_label.get()}</span>
+                        {move || {
+                            let name = theme_icon(theme_label.get());
+                            view! { <Icon name=name /> }
+                        }}
                     </button>
                 </div>
-            </aside>
+            </nav>
 
+            // ---- 2. browse：216px 资料库导航 + 专辑列表 -------------------
+            <Browse s=s counts=counts />
+
+            // ---- 3. top：44px 面包屑 + 搜索 + 用户区 -----------------------
             <header class="ty-top" class:scrolled=move || scrolled.get()>
                 <button
                     class="icon-btn ty-burger"
                     title="菜单"
+                    aria-label="打开资料库导航"
                     on:click=move |_| s.sidebar.update(|v| *v = !*v)
                 >
                     <Icon name="i-menu" />
                 </button>
+                <div class="ty-crumbs" aria-label="当前位置">
+                    <span class="ty-crumb-parent">{move || crumb(&s.route.get()).0}</span>
+                    <span class="ty-crumb-sep" aria-hidden="true">"/"</span>
+                    <span class="ty-crumb-cur">{move || crumb(&s.route.get()).1}</span>
+                </div>
                 <SearchBox />
                 <div class="ty-top-right">
                     <UserMenu />
                 </div>
             </header>
 
+            // ---- 4. main：主区 ---------------------------------------------
             <main
                 class="ty-main"
                 node_ref=main_ref
@@ -152,6 +226,9 @@ pub fn App() -> impl IntoView {
                     <Router s=s />
                 </Show>
             </main>
+
+            // ---- 5. inspector：284px 正在播放检查器 -------------------------
+            <Inspector />
 
             <PlayerBar />
             <LyricsDrawer />
@@ -169,7 +246,253 @@ pub fn App() -> impl IntoView {
     }
 }
 
-/// `.ty-main` 滚动回调：离顶超过 4px 就给顶栏加 `.scrolled`（阴影），
+/// rail 图标按钮：`title` + `aria-label` 作提示，`.on` 跟随 `router::nav_key`。
+fn rail_item(
+    href: &'static str,
+    icon: &'static str,
+    label: &'static str,
+    s: Store,
+) -> impl IntoView {
+    view! {
+        <a
+            class="ty-rail-item"
+            class:on=move || nav_key(&s.route.get()) == href
+            href=href
+            title=label
+            aria-label=label
+            on:click=move |_| s.sidebar.set(false)
+        >
+            <Icon name=icon />
+        </a>
+    }
+}
+
+/// 主题按钮图标：按 `theme::label()` 当前人话选图标。
+fn theme_icon(label: &str) -> &'static str {
+    if label.contains("深色") {
+        "i-theme-dark"
+    } else if label.contains("浅色") {
+        "i-theme-light"
+    } else {
+        "i-theme-auto"
+    }
+}
+
+/// 顶栏面包屑：`(父级, 当前页标题)`。
+fn crumb(r: &Route) -> (&'static str, String) {
+    match r {
+        Route::Home => ("资料库", "首页".into()),
+        Route::Now => ("播放", "正在播放".into()),
+        Route::Albums => ("资料库", "专辑".into()),
+        Route::AlbumsRecent => ("资料库", "最近添加".into()),
+        Route::Artists => ("资料库", "艺术家".into()),
+        Route::Genres => ("资料库", "风格".into()),
+        Route::Tracks => ("资料库", "曲目".into()),
+        Route::Favorites => ("资料库", "收藏".into()),
+        Route::History => ("资料库", "最近播放".into()),
+        Route::Folders { .. } => ("资料库", "文件夹".into()),
+        Route::Scrape => ("管理", "刮削".into()),
+        Route::Online => ("在线", "搜索".into()),
+        Route::OnlinePlaylist { .. } => ("在线", "歌单".into()),
+        Route::Settings(_) => ("管理", "设置".into()),
+        Route::Downloads => ("管理", "下载".into()),
+        Route::Logs => ("管理", "日志".into()),
+        Route::Album(_) => ("资料库", "专辑".into()),
+        Route::Artist(_) => ("资料库", "艺术家".into()),
+        Route::Playlists => ("资料库", "歌单".into()),
+        Route::Playlist(_) => ("资料库", "歌单".into()),
+        Route::Search(_) => ("资料库", "搜索".into()),
+    }
+}
+
+/// browse 栏：资料库导航（带计数）+ 专辑分节（可筛选，前 60 张）+ 底部统计。
+#[component]
+fn Browse(s: Store, counts: NavCounts) -> impl IntoView {
+    let filter = RwSignal::new(String::new());
+    // None = 加载中 / 失败；Some(Ok(list)) = 已排序的全量列表。
+    let albums: RwSignal<Option<Result<Vec<api::Album>, ()>>> = RwSignal::new(None);
+    Effect::new(move |_| {
+        let _ = s.reload.get();
+        if s.auth.get() != Auth::LoggedIn {
+            albums.set(None);
+            return;
+        }
+        leptos::task::spawn_local(async move {
+            let r = api::albums("").await.map(|l| {
+                let mut items = l.items;
+                items.sort_by(|a, b| {
+                    a.name
+                        .to_lowercase()
+                        .cmp(&b.name.to_lowercase())
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                items
+            });
+            albums.set(Some(r.map_err(|_| ())));
+        });
+    });
+
+    let rows = move || {
+        match albums.get() {
+            None => view! { <div class="ty-browse-empty">"正在加载专辑…"</div> }.into_any(),
+            Some(Err(())) => {
+                view! { <div class="ty-browse-empty">"专辑列表加载失败"</div> }.into_any()
+            }
+            Some(Ok(list)) => {
+                let f = filter.get().trim().to_lowercase();
+                let mut shown: Vec<api::Album> = list
+                    .iter()
+                    .filter(|a| f.is_empty() || a.name.to_lowercase().contains(&f))
+                    .cloned()
+                    .collect();
+                if shown.is_empty() {
+                    let msg = if list.is_empty() {
+                        "曲库还没有专辑"
+                    } else {
+                        "没有匹配的专辑"
+                    };
+                    return view! { <div class="ty-browse-empty">{msg}</div> }.into_any();
+                }
+                shown.truncate(60);
+                shown
+                    .into_iter()
+                    .map(|a| browse_album_row(a, s))
+                    .collect_view()
+                    .into_any()
+            }
+        }
+    };
+
+    let album_count = move || match albums.get() {
+        Some(Ok(list)) => list.len().to_string(),
+        _ => "—".to_string(),
+    };
+    let foot = move || match counts.get() {
+        Some(c) => format!("{} 首 · {} 张专辑", c.0, c.1),
+        None => String::new(),
+    };
+
+    view! {
+        <aside class="ty-browse" aria-label="资料库浏览器">
+            <div class="ty-browse-head">
+                <span class="ty-browse-title">"资料库"</span>
+            </div>
+            <div class="ty-browse-filter">
+                <Icon name="i-search" />
+                <input
+                    type="search"
+                    placeholder="筛选专辑"
+                    aria-label="筛选专辑"
+                    prop:value=move || filter.get()
+                    on:input=move |ev| filter.set(event_target_value(&ev))
+                />
+            </div>
+            <nav class="ty-nav ty-browse-nav" aria-label="资料库导航">
+                <div class="ty-nav-group">
+                    <div class="ty-nav-title">"资料库"</div>
+                    {NAV_LIB
+                        .iter()
+                        .filter(|(_, _, _, admin)| !*admin)
+                        .map(|(href, icon, label, _)| match *href {
+                            "#/albums" => nav_item_count(
+                                *href,
+                                *icon,
+                                *label,
+                                s,
+                                counts,
+                                |c| c.1,
+                            )
+                            .into_any(),
+                            "#/artists" => nav_item_count(
+                                *href,
+                                *icon,
+                                *label,
+                                s,
+                                counts,
+                                |c| c.2,
+                            )
+                            .into_any(),
+                            "#/tracks" => nav_item_count(
+                                *href,
+                                *icon,
+                                *label,
+                                s,
+                                counts,
+                                |c| c.0,
+                            )
+                            .into_any(),
+                            _ => nav_item(*href, *icon, *label, s).into_any(),
+                        })
+                        .collect_view()}
+                    <Show when=move || s.admin.get()>
+                        {NAV_LIB
+                            .iter()
+                            .filter(|(_, _, _, admin)| *admin)
+                            .map(|(href, icon, label, _)| nav_item(*href, *icon, *label, s))
+                            .collect_view()}
+                    </Show>
+                </div>
+                <div class="ty-nav-group">
+                    <div class="ty-nav-title">"在线"</div>
+                    {NAV_ONLINE
+                        .iter()
+                        .map(|(href, icon, label, _)| nav_item(*href, *icon, *label, s))
+                        .collect_view()}
+                </div>
+                <Show when=move || s.admin.get()>
+                    <div class="ty-nav-group">
+                        <div class="ty-nav-title">"管理"</div>
+                        {NAV_ADMIN
+                            .iter()
+                            .map(|(href, icon, label, _)| nav_item(*href, *icon, *label, s))
+                            .collect_view()}
+                    </div>
+                </Show>
+            </nav>
+            <div class="ty-browse-sec">
+                <span class="ty-browse-sec-t">"专辑"</span>
+                <span class="ty-browse-sec-n">{album_count}</span>
+            </div>
+            <div class="ty-browse-albums">{rows}</div>
+            <div class="ty-browse-foot">{foot}</div>
+        </aside>
+    }
+}
+
+/// browse 专辑行：14px 封面 + 名称 + 右侧曲目数，点击跳 `#/album/{id}` 并收起窄屏抽屉。
+fn browse_album_row(a: api::Album, s: Store) -> impl IntoView {
+    let href = format!("#/album/{}", util::enc(&a.id));
+    let name = a.name.clone();
+    let title = if a.name.trim().is_empty() {
+        "未命名专辑".to_string()
+    } else {
+        a.name.clone()
+    };
+    let cov = util::album_cover(&a);
+    let n = a.track_count;
+    let on_id = a.id.clone();
+    let has_cover = !cov.is_empty();
+    view! {
+        <a
+            class="ty-browse-album"
+            class:on=move || matches!(s.route.get(), Route::Album(ref x) if *x == on_id)
+            href=href
+            title=title
+            on:click=move |_| s.sidebar.set(false)
+        >
+            <span class="ty-browse-cov">
+                {has_cover
+                    .then(|| view! { <img src=cov.clone() alt="" loading="lazy" /> })}
+                {(!has_cover)
+                    .then(|| view! { <Icon name="i-album" /> })}
+            </span>
+            <span class="ty-browse-name">{name}</span>
+            <span class="ty-browse-n">{n}</span>
+        </a>
+    }
+}
+
+/// 普通导航项。
 fn nav_item(href: &'static str, icon: &'static str, label: &'static str, s: Store) -> impl IntoView {
     view! {
         <a
@@ -179,12 +502,49 @@ fn nav_item(href: &'static str, icon: &'static str, label: &'static str, s: Stor
             on:click=move |_| s.sidebar.set(false)
         >
             <Icon name=icon />
-            <span>{label}</span>
+            <span class="ty-nav-txt">{label}</span>
         </a>
     }
 }
 
-/// `.ty-main` 滚动回调：离顶超过 4px 就给顶栏加 `.scrolled`（阴影），
+/// 带右侧计数的导航项（曲目 / 专辑 / 艺术家）。
+fn nav_item_count(
+    href: &'static str,
+    icon: &'static str,
+    label: &'static str,
+    s: Store,
+    counts: NavCounts,
+    pick: fn((i64, i64, i64)) -> i64,
+) -> impl IntoView {
+    let num = move || counts.get().map(|c| fmt_count(pick(c)));
+    view! {
+        <a
+            class="ty-nav-item"
+            class:on=move || nav_key(&s.route.get()) == href
+            href=href
+            on:click=move |_| s.sidebar.set(false)
+        >
+            <Icon name=icon />
+            <span class="ty-nav-txt">{label}</span>
+            <Show when=move || num().is_some() fallback=|| ()>
+                <span class="ty-nav-count">{move || num().unwrap_or_default()}</span>
+            </Show>
+        </a>
+    }
+}
+
+/// 计数显示：四位数起压成 `1.2k` / `12.3k`，百万起 `1.2M`，保持侧栏一行不溢出。
+fn fmt_count(n: i64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+/// `.ty-main` 滚动回调：离顶超过 4px 就给顶栏加 `.scrolled`，
 /// 100ms 节流避免每帧写信号。放在视图宏外，闸门允许。
 fn on_main_scroll(ev: &web_sys::Event, out: RwSignal<bool>, last: RwSignal<f64>) {
     let now = js_sys::Date::now();
@@ -261,6 +621,7 @@ fn SearchBox() -> impl IntoView {
             <input
                 type="search"
                 placeholder="搜索曲目 / 专辑 / 艺术家"
+                aria-label="搜索曲目、专辑或艺术家"
                 prop:value=move || q.get()
                 on:input=move |ev| q.set(event_target_value(&ev))
                 on:focus=move |_| {

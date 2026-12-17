@@ -5,6 +5,7 @@ pub mod pager;
 pub mod play_info;
 pub mod drawers;
 pub mod highlight;
+pub mod inspector;
 pub mod player_bar;
 pub mod state_view;
 pub mod toast;

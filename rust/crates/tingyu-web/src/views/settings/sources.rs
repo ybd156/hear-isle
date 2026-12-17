@@ -19,11 +19,13 @@ use crate::components::icons::Icon;
 use crate::logic::settings as settings_logic;
 use crate::state::store;
 use crate::views::settings::{patch, select_options};
-use crate::views::{ErrLine, Spinner};
+use crate::views::{ErrLine, PageHead, Spinner};
 
 /// 试听音质（t161）：服务端 `previewQuality` 只收 `auto` / `320k` / `128k`。
 const PREVIEW_QUALITIES: &[(&str, &str)] = &[
     ("auto", "自动（按音源可用）"),
+    ("flac24bit", "Hi-Res 24bit（如有）"),
+    ("flac", "无损 FLAC（如有）"),
     ("320k", "320k"),
     ("128k", "128k"),
 ];
@@ -392,12 +394,15 @@ pub fn Sources() -> impl IntoView {
                 />
                 <span class="lxs-policy-head">
                     <b>{title}</b>
+                    <span class="lxs-switch" aria-hidden="true"><i></i></span>
+                </span>
+                <span class="lxs-policy-desc">{desc}</span>
+                <span class="lxs-policy-foot">
                     <span class="lxs-policy-state">
                         {move || if on() { "已开启" } else { "关闭" }}
                     </span>
+                    <code class="lxs-policy-key">{key}</code>
                 </span>
-                <span class="lxs-policy-desc">{desc}</span>
-                <span class="lxs-policy-key">{key}</span>
             </label>
         }
         .into_any()
@@ -457,7 +462,7 @@ pub fn Sources() -> impl IntoView {
                                             <span class="lxs-mono">{url.clone()}</span>
                                             <button
                                                 type="button"
-                                                class="lxs-link"
+                                                class="ty-link-btn lxs-link"
                                                 on:click=move |_| {
                                                     crate::util::copy_text(&url_sv.get_value())
                                                 }
@@ -466,39 +471,39 @@ pub fn Sources() -> impl IntoView {
                                             </button>
                                         </div>
                                     </Show>
-                                    <div class="lxs-script-srcs">
-                                        {flags
-                                            .into_iter()
-                                            .map(|(src, on)| {
-                                                let src2 = src.clone();
-                                                let id = id_sv.get_value();
-                                                view! {
-                                                    <button
-                                                        type="button"
-                                                        class="lxs-chip"
-                                                        class:active=on
-                                                        title=src2.clone()
-                                                        on:click=move |_| {
-                                                            let src = src2.clone();
-                                                            let id = id.clone();
-                                                            spawn_local(async move {
-                                                                let _ = api::lx_enable(&id, &src, !on).await;
-                                                            });
-                                                            s.reload.update(|n| *n += 1);
-                                                        }
-                                                    >
-                                                        {crate::source::label(&src)}
-                                                    </button>
-                                                }
-                                            })
-                                            .collect_view()}
-                                    </div>
+                                </div>
+                                <div class="lxs-script-srcs">
+                                    {flags
+                                        .into_iter()
+                                        .map(|(src, on)| {
+                                            let src2 = src.clone();
+                                            let id = id_sv.get_value();
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class="ty-chip lxs-chip"
+                                                    class:active=on
+                                                    title=src2.clone()
+                                                    on:click=move |_| {
+                                                        let src = src2.clone();
+                                                        let id = id.clone();
+                                                        spawn_local(async move {
+                                                            let _ = api::lx_enable(&id, &src, !on).await;
+                                                        });
+                                                        s.reload.update(|n| *n += 1);
+                                                    }
+                                                >
+                                                    {crate::source::label(&src)}
+                                                </button>
+                                            }
+                                        })
+                                        .collect_view()}
                                 </div>
                                 <div class="lxs-script-ops">
                                     <Show when=move || has_url fallback=|| ()>
                                         <button
                                             type="button"
-                                            class="lxs-icon"
+                                            class="ty-icon-btn lxs-icon"
                                             title="从来源地址更新这个脚本"
                                             aria-label="更新脚本"
                                             disabled=move || busy.get()
@@ -527,7 +532,7 @@ pub fn Sources() -> impl IntoView {
                                     </Show>
                                     <button
                                         type="button"
-                                        class="lxs-icon lxs-icon--danger"
+                                        class="ty-icon-btn lxs-icon lxs-icon--danger"
                                         title="删除脚本"
                                         aria-label="删除脚本"
                                         on:click=move |_| {
@@ -962,6 +967,7 @@ pub fn Sources() -> impl IntoView {
                         StoredValue::new(on.iter().map(|s| s.id.clone()).collect::<Vec<_>>());
                     let key_sv = StoredValue::new(key.clone());
                     let key_en = StoredValue::new(key.clone());
+                    let key_off = StoredValue::new(key.clone());
                     let run_len = on.len();
 
                     let runners = on
@@ -1002,6 +1008,8 @@ pub fn Sources() -> impl IntoView {
                             );
                             let name_up = format!("{name} 上移");
                             let name_down = format!("{name} 下移");
+                            let name_off = format!("停用 {name}");
+                            let id_off = StoredValue::new(sc.id.clone());
                             view! {
                                 <li
                                     class="lxs-runner"
@@ -1090,6 +1098,27 @@ pub fn Sources() -> impl IntoView {
                                         >
                                             <span aria-hidden="true">"↓"</span>
                                         </button>
+                                        <button
+                                            type="button"
+                                            class="lxs-move lxs-move--off"
+                                            title="停用（移出跑道，可在下方重新启用）"
+                                            aria-label=name_off
+                                            on:click=move |_| {
+                                                let id = id_off.get_value();
+                                                let k = key_off.get_value();
+                                                spawn_local(async move {
+                                                    match api::lx_enable(&id, &k, false).await {
+                                                        Ok(_) => {
+                                                            s.reload.update(|n| *n += 1);
+                                                            fetch_routing();
+                                                        }
+                                                        Err(e) => crate::state::toast_err(&e),
+                                                    }
+                                                });
+                                            }
+                                        >
+                                            "停用"
+                                        </button>
                                     </div>
                                 </li>
                             }
@@ -1111,7 +1140,7 @@ pub fn Sources() -> impl IntoView {
                                     view! {
                                         <button
                                             type="button"
-                                            class="lxs-idle-chip"
+                                            class="ty-chip lxs-idle-chip"
                                             title=tip
                                             on:click=move |_| {
                                                 let id = id_sv.get_value();
@@ -1172,101 +1201,44 @@ pub fn Sources() -> impl IntoView {
     };
 
     view! {
-        <div class="lxs">
+        <div class="ty-page lxs">
+            <PageHead
+                title="在线源与取链策略"
+                sub="内置原生解析与 LX 自定义脚本谁先谁后、失败了怎么换人；改动即时保存并生效。"
+            />
             <ErrLine err=err />
             // 只在首次还没有数据时显示整页 Spinner；后台刷新不清空内容、不闪。
             <Show when=move || loading.get() && resp.get().is_none() fallback=|| ()>
                 <Spinner />
             </Show>
 
-            // ============ 冷开场：调度总览 ============
-            <header class="lxs-hero">
-                <div class="lxs-hero-top">
-                    <span class="lxs-kicker">"SOURCE ROUTER · 在线源"</span>
-                    <span class="lxs-live">
-                        <i class="lxs-live-dot"></i>
-                        "实时"
-                    </span>
+            // 读数条：四格统计（沿用 .ty-stat-row）
+            <div class="ty-stat-row lxs-stats">
+                <div class="ty-stat">
+                    <b class="num">{move || total_scripts().to_string()}</b>
+                    <span class="lbl">"已装脚本"</span>
                 </div>
-                <h1 class="lxs-title">"取链调度台"</h1>
-                <p class="lxs-lede">
-                    "一首在线歌曲能不能播，取决于播放地址从谁那里来。先问谁、失败了怎么换人，都在这一页。"
-                </p>
-
-                // 签名时刻：策略读谱 —— 原生解析与 LX 脚本谁站前面，一眼可见。
-                <div class="lxs-score" class:lxs-score--flip=move || lx_first() && !lx_only()>
-                    <div
-                        class="lxs-station"
-                        class:lxs-station--off=move || lx_only()
-                        class:lxs-station--on=move || !lx_only()
-                    >
-                        <span class="lxs-station-tag">
-                            {move || if lx_only() {
-                                "停用"
-                            } else if lx_first() {
-                                "回退"
-                            } else {
-                                "先试"
-                            }}
-                        </span>
-                        <b>"内置原生解析"</b>
-                        <span class="lxs-station-desc">
-                            "网易云 · QQ · 酷我 · 酷狗 · 咪咕 直连接口"
-                        </span>
-                    </div>
-                    <span class="lxs-arrow" aria-hidden="true"></span>
-                    <div
-                        class="lxs-station"
-                        class:lxs-station--on=move || lx_first() || lx_only()
-                    >
-                        <span class="lxs-station-tag">
-                            {move || if lx_only() {
-                                "唯一"
-                            } else if lx_first() {
-                                "先试"
-                            } else {
-                                "回退"
-                            }}
-                        </span>
-                        <b>"LX 自定义脚本"</b>
-                        <span class="lxs-station-desc">
-                            {move || format!(
-                                "已装 {} 个 · 启用 {} 个",
-                                total_scripts(),
-                                enabled_total()
-                            )}
-                        </span>
-                    </div>
+                <div class="ty-stat">
+                    <b class="num">{move || enabled_total().to_string()}</b>
+                    <span class="lbl">"已启用"</span>
                 </div>
-
-                <dl class="lxs-kpis">
-                    <div class="lxs-kpi">
-                        <dt>"已装脚本"</dt>
-                        <dd>{move || total_scripts().to_string()}</dd>
-                    </div>
-                    <div class="lxs-kpi">
-                        <dt>"已启用"</dt>
-                        <dd>{move || enabled_total().to_string()}</dd>
-                    </div>
-                    <div class="lxs-kpi">
-                        <dt>"覆盖平台"</dt>
-                        <dd>{move || platform_total().to_string()}</dd>
-                    </div>
-                    <div class="lxs-kpi">
-                        <dt>"脚本宿主"</dt>
-                        <dd class="lxs-kpi-text">{move || host_text()}</dd>
-                    </div>
-                </dl>
-            </header>
+                <div class="ty-stat">
+                    <b class="num">{move || platform_total().to_string()}</b>
+                    <span class="lbl">"覆盖平台"</span>
+                </div>
+                <div class="ty-stat lxs-stat--wide">
+                    <b class="num lxs-stat-text">{move || host_text()}</b>
+                    <span class="lbl">"脚本宿主"</span>
+                </div>
+            </div>
 
             // ============ 01 取链策略 ============
             <section class="lxs-sec" aria-labelledby="lxs-h-policy">
-                <header class="lxs-sec-head">
-                    <span class="lxs-no" aria-hidden="true">"01"</span>
-                    <div class="lxs-sec-tt">
-                        <h2 id="lxs-h-policy">"取链策略"</h2>
-                        <p>"决定先问谁。四个开关改完立即生效，下一首歌就按新规则取链。"</p>
-                    </div>
+                <header class="ty-sec-head lxs-sec-head">
+                    <h2 id="lxs-h-policy">"取链策略"</h2>
+                    <span class="lxs-sec-sub">
+                        "决定先问谁；四个开关改完立即生效，下一首歌就按新规则取链。"
+                    </span>
                 </header>
                 <div class="lxs-policy-grid">
                     {policy_card(
@@ -1298,26 +1270,30 @@ pub fn Sources() -> impl IntoView {
                         |st| st.lx_top_only,
                     )}
                 </div>
-                <p class="lxs-note">
-                    "「只用 LX 脚本源」开启时「优先自定义脚本」自动失效 —— 本来就不走原生。"
+                <p class="lxs-note lxs-policy-now" role="status">
+                    {move || if lx_only() {
+                        "当前：只用 LX 脚本源 —— 完全不使用内置原生解析；脚本全失败时直接报错。"
+                    } else if lx_first() {
+                        "当前：自定义脚本优先，全部取不到才回退内置原生解析。"
+                    } else {
+                        "当前：内置原生解析优先，失败或超时才走 LX 自定义脚本。"
+                    }}
+                    " 「只用 LX 脚本源」开启时「优先自定义脚本」自动失效。"
                 </p>
             </section>
 
             // ============ 02 取链跑道 ============
             <section class="lxs-sec" aria-labelledby="lxs-h-lanes">
-                <header class="lxs-sec-head">
-                    <span class="lxs-no" aria-hidden="true">"02"</span>
-                    <div class="lxs-sec-tt">
-                        <h2 id="lxs-h-lanes">"取链跑道"</h2>
-                        <p>
-                            "每个平台一条跑道：序号 01、02、03… 是实际尝试顺序，成功率条越满越靠前。用 ↑ ↓ 调序会立刻保存，该源的成功率统计也会清零。"
-                        </p>
-                    </div>
+                <header class="ty-sec-head lxs-sec-head">
+                    <h2 id="lxs-h-lanes">"取链跑道"</h2>
+                    <span class="lxs-sec-sub">
+                        "每个平台一条跑道：01、02… 是实际尝试顺序；成功率条越满越靠前，↑ ↓ 调序立即保存并清零该源统计。"
+                    </span>
                     <div class="lxs-sec-aside">
                         <span class="lxs-dim lxs-small">"每 10 秒自动刷新"</span>
                         <button
                             type="button"
-                            class="lxs-btn"
+                            class="ty-btn small"
                             disabled=move || routing_busy.get()
                             on:click=move |_| fetch_routing()
                         >
@@ -1351,30 +1327,24 @@ pub fn Sources() -> impl IntoView {
 
             // ============ 03 匹配机制 ============
             <section class="lxs-sec" aria-labelledby="lxs-h-mech">
-                <header class="lxs-sec-head">
-                    <span class="lxs-no" aria-hidden="true">"03"</span>
-                    <div class="lxs-sec-tt">
-                        <h2 id="lxs-h-mech">"匹配机制"</h2>
-                        <p>
-                            {move || match routing.get() {
-                                Some(r) if r.config.lx_first =>
-                                    "当前：自定义脚本优先，取不到再回退原生；数值取自后端实时配置。",
-                                _ => "当前：原生解析优先，失败 / 超时再走 LX 自定义源；数值取自后端实时配置。",
-                            }}
-                        </p>
-                    </div>
+                <header class="ty-sec-head lxs-sec-head">
+                    <h2 id="lxs-h-mech">"匹配机制"</h2>
+                    <span class="lxs-sec-sub">
+                        {move || match routing.get() {
+                            Some(r) if r.config.lx_first =>
+                                "当前：自定义脚本优先，取不到再回退原生；数值取自后端实时配置。",
+                            _ => "当前：原生解析优先，失败 / 超时再走 LX 自定义源；数值取自后端实时配置。",
+                        }}
+                    </span>
                 </header>
                 <div class="lxs-mech">{mech_view}</div>
             </section>
 
             // ============ 04 已安装脚本 ============
             <section class="lxs-sec" aria-labelledby="lxs-h-scripts">
-                <header class="lxs-sec-head">
-                    <span class="lxs-no" aria-hidden="true">"04"</span>
-                    <div class="lxs-sec-tt">
-                        <h2 id="lxs-h-scripts">"已安装脚本"</h2>
-                        <p>{lib_counts}</p>
-                    </div>
+                <header class="ty-sec-head lxs-sec-head">
+                    <h2 id="lxs-h-scripts">"已安装脚本"</h2>
+                    <span class="lxs-sec-sub lxs-counts">{lib_counts}</span>
                     <div class="lxs-sec-aside">
                         <label
                             class="lxs-check"
@@ -1397,7 +1367,7 @@ pub fn Sources() -> impl IntoView {
                         </label>
                         <button
                             type="button"
-                            class="lxs-btn"
+                            class="ty-btn small"
                             disabled=move || busy.get()
                             on:click=move |_| {
                                 if !busy.get() {
@@ -1431,18 +1401,24 @@ pub fn Sources() -> impl IntoView {
                         </p>
                     }
                 >
-                    <div class="lxs-scripts">{script_rows}</div>
+                    <div class="lxs-scripts">
+                        <div class="lxs-scripts-head" aria-hidden="true">
+                            <span>"脚本"</span>
+                            <span>"启用平台（点击切换）"</span>
+                            <span class="lxs-scripts-head-ops">"操作"</span>
+                        </div>
+                        {script_rows}
+                    </div>
                 </Show>
             </section>
 
             // ============ 05 添加脚本 ============
             <section class="lxs-sec" aria-labelledby="lxs-h-add">
-                <header class="lxs-sec-head">
-                    <span class="lxs-no" aria-hidden="true">"05"</span>
-                    <div class="lxs-sec-tt">
-                        <h2 id="lxs-h-add">"添加脚本"</h2>
-                        <p>"粘贴脚本源码，或填脚本地址（.js / raw 链接）—— 以 http(s):// 开头就按地址处理，不用切模式。"</p>
-                    </div>
+                <header class="ty-sec-head lxs-sec-head">
+                    <h2 id="lxs-h-add">"添加脚本"</h2>
+                    <span class="lxs-sec-sub">
+                        "粘贴脚本源码，或填脚本地址（.js / raw 链接）；以 http(s):// 开头按地址处理，不用切模式。"
+                    </span>
                 </header>
                 <div class="lxs-add">
                     <div class="lxs-add-top">
@@ -1596,12 +1572,11 @@ pub fn Sources() -> impl IntoView {
 
             // ============ 06 搜索与来源偏好 ============
             <section class="lxs-sec" aria-labelledby="lxs-h-prefs">
-                <header class="lxs-sec-head">
-                    <span class="lxs-no" aria-hidden="true">"06"</span>
-                    <div class="lxs-sec-tt">
-                        <h2 id="lxs-h-prefs">"搜索与来源偏好"</h2>
-                        <p>"搜索时查哪些源、单个源等多久、优先哪个平台与格式。改动即时保存。"</p>
-                    </div>
+                <header class="ty-sec-head lxs-sec-head">
+                    <h2 id="lxs-h-prefs">"搜索与来源偏好"</h2>
+                    <span class="lxs-sec-sub">
+                        "搜索时查哪些源、单个源等多久、优先哪个平台与格式；改动即时保存。"
+                    </span>
                 </header>
                 <div class="lxs-form">
                     <label class="lxs-form-wide lxs-check">
@@ -1702,12 +1677,11 @@ pub fn Sources() -> impl IntoView {
 
             // ============ 07 运行环境 ============
             <section class="lxs-sec" aria-labelledby="lxs-h-env">
-                <header class="lxs-sec-head">
-                    <span class="lxs-no" aria-hidden="true">"07"</span>
-                    <div class="lxs-sec-tt">
-                        <h2 id="lxs-h-env">"运行环境"</h2>
-                        <p>"脚本宿主跑在哪里、能不能启动，以及自检还缺什么。"</p>
-                    </div>
+                <header class="ty-sec-head lxs-sec-head">
+                    <h2 id="lxs-h-env">"运行环境"</h2>
+                    <span class="lxs-sec-sub">
+                        "脚本宿主跑在哪里、能不能启动，以及自检还缺什么。"
+                    </span>
                 </header>
                 <div class="lxs-env">
                     <article class="lxs-env-card">

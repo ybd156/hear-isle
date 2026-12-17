@@ -179,9 +179,9 @@ pub fn Logs() -> impl IntoView {
     };
 
     view! {
-        <div class="ty-page">
+        <div class="ty-page wb-m-logs">
             <PageHead title="日志" sub="服务端运行日志尾部" />
-            <div class="ty-toolbar">
+            <div class="ty-toolbar wb-m-logs-bar">
                 <label class="ty-check">
                     <input
                         type="checkbox"
@@ -208,8 +208,12 @@ pub fn Logs() -> impl IntoView {
                     <Icon name="i-swap" />
                     "刷新"
                 </button>
-                <span class="dim">{move || path.get()}</span>
-                <span class="dim small">{move || format!("{} 行", row_count())}</span>
+                <span class="dim wb-m-logs-path" title=move || path.get()>
+                    {move || path.get()}
+                </span>
+                <span class="dim small wb-m-logs-count">
+                    {move || format!("{} 行", row_count())}
+                </span>
             </div>
             <Show when=move || !notice().is_empty() fallback=|| ()>
                 <p class="ty-loginfo" role="status">{move || notice()}</p>
@@ -223,7 +227,7 @@ pub fn Logs() -> impl IntoView {
                 when=has_rows
                 fallback=move || view! { <p class="dim small">{empty_hint}</p> }
             >
-                <pre class="ty-logbox" node_ref=box_ref>{body}</pre>
+                <pre class="ty-logbox wb-m-logbox" node_ref=box_ref>{body}</pre>
             </Show>
         </div>
     }

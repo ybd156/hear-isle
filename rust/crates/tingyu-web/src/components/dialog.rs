@@ -90,8 +90,10 @@ pub fn DialogHost() -> impl IntoView {
                         <crate::components::icons::Icon name="i-close" />
                     </button>
                 </div>
-                <div class="modal-body">
-                    <p>{move || s.confirm.get().map(|c| c.body).unwrap_or_default()}</p>
+                <div class="modal-body wb-m-dlg-body">
+                    <p class="wb-m-dlg-msg">
+                        {move || s.confirm.get().map(|c| c.body).unwrap_or_default()}
+                    </p>
                 </div>
                 <div class="modal-foot" style="justify-content:flex-end">
                     <button class="btn ghost" type="button" on:click=move |_| s.confirm.set(None)>"取消"</button>
@@ -116,9 +118,10 @@ pub fn DialogHost() -> impl IntoView {
                         <crate::components::icons::Icon name="i-close" />
                     </button>
                 </div>
-                <div class="modal-body">
+                <div class="modal-body wb-m-dlg-body">
                     <p class="hint">{move || s.prompt.get().map(|p| p.body).unwrap_or_default()}</p>
                     <input
+                        class="wb-m-dlg-input"
                         prop:value=move || buf.get()
                         placeholder=move || s.prompt.get().map(|p| p.placeholder).unwrap_or_default()
                         on:input=move |ev| buf.set(event_target_value(&ev))
@@ -158,14 +161,14 @@ pub fn DialogHost() -> impl IntoView {
                         <crate::components::icons::Icon name="i-close" />
                     </button>
                 </div>
-                <div class="modal-body">
-                    <div class="pl-head" class:hidden=move || !pl_loading.get()>
+                <div class="modal-body wb-m-dlg-body wb-m-pl-body">
+                    <div class="pl-head wb-m-pl-head" class:hidden=move || !pl_loading.get()>
                         <span class="wait">"载入中…"</span>
                     </div>
-                    <div class="pl-head" class:hidden=move || !pls.get().is_empty() || pl_loading.get()>
+                    <div class="pl-head wb-m-pl-head" class:hidden=move || !pls.get().is_empty() || pl_loading.get()>
                         <span class="hint">"还没有歌单，先到侧栏新建一个。"</span>
                     </div>
-                    <div class="pl-head">
+                    <div class="pl-head wb-m-pl-head">
                         <button
                             class="btn primary small"
                             type="button"
@@ -208,7 +211,7 @@ pub fn DialogHost() -> impl IntoView {
                             "新建歌单并加入"
                         </button>
                     </div>
-                    <div class="co-list">
+                    <div class="co-list wb-m-pl-list">
                         <For
                             each=move || pls.get()
                             key=|p| p.id.clone()
@@ -220,12 +223,12 @@ pub fn DialogHost() -> impl IntoView {
                                 let n = p.count();
                                 view! {
                                     <button
-                                        class="co-row"
+                                        class="co-row wb-m-pl-row"
                                         type="button"
                                         on:click=move |_| add_to(pid.clone())
                                     >
-                                        <span class="co-name">{name}</span>
-                                        <span class="co-mv">{format!("{n} 首")}</span>
+                                        <span class="co-name wb-m-pl-name">{name}</span>
+                                        <span class="co-mv wb-m-pl-mv">{format!("{n} 首")}</span>
                                     </button>
                                 }
                             }

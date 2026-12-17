@@ -209,24 +209,41 @@ pub fn Downloads() -> impl IntoView {
                     other => other,
                 }
                 .to_string();
+                // 状态色：完成 = 成功绿，失败/取消 = 警示红，运行中 = 强调色，其余中性。
+                let state_cls = match state.as_str() {
+                    "done" => "ok",
+                    "failed" | "cancelled" => "bad",
+                    "running" => "run",
+                    _ => "",
+                };
                 view! {
-                    <div class="q-item">
-                        <div class="q-main">
+                    <div class="q-item wb-m-dl-task">
+                        <div class="wb-m-dl-info">
                             <div class="q-title">{name}</div>
-                            <div class="q-sub">
-                                <span class="tag">{state_label}</span>
-                                <span>{sub}</span>
+                            <div class="q-sub wb-m-dl-sub">
+                                <span class=format!("tag {state_cls}")>{state_label}</span>
+                                <span class="wb-m-dl-subtxt">{sub}</span>
                                 <span class="dim">{size_text}</span>
                                 {pct.map(|p| {
                                     view! {
-                                        <span class="num">
+                                        <span class="num wb-m-dl-pct">
                                             {format!("{:.0}%", (p * 100.0).clamp(0.0, 100.0))}
                                         </span>
                                     }
                                 })}
                             </div>
+                            <Show when=move || pct.is_some() fallback=|| ()>
+                                <div class="ty-progress wb-m-dl-prog" aria-hidden="true">
+                                    <i style=move || {
+                                        format!(
+                                            "width:{:.0}%",
+                                            (pct.unwrap_or(0.0) * 100.0).clamp(0.0, 100.0),
+                                        )
+                                    }></i>
+                                </div>
+                            </Show>
                         </div>
-                        <div class="q-acts">
+                        <div class="wb-m-dl-acts">
                             <Show when=move || can_cancel fallback=|| ()>
                                 <button
                                     class="icon-btn"
@@ -305,7 +322,7 @@ pub fn Downloads() -> impl IntoView {
                 let ok = d.ok;
                 view! {
                     <tr class:bad=move || !ok>
-                        <td class="col-name">
+                        <td class="col-name wb-m-dl-name">
                             <div class="t-title">{d.name.clone()}</div>
                             <div class="t-sub">
                                 {format!("{} · {}", d.singer, d.album)}
@@ -343,7 +360,7 @@ pub fn Downloads() -> impl IntoView {
     };
 
     view! {
-        <div class="ty-page">
+        <div class="ty-page wb-m-dl">
             <PageHead title="下载" sub="在线曲目下载队列与历史" />
             <Show
                 when=move || {
@@ -358,28 +375,30 @@ pub fn Downloads() -> impl IntoView {
                     " 里点下载，或在曲目行点下载图标。"
                 </p>
             </Show>
-            <div class="ty-stat-row">
-                <div class="ty-stat">
+            <div class="wb-m-dl-bar">
+                <div class="wb-m-dl-stats">
+                <div class="wb-m-dl-stat">
                     <span class="num">{move || counts.get().running}</span>
                     <span class="lbl">"进行中"</span>
                 </div>
-                <div class="ty-stat">
+                <div class="wb-m-dl-stat">
                     <span class="num">{move || counts.get().pending}</span>
                     <span class="lbl">"排队"</span>
                 </div>
-                <div class="ty-stat">
+                <div class="wb-m-dl-stat">
                     <span class="num">{move || counts.get().done}</span>
                     <span class="lbl">"完成"</span>
                 </div>
-                <div class="ty-stat">
+                <div class="wb-m-dl-stat">
                     <span class="num">{move || counts.get().failed}</span>
                     <span class="lbl">"失败"</span>
                 </div>
-                <div class="ty-stat">
+                <div class="wb-m-dl-stat">
                     <span class="num">{move || counts.get().paused}</span>
                     <span class="lbl">"已暂停"</span>
                 </div>
-                <div class="ty-actions">
+                </div>
+                <div class="wb-m-dl-ctl">
                     // t130：全局暂停 / 继续。按钮文案按当前状态给，不让人猜。
                     <button
                         class="ty-btn ghost"
@@ -503,7 +522,7 @@ pub fn Downloads() -> impl IntoView {
                     when=move || !tasks.get().is_empty()
                     fallback=|| view! { <Empty text="没有进行中的任务" /> }
                 >
-                    <div class="q-list">{task_rows}</div>
+                    <div class="q-list wb-m-dl-tasks">{task_rows}</div>
                 </Show>
             </section>
 
@@ -516,19 +535,21 @@ pub fn Downloads() -> impl IntoView {
                     when=move || !items.get().is_empty()
                     fallback=|| view! { <Empty text="还没有下载记录" /> }
                 >
-                    <table class="tracks">
+                    <div class="tracks-wrap wb-m-dl-wrap">
+                    <table class="tracks wb-m-dl-table">
                         <thead>
                             <tr>
-                                <th>"曲目"</th>
-                                <th>"来源"</th>
-                                <th>"大小"</th>
-                                <th>"时间"</th>
-                                <th>"状态"</th>
+                                <th class="col-name">"曲目"</th>
+                                <th class="col-src">"来源"</th>
+                                <th class="col-size num">"大小"</th>
+                                <th class="col-time">"时间"</th>
+                                <th class="col-state">"状态"</th>
                                 <th></th>
                             </tr>
                         </thead>
                         <tbody>{rows}</tbody>
                     </table>
+                    </div>
                 </Show>
             </section>
         </div>

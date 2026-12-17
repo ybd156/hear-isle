@@ -104,7 +104,7 @@ pub fn PlayerBar() -> impl IntoView {
     let muted = move || s.muted.get() || s.volume.get() <= 0.001;
 
     view! {
-        <footer class="player">
+        <footer class="player" aria-label="播放控制">
             <div class="pl-left">
                 <div
                     class="pl-cover"
@@ -196,18 +196,19 @@ pub fn PlayerBar() -> impl IntoView {
                     </button>
                 </div>
                 <div class="pl-seek">
-                    <span class="t num">{move || fmt_dur(s.pos.get())}</span>
+                    <span class="t num pl-cur">{move || fmt_dur(s.pos.get())}</span>
                     <input
                         class="range"
                         type="range"
                         min="0"
                         max="100"
                         step="0.1"
+                        aria-label="播放进度"
                         prop:value=move || format!("{:.2}", pct())
                         style=move || format!("--fill:{:.4}", pct() / 100.0)
                         on:input=seek
                     />
-                    <span class="t num">{move || fmt_dur(s.dur.get())}</span>
+                    <span class="t num pl-dur">{move || fmt_dur(s.dur.get())}</span>
                 </div>
             </div>
 
@@ -269,26 +270,29 @@ pub fn PlayerBar() -> impl IntoView {
                 >
                     <Icon name="i-lyrics" />
                 </button>
-                <button class="icon-btn" title="静音" on:click=move |_| player::toggle_mute(s)>
-                    <span class="ico" class:hidden=muted><Icon name="i-volume" /></span>
-                    <span class="ico" class:hidden=move || !muted()><Icon name="i-volume-off" /></span>
-                </button>
-                <input
-                    class="range vol"
-                    type="range"
-                    min="0"
-                    max="100"
-                    step="1"
-                    prop:value=move || {
-                        let v = if s.muted.get() { 0.0 } else { s.volume.get() };
-                        format!("{:.0}", v * 100.0)
-                    }
-                    style=move || {
-                        let v = if s.muted.get() { 0.0 } else { s.volume.get() };
-                        format!("--fill:{v:.4}")
-                    }
-                    on:input=vol
-                />
+                <span class="pl-vol">
+                    <button class="icon-btn" title="静音" on:click=move |_| player::toggle_mute(s)>
+                        <span class="ico" class:hidden=muted><Icon name="i-volume" /></span>
+                        <span class="ico" class:hidden=move || !muted()><Icon name="i-volume-off" /></span>
+                    </button>
+                    <input
+                        class="range vol"
+                        type="range"
+                        min="0"
+                        max="100"
+                        step="1"
+                        aria-label="音量"
+                        prop:value=move || {
+                            let v = if s.muted.get() { 0.0 } else { s.volume.get() };
+                            format!("{:.0}", v * 100.0)
+                        }
+                        style=move || {
+                            let v = if s.muted.get() { 0.0 } else { s.volume.get() };
+                            format!("--fill:{v:.4}")
+                        }
+                        on:input=vol
+                    />
+                </span>
             </div>
         </footer>
     }

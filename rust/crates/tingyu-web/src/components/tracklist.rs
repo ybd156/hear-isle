@@ -91,20 +91,22 @@ pub fn share_and_copy(kind: &str, id: &str) {
 
 /// 列模板（`grid-template-columns` 的值）。
 ///
-/// 列是按需存在的：本地曲库没有「源」列，专辑页没有「专辑」列。
-/// 所以模板由 Rust 算出来写成 `--track-cols`，而不是在 CSS 里写死 ——
-/// 少一列就少一段轨道，行与表头永远同一套比例。
-fn cols_template(show_album: bool) -> String {
-    // 「源」列**始终占位**：本地曲目的源格是空的（等于不显示源），
-    // 但如果按数据有无来增删列，表头与行就会各差一格 —— 试过，错位非常明显。
-    // 序号列 52px：多选时「勾选框 + 播放序号」两个 24px/22px 按钮并排也放得下。
-    let mut cols: Vec<&str> = vec!["52px", "minmax(0,2.4fr)", "minmax(0,1.3fr)"];
+/// N2 四栏工作台下内容列宽只有 ~892px（1440 屏）/ ~732px（1280 屏），所以：
+/// - 弹性列全用 `minmax(0, fr)`，固定列合计压在 ~380px 以内；
+/// - 序号列不参与多选时 28px，多选时 52px（勾选 + 播放序号两个按钮并排）；
+/// - 专辑列在 ≤1500px 收起、源列在 ≤1360px 收起，模板同步收窄 ——
+///   三套模板由 Rust 算好写成 CSS 变量，隐藏列后网格轨道不会错位。
+fn cols_template(show_album: bool, show_src: bool, pickable: bool) -> String {
+    let idx = if pickable { "52px" } else { "28px" };
+    let mut cols: Vec<&str> = vec![idx, "minmax(0,2.2fr)", "minmax(0,1.2fr)"];
     if show_album {
         cols.push("minmax(0,1.4fr)");
     }
-    cols.push("64px");
-    cols.push("92px");
-    cols.push("128px");
+    cols.push("52px");
+    if show_src {
+        cols.push("64px");
+    }
+    cols.push("112px");
     cols.join(" ")
 }
 
@@ -113,8 +115,6 @@ fn TrackRow(
     index: usize,
     track: Track,
     list: RwSignal<Vec<Track>>,
-    /// 列模板（由 `TrackTable` 统一算好，行不能自己猜）
-    cols: Signal<String>,
     #[prop(default = true)] show_album: bool,
     #[prop(default = true)] show_cover: bool,
     #[prop(default = false)] removable: bool,
@@ -241,7 +241,6 @@ fn TrackRow(
             class="track-row"
             class:playing=playing
             data-row-id=id_row
-            style=move || format!("--track-cols:{}", cols.get())
         >
             <td class="idx">
                 {pick_cell}
@@ -385,9 +384,21 @@ pub fn TrackTable(
     /// 空列表时的指路文案（曲库页传「去设置里添加曲库目录」，其他地方留空）
     #[prop(into, default = String::new())] empty_hint: String,
 ) -> impl IntoView {
-    let cols = Signal::derive(move || cols_template(show_album));
-    let head_cols = cols;
     let hint = empty_hint.clone();
+    let pickable = pick.is_some();
+    // 三套列模板：全量 / 收起专辑列（≤1500px）/ 再收起源列（≤1360px）。
+    // show_album=false 的页面（专辑/歌单详情）本身就没有专辑列，全量模板即等于中档模板。
+    let tc_full = cols_template(show_album, true, pickable);
+    let tc_mid = cols_template(false, true, pickable);
+    let tc_narrow = cols_template(false, false, pickable);
+    // 不把 `--track-cols` 写进行内样式：行内样式优先级高于媒体查询，
+    // 会把 wb-library.css 里「≤1500 收专辑列 / ≤1360 收源列」的列模板切换压死。
+    // 这里只提供三套候选模板，由 wb-library.css 在 `.tracks` 上按视口选择。
+    let table_style = format!(
+        "--wb-tc:{};--wb-tc-mid:{};--wb-tc-narrow:{}",
+        tc_full, tc_mid, tc_narrow
+    );
+    let table_style_head = table_style.clone();
 
     let rows = move || {
         tracks
@@ -400,7 +411,6 @@ pub fn TrackTable(
                         index=i
                         track=t
                         list=tracks
-                        cols=cols
                         show_album=show_album
                         show_cover=show_cover
                         removable=removable
@@ -415,10 +425,10 @@ pub fn TrackTable(
     };
 
     view! {
-        <div class="tracks-wrap">
-            <table class="tracks">
+        <div class="tracks-wrap wb-l-tracks">
+            <table class="tracks" style=table_style_head>
                 <thead>
-                    <tr style=move || format!("--track-cols:{}", head_cols.get())>
+                    <tr>
                         <th class="idx">"#"</th>
                         <th class="col-title">"标题"</th>
                         <th class="col-artist">"艺术家"</th>

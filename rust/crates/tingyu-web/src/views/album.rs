@@ -1,15 +1,16 @@
-//! 专辑详情页。
+//! 专辑详情页：紧凑头部（168px 封面 + 元数据行 + 操作）+ 曲目表。
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::api::{self, AlbumDetail};
-use crate::components::icons::Icon;
+use crate::components::icons::{BrandDot, Icon};
+use crate::components::state_view::{self, StateView};
 use crate::components::tracklist::TrackTable;
 use crate::logic::library;
 use crate::state::store;
-use crate::util::{album_cover, fmt_dur, navigate};
-use crate::views::{Empty, ErrLine, Spinner};
+use crate::util::{album_cover, enc, fmt_dur, navigate};
+use crate::views::Empty;
 
 #[component]
 pub fn AlbumPage(#[prop(into)] id: String) -> impl IntoView {
@@ -19,9 +20,8 @@ pub fn AlbumPage(#[prop(into)] id: String) -> impl IntoView {
     let loading = RwSignal::new(true);
     let tracks = RwSignal::new(Vec::new());
     let id_sv = StoredValue::new(id.clone());
-    let id_play = id.clone();
-    let id_share = StoredValue::new(id_play.clone());
-    let id_del = StoredValue::new(id_play.clone());
+    let id_share = StoredValue::new(id.clone());
+    let id_del = StoredValue::new(id.clone());
     let album_name = move || {
         detail
             .get()
@@ -33,6 +33,7 @@ pub fn AlbumPage(#[prop(into)] id: String) -> impl IntoView {
         let _ = s.reload.get();
         let id = id_sv.get_value();
         loading.set(true);
+        err.set(String::new());
         spawn_local(async move {
             match library::album(&id).await {
                 Ok(v) => {
@@ -51,21 +52,38 @@ pub fn AlbumPage(#[prop(into)] id: String) -> impl IntoView {
             .map(|d| d.album.name)
             .unwrap_or_else(|| "专辑".into())
     };
-    let sub = move || {
-        detail
-            .get()
-            .map(|d| {
-                let a = d.album;
-                let dur = fmt_dur(a.duration as f64);
-                let mut parts = vec![a.artist];
-                if a.year > 0 {
-                    parts.push(a.year.to_string());
-                }
-                parts.push(format!("{} 首", a.track_count));
-                parts.push(dur);
-                parts.join(" · ")
-            })
-            .unwrap_or_default()
+    let meta = move || match detail.get() {
+        Some(d) => {
+            let a = d.album;
+            let mut parts: Vec<AnyView> = Vec::new();
+            if a.artist.is_empty() {
+                parts.push(view! { <span>"未知艺术家"</span> }.into_any());
+            } else {
+                let artist_tip = a.artist.clone();
+                let artist_show = a.artist.clone();
+                parts.push(
+                    view! {
+                        <a
+                            class="wb-l-meta-link"
+                            href=format!("#/artist/{}", enc(&a.artist))
+                            title=artist_tip
+                        >
+                            {artist_show}
+                        </a>
+                    }
+                    .into_any(),
+                );
+            }
+            if a.year > 0 {
+                parts.push(view! { <span>{a.year.to_string()}</span> }.into_any());
+            }
+            parts.push(view! { <span>{format!("{} 首", a.track_count)}</span> }.into_any());
+            parts.push(
+                view! { <span class="wb-l-num">{fmt_dur(a.duration as f64)}</span> }.into_any(),
+            );
+            parts.into_iter().collect_view().into_any()
+        }
+        None => ().into_any(),
     };
     let cover = move || {
         detail
@@ -73,42 +91,68 @@ pub fn AlbumPage(#[prop(into)] id: String) -> impl IntoView {
             .map(|d| album_cover(&d.album))
             .unwrap_or_default()
     };
-    // 放 StoredValue 里：Show 的 children 必须可重复渲染（Fn 而非 FnOnce），
-    // 直接 move String 进去会被内层闭包消费掉 → E0525。
-    let id_a = StoredValue::new(id_play.clone());
-    let id_b = StoredValue::new(id_play.clone());
-    // 404 / 数据缺失时：只渲染空态 + 返回，不渲染任何可执行按钮。
     let has_detail = move || detail.get().is_some();
+
+    // 五态：详情是否拿到（0/1）。错误态可重试，顶部「返回专辑」始终可用。
+    let has_detail_sig = Signal::derive(move || if has_detail() { 1 } else { 0 });
+    let retry = Callback::new(move |_| s.reload.update(|n| *n += 1));
+    let vs = state_view::derive_state(loading, err, has_detail_sig, "没有找到这张专辑", retry);
+
+    // 随机播放：Fisher–Yates 打乱已加载的曲目后从第一首开始播。
+    let shuffle_play = move |_| {
+        let mut list = tracks.get_untracked();
+        if list.is_empty() {
+            s.toast("列表是空的");
+            return;
+        }
+        let len = list.len();
+        for i in (1..len).rev() {
+            let j = (js_sys::Math::random() * (i + 1) as f64).floor() as usize;
+            list.swap(i, j.min(i));
+        }
+        s.play_list(list, 0);
+    };
 
     view! {
         <div class="ty-page">
-            <div class="ty-hero">
-                <div class="ty-hero-cover">
-                    <img src=cover alt="" />
-                </div>
-                <div class="ty-hero-body">
-                    <p class="eyebrow">"专辑"</p>
-                    <h1>{title}</h1>
-                    <p class="dim">{sub}</p>
-                    <Show when=has_detail fallback=|| ()>
-                        <div class="ty-actions">
-                            <button class="ty-btn" on:click=move |_| library::play_album(s, id_a.get_value())>
+            <div class="wb-l-crumbs">
+                <a class="wb-l-back" href="#/albums">
+                    <Icon name="i-arrow-left" />
+                    <span>"专辑"</span>
+                </a>
+            </div>
+            <StateView state=vs rows=6 />
+            <Show when=move || has_detail() fallback=|| ()>
+                <header class="wb-l-hero">
+                    <div class="wb-l-hero-cover">
+                        <Show
+                            when=move || !cover().is_empty()
+                            fallback=move || view! { <BrandDot /> }
+                        >
+                            <img src=cover alt="" />
+                        </Show>
+                    </div>
+                    <div class="wb-l-hero-body">
+                        <p class="wb-l-eyebrow">"专辑"</p>
+                        <h1>{title}</h1>
+                        <p class="wb-l-meta">{meta}</p>
+                        <div class="wb-l-hero-actions">
+                            <button
+                                class="ty-btn primary"
+                                on:click=move |_| {
+                                    let list = tracks.get_untracked();
+                                    library::play(s, list, 0);
+                                }
+                            >
                                 <Icon name="i-play" />
                                 "播放"
                             </button>
-                            <button class="ty-btn ghost" on:click=move |_| library::play_album(s, id_b.get_value())>
+                            <button class="ty-btn ghost" on:click=shuffle_play>
                                 <Icon name="i-swap" />
                                 "随机播放"
                             </button>
-                            <a class="ty-btn ghost" href=move || {
-                                detail.get().map(|d| format!("#/artist/{}", d.album.artist)).unwrap_or_default()
-                            }>
-                                <Icon name="i-artist" />
-                                "艺术家"
-                            </a>
                             <button
                                 class="ty-btn ghost"
-                                disabled=move || !has_detail()
                                 on:click=move |_| {
                                     let aid = id_share.get_value();
                                     crate::components::tracklist::share_and_copy("album", &aid);
@@ -120,7 +164,6 @@ pub fn AlbumPage(#[prop(into)] id: String) -> impl IntoView {
                             <Show when=move || s.admin.get() fallback=|| ()>
                                 <button
                                     class="ty-btn ghost"
-                                    disabled=move || !has_detail()
                                     on:click=move |_| {
                                         let aid = id_del.get_value();
                                         let nm = album_name();
@@ -172,26 +215,14 @@ pub fn AlbumPage(#[prop(into)] id: String) -> impl IntoView {
                                 </button>
                             </Show>
                         </div>
-                    </Show>
-                </div>
-            </div>
-            <Show
-                when=move || !loading.get() && !has_detail() && !err.get().is_empty()
-                fallback=move || view! { <ErrLine err=err /> }
-            >
-                <div class="empty">
-                    <p class="hint">{move || err.get()}</p>
-                    <a class="ty-btn ghost" href="#/albums">"返回专辑列表"</a>
-                </div>
-            </Show>
-            <Show when=move || loading.get() fallback=|| ()>
-                <Spinner />
-            </Show>
-            <Show
-                when=move || !tracks.get().is_empty()
-                fallback=|| view! { <Empty text="这张专辑没有曲目" /> }
-            >
-                <TrackTable tracks=tracks show_album=false />
+                    </div>
+                </header>
+                <Show
+                    when=move || !tracks.get().is_empty()
+                    fallback=|| view! { <Empty text="这张专辑没有曲目" /> }
+                >
+                    <TrackTable tracks=tracks show_album=false />
+                </Show>
             </Show>
         </div>
     }

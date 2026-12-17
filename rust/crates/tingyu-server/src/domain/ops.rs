@@ -306,8 +306,10 @@ impl Ops {
                 }
                 "previewQuality" => {
                     let v = val.as_str().unwrap_or("").trim().to_lowercase();
-                    if !v.is_empty() && !matches!(v.as_str(), "auto" | "320k" | "128k") {
-                        return Err("试听音质只能是 auto / 320k / 128k".to_string());
+                    if !v.is_empty()
+                        && !matches!(v.as_str(), "auto" | "flac24bit" | "flac" | "320k" | "128k")
+                    {
+                        return Err("试听音质只能是 auto / flac24bit / flac / 320k / 128k".to_string());
                     }
                     s.preview_quality = v;
                 }

@@ -56,7 +56,7 @@ pub fn LoadingHint(
     });
     view! {
         <span
-            class="ty-loading-hint"
+            class="ty-loading-hint wb-m-loadhint"
             role="status"
             aria-live="polite"
             class:hidden=move || !active.get()
@@ -146,7 +146,7 @@ pub fn NowInfoView(#[prop(default = false)] compact: bool) -> impl IntoView {
     };
     view! {
         <div
-            class="now-info"
+            class="now-info wb-m-ni"
             class:compact=compact
             class:hidden=move || !has_info()
             aria-label="在线播放信息"

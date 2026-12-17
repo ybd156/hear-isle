@@ -1,0 +1,3259 @@
+/* ==========================================================================
+   workbench.css —— 听屿「音乐库资料管理器 Workbench」设计系统落地层
+   --------------------------------------------------------------------------
+   加载顺序：… → online-page.css → workbench.css → wb-home.css → wb-library.css → wb-misc.css
+
+   本文件是 DESIGN.md 第 3 节（组件 §3.1–§3.9）与第 2 节（外壳）的**唯一实现处**：
+   · 所有颜色走 tokens.css 的变量，本文件不出现任何裸色值（透明遮罩除外）；
+   · 统一覆盖旧层（layout / components / views / responsive / app / ios / online-page）
+     里的玻璃拟态、大阴影、大圆角、位移动效与胶囊按钮；
+   · 组件规则统一以 `.ty-shell` 作前缀抬高权重，压过旧层的同权重规则；
+     3 个 wb-*.css 只负责页面级布局，不得重新定义组件外观。
+   ========================================================================== */
+
+/* ==========================================================================
+   1. 外壳（§2）
+   ========================================================================== */
+
+/* ---- 1.1 去掉旧层的玻璃 / 毛玻璃 ---------------------------------------- */
+.ty-shell .ty-rail,
+.ty-shell .ty-top,
+.ty-shell .player,
+.ty-shell .drawer,
+.ty-shell .modal,
+.ty-shell .modal-card,
+.ty-shell .hx-pop,
+.ty-shell .sleep-pop,
+.ty-shell .toast {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+
+/* 卡片、行、按钮一律不做位移动效 / 悬浮投影（ios.css 的 hover:hover 规则在这里被压掉） */
+.ty-shell .card:hover,
+.ty-shell .ty-card:hover,
+.ty-shell .ty-chart-card:hover,
+.ty-shell .rail-card:hover,
+.ty-shell .album-card:hover,
+.ty-shell .artist-card:hover,
+.ty-shell .metric:hover {
+    transform: none;
+    box-shadow: none;
+    filter: none;
+}
+
+/* ---- 1.2 侧栏 .ty-rail --------------------------------------------------- */
+.ty-shell .ty-rail {
+    grid-area: rail;
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    width: auto;
+    height: 100dvh;
+    padding: 10px 8px 8px;
+    background: var(--surface-sunken);
+    border-right: 1px solid var(--line);
+    box-shadow: none;
+    color: var(--content-secondary);
+}
+
+.ty-shell .ty-rail-head {
+    padding: 2px 6px 10px;
+    margin-bottom: 4px;
+    border-bottom: 1px solid var(--line);
+}
+
+.ty-shell .ty-brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: auto;
+    padding: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    color: var(--content);
+    text-decoration: none;
+    font-family: var(--font-ui);
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: 0;
+    line-height: 1;
+}
+
+.ty-shell .ty-brand .brand-dot {
+    width: 22px;
+    height: 22px;
+    min-width: 22px;
+    flex: 0 0 22px;
+    display: grid;
+    place-items: center;
+    border-radius: var(--r-sm);
+    background: var(--accent-fill);
+    box-shadow: none;
+    color: var(--accent-ink);
+}
+
+.ty-shell .brand-dot svg,
+.ty-shell .rail-ph .brand-dot svg {
+    width: 15px;
+    height: 15px;
+    display: block;
+}
+
+.ty-shell .brand-dot svg path {
+    stroke: currentColor;
+}
+
+.ty-shell .brand-dot svg circle {
+    fill: currentColor;
+}
+
+.ty-shell .ty-brand-txt {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    line-height: 1.1;
+}
+
+.ty-shell .ty-brand-name {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--content);
+    letter-spacing: -0.01em;
+    line-height: 1.1;
+}
+
+.ty-shell .ty-brand-sub {
+    font-size: var(--fs-caption);
+    font-weight: 400;
+    color: var(--content-secondary);
+    letter-spacing: 0.04em;
+    line-height: 1.1;
+}
+
+/* 导航区：分组 + 组标题 */
+.ty-shell .ty-nav {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    overflow-y: auto;
+    padding: 2px 0;
+}
+
+.ty-shell .ty-nav-group {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    margin: 0;
+}
+
+.ty-shell .ty-nav-title {
+    margin: 14px 8px 4px;
+    padding: 0;
+    height: auto;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.3;
+    letter-spacing: 0.08em;
+    color: var(--content-secondary);
+    text-transform: none;
+}
+
+.ty-shell .ty-nav-group:first-child .ty-nav-title {
+    margin-top: 6px;
+}
+
+.ty-shell .ty-nav-item {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 32px;
+    min-height: 32px;
+    padding: 0 8px;
+    margin: 0;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: transparent;
+    box-shadow: none;
+    color: var(--content-secondary);
+    font-family: var(--font-ui);
+    font-size: 13px;
+    font-weight: 400;
+    line-height: 1;
+    text-decoration: none;
+    white-space: nowrap;
+    transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+
+.ty-shell .ty-nav-item .ico {
+    width: 16px;
+    height: 16px;
+    flex: 0 0 16px;
+    opacity: 0.9;
+}
+
+.ty-shell .ty-nav-item:hover {
+    background: var(--row-hover);
+    color: var(--content);
+}
+
+/* 左侧 2px 强调条（覆盖 ios.css 的 3px 渐变胶囊条） */
+.ty-shell .ty-nav-item::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 50%;
+    width: 2px;
+    height: 16px;
+    margin-top: -8px;
+    border-radius: 1px;
+    background: var(--accent);
+    transform: none;
+    opacity: 0;
+    transition: opacity var(--dur-1) var(--ease);
+    will-change: auto;
+}
+
+.ty-shell .ty-nav-item.on {
+    background: var(--accent-wash);
+    color: var(--accent);
+    font-weight: 600;
+}
+
+.ty-shell .ty-nav-item.on::before {
+    transform: none;
+    opacity: 1;
+}
+
+.ty-shell .ty-nav-item.on:hover {
+    background: var(--accent-wash-strong);
+    color: var(--accent);
+}
+
+.ty-shell .ty-nav-item.on .ico {
+    opacity: 1;
+}
+
+.ty-shell .ty-nav-item.as-btn {
+    width: 100%;
+    flex: 0 0 auto;
+    text-align: left;
+    cursor: pointer;
+    background: transparent;
+    color: var(--content-secondary);
+    font: inherit;
+    font-size: 13px;
+}
+
+.ty-shell .ty-nav-item.as-btn:hover {
+    background: var(--row-hover);
+    color: var(--content);
+}
+
+.ty-shell .ty-nav-txt {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.ty-shell .ty-nav-count {
+    margin-left: auto;
+    flex: 0 0 auto;
+    font-family: var(--font-num);
+    font-size: 11px;
+    font-weight: 400;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+    color: var(--content-secondary);
+}
+
+.ty-shell .ty-nav-item.on .ty-nav-count {
+    color: var(--accent);
+    opacity: 0.85;
+}
+
+/* 底部：主题切换 */
+.ty-shell .ty-rail-foot {
+    margin-top: auto;
+    padding-top: 8px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+/* ---- 1.3 顶栏 .ty-top ---------------------------------------------------- */
+.ty-shell .ty-top {
+    grid-area: top;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: var(--topbar-h);
+    min-height: var(--topbar-h);
+    padding: 0 24px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+    box-shadow: none;
+    z-index: var(--z-sticky);
+}
+
+.ty-shell .ty-top.scrolled {
+    border-bottom-color: var(--line-strong);
+    box-shadow: none;
+}
+
+.ty-shell .ty-burger {
+    display: none;
+}
+
+/* 搜索框 */
+.ty-shell .ty-search {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 0 1 300px;
+    width: 300px;
+    min-width: 0;
+    max-width: 100%;
+    height: 30px;
+    min-height: 30px;
+    padding: 0 8px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm);
+    background: var(--surface-raised);
+    box-shadow: none;
+    color: var(--content-secondary);
+    transition: border-color var(--dur-1) var(--ease), box-shadow var(--dur-1) var(--ease);
+}
+
+.ty-shell .ty-search:focus-within {
+    border-color: var(--accent);
+    background: var(--surface-raised);
+    box-shadow: 0 0 0 1px var(--accent);
+}
+
+.ty-shell .ty-search .ico {
+    width: 15px;
+    height: 15px;
+    flex: 0 0 15px;
+    color: var(--content-secondary);
+}
+
+.ty-shell .ty-search input {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 26px;
+    min-height: 26px;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    outline: none;
+    color: var(--content);
+    font-family: var(--font-ui);
+    font-size: 13px;
+    line-height: 26px;
+}
+
+.ty-shell .ty-search input::placeholder {
+    color: var(--content-secondary);
+    opacity: 0.85;
+}
+
+.ty-shell .ty-search kbd {
+    flex: 0 0 auto;
+    padding: 1px 4px;
+    border: 1px solid var(--line);
+    border-radius: 3px;
+    background: var(--surface-sunken);
+    color: var(--content-secondary);
+    font-family: var(--font-num);
+    font-size: 10.5px;
+    line-height: 1.3;
+}
+
+/* 搜索历史弹层 */
+.ty-shell .hx-pop {
+    top: calc(100% + 4px);
+    padding: 4px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--surface-overlay);
+    box-shadow: var(--shadow-2);
+}
+
+.ty-shell .hx-row {
+    border-radius: 4px;
+}
+
+.ty-shell .hx-row:hover {
+    background: var(--row-hover);
+}
+
+.ty-shell .hx-head {
+    padding: 2px 6px 4px;
+    font-size: 11px;
+    color: var(--content-secondary);
+    letter-spacing: 0.06em;
+}
+
+.ty-shell .hx-term {
+    min-height: 30px;
+    font-size: 13px;
+}
+
+/* 用户区 */
+.ty-shell .ty-top-right {
+    display: flex;
+    align-items: center;
+    flex: 0 0 auto;
+    margin-left: auto;
+}
+
+.ty-shell .ty-user {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.ty-shell .ty-avatar {
+    width: 22px;
+    height: 22px;
+    min-width: 22px;
+    flex: 0 0 22px;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    background: var(--accent-wash-strong);
+    color: var(--accent);
+    box-shadow: none;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1;
+}
+
+.ty-shell .ty-user-name {
+    max-width: 14ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 13px;
+    color: var(--content);
+}
+
+/* 顶栏里的按钮一律做成文字按钮（退出等） */
+.ty-shell .ty-top .ty-btn,
+.ty-shell .ty-top .btn,
+.ty-shell .ty-top .icon-btn {
+    height: 28px;
+    min-height: 28px;
+    padding: 0 8px;
+    border-color: transparent;
+    background: transparent;
+    color: var(--content-secondary);
+    box-shadow: none;
+}
+
+.ty-shell .ty-top .ty-btn:hover,
+.ty-shell .ty-top .btn:hover,
+.ty-shell .ty-top .icon-btn:hover {
+    background: var(--row-hover);
+    color: var(--content);
+}
+
+.ty-shell .ty-top .icon-btn {
+    width: 28px;
+    min-width: 28px;
+    padding: 0;
+}
+
+/* ---- 1.4 主内容区 .ty-main ----------------------------------------------- */
+.ty-shell .ty-main {
+    grid-area: main;
+    min-height: 0;
+    min-width: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 20px 28px calc(var(--player-h) + var(--player-inset) + 24px);
+    background: var(--surface);
+    color: var(--content);
+}
+
+.ty-shell .ty-page {
+    width: 100%;
+    max-width: var(--content-max);
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+}
+
+/* ==========================================================================
+   2. 页头与分节标题（§3.1）
+   ========================================================================== */
+
+.ty-shell .ty-page-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 12px;
+    margin: 0;
+    padding: 0 0 10px;
+    border-bottom: 1px solid var(--line);
+}
+
+.ty-shell .ty-page-head h1 {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: 20px;
+    font-weight: 600;
+    line-height: 1.3;
+    letter-spacing: var(--ls-display);
+    color: var(--content);
+}
+
+.ty-shell .ty-page-head .dim,
+.ty-shell .ty-page-head .sub {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--content-secondary);
+    line-height: 1.4;
+}
+
+.ty-shell .ty-page-head .ty-actions {
+    margin-left: auto;
+}
+
+.ty-shell .ty-sec {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+}
+
+.ty-shell .ty-sec-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    min-height: 0;
+    margin: 0;
+    padding: 0 0 8px;
+    border-bottom: 1px solid var(--line);
+}
+
+.ty-shell .ty-sec-head h2 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.35;
+    letter-spacing: 0;
+    color: var(--content);
+}
+
+.ty-shell .ty-sec-head .link,
+.ty-shell .ty-sec-head a,
+.ty-shell .ty-sec-head .meta,
+.ty-shell .ty-sec-head .count {
+    font-size: var(--fs-caption);
+    color: var(--content-secondary);
+    text-decoration: none;
+}
+
+.ty-shell .ty-sec-head .link:hover,
+.ty-shell .ty-sec-head a:hover {
+    color: var(--accent);
+}
+
+/* ==========================================================================
+   3. 按钮（§3.2）
+   ========================================================================== */
+
+.ty-shell .ty-btn,
+.ty-shell .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: var(--hit);
+    min-height: var(--hit);
+    padding: 0 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-sm);
+    background: var(--surface-raised);
+    color: var(--content);
+    box-shadow: none;
+    font-family: var(--font-ui);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    text-decoration: none;
+    cursor: pointer;
+    filter: none;
+    transition: background-color var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease),
+        color var(--dur-1) var(--ease);
+}
+
+.ty-shell .ty-btn:hover,
+.ty-shell .btn:hover {
+    background: var(--surface-sunken);
+    border-color: var(--line-strong);
+    color: var(--content);
+    filter: none;
+    box-shadow: none;
+    transform: none;
+}
+
+.ty-shell .ty-btn:active,
+.ty-shell .btn:active {
+    transform: none;
+}
+
+.ty-shell .ty-btn .ico,
+.ty-shell .btn .ico {
+    width: 15px;
+    height: 15px;
+    flex: 0 0 15px;
+}
+
+.ty-shell .ty-btn.primary,
+.ty-shell .btn.primary {
+    background: var(--accent-fill);
+    border-color: var(--accent-fill);
+    color: var(--accent-ink);
+}
+
+.ty-shell .ty-btn.primary:hover,
+.ty-shell .btn.primary:hover {
+    background: var(--accent-fill);
+    border-color: var(--accent-fill);
+    color: var(--accent-ink);
+    filter: brightness(1.06);
+}
+
+.ty-shell .ty-btn.ghost,
+.ty-shell .btn.ghost {
+    background: transparent;
+    border-color: transparent;
+    color: var(--content);
+}
+
+.ty-shell .ty-btn.ghost:hover,
+.ty-shell .btn.ghost:hover {
+    background: var(--row-hover);
+    border-color: transparent;
+    color: var(--content);
+}
+
+.ty-shell .ty-btn.danger,
+.ty-shell .btn.danger {
+    background: var(--signal-fill);
+    border-color: var(--signal-fill);
+    color: var(--signal-ink);
+}
+
+.ty-shell .ty-btn.danger:hover,
+.ty-shell .btn.danger:hover {
+    background: var(--signal-fill);
+    border-color: var(--signal-fill);
+    color: var(--signal-ink);
+    filter: brightness(1.05);
+}
+
+.ty-shell .ty-btn.danger.ghost,
+.ty-shell .btn.danger.ghost {
+    background: transparent;
+    border-color: transparent;
+    color: var(--signal);
+}
+
+.ty-shell .ty-btn.danger.ghost:hover,
+.ty-shell .btn.danger.ghost:hover {
+    background: var(--signal-wash);
+    border-color: transparent;
+    color: var(--signal);
+}
+
+.ty-shell .ty-btn.small,
+.ty-shell .btn.small {
+    height: 26px;
+    min-height: 26px;
+    padding: 0 8px;
+    border-radius: 4px;
+    font-size: 12px;
+}
+
+.ty-shell .ty-btn:disabled,
+.ty-shell .btn:disabled,
+.ty-shell .ty-btn[aria-disabled="true"],
+.ty-shell .btn[aria-disabled="true"] {
+    opacity: 0.5;
+    cursor: not-allowed;
+    filter: none;
+}
+
+.ty-shell .icon-btn {
+    display: inline-grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: var(--r-sm);
+    background: transparent;
+    box-shadow: none;
+    color: var(--content-secondary);
+    cursor: pointer;
+    filter: none;
+    transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+
+.ty-shell .icon-btn:hover {
+    background: var(--row-hover);
+    color: var(--content);
+    filter: none;
+    box-shadow: none;
+    transform: none;
+}
+
+.ty-shell .icon-btn:active {
+    transform: none;
+}
+
+.ty-shell .icon-btn.on,
+.ty-shell .icon-btn[aria-pressed="true"] {
+    background: var(--accent-wash);
+    color: var(--accent);
+}
+
+.ty-shell .icon-btn .ico {
+    width: 16px;
+    height: 16px;
+}
+
+.ty-shell .icon-btn.mini {
+    width: 24px;
+    height: 24px;
+    min-width: 24px;
+    min-height: 24px;
+}
+
+.ty-shell .icon-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.ty-shell .ty-link-btn {
+    border: 0;
+    background: transparent;
+    padding: 0;
+    color: var(--accent);
+    font: inherit;
+    cursor: pointer;
+    text-decoration: none;
+}
+
+.ty-shell .ty-link-btn:hover {
+    text-decoration: underline;
+}
+
+/* ==========================================================================
+   4. 输入与表单（§3.2）
+   ========================================================================== */
+
+.ty-shell input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]),
+.ty-shell select,
+.ty-shell textarea {
+    height: var(--hit);
+    min-height: var(--hit);
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm);
+    background: var(--surface-raised);
+    color: var(--content);
+    font-family: var(--font-ui);
+    font-size: var(--fs-label);
+    box-shadow: none;
+    outline: none;
+}
+
+.ty-shell textarea {
+    height: auto;
+    min-height: 72px;
+    padding: 8px 10px;
+    line-height: 1.5;
+    resize: vertical;
+}
+
+.ty-shell select {
+    padding-right: 26px;
+}
+
+.ty-shell input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]):focus,
+.ty-shell select:focus,
+.ty-shell textarea:focus {
+    border-color: var(--accent);
+    box-shadow: none;
+    outline: 2px solid var(--accent-ring);
+    outline-offset: 0;
+}
+
+.ty-shell input[type="checkbox"],
+.ty-shell input[type="radio"] {
+    accent-color: var(--accent);
+}
+
+.ty-shell input[aria-invalid="true"],
+.ty-shell textarea[aria-invalid="true"] {
+    border-color: var(--signal);
+    box-shadow: 0 0 0 1px var(--signal);
+}
+
+.ty-shell .ty-field {
+    display: grid;
+    grid-template-columns: 200px minmax(0, 1fr);
+    gap: 10px 16px;
+    align-items: start;
+}
+
+.ty-shell .ty-field > label,
+.ty-shell .ty-field > .lbl {
+    padding-top: 6px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--content);
+    line-height: 1.4;
+}
+
+.ty-shell .ty-field .hint,
+.ty-shell .ty-field .sub {
+    font-size: 12px;
+    color: var(--content-secondary);
+    line-height: 1.5;
+}
+
+.ty-shell .field-err {
+    font-size: 12px;
+    color: var(--signal);
+}
+
+.ty-shell .ty-input,
+.ty-shell .ty-select,
+.ty-shell .ty-textarea {
+    height: var(--hit);
+    min-height: var(--hit);
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm);
+    background: var(--surface-raised);
+    color: var(--content);
+    font-family: var(--font-ui);
+    font-size: var(--fs-label);
+    box-shadow: none;
+}
+
+.ty-shell .ty-textarea {
+    height: auto;
+    min-height: 72px;
+    padding: 8px 10px;
+    line-height: 1.5;
+    resize: vertical;
+}
+
+.ty-shell .ty-input,
+.ty-shell .ty-select,
+.ty-shell .ty-textarea {
+    width: 100%;
+}
+
+.ty-shell .ty-input:focus,
+.ty-shell .ty-select:focus,
+.ty-shell .ty-textarea:focus {
+    border-color: var(--accent);
+    box-shadow: none;
+    outline: 2px solid var(--accent-ring);
+    outline-offset: 0;
+}
+
+/* ==========================================================================
+   5. Tabs / Chips / Tags（§3.2）
+   ========================================================================== */
+
+.ty-shell .ty-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px;
+    padding: 0;
+    border-bottom: 1px solid var(--line);
+    background: transparent;
+}
+
+.ty-shell .ty-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: auto;
+    min-height: 0;
+    margin: 0 0 -1px;
+    padding: 8px 12px;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    color: var(--content-secondary);
+    font-family: var(--font-ui);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.3;
+    text-decoration: none;
+    white-space: nowrap;
+    cursor: pointer;
+    filter: none;
+    transition: color var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease);
+}
+
+.ty-shell .ty-tab:hover {
+    color: var(--content);
+    background: transparent;
+}
+
+.ty-shell .ty-tab.on,
+.ty-shell .ty-tab.active,
+.ty-shell .ty-tab[aria-selected="true"] {
+    color: var(--content);
+    font-weight: 600;
+    border-bottom-color: var(--accent);
+    background: transparent;
+}
+
+.ty-shell .ty-tab .count,
+.ty-shell .ty-tab .n {
+    font-family: var(--font-num);
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--content-secondary);
+}
+
+.ty-shell .ty-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+}
+
+.ty-shell .ty-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    min-height: 24px;
+    padding: 0 9px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    background: var(--surface-raised);
+    color: var(--content-secondary);
+    box-shadow: none;
+    font-family: var(--font-ui);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    text-decoration: none;
+    cursor: pointer;
+    transition: background-color var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease),
+        color var(--dur-1) var(--ease);
+}
+
+.ty-shell .ty-chip:hover {
+    border-color: var(--line-strong);
+    color: var(--content);
+}
+
+.ty-shell .ty-chip.on,
+.ty-shell .ty-chip.active,
+.ty-shell .ty-chip[aria-pressed="true"],
+.ty-shell .ty-chip[aria-selected="true"] {
+    border-color: var(--accent);
+    background: var(--accent-wash);
+    color: var(--accent);
+}
+
+.ty-shell .tag {
+    display: inline-flex;
+    align-items: center;
+    height: 18px;
+    padding: 0 5px;
+    border: 1px solid var(--line);
+    border-radius: 3px;
+    background: var(--surface-sunken);
+    color: var(--content-secondary);
+    font-family: var(--font-ui);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+}
+
+.ty-shell .tag.src {
+    background: var(--accent-wash);
+    border-color: transparent;
+    color: var(--accent);
+}
+
+.ty-shell .badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 3px;
+    background: var(--surface-sunken);
+    color: var(--content-secondary);
+    font-size: 11px;
+    line-height: 1.4;
+}
+
+/* 分段控件 */
+.ty-shell .seg {
+    display: inline-flex;
+    padding: 2px;
+    gap: 2px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm);
+    background: var(--surface-sunken);
+}
+
+.ty-shell .seg-btn {
+    height: 24px;
+    min-height: 24px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--content-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+}
+
+.ty-shell .seg-btn.on,
+.ty-shell .seg-btn.active,
+.ty-shell .seg-btn[aria-pressed="true"] {
+    background: var(--surface-raised);
+    color: var(--content);
+    box-shadow: 0 0 0 1px var(--line);
+}
+
+/* ==========================================================================
+   6. 工具栏 / 统计条（§3.1）
+   ========================================================================== */
+
+.ty-shell .ty-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    min-height: 0;
+}
+
+.ty-shell .ty-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
+}
+
+.ty-shell .ty-stat-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0;
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--surface-raised);
+    box-shadow: none;
+    overflow: hidden;
+}
+
+.ty-shell .ty-stat {
+    flex: 1 1 120px;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 12px 16px;
+    border-left: 1px solid var(--line);
+}
+
+.ty-shell .ty-stat:first-child {
+    border-left: 0;
+}
+
+.ty-shell .ty-stat .num {
+    font-family: var(--font-num);
+    font-size: 20px;
+    font-weight: 600;
+    line-height: 1.25;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.01em;
+    color: var(--content);
+}
+
+.ty-shell .ty-stat .lbl {
+    font-size: 11px;
+    line-height: 1.3;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--content-secondary);
+}
+
+/* ==========================================================================
+   7. 卡片：资料库卡片 + 通用面板（§3.1 / §3.8）
+   ========================================================================== */
+
+.ty-shell .grid,
+.ty-shell .grid-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 16px;
+}
+
+.ty-shell .card,
+.ty-shell .album-card,
+.ty-shell .artist-card {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    color: var(--content);
+    text-decoration: none;
+    min-width: 0;
+}
+
+.ty-shell .card .rail-cover,
+.ty-shell .card .cover,
+.ty-shell .rail-card .rail-cover,
+.ty-shell .artist-card .rail-cover,
+.ty-shell .artist-card .cover {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 1 / 1;
+    border-radius: 4px;
+    overflow: hidden;
+    background: var(--surface-sunken);
+    box-shadow: 0 0 0 1px var(--line);
+}
+
+.ty-shell .card .rail-cover img,
+.ty-shell .card .cover img,
+.ty-shell .rail-card .rail-cover img,
+.ty-shell .artist-card .rail-cover img,
+.ty-shell .artist-card .cover img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+/* hover 仅叠一层轻微遮罩，不做位移 */
+.ty-shell .card .rail-cover::after,
+.ty-shell .rail-card .rail-cover::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: rgba(255, 255, 255, 0);
+    transition: background-color var(--dur-2) var(--ease);
+    pointer-events: none;
+}
+
+.ty-shell .card:hover .rail-cover::after,
+.ty-shell .rail-card:hover .rail-cover::after {
+    background: rgba(255, 255, 255, 0.12);
+}
+
+.ty-shell .card .rail-ph,
+.ty-shell .rail-card .rail-ph,
+.ty-shell .card .cover .rail-ph {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    background: var(--surface-sunken);
+    color: var(--content-secondary);
+}
+
+.ty-shell .rail-ph .brand-dot {
+    width: 30px;
+    height: 30px;
+    display: grid;
+    place-items: center;
+    border-radius: var(--r-sm);
+    background: var(--surface-raised);
+    box-shadow: inset 0 0 0 1px var(--line);
+    color: var(--content-secondary);
+}
+
+.ty-shell .rail-ph .brand-dot svg {
+    width: 17px;
+    height: 17px;
+}
+
+.ty-shell .card .t,
+.ty-shell .rail-card .t,
+.ty-shell .artist-card .t {
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--content);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-decoration: none;
+}
+
+.ty-shell .card .s,
+.ty-shell .rail-card .s,
+.ty-shell .artist-card .s {
+    font-size: 12px;
+    font-weight: 400;
+    line-height: 1.35;
+    color: var(--content-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.ty-shell .card:hover .t,
+.ty-shell .rail-card:hover .t {
+    color: var(--accent);
+}
+
+.ty-shell .card.on .rail-cover,
+.ty-shell .artist-card.on .rail-cover {
+    box-shadow: 0 0 0 2px var(--accent);
+}
+
+.ty-shell .pick-cb {
+    accent-color: var(--accent);
+}
+
+.ty-shell .rail-card {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    min-width: 0;
+}
+
+.ty-shell .play-fab {
+    width: 28px;
+    height: 28px;
+    border: 0;
+    border-radius: 4px;
+    background: var(--accent-fill);
+    color: var(--accent-ink);
+    box-shadow: var(--shadow-2);
+}
+
+.ty-shell .play-fab:hover {
+    background: var(--accent-fill);
+    filter: brightness(1.08);
+}
+
+/* 通用面板（.ty-card / 旧 .metrics-*） */
+.ty-shell .ty-card,
+.ty-shell .ty-chart-card,
+.ty-shell .metric {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 16px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--surface-raised);
+    box-shadow: none;
+    min-width: 0;
+}
+
+.ty-shell .ty-card > h2,
+.ty-shell .ty-card > h3,
+.ty-shell .ty-chart-card > h2 {
+    margin: 0;
+    font-family: var(--font-ui);
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.35;
+    letter-spacing: 0;
+    color: var(--content);
+}
+
+.ty-shell .ty-card .hint,
+.ty-shell .ty-card .sub {
+    font-size: 12px;
+    color: var(--content-secondary);
+    line-height: 1.5;
+}
+
+.ty-shell .metric .num,
+.ty-shell .metric .v {
+    font-family: var(--font-num);
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--content);
+    font-variant-numeric: tabular-nums;
+}
+
+.ty-shell .metric .lbl,
+.ty-shell .metric .k {
+    font-size: 12px;
+    color: var(--content-secondary);
+}
+
+/* ==========================================================================
+   8. 曲目表（§3.4 / §3.3）
+   ========================================================================== */
+
+.ty-shell .tracks-wrap {
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--surface-raised);
+    box-shadow: none;
+    overflow: auto;
+    max-height: min(62vh, 560px);
+}
+
+.ty-shell .tracks {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+    font-variant-numeric: tabular-nums;
+}
+
+.ty-shell .tracks thead {
+    position: sticky;
+    top: 0;
+    z-index: 3;
+    background: var(--surface-sunken);
+    box-shadow: none;
+    border-bottom: 1px solid var(--line-strong);
+    border-radius: var(--r-sm) var(--r-sm) 0 0;
+}
+
+.ty-shell .tracks thead th {
+    height: 32px;
+    line-height: 32px;
+    padding: 0 8px;
+    background: transparent;
+    border: 0;
+    font-family: var(--font-ui);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--content-secondary);
+    letter-spacing: 0.06em;
+    text-align: left;
+    white-space: nowrap;
+}
+
+.ty-shell .tracks thead th.num,
+.ty-shell .tracks thead th.col-dur {
+    text-align: right;
+}
+
+.ty-shell .tracks thead tr,
+.ty-shell .tracks tbody tr {
+    padding-inline: 0;
+}
+
+.ty-shell .tracks tbody tr {
+    height: 36px;
+    background: transparent;
+    transition: background-color 0.08s linear;
+}
+
+.ty-shell .tracks tbody tr:hover {
+    background: var(--row-hover);
+    transform: none;
+    box-shadow: none;
+}
+
+.ty-shell .tracks tbody td {
+    padding: 0 8px;
+    margin: 0;
+    border: 0;
+    border-top: 1px solid var(--line);
+    background: transparent;
+    color: var(--content-secondary);
+    font-family: var(--font-ui);
+    font-size: 13px;
+    line-height: 36px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ty-shell .tracks tbody tr:first-child td {
+    border-top: 0;
+}
+
+.ty-shell .tracks td.idx,
+.ty-shell .tracks th.idx {
+    font-family: var(--font-num);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: var(--content-secondary);
+    text-align: right;
+}
+
+.ty-shell .tracks td.col-dur,
+.ty-shell .tracks td.num {
+    font-family: var(--font-num);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: var(--content-secondary);
+    text-align: right;
+}
+
+.ty-shell .tracks .col-title .link,
+.ty-shell .tracks .col-title .tt-name {
+    color: var(--content);
+    font-size: 13px;
+    font-weight: 500;
+    text-decoration: none;
+}
+
+.ty-shell .tracks .col-title .link:hover {
+    color: var(--accent);
+    text-decoration: underline;
+}
+
+.ty-shell .tracks .dim-2 {
+    color: var(--content-secondary);
+}
+
+.ty-shell .tracks td.act {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 2px;
+    opacity: 0.55;
+    transition: opacity var(--dur-1) var(--ease);
+}
+
+.ty-shell .tracks tbody tr:hover td.act,
+.ty-shell .tracks tbody tr:focus-within td.act,
+.ty-shell .tracks tbody tr.playing td.act {
+    opacity: 1;
+}
+
+.ty-shell .tracks td.act .icon-btn {
+    width: 24px;
+    height: 24px;
+    min-width: 24px;
+    min-height: 24px;
+    border-radius: 4px;
+}
+
+.ty-shell .tracks td.act .icon-btn .ico {
+    width: 15px;
+    height: 15px;
+}
+
+.ty-shell .tracks .row-cover {
+    display: inline-block;
+    flex: 0 0 24px;
+    width: 24px;
+    height: 24px;
+    border-radius: 3px;
+    overflow: hidden;
+    box-shadow: 0 0 0 1px var(--line);
+}
+
+.ty-shell .tracks .row-cover img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+.ty-shell .tracks .tt {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.ty-shell .tracks .tt-txt {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* 密度档：曲目行高跟随 compact / cozy（默认 36px） */
+html[data-density="compact"] .ty-shell .tracks tbody tr {
+    height: 32px;
+}
+
+html[data-density="compact"] .ty-shell .tracks tbody td {
+    line-height: 32px;
+}
+
+html[data-density="cozy"] .ty-shell .tracks tbody tr {
+    height: 46px;
+}
+
+html[data-density="cozy"] .ty-shell .tracks tbody td {
+    line-height: 46px;
+}
+
+.ty-shell .tracks tbody tr.playing {
+    background: var(--accent-wash);
+}
+
+.ty-shell .tracks tbody tr.playing td {
+    color: var(--content);
+}
+
+.ty-shell .tracks tbody tr.playing td:first-child {
+    box-shadow: inset 2px 0 0 var(--accent);
+    color: var(--accent);
+}
+
+.ty-shell .tracks tbody tr.playing .col-title .link,
+.ty-shell .tracks tbody tr.playing .col-title .tt-name {
+    color: var(--accent);
+    font-weight: 600;
+}
+
+.ty-shell .tracks input[type="checkbox"] {
+    accent-color: var(--accent);
+}
+
+/* 行内小标：源 */
+.ty-shell .tracks .tag.src {
+    height: 17px;
+    font-size: 10.5px;
+    padding: 0 4px;
+}
+
+/* 旧式列表（.ty-list / .ty-row / .ty-dirlist）统一成 1px 行线的紧凑列表 */
+.ty-shell .ty-list,
+.ty-shell .ty-dirlist {
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--surface-raised);
+    overflow: hidden;
+    box-shadow: none;
+}
+
+.ty-shell .ty-row,
+.ty-shell .ty-dirrow {
+    min-height: 36px;
+    border-top: 1px solid var(--line);
+}
+
+.ty-shell .ty-row:first-child,
+.ty-shell .ty-dirrow:first-child {
+    border-top: 0;
+}
+
+.ty-shell .ty-row:hover,
+.ty-shell .ty-dirrow:hover {
+    background: var(--row-hover);
+}
+
+/* 播放队列 */
+.ty-shell .q-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px;
+    border-radius: 4px;
+    background: transparent;
+}
+
+.ty-shell .q-item:hover {
+    background: var(--row-hover);
+}
+
+.ty-shell .q-item.on {
+    background: var(--accent-wash);
+}
+
+.ty-shell .q-item .q-play,
+.ty-shell .q-play {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 3px 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.ty-shell .q-cover {
+    width: 28px;
+    height: 28px;
+    flex: 0 0 28px;
+    border-radius: 3px;
+    object-fit: cover;
+    background: var(--surface-sunken);
+}
+
+.ty-shell .q-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+    flex: 1 1 auto;
+}
+
+.ty-shell .q-title {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--content);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.ty-shell .q-item.on .q-title {
+    color: var(--accent);
+    font-weight: 600;
+}
+
+.ty-shell .q-sub {
+    font-size: 11.5px;
+    color: var(--content-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.ty-shell .q-src {
+    flex: 0 0 auto;
+    margin-left: 4px;
+    font-family: var(--font-num);
+    font-size: 10.5px;
+    color: var(--content-secondary);
+    white-space: nowrap;
+}
+
+/* ==========================================================================
+   9. 模态 / 抽屉 / Toast（§3.5）
+   ========================================================================== */
+
+.ty-shell .modal {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-modal);
+    display: grid;
+    place-items: center;
+    padding: 16px;
+    background: var(--scrim);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+
+.ty-shell .modal-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    max-width: 480px;
+    max-height: min(80vh, 720px);
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: var(--r-lg);
+    background: var(--surface-overlay);
+    box-shadow: var(--shadow-3);
+    overflow: hidden;
+}
+
+/* 去掉 ios.css 给移动端弹窗加的顶部拖拽条 */
+.ty-shell .modal-card::before {
+    display: none;
+    content: none;
+}
+
+.ty-shell .modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-height: 44px;
+    padding: 0 8px 0 16px;
+    border-bottom: 1px solid var(--line);
+    background: var(--surface-overlay);
+}
+
+.ty-shell .modal-head b,
+.ty-shell .modal-head h2,
+.ty-shell .modal-head h3 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--content);
+}
+
+.ty-shell .modal-body {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: 14px 16px;
+    background: var(--surface-overlay);
+    color: var(--content);
+    font-size: 13px;
+    line-height: 1.55;
+}
+
+.ty-shell .modal-body .hint {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--content-secondary);
+    line-height: 1.6;
+}
+
+.ty-shell .modal-foot {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 10px 16px;
+    border-top: 1px solid var(--line);
+    background: var(--surface-raised);
+}
+
+.ty-shell .drawer {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: calc(var(--player-h) + var(--player-inset));
+    z-index: var(--z-drawer);
+    display: flex;
+    flex-direction: column;
+    width: min(380px, 100vw);
+    background: var(--surface-raised);
+    border-left: 1px solid var(--line);
+    border-radius: 0;
+    box-shadow: var(--shadow-3);
+}
+
+.ty-shell .drawer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-height: 44px;
+    padding: 0 8px 0 14px;
+    border-bottom: 1px solid var(--line);
+    background: var(--surface-raised);
+}
+
+.ty-shell .drawer-head > b,
+.ty-shell .drawer-head > strong,
+.ty-shell .drawer-head > h2 {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--content);
+}
+
+.ty-shell .drawer-body {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: 8px;
+}
+
+.ty-shell .drawer-foot {
+    padding: 8px 14px;
+    border-top: 1px solid var(--line);
+    font-size: 11.5px;
+    color: var(--content-secondary);
+    background: var(--surface-raised);
+}
+
+/* Toast 挂载在 .ty-shell 外层，用全局选择器 */
+.toast {
+    position: fixed;
+    left: 50%;
+    bottom: calc(var(--player-h) + var(--player-inset) + 16px);
+    z-index: var(--z-toast);
+    max-width: min(420px, calc(100vw - 24px));
+    padding: 8px 14px;
+    border: 0;
+    border-radius: var(--r-md);
+    background: var(--content);
+    color: var(--surface);
+    box-shadow: var(--shadow-2);
+    font-family: var(--font-ui);
+    font-size: 12.5px;
+    line-height: 1.45;
+    text-align: center;
+}
+
+/* ==========================================================================
+   10. 空态 / 加载 / 错误 / 分页 / 进度（§3.6）
+   ========================================================================== */
+
+.ty-shell .empty,
+.ty-shell .state-view {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 28px 16px;
+    border: 1px dashed var(--line-strong);
+    border-radius: var(--r-md);
+    background: transparent;
+    color: var(--content-secondary);
+    text-align: center;
+}
+
+.ty-shell .empty .hint,
+.ty-shell .state-view .hint {
+    margin: 0;
+    font-size: 13px;
+    color: var(--content-secondary);
+}
+
+.ty-shell .empty .dim,
+.ty-shell .state-view .dim {
+    margin: 0;
+    font-size: 12px;
+    color: var(--content-secondary);
+}
+
+.ty-shell .ty-err {
+    margin: 0;
+    padding: 6px 10px;
+    border: 1px solid var(--signal);
+    border-radius: 4px;
+    background: var(--signal-wash);
+    color: var(--signal);
+    font-size: 12.5px;
+    line-height: 1.5;
+}
+
+.ty-shell .ty-warn {
+    padding: 6px 10px;
+    border: 1px solid var(--warn);
+    border-radius: 4px;
+    background: var(--warn-wash);
+    color: var(--warn);
+    font-size: 12.5px;
+    line-height: 1.5;
+}
+
+.ty-shell .ty-loading,
+.ty-shell .ty-loading-hint {
+    color: var(--content-secondary);
+    font-size: 12px;
+}
+
+.ty-shell .ty-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+}
+
+.ty-shell .sk-list .ph,
+.ty-shell .sk-list .sk {
+    border-radius: 4px;
+    background: var(--surface-sunken);
+    animation: wb-skeleton 1.5s ease-in-out infinite;
+}
+
+@keyframes wb-skeleton {
+    50% {
+        opacity: 0.55;
+    }
+}
+
+.ty-shell .pager {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 10px 0 2px;
+    color: var(--content-secondary);
+    font-size: 12px;
+}
+
+.ty-shell .pager .hint {
+    font-family: var(--font-num);
+    font-variant-numeric: tabular-nums;
+    color: var(--content-secondary);
+}
+
+.ty-shell .ty-progress {
+    height: 3px;
+    border-radius: 2px;
+    background: var(--track);
+    overflow: hidden;
+}
+
+.ty-shell .ty-progress > i,
+.ty-shell .ty-progress > span {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+}
+
+/* 日志 / 错误信息块 */
+.ty-shell .ty-logbox {
+    max-height: 320px;
+    overflow: auto;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm);
+    background: var(--surface-sunken);
+    color: var(--content);
+    font-family: var(--font-num);
+    font-size: 12px;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+/* ==========================================================================
+   11. 播放条（§2.5）—— 停靠底栏，去掉圆角 / 阴影 / 毛玻璃
+   ========================================================================== */
+
+.ty-shell .player {
+    background: var(--surface-raised);
+    color: var(--content);
+    border: 0;
+    border-top: 1px solid var(--line);
+    border-radius: 0;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+
+/* 播放条内部公共视觉（全尺寸生效；几何布局只在桌面媒体查询里定义） */
+.ty-shell .pl-cover {
+    position: relative;
+    border-radius: 4px;
+    overflow: hidden;
+    background: var(--surface-sunken);
+    box-shadow: none;
+    border: 1px solid var(--line);
+    padding: 0;
+    flex: 0 0 auto;
+    cursor: pointer;
+}
+
+.ty-shell .pl-cover img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+.ty-shell .pl-cover-ph {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    background: var(--surface-sunken);
+    color: var(--content-secondary);
+    font-size: 16px;
+}
+
+.ty-shell .pl-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+    cursor: pointer;
+}
+
+.ty-shell .pl-title {
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.3;
+    color: var(--content);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ty-shell .pl-sub {
+    font-size: 11.5px;
+    font-weight: 400;
+    line-height: 1.3;
+    color: var(--content-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ty-shell .pl-btns {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    height: 30px;
+}
+
+.ty-shell .pl-btns .icon-btn {
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    min-height: 28px;
+    border-radius: 4px;
+    color: var(--content-secondary);
+}
+
+.ty-shell .pl-btns .icon-btn:hover {
+    background: var(--row-hover);
+    color: var(--content);
+}
+
+.ty-shell .pl-btns .icon-btn.on {
+    color: var(--accent);
+    background: transparent;
+}
+
+.ty-shell .pl-btns .icon-btn.play {
+    width: 32px;
+    height: 32px;
+    min-width: 32px;
+    min-height: 32px;
+    border-radius: 5px;
+    background: var(--accent-fill);
+    color: var(--accent-ink);
+}
+
+.ty-shell .pl-btns .icon-btn.play:hover {
+    background: var(--accent-fill);
+    color: var(--accent-ink);
+    filter: brightness(1.06);
+}
+
+.ty-shell .pl-btns .icon-btn .ico {
+    width: 17px;
+    height: 17px;
+}
+
+.ty-shell .pl-seek {
+    display: grid;
+    grid-template-columns: 38px minmax(0, 1fr) 38px;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+}
+
+.ty-shell .pl-seek .t {
+    font-family: var(--font-num);
+    font-size: 11.5px;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    color: var(--content-secondary);
+    white-space: nowrap;
+}
+
+.ty-shell .pl-seek .pl-cur,
+.ty-shell .pl-seek .t:first-child {
+    text-align: right;
+}
+
+.ty-shell .pl-seek .pl-dur,
+.ty-shell .pl-seek .t:last-child {
+    text-align: left;
+}
+
+.ty-shell .pl-seek .range {
+    width: 100%;
+    min-width: 0;
+}
+
+.ty-shell .pl-left .icon-btn {
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    min-height: 28px;
+    flex: 0 0 28px;
+    border-radius: 4px;
+}
+
+.ty-shell .pl-left .icon-btn.fav.on {
+    color: var(--accent);
+    background: transparent;
+}
+
+.ty-shell .pl-right .icon-btn {
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    min-height: 28px;
+    border-radius: 4px;
+    color: var(--content-secondary);
+}
+
+.ty-shell .pl-right .icon-btn:hover {
+    background: var(--row-hover);
+    color: var(--content);
+}
+
+.ty-shell .pl-right .icon-btn.on {
+    color: var(--accent);
+    background: transparent;
+}
+
+.ty-shell .pl-right .pl-vol {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+}
+
+.ty-shell .pl-right .vol {
+    width: 84px;
+}
+
+.ty-shell .sleep-wrap {
+    position: relative;
+}
+
+.ty-shell .sleep-pop {
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 6px);
+    min-width: 132px;
+    padding: 4px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--surface-overlay);
+    box-shadow: var(--shadow-2);
+    z-index: var(--z-dropdown);
+}
+
+.ty-shell .sleep-h {
+    padding: 4px 8px 5px;
+    font-size: 11px;
+    color: var(--content-secondary);
+    letter-spacing: 0.04em;
+}
+
+.ty-shell .sleep-i {
+    display: block;
+    width: 100%;
+    padding: 6px 8px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--content);
+    font-family: var(--font-ui);
+    font-size: 12.5px;
+    text-align: left;
+    cursor: pointer;
+}
+
+.ty-shell .sleep-i:hover {
+    background: var(--row-hover);
+}
+
+.ty-shell .sleep-i.danger {
+    color: var(--signal);
+}
+
+/* 桌面端：三栏网格停靠底栏（左：封面+曲目信息+收藏 / 中：控制+进度 / 右：歌词/队列/音量） */
+@media (min-width: 641px) {
+    .ty-shell .player {
+        position: fixed;
+        left: var(--sidebar-w);
+        right: 0;
+        bottom: var(--player-inset);
+        height: var(--player-h);
+        margin: 0;
+        padding: 0 16px;
+        display: grid;
+        align-items: center;
+        column-gap: 16px;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1fr);
+        grid-template-areas: "left center right";
+        z-index: var(--z-player);
+    }
+
+    .ty-shell .player .pl-left {
+        grid-area: left;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+    }
+
+    .ty-shell .player .pl-center {
+        grid-area: center;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 3px;
+        width: 100%;
+        max-width: 560px;
+        min-width: 0;
+        justify-self: center;
+    }
+
+    .ty-shell .player .pl-right {
+        grid-area: right;
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 2px;
+        min-width: 0;
+    }
+
+    .ty-shell .player .pl-cover {
+        width: 44px;
+        height: 44px;
+        flex: 0 0 44px;
+    }
+}
+
+/* 抽屉式侧栏（≤860px，与 app.css 的侧栏断点一致）：播放条铺满视口底部，不贴侧栏偏移 */
+@media (max-width: 860px) {
+    .ty-shell .player {
+        left: 0;
+        right: 0;
+        bottom: var(--player-inset);
+        border-left: 0;
+        border-right: 0;
+        border-bottom: 0;
+        border-radius: 0;
+        box-shadow: none;
+    }
+}
+
+/* ==========================================================================
+   12. 响应式（宽度与触控）—— 只补外壳层，不改页面级布局
+   ========================================================================== */
+
+@media (max-width: 860px) {
+    .ty-shell .ty-rail {
+        /* 抽屉态：旧 app.css 用 position:fixed + translateX 做抽屉，这里把宽度与层级接回来
+           （层级必须高于 sticky 顶栏 z-sticky，否则展开时顶栏会压住侧栏顶部）。 */
+        width: var(--sidebar-w);
+        z-index: var(--z-drawer);
+        box-shadow: var(--shadow-3);
+    }
+
+    .ty-shell .ty-burger {
+        display: inline-flex;
+    }
+}
+
+@media (max-width: 900px) {
+    .ty-shell .ty-top {
+        padding: 0 14px;
+    }
+
+    .ty-shell .ty-main {
+        padding: 16px 16px calc(var(--player-h) + var(--player-inset) + 20px);
+    }
+}
+
+@media (max-width: 640px) {
+    .ty-shell .ty-top {
+        padding: 0 10px;
+        gap: 6px;
+    }
+
+    .ty-shell .ty-search {
+        flex: 1 1 auto;
+        width: auto;
+        padding: 0 6px;
+    }
+
+    /* 移动端两行播放条（ios.css ≤640 的 "left seek right" / "btns" 布局）：
+       时间标签按内容宽收起，把横向空间让给进度条。 */
+    .ty-shell .pl-seek {
+        grid-template-columns: auto minmax(0, 1fr) auto;
+        gap: 6px;
+    }
+
+    .ty-shell .ty-main {
+        padding: 14px 12px calc(var(--player-h) + var(--player-inset) + 18px);
+    }
+
+    .ty-shell .ty-page {
+        gap: 14px;
+    }
+
+    .ty-shell .ty-field {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 4px;
+    }
+
+    .ty-shell .ty-field > label {
+        padding-top: 0;
+    }
+
+    .ty-shell .ty-stat-row {
+        border-radius: var(--r-sm);
+    }
+
+    .ty-shell .ty-stat {
+        flex: 1 1 84px;
+        padding: 8px 10px;
+    }
+
+    .ty-shell .ty-stat .num {
+        font-size: 15px;
+    }
+
+    .ty-shell .grid,
+    .ty-shell .grid-cards {
+        grid-template-columns: repeat(auto-fill, minmax(124px, 1fr));
+        gap: 12px;
+    }
+
+    .ty-shell .drawer {
+        width: 100vw;
+    }
+}
+
+/* 触控命中区：视觉尺寸不动，元素盒抬到 --hit（旧 ios.css 的规则被本文件前缀规则压过后需补回） */
+@media (max-width: 820px) {
+    .ty-shell .icon-btn:not(.mini) {
+        min-width: var(--hit);
+        min-height: var(--hit);
+    }
+
+    /* 播放条内的按钮保持紧凑，避免把 104px 的移动端底栏撑爆 */
+    .ty-shell .player .icon-btn {
+        min-width: 28px;
+        min-height: 28px;
+    }
+
+    .ty-shell .player .pl-btns .icon-btn.play {
+        min-width: 32px;
+        min-height: 32px;
+    }
+
+    .ty-shell .ty-nav-item {
+        min-height: 40px;
+    }
+}
+
+@media (pointer: coarse) {
+    .ty-shell .ty-tab,
+    .ty-shell .ty-chip,
+    .ty-shell .seg-btn,
+    .ty-shell .ty-btn.small,
+    .ty-shell .btn.small,
+    .ty-shell .q-play {
+        min-height: 44px;
+    }
+
+    .ty-shell .q-play {
+        min-width: 44px;
+    }
+
+    /* 触屏：曲目行回到 44px 舒适行高（桌面端保持 36px 资料库密度） */
+    .ty-shell .tracks tbody tr {
+        height: 44px;
+    }
+
+    .ty-shell .tracks tbody td {
+        line-height: 44px;
+    }
+}
+
+/* 打印：不做固定底栏与侧栏（保持旧层行为） */
+@media print {
+    .ty-shell .player,
+    .ty-shell .drawer {
+        display: none;
+    }
+}
+
+/* ==========================================================================
+   13. 四栏工作台外壳（DESIGN.md §7 · N2）
+   --------------------------------------------------------------------------
+   48 rail | 216 browse | 1fr main | 284 inspector，top 44px 跨 col3–4，row1；
+   player fixed left = 48 + 216，h 64。追加在本文件末尾：同权重规则后写者胜，
+   压过 §1 的单栏外壳与旧 app.css / ios.css / layout.css。
+   ========================================================================== */
+
+.ty-shell {
+    display: grid;
+    grid-template-columns: var(--rail-w) var(--browse-w) minmax(0, 1fr) var(--inspector-w);
+    grid-template-rows: var(--topbar-h) minmax(0, 1fr);
+    grid-template-areas:
+        "rail browse top top"
+        "rail browse main insp";
+    height: 100dvh;
+    min-height: 0;
+    background: var(--surface);
+}
+
+/* ---- 13.1 rail：48px 图标栏 --------------------------------------------- */
+.ty-shell .ty-rail {
+    position: relative;
+    grid-area: rail;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0;
+    width: var(--rail-w);
+    height: 100dvh;
+    padding: 8px 0 10px;
+    overflow: visible;
+    background: var(--surface-sunken);
+    border-right: 1px solid var(--line);
+    box-shadow: none;
+    z-index: 2;
+    transform: none;
+}
+
+.ty-shell .ty-rail-head {
+    display: flex;
+    justify-content: center;
+    width: 100%;
+    padding: 0 0 8px;
+    margin: 0 0 6px;
+    border-bottom: 1px solid var(--line);
+}
+
+.ty-shell .ty-rail .ty-brand {
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border-radius: var(--r-sm);
+}
+
+.ty-shell .ty-rail .ty-brand .brand-dot {
+    width: 22px;
+    height: 22px;
+    min-width: 22px;
+    flex: 0 0 22px;
+}
+
+.ty-shell .ty-rail-nav {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    flex: 1 1 auto;
+    min-height: 0;
+    width: 100%;
+    overflow-y: auto;
+    overflow-x: hidden;
+    scrollbar-width: none;
+}
+
+.ty-shell .ty-rail-nav::-webkit-scrollbar {
+    display: none;
+}
+
+.ty-shell .ty-rail-item {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    min-width: 32px;
+    min-height: 32px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: transparent;
+    box-shadow: none;
+    color: var(--content-secondary);
+    cursor: pointer;
+    text-decoration: none;
+    transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+
+.ty-shell .ty-rail-item:hover {
+    background: var(--row-hover);
+    color: var(--content);
+}
+
+.ty-shell .ty-rail-item.on {
+    background: var(--accent-wash);
+    color: var(--accent);
+}
+
+.ty-shell .ty-rail-item.on::before {
+    content: "";
+    position: absolute;
+    left: -8px;
+    top: 50%;
+    width: 2px;
+    height: 16px;
+    margin-top: -8px;
+    border-radius: 1px;
+    background: var(--accent);
+}
+
+.ty-shell .ty-rail-item .ico {
+    width: 17px;
+    height: 17px;
+    opacity: 0.92;
+}
+
+.ty-shell .ty-rail-sep {
+    width: 24px;
+    height: 1px;
+    margin: 6px auto;
+    background: var(--line);
+    flex: 0 0 1px;
+}
+
+.ty-shell .ty-rail-foot {
+    display: flex;
+    justify-content: center;
+    margin-top: auto;
+    padding-top: 8px;
+}
+
+/* ---- 13.2 browse：216px 资料库导航 + 专辑列表 ---------------------------- */
+.ty-shell .ty-browse {
+    grid-area: browse;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    height: 100dvh;
+    background: var(--surface-sunken);
+    border-right: 1px solid var(--line);
+    overflow: hidden;
+    transform: none;
+    z-index: auto;
+}
+
+.ty-shell .ty-browse-head {
+    display: flex;
+    align-items: center;
+    height: 34px;
+    min-height: 34px;
+    padding: 0 12px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--content-secondary);
+}
+
+.ty-shell .ty-browse-filter {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    margin: 0 8px 6px;
+    padding: 0 7px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-xs);
+    background: var(--surface);
+}
+
+.ty-shell .ty-browse-filter:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent-wash);
+}
+
+.ty-shell .ty-browse-filter .ico {
+    width: 13px;
+    height: 13px;
+    flex: 0 0 13px;
+    color: var(--content-secondary);
+}
+
+.ty-shell .ty-browse-filter input {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 26px;
+    min-height: 26px;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    outline: none;
+    font-size: 12px;
+    color: var(--content);
+}
+
+.ty-shell .ty-browse .ty-nav {
+    flex: 0 0 auto;
+    overflow: visible;
+    padding: 0 0 2px;
+    gap: 0;
+}
+
+.ty-shell .ty-browse .ty-nav-group {
+    gap: 0;
+}
+
+.ty-shell .ty-browse .ty-nav-title {
+    margin: 10px 12px 3px;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--content-secondary);
+}
+
+.ty-shell .ty-browse .ty-nav-group:first-child .ty-nav-title {
+    margin-top: 4px;
+}
+
+.ty-shell .ty-browse .ty-nav-item {
+    height: 30px;
+    min-height: 30px;
+    padding: 0 10px 0 15px;
+    gap: 8px;
+    border-radius: 0;
+    font-size: 13px;
+}
+
+.ty-shell .ty-browse .ty-nav-item .ico {
+    width: 15px;
+    height: 15px;
+    flex: 0 0 15px;
+}
+
+.ty-shell .ty-browse .ty-nav-count {
+    margin-left: auto;
+}
+
+.ty-shell .ty-browse-sec {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    height: 28px;
+    min-height: 28px;
+    margin-top: 4px;
+    padding: 0 12px;
+    border-top: 1px solid var(--line);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--content-secondary);
+}
+
+.ty-shell .ty-browse-sec-n {
+    font-family: var(--font-num);
+    font-size: 11px;
+    font-weight: 400;
+    letter-spacing: 0;
+    font-variant-numeric: tabular-nums;
+}
+
+.ty-shell .ty-browse-albums {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 2px 4px 6px;
+}
+
+.ty-shell .ty-browse-album {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    height: 28px;
+    padding: 0 8px;
+    border-radius: var(--r-xs);
+    color: var(--content-secondary);
+    font-size: 12.5px;
+    line-height: 1;
+    text-decoration: none;
+    white-space: nowrap;
+}
+
+.ty-shell .ty-browse-album:hover {
+    background: var(--row-hover);
+    color: var(--content);
+}
+
+.ty-shell .ty-browse-album.on {
+    background: var(--accent-wash);
+    color: var(--accent);
+    font-weight: 600;
+}
+
+.ty-shell .ty-browse-cov {
+    display: grid;
+    place-items: center;
+    width: 14px;
+    height: 14px;
+    flex: 0 0 14px;
+    border: 1px solid var(--line);
+    border-radius: 2px;
+    overflow: hidden;
+    background: var(--surface);
+    color: var(--content-secondary);
+}
+
+.ty-shell .ty-browse-cov img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+.ty-shell .ty-browse-cov .ico {
+    width: 10px;
+    height: 10px;
+}
+
+.ty-shell .ty-browse-name {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.ty-shell .ty-browse-n {
+    flex: 0 0 auto;
+    font-family: var(--font-num);
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--content-secondary);
+    font-variant-numeric: tabular-nums;
+}
+
+.ty-shell .ty-browse-album.on .ty-browse-n {
+    color: var(--accent);
+}
+
+.ty-shell .ty-browse-empty {
+    padding: 14px 12px;
+    font-size: 12px;
+    color: var(--content-secondary);
+}
+
+.ty-shell .ty-browse-foot {
+    display: flex;
+    align-items: center;
+    height: 28px;
+    min-height: 28px;
+    padding: 0 12px;
+    border-top: 1px solid var(--line);
+    font-size: 11px;
+    color: var(--content-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* ---- 13.3 顶栏：面包屑 + 搜索 + 用户区 ---------------------------------- */
+.ty-shell .ty-top {
+    gap: 12px;
+    padding: 0 14px 0 16px;
+}
+
+.ty-shell .ty-crumbs {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 0 1 auto;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+}
+
+.ty-shell .ty-crumb-parent {
+    font-size: 12.5px;
+    color: var(--content-secondary);
+}
+
+.ty-shell .ty-crumb-sep {
+    font-size: 12px;
+    color: var(--content-secondary);
+    opacity: 0.65;
+}
+
+.ty-shell .ty-crumb-cur {
+    min-width: 0;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--content);
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ty-shell .ty-top .ty-search {
+    flex: 1 1 180px;
+    width: auto;
+    max-width: 360px;
+    height: 28px;
+    min-height: 28px;
+    padding: 0 7px;
+    margin: 0;
+}
+
+.ty-shell .ty-top .ty-search input {
+    height: 24px;
+    min-height: 24px;
+    font-size: 12.5px;
+    line-height: 24px;
+}
+
+.ty-shell .ty-top-right {
+    margin-left: auto;
+}
+
+/* ---- 13.4 主区：--content-max:none，padding 16 22 24 --------------------- */
+.ty-shell .ty-main {
+    padding: 16px 22px calc(var(--player-h) + var(--player-inset) + 24px);
+}
+
+.ty-shell .ty-page {
+    gap: 14px;
+}
+
+/* ---- 13.5 inspector：284px 正在播放检查器 ------------------------------- */
+.ty-shell .ty-inspector {
+    grid-area: insp;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    height: 100dvh;
+    padding: 12px 14px 16px;
+    background: var(--surface);
+    border-left: 1px solid var(--line);
+    overflow-y: auto;
+}
+
+.ty-shell .insp-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    height: 24px;
+    min-height: 24px;
+    margin-bottom: 8px;
+}
+
+.ty-shell .insp-cap {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--content-secondary);
+}
+
+.ty-shell .insp-state {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    color: var(--content-secondary);
+    white-space: nowrap;
+}
+
+.ty-shell .insp-state.is-playing {
+    color: var(--accent);
+}
+
+.ty-shell .insp-dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+}
+
+.ty-shell .insp-now {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0;
+    text-align: center;
+}
+
+.ty-shell .insp-cover {
+    width: 76px;
+    height: 76px;
+    margin: 0 auto 10px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    overflow: hidden;
+    background: var(--surface-sunken);
+}
+
+.ty-shell .insp-cover img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+.ty-shell .insp-title {
+    max-width: 100%;
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--content);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-word;
+}
+
+.ty-shell .insp-sub {
+    max-width: 100%;
+    margin-top: 2px;
+    font-size: 12.5px;
+    line-height: 1.4;
+    color: var(--content-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ty-shell .insp-kv {
+    display: flex;
+    flex-direction: column;
+    margin: 12px 0 0;
+    padding: 0;
+}
+
+.ty-shell .insp-kv-row {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-height: 24px;
+    padding: 4px 0;
+    border-top: 1px solid var(--line);
+    margin: 0;
+}
+
+.ty-shell .insp-kv-k {
+    flex: 0 0 56px;
+    margin: 0;
+    font-size: 11px;
+    line-height: 1.5;
+    letter-spacing: 0.04em;
+    color: var(--content-secondary);
+}
+
+.ty-shell .insp-kv-v {
+    flex: 1 1 auto;
+    min-width: 0;
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--content);
+    word-break: break-word;
+}
+
+.ty-shell .insp-kv-row.ell .insp-kv-v {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    word-break: normal;
+}
+
+.ty-shell .insp-note {
+    margin-top: 12px;
+    padding: 6px 8px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-xs);
+    background: var(--surface-sunken);
+    font-size: 12px;
+    color: var(--content-secondary);
+}
+
+.ty-shell .insp-err {
+    margin-top: 12px;
+    padding: 6px 8px;
+    border: 1px solid var(--line);
+    border-left: 2px solid var(--signal);
+    border-radius: var(--r-xs);
+    background: var(--surface-sunken);
+    font-size: 12px;
+    color: var(--signal);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ty-shell .insp-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+    margin-top: 14px;
+}
+
+.ty-shell .insp-act {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    min-width: 0;
+    height: 28px;
+    min-height: 28px;
+    padding: 0 6px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-xs);
+    background: var(--surface-raised);
+    box-shadow: none;
+    color: var(--content-secondary);
+    font-family: var(--font-ui);
+    font-size: 12px;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease),
+        border-color var(--dur-1) var(--ease);
+}
+
+.ty-shell .insp-act:hover {
+    background: var(--row-hover);
+    color: var(--content);
+}
+
+.ty-shell .insp-act.on {
+    color: var(--accent);
+    border-color: var(--accent);
+    background: var(--accent-wash);
+}
+
+.ty-shell .insp-act .ico {
+    width: 14px;
+    height: 14px;
+    flex: 0 0 14px;
+}
+
+.ty-shell .insp-act > span:last-child {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ty-shell .insp-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    flex: 1 1 auto;
+    padding: 24px 8px;
+    text-align: center;
+}
+
+.ty-shell .insp-empty-t {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--content);
+}
+
+.ty-shell .insp-empty-s {
+    font-size: 12px;
+    color: var(--content-secondary);
+}
+
+/* ---- 13.6 播放条几何：fixed left = 48 + 216，h 64 ----------------------- */
+@media (min-width: 641px) {
+    .ty-shell .player {
+        left: var(--player-left);
+        right: 0;
+        height: var(--player-h);
+        padding: 0 14px;
+    }
+}
+
+/* ---- 13.7 now-open：正在播放页占满全屏 ---------------------------------- */
+.ty-shell.now-open {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    grid-template-areas: "main";
+}
+
+.ty-shell.now-open .ty-rail,
+.ty-shell.now-open .ty-browse,
+.ty-shell.now-open .ty-top,
+.ty-shell.now-open .ty-inspector,
+.ty-shell.now-open .player {
+    display: none;
+}
+
+.ty-shell.now-open .ty-main {
+    padding: 0;
+}
+
+/* ---- 13.8 断点：1280 / 980 / 620 ---------------------------------------- */
+@media (max-width: 1280px) {
+    .ty-shell {
+        grid-template-columns: var(--rail-w) var(--browse-w) minmax(0, 1fr);
+        grid-template-areas:
+            "rail browse top"
+            "rail browse main";
+    }
+
+    .ty-shell .ty-inspector {
+        display: none;
+    }
+}
+
+@media (max-width: 980px) {
+    .ty-shell {
+        grid-template-columns: var(--rail-w) minmax(0, 1fr);
+        grid-template-areas:
+            "rail top"
+            "rail main";
+    }
+
+    .ty-shell .ty-top {
+        padding: 0 14px;
+    }
+
+    .ty-shell .ty-main {
+        padding: 16px 16px calc(var(--player-h) + var(--player-inset) + 20px);
+    }
+
+    /* browse 变抽屉：从 rail 右侧滑出，不再占列 */
+    .ty-shell .ty-browse {
+        position: fixed;
+        top: 0;
+        bottom: 0;
+        left: var(--rail-w);
+        width: var(--browse-w);
+        height: auto;
+        z-index: var(--z-drawer);
+        transform: translateX(calc(-100% - 4px));
+        transition: transform var(--dur-2) var(--ease);
+        box-shadow: var(--shadow-2);
+        border-right: 1px solid var(--line-strong);
+    }
+
+    .ty-shell.side-open .ty-browse {
+        transform: none;
+    }
+
+    .ty-shell .ty-burger {
+        display: inline-flex;
+    }
+
+    .ty-shell .player {
+        left: var(--rail-w);
+    }
+}
+
+@media (max-width: 620px) {
+    .ty-shell {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: auto var(--topbar-h) minmax(0, 1fr);
+        grid-template-areas:
+            "rail"
+            "top"
+            "main";
+    }
+
+    /* rail 收成顶条：横向滚动的一排图标 */
+    .ty-shell .ty-rail {
+        flex-direction: row;
+        align-items: center;
+        width: auto;
+        height: auto;
+        min-height: 40px;
+        padding: 4px 6px;
+        border-right: 0;
+        border-bottom: 1px solid var(--line);
+        overflow-x: auto;
+        overflow-y: hidden;
+    }
+
+    .ty-shell .ty-rail-head {
+        width: auto;
+        padding: 0 6px 0 2px;
+        margin: 0 4px 0 0;
+        border-bottom: 0;
+        border-right: 1px solid var(--line);
+    }
+
+    .ty-shell .ty-rail-nav {
+        flex-direction: row;
+        flex: 0 0 auto;
+        width: auto;
+        overflow: visible;
+        gap: 2px;
+    }
+
+    .ty-shell .ty-rail-sep {
+        width: 1px;
+        height: 20px;
+        margin: 0 4px;
+    }
+
+    .ty-shell .ty-rail-foot {
+        margin-top: 0;
+        margin-left: auto;
+        padding-top: 0;
+        padding-left: 6px;
+        border-left: 1px solid var(--line);
+    }
+
+    .ty-shell .ty-rail-item.on::before {
+        display: none;
+    }
+
+    .ty-shell .ty-rail-item.on {
+        box-shadow: inset 0 -2px 0 var(--accent);
+    }
+
+    .ty-shell .ty-browse {
+        left: 0;
+        width: min(280px, 84vw);
+    }
+
+    .ty-shell .ty-top {
+        padding: 0 10px;
+        gap: 8px;
+    }
+
+    .ty-shell .ty-crumb-parent,
+    .ty-shell .ty-crumb-sep {
+        display: none;
+    }
+
+    .ty-shell .ty-main {
+        padding: 12px 12px calc(var(--player-h) + var(--player-inset) + 18px);
+    }
+
+    .ty-shell .player {
+        left: 0;
+        right: 0;
+    }
+}

@@ -84,7 +84,7 @@ pub fn StateView(
         {move || match state.get() {
             ViewState::Ready => ().into_any(),
             ViewState::Loading => view! {
-                <div class="sk-list" aria-busy="true" aria-live="polite">
+                <div class="sk-list wb-m-skel" aria-busy="true" aria-live="polite">
                     {(0..rows)
                         .map(|_| view! { <div class="ph" style="height:var(--row-h);margin-bottom:8px"></div> })
                         .collect_view()}
@@ -92,14 +92,14 @@ pub fn StateView(
             }
                 .into_any(),
             ViewState::Empty { text, hint } => view! {
-                <div class="empty">
+                <div class="empty wb-m-state">
                     <p class="hint">{text}</p>
                     {hint.map(|h| view! { <p class="dim small">{h}</p> })}
                 </div>
             }
                 .into_any(),
             ViewState::Error { message, retry } => view! {
-                <div class="empty state-view" role="alert">
+                <div class="empty state-view wb-m-state" role="alert">
                     <p class="ty-err">{message}</p>
                     <button class="ty-btn" on:click=move |_| retry.run(())>
                         <Icon name="i-swap" />
@@ -109,7 +109,7 @@ pub fn StateView(
             }
                 .into_any(),
             ViewState::Offline { retry } => view! {
-                <div class="empty state-view" role="alert">
+                <div class="empty state-view wb-m-state" role="alert">
                     <p class="hint">"网络不可用，检查连接后重试"</p>
                     <button class="ty-btn" on:click=move |_| retry.run(())>
                         <Icon name="i-cloud" />

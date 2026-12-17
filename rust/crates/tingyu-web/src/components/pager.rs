@@ -1,5 +1,7 @@
 use leptos::prelude::*;
 
+use crate::components::icons::Icon;
+
 #[component]
 pub fn Pager(
     page: RwSignal<usize>,
@@ -16,16 +18,32 @@ pub fn Pager(
         let max = pages() as i32;
         page.set(p.clamp(1, max) as usize);
     };
+    let at_first = move || page.get() <= 1;
+    let at_last = move || page.get() >= pages();
     view! {
-        <div class="pager" class:hidden=move || pages() < 2>
-            <button class="btn ghost small" type="button" on:click=move |_| go(-1)>
-                "上一页"
+        <div class="pager wb-l-pager" class:hidden=move || pages() < 2>
+            <button
+                class="btn ghost small"
+                type="button"
+                disabled=at_first
+                aria-label="上一页"
+                on:click=move |_| go(-1)
+            >
+                <Icon name="i-arrow-left" />
+                <span>"上一页"</span>
             </button>
             <span class="hint">
-                {move || format!("第 {} / {} 页", page.get(), pages())}
+                {move || format!("第 {} / {} 页 · 共 {} 条", page.get(), pages(), total.get())}
             </span>
-            <button class="btn ghost small" type="button" on:click=move |_| go(1)>
-                "下一页"
+            <button
+                class="btn ghost small"
+                type="button"
+                disabled=at_last
+                aria-label="下一页"
+                on:click=move |_| go(1)
+            >
+                <span>"下一页"</span>
+                <Icon name="i-arrow-right" />
             </button>
         </div>
     }

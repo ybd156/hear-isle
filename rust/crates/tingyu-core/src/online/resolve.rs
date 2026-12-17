@@ -319,16 +319,8 @@ impl Resolver {
                 return Some(p);
             }
         }
-        // 播放器试听常带 128k，而解析/播放用 auto（或相反）：音质不同的同一首
-        // 共享同一条已取到的直链，别再打一轮上游。
-        if quality != "auto" {
-            let any = format!("{source}\u{0}{id}\u{0}auto\u{0}{}", mode);
-            if let Some(p) = g.get(&any) {
-                if !p.is_empty() {
-                    return Some(p);
-                }
-            }
-        }
+        // 音质必须严格匹配：auto 取到的 320k 直链不能冒充 flac 请求的结果，
+        // 否则设成无损后拿回来的还是低档直链（且 15 分钟内一直复用）。
         None
     }
 
@@ -497,8 +489,9 @@ impl Resolver {
                 req.source, req.singer, req.name
             )));
         }
-        let quality = if !req.quality.trim().is_empty() {
-            req.quality.trim().to_string()
+        let raw_q = req.quality.trim();
+        let quality = if !raw_q.is_empty() && !raw_q.eq_ignore_ascii_case("auto") {
+            raw_q.to_string()
         } else {
             quality_label(song.bitrate)
         };
@@ -802,8 +795,12 @@ mod tests {
         assert_eq!((src.as_str(), id.as_str(), q.as_str()), ("wy", "42", "auto"));
         r.memo_put("wy", "42", "auto", 0, &sample_playable());
         assert!(
-            r.memo_get("wy", "42", "128k", 0).is_some(),
-            "128k 试听应复用 auto 直链"
+            r.memo_get("wy", "42", "128k", 0).is_none(),
+            "128k 请求不能复用 auto 记住的直链"
+        );
+        assert!(
+            r.memo_get("wy", "42", "flac", 0).is_none(),
+            "flac 请求不能复用 auto 记住的直链"
         );
         assert!(r.memo_get("wy", "42", "auto", 0).is_some());
         assert!(r.memo_get("wy", "99", "128k", 0).is_none());

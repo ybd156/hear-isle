@@ -45,6 +45,15 @@ pub const TAB_NOTES: &[(&str, &str)] = &[
     ("about", "版本、曲库统计、扫描状态、快捷键与诊断入口。只读，没有需要保存的东西。"),
 ];
 
+/// 左侧竖向导航的分组（键名必须出现在 [`GROUPS`] 里；顺序即显示顺序）。
+///
+/// 桌面偏好设置式布局：左 176px 分组导航，右内容面板。
+pub const NAV_GROUPS: &[(&str, &[&str])] = &[
+    ("资料库", &["general", "storage", "sources"]),
+    ("播放与界面", &["playback", "appearance"]),
+    ("系统", &["network", "users", "about"]),
+];
+
 /// 提交一个设置补丁（键名与 Go 端 JSON 字段一致）。
 ///
 /// `key` 会一路传到 `settings_logic::save_keyed`：保存失败时错误挂在对应字段上，
@@ -118,18 +127,36 @@ pub fn SettingsPage(#[prop(into, default = String::new())] group: String) -> imp
     };
     let g_sv = StoredValue::new(g.clone());
 
-    let tabs = move || {
+    let nav = move || {
         let cur = g_sv.get_value();
-        GROUPS
+        NAV_GROUPS
             .iter()
-            .map(|(key, icon, label)| {
-                let href = format!("#/settings/{key}");
-                let active = *key == cur;
+            .map(|(title, keys)| {
+                let items = keys
+                    .iter()
+                    .filter_map(|key| GROUPS.iter().find(|(k, _, _)| k == key))
+                    .map(|(key, icon, label)| {
+                        let href = format!("#/settings/{key}");
+                        let active = *key == cur;
+                        let on_attr = if active { "page" } else { "false" };
+                        view! {
+                            <a
+                                class="wb-m-set-item"
+                                class:on=active
+                                href=href
+                                aria-current=on_attr
+                            >
+                                <Icon name=*icon />
+                                <span>{*label}</span>
+                            </a>
+                        }
+                    })
+                    .collect_view();
                 view! {
-                    <a class="ty-tab" class:active=active href=href>
-                        <Icon name=*icon />
-                        <span>{*label}</span>
-                    </a>
+                    <div class="wb-m-set-group">
+                        <div class="wb-m-set-group-t">{*title}</div>
+                        {items}
+                    </div>
                 }
             })
             .collect_view()
@@ -145,20 +172,28 @@ pub fn SettingsPage(#[prop(into, default = String::new())] group: String) -> imp
     };
 
     view! {
-        <div class="ty-page">
+        <div class="ty-page wb-m-set">
             <PageHead title="设置" sub="改动默认即时保存，标「需重启」的项除外" />
-            <nav class="ty-tabs">{tabs}</nav>
-            <p class="hint tab-note">{note}</p>
-            {move || match g_sv.get_value().as_str() {
-                "storage" => view! { <storage::Storage /> }.into_any(),
-                "playback" => view! { <playback::Playback /> }.into_any(),
-                "appearance" => view! { <appearance::Appearance /> }.into_any(),
-                "sources" => view! { <sources::Sources /> }.into_any(),
-                "users" => view! { <users::Users /> }.into_any(),
-                "network" => view! { <network::Network /> }.into_any(),
-                "about" => view! { <about::About /> }.into_any(),
-                _ => view! { <general::General /> }.into_any(),
-            }}
+            <div class="wb-m-set-shell">
+                <nav class="wb-m-set-nav" aria-label="设置分组">
+                    {nav}
+                </nav>
+                <div class="wb-m-set-main">
+                    <p class="hint wb-m-set-note">{note}</p>
+                    <div class="wb-m-set-body">
+                        {move || match g_sv.get_value().as_str() {
+                            "storage" => view! { <storage::Storage /> }.into_any(),
+                            "playback" => view! { <playback::Playback /> }.into_any(),
+                            "appearance" => view! { <appearance::Appearance /> }.into_any(),
+                            "sources" => view! { <sources::Sources /> }.into_any(),
+                            "users" => view! { <users::Users /> }.into_any(),
+                            "network" => view! { <network::Network /> }.into_any(),
+                            "about" => view! { <about::About /> }.into_any(),
+                            _ => view! { <general::General /> }.into_any(),
+                        }}
+                    </div>
+                </div>
+            </div>
         </div>
     }
 }

@@ -1,0 +1,286 @@
+/* wb-home.css —— 首页（资料库概览）页面级样式。
+ *
+ * 命名空间：wb-h-*。通用组件（.ty-page-head / .ty-stat-row / .ty-sec / .ty-sec-head /
+ * .tracks / .tracks-wrap / .grid-cards / .card / .ty-btn / .empty / .sk-list）一律走
+ * workbench.css，这里只写首页专属排版：
+ *   - .wb-h-pair   最近播放 / 最常听 两列并排网格（窄屏单列）
+ *   - .wb-h-table  首页紧凑表格（固定列宽、行可点、28px 小封面）
+ *   - .wb-h-empty  紧凑空态（带可点下一步）
+ *   - .wb-h-metrics 管理员系统状态折叠面板
+ */
+
+/* ==========================================================================
+   1. 最近播放 / 最常听：两列并排
+   ========================================================================== */
+
+.ty-shell .wb-h-pair {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 18px;
+    align-items: start;
+}
+
+.ty-shell .wb-h-pair > .ty-sec {
+    min-width: 0;
+}
+
+/* ==========================================================================
+   2. 首页紧凑表格（复用 .tracks，仅收列宽 / 行交互 / 封面尺寸）
+   ========================================================================== */
+
+.ty-shell .wb-h-wrap {
+    max-height: none;
+}
+
+.ty-shell .wb-h-table {
+    table-layout: fixed;
+}
+
+.ty-shell .wb-h-table col.wb-h-col-title {
+    width: auto;
+}
+
+.ty-shell .wb-h-table col.wb-h-col-artist {
+    width: 32%;
+}
+
+.ty-shell .wb-h-table col.wb-h-col-album {
+    width: 28%;
+}
+
+.ty-shell .wb-h-table col.wb-h-col-plays {
+    width: 78px;
+}
+
+.ty-shell .wb-h-table col.wb-h-col-dur {
+    width: 64px;
+}
+
+/* 小封面 28px（基础 .row-cover 为 24px，首页表格行高允许放到 28px） */
+.ty-shell .wb-h-table .row-cover {
+    flex: 0 0 28px;
+    width: 28px;
+    height: 28px;
+    border-radius: 3px;
+}
+
+.ty-shell .wb-h-table tbody tr.wb-h-row {
+    cursor: pointer;
+}
+
+.ty-shell .wb-h-table tbody tr.wb-h-row:focus-visible {
+    outline: 2px solid var(--accent-ring);
+    outline-offset: -2px;
+}
+
+.ty-shell .wb-h-table tbody tr.wb-h-row:hover .wb-h-c-title .tt-txt {
+    color: var(--accent);
+}
+
+.ty-shell .wb-h-table .wb-h-c-title .tt-txt {
+    color: var(--content);
+    font-weight: 500;
+}
+
+.ty-shell .wb-h-table td.wb-h-c-artist,
+.ty-shell .wb-h-table td.wb-h-c-album {
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* 次数列：等宽数字右对齐（font-num 已由 .tracks td.num 提供，这里补字重/颜色） */
+.ty-shell .wb-h-table td.wb-h-c-plays,
+.ty-shell .wb-h-table td.wb-h-c-dur {
+    color: var(--content-secondary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.ty-shell .wb-h-table td.wb-h-c-plays {
+    color: var(--content);
+    font-weight: 500;
+}
+
+/* ==========================================================================
+   3. 卡片网格 / 空态 / 骨架
+   ========================================================================== */
+
+.ty-shell .wb-h-grid {
+    gap: 16px;
+}
+
+.ty-shell .wb-h-empty {
+    padding: 20px 16px;
+}
+
+.ty-shell .wb-h-empty .ty-actions {
+    margin-left: 0;
+    justify-content: center;
+}
+
+.ty-shell .wb-h-sk-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.ty-shell .wb-h-sk {
+    height: 32px;
+}
+
+/* ==========================================================================
+   4. 系统状态（管理员，默认折叠）
+   ========================================================================== */
+
+.ty-shell .wb-h-metrics {
+    gap: 10px;
+}
+
+.ty-shell .wb-h-metrics-toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    height: 36px;
+    padding: 0 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--surface-raised);
+    box-shadow: none;
+    color: var(--content);
+    font-family: var(--font-ui);
+    font-size: var(--fs-label);
+    line-height: 1;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color var(--dur-1) var(--ease);
+}
+
+.ty-shell .wb-h-metrics-toggle:hover {
+    background: var(--surface-sunken);
+}
+
+.ty-shell .wb-h-metrics-toggle:focus-visible {
+    outline: 2px solid var(--accent-ring);
+    outline-offset: 1px;
+}
+
+.ty-shell .wb-h-metrics-toggle > .ico {
+    width: 15px;
+    height: 15px;
+    flex: 0 0 15px;
+    color: var(--content-secondary);
+    transition: transform var(--dur-1) var(--ease);
+}
+
+.ty-shell .wb-h-metrics-title {
+    font-weight: 600;
+}
+
+.ty-shell .wb-h-metrics-up {
+    margin-left: auto;
+    font-family: var(--font-num);
+    font-size: var(--fs-caption);
+    font-variant-numeric: tabular-nums;
+    color: var(--content-secondary);
+}
+
+.ty-shell .wb-h-metrics-toggle[aria-expanded="true"] > .ico:last-child {
+    transform: rotate(180deg);
+}
+
+.ty-shell .wb-h-metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--surface-raised);
+    overflow: hidden;
+}
+
+.ty-shell .wb-h-metric {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    padding: 10px 14px;
+    border-left: 1px solid var(--line);
+    border-top: 1px solid var(--line);
+}
+
+.ty-shell .wb-h-metric:nth-child(3n + 1) {
+    border-left: 0;
+}
+
+.ty-shell .wb-h-metric:nth-child(-n + 3) {
+    border-top: 0;
+}
+
+.ty-shell .wb-h-metric .lbl {
+    font-size: 11px;
+    line-height: 1.3;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--content-secondary);
+}
+
+.ty-shell .wb-h-metric .num {
+    font-family: var(--font-num);
+    font-size: var(--fs-body);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.35;
+    color: var(--content);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* ==========================================================================
+   5. 响应式：窄屏单列
+   ========================================================================== */
+
+@media (max-width: 900px) {
+    .ty-shell .wb-h-pair {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 18px;
+    }
+}
+
+@media (max-width: 640px) {
+    .ty-shell .wb-h-table col.wb-h-col-artist {
+        width: 34%;
+    }
+
+    .ty-shell .wb-h-table col.wb-h-col-album {
+        width: 30%;
+    }
+
+    .ty-shell .wb-h-table col.wb-h-col-plays {
+        width: 66px;
+    }
+
+    .ty-shell .wb-h-table col.wb-h-col-dur {
+        width: 52px;
+    }
+
+    .ty-shell .wb-h-metrics-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .ty-shell .wb-h-metric:nth-child(3n + 1) {
+        border-left: 1px solid var(--line);
+    }
+
+    .ty-shell .wb-h-metric:nth-child(2n + 1) {
+        border-left: 0;
+    }
+
+    .ty-shell .wb-h-metric:nth-child(-n + 3) {
+        border-top: 1px solid var(--line);
+    }
+
+    .ty-shell .wb-h-metric:nth-child(-n + 2) {
+        border-top: 0;
+    }
+}

@@ -33,7 +33,7 @@ pub fn highlight(text: &str, kw: &str) -> AnyView {
                 view! { <span>{text[start..abs].to_string()}</span> }.into_any(),
             );
         }
-        parts.push(view! { <mark>{text[abs..end].to_string()}</mark> }.into_any());
+        parts.push(view! { <mark class="wb-l-mark">{text[abs..end].to_string()}</mark> }.into_any());
         start = end;
     }
     if parts.is_empty() {

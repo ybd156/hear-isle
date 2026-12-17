@@ -207,7 +207,7 @@ pub fn NowPage() -> impl IntoView {
         let Some(box_el) = lines_ref.get() else {
             return;
         };
-        let Ok(Some(active)) = box_el.query_selector(".now-line.on") else {
+        let Ok(Some(active)) = box_el.query_selector(".wb-m-now-line.on") else {
             return;
         };
         let Ok(el) = active.dyn_into::<web_sys::HtmlElement>() else {
@@ -227,7 +227,7 @@ pub fn NowPage() -> impl IntoView {
                 let idx = i as i32;
                 view! {
                     <p
-                        class="lx-line now-line"
+                        class="wb-m-now-line"
                         class:on=move || s.lyric_idx.get() == idx
                         class:next=move || s.lyric_idx.get() + 1 == idx
                         title="点击跳到这一句"
@@ -253,10 +253,10 @@ pub fn NowPage() -> impl IntoView {
     };
 
     view! {
-        <div class="now-page">
-            <div class="now-top">
+        <div class="ty-page wb-m-now">
+            <div class="wb-m-now-top">
                 <button
-                    class="ty-btn ghost now-back"
+                    class="ty-btn ghost wb-m-now-back"
                     title="返回（Esc）"
                     aria-label="返回"
                     on:click=move |_| leave()
@@ -264,22 +264,23 @@ pub fn NowPage() -> impl IntoView {
                     <Icon name="i-arrow-left" />
                     <span>"返回"</span>
                 </button>
+                <span class="wb-m-now-crumb">"正在播放"</span>
             </div>
 
             <Show
                 when=has
                 fallback=|| {
                     view! {
-                        <div class="now-empty">
+                        <div class="wb-m-now-empty">
                             <div class="empty small">"还没有在播放的曲目"</div>
                             <p class="hint">"到曲库里挑一首，或在上面的搜索框里找点新东西。"</p>
                         </div>
                     }
                 }
             >
-                <div class="now-body">
-                    <section class="now-left">
-                        <div class="now-cover">
+                <div class="wb-m-now-body">
+                    <section class="wb-m-now-left">
+                        <div class="wb-m-now-cover">
                             <div
                                 class="pl-cover-ph"
                                 class:hidden=move || show_cover()
@@ -295,12 +296,14 @@ pub fn NowPage() -> impl IntoView {
                             />
                         </div>
 
-                        <h1 class="now-title" title=title>
-                            {title}
-                        </h1>
-                        <p class="now-sub" title=sub>
-                            {sub}
-                        </p>
+                        <div class="wb-m-now-meta">
+                            <h1 class="wb-m-now-title" title=title>
+                                {title}
+                            </h1>
+                            <p class="wb-m-now-sub" title=sub>
+                                {sub}
+                            </p>
+                        </div>
 
                         // 加载反馈：正在解析音源时显示计时 + 当前平台/曲名，不让人干等
                         <LoadingHint
@@ -313,7 +316,7 @@ pub fn NowPage() -> impl IntoView {
                         // 在线播放信息：平台 / LX 脚本与版本 / 音质 / 大小 / 链接形态 / 可下载
                         <NowInfoView />
                         <Show when=is_online fallback=|| ()>
-                            <div class="now-online-actions">
+                            <div class="wb-m-now-actions">
                                 <button
                                     class="btn ghost small"
                                     title="复制可播放链接"
@@ -343,7 +346,7 @@ pub fn NowPage() -> impl IntoView {
                             </div>
                         </Show>
 
-                        <div class="now-seek">
+                        <div class="wb-m-now-seek">
                             <span class="t num">{move || fmt_dur(s.pos.get())}</span>
                             <input
                                 class="range"
@@ -359,7 +362,7 @@ pub fn NowPage() -> impl IntoView {
                             <span class="t num">{move || fmt_dur(s.dur.get())}</span>
                         </div>
 
-                        <div class="now-btns">
+                        <div class="wb-m-now-btns">
                             <button
                                 class="icon-btn"
                                 title=move || s.mode.get().label()
@@ -383,7 +386,7 @@ pub fn NowPage() -> impl IntoView {
                                 <Icon name="i-prev" />
                             </button>
                             <button
-                                class="play-btn now-play"
+                                class="wb-m-now-play"
                                 title="播放/暂停"
                                 aria-label="播放/暂停"
                                 on:click=move |_| player::toggle(s)
@@ -402,7 +405,7 @@ pub fn NowPage() -> impl IntoView {
                             >
                                 <Icon name="i-next" />
                             </button>
-                            <div class="now-vol">
+                            <div class="wb-m-now-vol">
                                 <button
                                     class="icon-btn"
                                     title=move || if muted() { "取消静音" } else { "静音" }
@@ -431,21 +434,25 @@ pub fn NowPage() -> impl IntoView {
                         </div>
                     </section>
 
-                    <section class="now-lyrics" aria-label="歌词">
-                        <div class="now-lyrics-head">
+                    <section class="wb-m-now-lyr" aria-label="歌词">
+                        <div class="wb-m-now-lyr-head">
                             <h2>"歌词"</h2>
                             <p class="hint">"点某一句直接跳到那里；时间轴不准时用下面的偏移微调。"</p>
                         </div>
-                        <div class="now-lines" node_ref=lines_ref>
+                        <div
+                            class="wb-m-now-lines"
+                            class:hidden=move || s.lyric_lines.get().is_empty()
+                            node_ref=lines_ref
+                        >
                             {lines}
                         </div>
-                        <div class="lx-plain now-plain" class:hidden=move || !plain_show()>
+                        <div class="wb-m-now-plain" class:hidden=move || !plain_show()>
                             {plain}
                         </div>
-                        <div class="empty small" class:hidden=move || !no_lyric()>
+                        <div class="empty small wb-m-now-nolyr" class:hidden=move || !no_lyric()>
                             "这首歌没有歌词"
                         </div>
-                        <footer class="lx-foot now-lx-foot">
+                        <footer class="wb-m-now-lxfoot">
                             <button
                                 class="btn ghost small"
                                 title="歌词延后 0.5 秒"
@@ -455,7 +462,7 @@ pub fn NowPage() -> impl IntoView {
                                 "−0.5s"
                             </button>
                             <button
-                                class="lx-off"
+                                class="wb-m-now-off"
                                 title="点此把偏移归零"
                                 aria-label=off_aria
                                 on:click=move |_| lyrics::reset_offset(s)

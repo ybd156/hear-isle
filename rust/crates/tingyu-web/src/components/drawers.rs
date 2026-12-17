@@ -50,7 +50,7 @@ pub fn LyricsDrawer() -> impl IntoView {
             .map(|(i, (t, text))| {
                 view! {
                     <p
-                        class="lx-line"
+                        class="lx-line wb-m-lx-line"
                         class:on=move || s.lyric_idx.get() == i as i32
                         class:next=move || s.lyric_idx.get() + 1 == i as i32
                         title="点击跳到这一句"
@@ -66,7 +66,7 @@ pub fn LyricsDrawer() -> impl IntoView {
     view! {
         <aside
             node_ref=sheet
-            class="drawer lyrics"
+            class="drawer lyrics wb-m-drawer wb-m-lyrics"
             class:open=move || s.lyrics_open.get()
             aria-hidden="true"
             tabindex="-1"
@@ -77,16 +77,16 @@ pub fn LyricsDrawer() -> impl IntoView {
                     <Icon name="i-close" />
                 </button>
             </header>
-            <div class="drawer-body lx-body">
+            <div class="drawer-body lx-body wb-m-lyrics-body">
                 <div class="empty small" class:hidden=move || !empty() || plain_show()>
                     "这首歌还没有歌词"
                 </div>
-                <div class="lx-plain" class:hidden=move || !plain_show()>
+                <div class="lx-plain wb-m-lyrics-plain" class:hidden=move || !plain_show()>
                     {plain}
                 </div>
-                <div class="lx-lines">{lines}</div>
+                <div class="lx-lines wb-m-lyrics-lines">{lines}</div>
             </div>
-            <footer class="lx-foot">
+            <footer class="lx-foot wb-m-lyrics-foot">
                 <button
                     class="btn ghost small"
                     title="歌词延后 0.5 秒"
@@ -96,7 +96,7 @@ pub fn LyricsDrawer() -> impl IntoView {
                     "−0.5s"
                 </button>
                 <button
-                    class="lx-off"
+                    class="lx-off wb-m-lyrics-off"
                     title="点此把偏移归零"
                     aria-label=move || format!("{}，点此归零", off_aria())
                     on:click=move |_| lyrics::reset_offset(s)
@@ -184,14 +184,14 @@ pub fn QueueDrawer() -> impl IntoView {
     view! {
         <aside
             node_ref=sheet
-            class="drawer queue"
+            class="drawer queue wb-m-drawer wb-m-queue"
             class:open=move || s.queue_open.get()
             aria-hidden="true"
             tabindex="-1"
         >
             <header class="drawer-head">
                 <span class="grow">"播放队列"</span>
-                <span class="dim">
+                <span class="dim wb-m-queue-count">
                     {move || format!("{} 首 · {}", count(), fmt_dur(total() as f64))}
                 </span>
                 <button class="icon-btn" title="清空" on:click=move |_| player::clear_queue(s)>
@@ -201,11 +201,11 @@ pub fn QueueDrawer() -> impl IntoView {
                     <Icon name="i-close" />
                 </button>
             </header>
-            <div class="drawer-body">
+            <div class="drawer-body wb-m-queue-body">
                 <div class="empty small" class:hidden=move || !s.queue.get().is_empty()>
                     "队列是空的"
                 </div>
-                <ul class="q-list">{items}</ul>
+                <ul class="q-list wb-m-queue-list">{items}</ul>
             </div>
         </aside>
     }

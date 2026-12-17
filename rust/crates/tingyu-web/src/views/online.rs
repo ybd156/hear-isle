@@ -9,7 +9,7 @@ use crate::logic::online;
 use crate::state::store;
 use crate::util::{enc, fmt_dur, img_src};
 use crate::components::state_view::{self, StateView, ViewState};
-use crate::views::{Empty, ErrLine, Spinner};
+use crate::views::{Empty, ErrLine, PageHead, Spinner};
 
 /// 在线搜索上下文（sessionStorage）：歌单详情页返回时用它拼 `#/online?q=…`，
 /// 回到在线页能把上次的关键词填回输入框并恢复搜索。
@@ -109,6 +109,8 @@ fn quality_label(it: &OnlineItem) -> String {
 #[component]
 fn OnlineRow(
     item: OnlineItem,
+    /// 所在结果表内的行序号（从 1 开始；0 表示不显示序号）
+    #[prop(default = 0)] idx: usize,
     /// 下载偏好（空串 = 自动：源给什么下什么）
     #[prop(default = String::new())] format: String,
     /// 试听/解析偏好（空串 = 自动：服务端按源默认挑）
@@ -129,61 +131,66 @@ fn OnlineRow(
     let qtext = quality_label(&item);
     let qflag = qtext.clone();
     let album = item.album.clone();
-    let album_flag = album.clone();
+    let album_tip = album.clone();
+    let seq = if idx > 0 {
+        format!("{idx:02}")
+    } else {
+        String::new()
+    };
 
     view! {
         <div
             class="oas-row"
-            role="button"
-            tabindex="0"
+            role="row"
             title="点击播放"
-            on:click=move |_| {
-                let it = it.get_value();
-                play_online(&it);
-            }
-            on:keydown=move |ev: web_sys::KeyboardEvent| {
-                // 只有焦点在整行本身时才响应；行内按钮的 Enter/Space 交给按钮自己。
-                let same_node = match (ev.target(), ev.current_target()) {
-                    (Some(t), Some(c)) => js_sys::Object::is(&t.into(), &c.into()),
-                    _ => false,
-                };
-                if !same_node {
-                    return;
-                }
-                let k = ev.key();
-                if k == "Enter" || k == " " {
-                    ev.prevent_default();
-                    let it = it.get_value();
-                    play_online(&it);
-                }
-            }
         >
+            <span class="oas-row-no">{seq}</span>
             <div class="oas-row-cover">
-                <img src=cover alt="" loading="lazy" />
-                <span class="oas-row-play" aria-hidden="true">
-                    <Icon name="i-play" />
-                </span>
+                <button
+                    class="oas-row-play"
+                    type="button"
+                    title="播放"
+                    aria-label=format!("播放 {}", item.name)
+                    on:click=move |_| {
+                        let it = it.get_value();
+                        play_online(&it);
+                    }
+                >
+                    <img src=cover alt="" loading="lazy" />
+                    <span class="oas-row-play-ico" aria-hidden="true">
+                        <Icon name="i-play" />
+                    </span>
+                </button>
             </div>
             <div class="oas-row-main">
-                <div class="oas-row-title">{item.name.clone()}</div>
+                <button
+                    class="oas-row-title"
+                    type="button"
+                    title="点击播放"
+                    on:click=move |_| {
+                        let it = it.get_value();
+                        play_online(&it);
+                    }
+                >
+                    {item.name.clone()}
+                </button>
                 <div class="oas-row-sub">
                     <span class="oas-row-artist">{item.singer.clone()}</span>
-                    <Show when=move || !album_flag.trim().is_empty() fallback=|| ()>
-                        <span class="oas-dot oas-dot--album">"·"</span>
-                        <span class="oas-row-album">{album.clone()}</span>
-                    </Show>
-                    <Show when=move || !dur_flag.is_empty() fallback=|| ()>
-                        <span class="oas-dot">"·"</span>
-                        <span>{dur.clone()}</span>
-                    </Show>
-                    <Show when=move || !qflag.is_empty() fallback=|| ()>
-                        <span class="oas-dot">"·"</span>
-                        <span class="oas-q" title="搜索结果给出的音质">{qtext.clone()}</span>
-                    </Show>
-                    <span class="oas-src-tag" title=item.source.clone()>
-                        {crate::source::label(&item.source)}
-                    </span>
                 </div>
+            </div>
+            <div class="oas-row-album" title=album_tip>{album}</div>
+            <div class="oas-row-dur">
+                <Show when=move || !dur_flag.is_empty() fallback=|| ()>
+                    <span class="oas-row-durv">{dur.clone()}</span>
+                </Show>
+                <Show when=move || !qflag.is_empty() fallback=|| ()>
+                    <span class="oas-q" title="搜索结果给出的音质">{qtext.clone()}</span>
+                </Show>
+            </div>
+            <div class="oas-row-src">
+                <span class="oas-src-tag" title=item.source.clone()>
+                    {crate::source::label(&item.source)}
+                </span>
             </div>
             <div class="oas-row-acts">
                 <button
@@ -457,7 +464,8 @@ pub fn Online() -> impl IntoView {
                 let active = picked.get().contains(&name);
                 view! {
                     <button
-                        class="oas-src"
+                        type="button"
+                        class="ty-chip oas-src"
                         class:active=active
                         title=name.clone()
                         on:click=move |_| {
@@ -524,7 +532,10 @@ pub fn Online() -> impl IntoView {
         items
             .get()
             .into_iter()
-            .map(|it| view! { <OnlineRow item=it format=f.clone() quality=q.clone() /> })
+            .enumerate()
+            .map(|(i, it)| {
+                view! { <OnlineRow item=it idx=i + 1 format=f.clone() quality=q.clone() /> }
+            })
             .collect_view()
     };
 
@@ -549,8 +560,9 @@ pub fn Online() -> impl IntoView {
                             {b
                                 .items
                                 .into_iter()
-                                .map(|it| {
-                                    view! { <OnlineRow item=it format=f.clone() quality=q.clone() /> }
+                                .enumerate()
+                                .map(|(i, it)| {
+                                    view! { <OnlineRow item=it idx=i + 1 format=f.clone() quality=q.clone() /> }
                                 })
                                 .collect_view()}
                         </div>
@@ -711,7 +723,10 @@ pub fn Online() -> impl IntoView {
             .map(|p| {
                 p.items
                     .into_iter()
-                    .map(|it| view! { <OnlineRow item=it format=f.clone() quality=q.clone() /> })
+                    .enumerate()
+                    .map(|(i, it)| {
+                        view! { <OnlineRow item=it idx=i + 1 format=f.clone() quality=q.clone() /> }
+                    })
                     .collect_view()
             })
             .unwrap_or_default()
@@ -826,12 +841,6 @@ pub fn Online() -> impl IntoView {
         ))
     };
 
-    let tab_label = move || match tab.get() {
-        "charts" => "榜单",
-        "pls" => "歌单",
-        "link" => "链接",
-        _ => "曲目",
-    };
     let live_text = move || {
         if loading.get() || live.get() {
             let n = pending.get();
@@ -859,98 +868,120 @@ pub fn Online() -> impl IntoView {
 
     view! {
         <div class="ty-page oas">
-            <section class="oas-hero">
-                <div class="oas-hero-top">
-                    <span class="oas-kicker">"ON AIR / 听屿 · 全网搜歌台"</span>
-                    <span class="oas-live" class:oas-live--on=move || loading.get() || live.get()>
-                        <span class="oas-live-dot"></span>
-                        {live_text}
-                    </span>
-                </div>
-                <div>
-                    <h1 class="oas-title">
-                        <span>"搜一首歌，"</span>
-                        <span class="oas-title-out">"全网同时找。"</span>
-                    </h1>
-                    <p class="oas-lede">
-                        "网易云、酷我、酷狗、QQ 音乐、咪咕同时开搜，哪个源先回来先显示；搜到即可试听、收藏、加入歌单或下载。"
-                    </p>
-                </div>
-                <div class="oas-console">
-                    <div class="oas-inputwrap">
-                        <Icon name="i-search" />
-                        <input
-                            type="search"
-                            aria-label=move || if tab.get() == "pls" { "搜索在线歌单" } else { "搜索在线曲目" }
-                            placeholder=move || if tab.get() == "pls" { "搜索在线歌单（如：周杰伦、摇滚）…" } else { "曲目 / 艺术家 / 专辑…" }
-                            prop:value=move || if tab.get() == "pls" { pl_kw.get() } else { kw.get() }
-                            on:input=move |ev| {
-                                let v = event_target_value(&ev);
-                                if tab.get_untracked() == "pls" { pl_kw.set(v); } else { kw.set(v); }
-                            }
-                            on:keydown=move |ev| {
-                                if ev.key() == "Enter" {
-                                    if tab.get_untracked() == "pls" {
-                                        do_pl_search();
-                                    } else {
-                                        tab.set("search");
-                                        ds_enter();
-                                    }
+            <PageHead
+                title="在线音乐"
+                sub="多平台同时搜索，哪个源先回来先显示；搜到即可试听、收藏、加入歌单或下载。"
+            />
+
+            // 一行搜索：输入 + 开搜 + 当前状态读数
+            <div class="oas-search">
+                <div class="oas-inputwrap">
+                    <Icon name="i-search" />
+                    <input
+                        type="search"
+                        aria-label=move || if tab.get() == "pls" { "搜索在线歌单" } else { "搜索在线曲目" }
+                        placeholder=move || if tab.get() == "pls" { "搜索在线歌单（如：周杰伦、摇滚）…" } else { "曲目 / 艺术家 / 专辑…" }
+                        prop:value=move || if tab.get() == "pls" { pl_kw.get() } else { kw.get() }
+                        on:input=move |ev| {
+                            let v = event_target_value(&ev);
+                            if tab.get_untracked() == "pls" { pl_kw.set(v); } else { kw.set(v); }
+                        }
+                        on:keydown=move |ev| {
+                            if ev.key() == "Enter" {
+                                if tab.get_untracked() == "pls" {
+                                    do_pl_search();
+                                } else {
+                                    tab.set("search");
+                                    ds_enter();
                                 }
                             }
-                        />
-                        <span class="oas-mode">{move || format!("MODE · {}", tab_label())}</span>
-                    </div>
-                    <button
-                        class="oas-go"
-                        id="online-go"
-                        disabled=move || tab.get() == "pls" && pl_busy.get()
-                        on:click=move |_| {
-                            if tab.get_untracked() == "pls" {
-                                do_pl_search();
-                            } else {
-                                tab.set("search");
-                                ds_btn();
-                            }
                         }
+                    />
+                </div>
+                <button
+                    type="button"
+                    class="ty-btn primary oas-go"
+                    id="online-go"
+                    disabled=move || tab.get() == "pls" && pl_busy.get()
+                    on:click=move |_| {
+                        if tab.get_untracked() == "pls" {
+                            do_pl_search();
+                        } else {
+                            tab.set("search");
+                            ds_btn();
+                        }
+                    }
+                >
+                    <Icon name="i-search" />
+                    {move || if tab.get() == "pls" {
+                        if pl_busy.get() { "搜索中…" } else { "搜歌单" }
+                    } else { "开搜" }}
+                </button>
+                <span class="oas-live" class:oas-live--on=move || loading.get() || live.get()>
+                    <span class="oas-live-dot"></span>
+                    {live_text}
+                </span>
+            </div>
+
+            // 下划线模式 tab + 下载偏好开关
+            <div class="oas-tabbar">
+                <div class="ty-tabs oas-tabs" role="tablist" aria-label="在线模式">
+                    <button
+                        type="button"
+                        role="tab"
+                        class="ty-tab"
+                        class:active=move || tab.get() == "search"
+                        aria-selected=move || if tab.get() == "search" { "true" } else { "false" }
+                        on:click=move |_| tab.set("search")
                     >
-                        <Icon name="i-search" />
-                        {move || if tab.get() == "pls" {
-                            if pl_busy.get() { "搜索中…" } else { "搜歌单" }
-                        } else { "开搜" }}
+                        "搜索"
+                    </button>
+                    <button
+                        type="button"
+                        role="tab"
+                        class="ty-tab"
+                        class:active=move || tab.get() == "charts"
+                        aria-selected=move || if tab.get() == "charts" { "true" } else { "false" }
+                        on:click=move |_| tab.set("charts")
+                    >
+                        "榜单"
+                    </button>
+                    <button
+                        type="button"
+                        role="tab"
+                        class="ty-tab"
+                        class:active=move || tab.get() == "pls"
+                        aria-selected=move || if tab.get() == "pls" { "true" } else { "false" }
+                        on:click=move |_| tab.set("pls")
+                    >
+                        "搜歌单"
+                    </button>
+                    <button
+                        type="button"
+                        role="tab"
+                        class="ty-tab"
+                        class:active=move || tab.get() == "link"
+                        aria-selected=move || if tab.get() == "link" { "true" } else { "false" }
+                        on:click=move |_| tab.set("link")
+                    >
+                        "歌单链接"
                     </button>
                 </div>
-                <div class="oas-foot">
-                    <div class="oas-presets" role="tablist" aria-label="在线模式">
-                        <button class="oas-preset" class:active=move || tab.get() == "search" on:click=move |_| tab.set("search")>
-                            <span class="oas-preset-no">"01"</span>"搜索"
-                        </button>
-                        <button class="oas-preset" class:active=move || tab.get() == "charts" on:click=move |_| tab.set("charts")>
-                            <span class="oas-preset-no">"02"</span>"榜单"
-                        </button>
-                        <button class="oas-preset" class:active=move || tab.get() == "pls" on:click=move |_| tab.set("pls")>
-                            <span class="oas-preset-no">"03"</span>"搜歌单"
-                        </button>
-                        <button class="oas-preset" class:active=move || tab.get() == "link" on:click=move |_| tab.set("link")>
-                            <span class="oas-preset-no">"04"</span>"歌单链接"
-                        </button>
-                    </div>
-                    <Show when=move || tab.get() != "pls" fallback=|| ()>
-                        <button
-                            class="oas-pref"
-                            aria-expanded=move || if dl_open.get() { "true" } else { "false" }
-                            on:click=move |_| dl_open.update(|v| *v = !*v)
-                        >
-                            <Icon name="i-download" />
-                            {move || if dl_open.get() { "收起下载偏好" } else { "下载偏好" }}
-                        </button>
-                    </Show>
-                </div>
-                <div class="oas-dial" aria-hidden="true"></div>
-            </section>
+                <Show when=move || tab.get() != "pls" fallback=|| ()>
+                    <button
+                        type="button"
+                        class="ty-btn ghost oas-pref"
+                        aria-expanded=move || if dl_open.get() { "true" } else { "false" }
+                        on:click=move |_| dl_open.update(|v| *v = !*v)
+                    >
+                        <Icon name="i-download" />
+                        {move || if dl_open.get() { "收起下载偏好" } else { "下载偏好" }}
+                    </button>
+                </Show>
+            </div>
 
             <Show when=move || dl_open.get() && tab.get() != "pls" fallback=|| ()>
-                <div class="oas-dl">
+                <div class="oas-dl ty-card">
                     <label class="oas-dl-f">
                         <span>"下载格式"</span>
                         <select
@@ -990,28 +1021,32 @@ pub fn Online() -> impl IntoView {
                     view! {
                         <div class="oas-strip">
                             <span class="oas-strip-label">"最近搜索"</span>
-                            {hist
-                                .get()
-                                .into_iter()
-                                .map(|h| {
-                                    let term = h.clone();
-                                    let hint = h.clone();
-                                    view! {
-                                        <button
-                                            class="oas-hchip"
-                                            title=hint
-                                            on:click=move |_| {
-                                                kw.set(term.clone());
-                                                run_search();
-                                            }
-                                        >
-                                            {h}
-                                        </button>
-                                    }
-                                })
-                                .collect_view()}
+                            <div class="ty-chips oas-hchips">
+                                {hist
+                                    .get()
+                                    .into_iter()
+                                    .map(|h| {
+                                        let term = h.clone();
+                                        let hint = h.clone();
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class="ty-chip oas-hchip"
+                                                title=hint
+                                                on:click=move |_| {
+                                                    kw.set(term.clone());
+                                                    run_search();
+                                                }
+                                            >
+                                                {h}
+                                            </button>
+                                        }
+                                    })
+                                    .collect_view()}
+                            </div>
                             <button
-                                class="oas-clear"
+                                type="button"
+                                class="ty-link-btn oas-clear"
                                 on:click=move |_| {
                                     crate::util::ls_del(SEARCH_HIST_KEY);
                                     hist.set(Vec::new());
@@ -1030,7 +1065,7 @@ pub fn Online() -> impl IntoView {
             // 来源筛选条：无论哪个模式都可用（歌单链接的裸 ID 也会用唯一勾选的源兜底）。
             <div class="oas-strip">
                 <span class="oas-strip-label">"来源"</span>
-                <div class="oas-srcs">{source_chips}</div>
+                <div class="ty-chips oas-srcs">{source_chips}</div>
             </div>
 
             <Show when=move || tab.get() != "search" fallback=|| ()>
@@ -1041,11 +1076,8 @@ pub fn Online() -> impl IntoView {
                 <div class="oas-stage">
                     <Show when=move || idle() fallback=move || view! { <StateView state=search_vs rows=6 /> }>
                         <div class="oas-idle">
-                            <div class="oas-idle-head">
-                                <span class="oas-idle-k">"STANDBY · 试搜"</span>
-                                <span class="oas-idle-tt">"还没想好搜什么？点一个词，马上开搜"</span>
-                            </div>
-                            <div class="oas-idle-chips">
+                            <p class="oas-idle-tt">"还没想好搜什么？点一个词，马上开搜"</p>
+                            <div class="ty-chips oas-hot-chips">
                                 {["周杰伦", "晴天", "陈奕迅", "七里香", "林俊杰", "纯音乐"]
                                     .into_iter()
                                     .map(|t| {
@@ -1053,7 +1085,8 @@ pub fn Online() -> impl IntoView {
                                         let term = t.to_string();
                                         view! {
                                             <button
-                                                class="oas-hot"
+                                                type="button"
+                                                class="ty-chip oas-hot"
                                                 on:click=move |_| {
                                                     kw.set(term.clone());
                                                     tab.set("search");
@@ -1080,7 +1113,8 @@ pub fn Online() -> impl IntoView {
                             <div class="oas-partial">
                                 <span>{partial}</span>
                                 <button
-                                    class="oas-btn"
+                                    type="button"
+                                    class="ty-btn small oas-btn"
                                     disabled=move || !retrying.get().is_empty()
                                     on:click=move |_| retry_failed.run(())
                                 >
@@ -1138,7 +1172,8 @@ pub fn Online() -> impl IntoView {
                                     </span>
                                 </Show>
                                 <button
-                                    class="oas-btn"
+                                    type="button"
+                                    class="ty-btn oas-btn"
                                     on:click=move |_| {
                                         let f = format.get();
                                         online::download_batch(s, items.get(), &f);
@@ -1152,7 +1187,20 @@ pub fn Online() -> impl IntoView {
                         // 流式：按源分块；回退（非流式）时退回平铺列表
                         <Show
                             when=move || !blocks.get().is_empty()
-                            fallback=move || view! { <div class="oas-list">{flat_rows}</div> }
+                            fallback=move || view! {
+                                <div class="oas-table">
+                                    <div class="oas-thead" role="row">
+                                        <span class="oas-th-no">"#"</span>
+                                        <span class="oas-th-cover"></span>
+                                        <span>"曲目"</span>
+                                        <span>"专辑"</span>
+                                        <span class="oas-th-dur">"时长"</span>
+                                        <span>"来源"</span>
+                                        <span class="oas-th-acts">"操作"</span>
+                                    </div>
+                                    <div class="oas-list" role="rowgroup">{flat_rows}</div>
+                                </div>
+                            }
                         >
                             <div class="oas-groups">{grouped_rows}</div>
                         </Show>
@@ -1193,7 +1241,7 @@ pub fn Online() -> impl IntoView {
 
             <Show when=move || tab.get() == "link" fallback=|| ()>
                 <div class="oas-stage">
-                    <div class="oas-linkpanel">
+                    <div class="oas-linkpanel ty-card">
                         <div class="oas-linkrow">
                             <div class="oas-linkinput">
                                 <Icon name="i-share" />
@@ -1206,7 +1254,8 @@ pub fn Online() -> impl IntoView {
                                 />
                             </div>
                             <button
-                                class="oas-btn oas-btn--solid"
+                                type="button"
+                                class="ty-btn primary oas-btn"
                                 on:click=move |_| {
                                     let v = pl_url.get().trim().to_string();
                                     if v.is_empty() {
@@ -1239,10 +1288,11 @@ pub fn Online() -> impl IntoView {
                     </div>
                     <Show when=move || pl.get().is_some() fallback=|| ()>
                         <div class="oas-rhead">
-                            <h2>{move || pl.get().map(|p| p.name).unwrap_or_default()}</h2>
+                            <h2 class="oas-plname">{move || pl.get().map(|p| p.name).unwrap_or_default()}</h2>
                             <div class="oas-rhead-r">
                                 <button
-                                    class="oas-btn"
+                                    type="button"
+                                    class="ty-btn oas-btn"
                                     on:click=move |_| {
                                         let f = format.get();
                                         if let Some(p) = pl.get() {
@@ -1255,7 +1305,18 @@ pub fn Online() -> impl IntoView {
                                 </button>
                             </div>
                         </div>
-                        <div class="oas-list">{pl_items}</div>
+                        <div class="oas-table">
+                            <div class="oas-thead" role="row">
+                                <span class="oas-th-no">"#"</span>
+                                <span class="oas-th-cover"></span>
+                                <span>"曲目"</span>
+                                <span>"专辑"</span>
+                                <span class="oas-th-dur">"时长"</span>
+                                <span>"来源"</span>
+                                <span class="oas-th-acts">"操作"</span>
+                            </div>
+                            <div class="oas-list" role="rowgroup">{pl_items}</div>
+                        </div>
                     </Show>
                 </div>
             </Show>
@@ -1321,11 +1382,13 @@ pub fn OnlinePlaylistPage(
         items
             .get()
             .into_iter()
-            .map(|it| view! { <OnlineRow item=it format=f.clone() quality=q.clone() /> })
+            .enumerate()
+            .map(|(i, it)| {
+                view! { <OnlineRow item=it idx=i + 1 format=f.clone() quality=q.clone() /> }
+            })
             .collect_view()
     };
     // 返回在线搜索：有上次搜索关键词就带 `?q=` 回去，没有就回在线页默认面板。
-    // 用真实 <a href="#/...">，在移动端也天然可点（触达区在 CSS 里抬到 44px）。
     let back_href = move || {
         match crate::util::ss_get(SEARCH_Q_KEY)
             .map(|v| v.trim().to_string())
@@ -1338,36 +1401,43 @@ pub fn OnlinePlaylistPage(
 
     view! {
         <div class="ty-page online-pl-page">
-            <div class="pl-back-row">
-                <a
-                    class="ty-btn ghost pl-back"
-                    href=back_href
-                    title="返回在线搜索"
-                    aria-label="返回在线搜索"
-                >
-                    <Icon name="i-arrow-left" />
-                    <span>"返回在线搜索"</span>
-                </a>
-            </div>
-            <div class="ty-hero">
-                <div class="ty-hero-cover">
+            <header class="oas-plhead">
+                <div class="oas-plhead-cover">
                     <img src=move || img_src(&cover.get()) alt="" />
                 </div>
-                <div class="ty-hero-body">
-                    <p class="eyebrow">
-                        {move || crate::source::label(&src_sv.get_value())}
+                <div class="oas-plhead-body">
+                    <div class="oas-plhead-top">
+                        <a
+                            class="ty-btn ghost small oas-back"
+                            href=back_href
+                            title="返回在线搜索"
+                            aria-label="返回在线搜索"
+                        >
+                            <Icon name="i-arrow-left" />
+                            <span>"返回"</span>
+                        </a>
+                        <span class="oas-src-tag" title=move || src_sv.get_value()>
+                            {move || crate::source::label(&src_sv.get_value())}
+                        </span>
+                    </div>
+                    <h1 class="oas-plhead-name">
+                        {move || if name.get().is_empty() && loading.get() { "加载中…".to_string() } else { name.get() }}
+                    </h1>
+                    <p class="oas-plhead-meta">
+                        {move || if loading.get() && items.get().is_empty() { String::new() } else { format!("{} 首", items.get().len()) }}
                     </p>
-                    <h1>{move || if name.get().is_empty() && loading.get() { "加载中…".to_string() } else { name.get() }}</h1>
-                    <p class="dim">{move || if loading.get() && items.get().is_empty() { String::new() } else { format!("{} 首", items.get().len()) }}</p>
-                    <div class="ty-actions">
+                    <div class="oas-plhead-acts">
                         <button
-                            class="ty-btn ghost"
+                            type="button"
+                            class="ty-btn small"
                             on:click=move |_| load_refresh(true)
                         >
+                            <Icon name="i-swap" />
                             "刷新"
                         </button>
                         <button
-                            class="ty-btn"
+                            type="button"
+                            class="ty-btn small"
                             on:click=move |_| {
                                 let f = format.get();
                                 online::download_batch(s, items.get(), &f);
@@ -1377,7 +1447,8 @@ pub fn OnlinePlaylistPage(
                             "下载全部"
                         </button>
                         <button
-                            class="ty-btn"
+                            type="button"
+                            class="ty-btn small"
                             disabled=move || items.get().is_empty()
                             on:click=move |_| {
                                 let list = items.get_untracked();
@@ -1392,7 +1463,8 @@ pub fn OnlinePlaylistPage(
                             "加入歌单"
                         </button>
                         <button
-                            class="ty-btn ghost"
+                            type="button"
+                            class="ty-btn small"
                             disabled=move || items.get().is_empty()
                             on:click=move |_| {
                                 let list = items.get_untracked();
@@ -1420,7 +1492,8 @@ pub fn OnlinePlaylistPage(
                             "收藏"
                         </button>
                         <button
-                            class="ty-btn ghost"
+                            type="button"
+                            class="ty-btn ghost small"
                             aria-expanded=move || if dl_open.get() { "true" } else { "false" }
                             on:click=move |_| dl_open.update(|v| *v = !*v)
                         >
@@ -1428,8 +1501,8 @@ pub fn OnlinePlaylistPage(
                         </button>
                     </div>
                     <Show when=move || dl_open.get() fallback=|| ()>
-                        <div class="dl-pref">
-                            <label class="dl-pref-f">
+                        <div class="oas-dl oas-dl--pl">
+                            <label class="oas-dl-f">
                                 <span>"格式"</span>
                                 <select
                                     class="ty-select"
@@ -1443,7 +1516,7 @@ pub fn OnlinePlaylistPage(
                                     <option value="opus">"Opus"</option>
                                 </select>
                             </label>
-                            <label class="dl-pref-f">
+                            <label class="oas-dl-f">
                                 <span>"音质"</span>
                                 <select
                                     class="ty-select"
@@ -1459,7 +1532,7 @@ pub fn OnlinePlaylistPage(
                         </div>
                     </Show>
                 </div>
-            </div>
+            </header>
             <ErrLine err=err />
             <Show when=move || loading.get() fallback=|| ()>
                 <Spinner />
@@ -1469,11 +1542,33 @@ pub fn OnlinePlaylistPage(
                     when=move || !items.get().is_empty()
                     fallback=|| view! { <Empty text="这个歌单没有曲目" /> }
                 >
-                    <div class="oas-list">{rows}</div>
+                    <div class="oas-table">
+                        <div class="oas-thead" role="row">
+                            <span class="oas-th-no">"#"</span>
+                            <span class="oas-th-cover"></span>
+                            <span>"曲目"</span>
+                            <span>"专辑"</span>
+                            <span class="oas-th-dur">"时长"</span>
+                            <span>"来源"</span>
+                            <span class="oas-th-acts">"操作"</span>
+                        </div>
+                        <div class="oas-list" role="rowgroup">{rows}</div>
+                    </div>
                 </Show>
             </Show>
             <Show when=move || !loading.get() && !err.get().is_empty() && !items.get().is_empty() fallback=|| ()>
-                <div class="oas-list">{rows}</div>
+                <div class="oas-table">
+                    <div class="oas-thead" role="row">
+                        <span class="oas-th-no">"#"</span>
+                        <span class="oas-th-cover"></span>
+                        <span>"曲目"</span>
+                        <span>"专辑"</span>
+                        <span class="oas-th-dur">"时长"</span>
+                        <span>"来源"</span>
+                        <span class="oas-th-acts">"操作"</span>
+                    </div>
+                    <div class="oas-list" role="rowgroup">{rows}</div>
+                </div>
             </Show>
         </div>
     }

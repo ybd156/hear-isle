@@ -13,7 +13,7 @@ pub struct CardPick {
     pub picked: RwSignal<std::collections::HashSet<String>>,
 }
 
-/// 首页横滑卡片：方形封面 + 播放按钮
+/// 首页横滑卡片：方形封面 + 播放按钮（workbench.css 已接管 .rail-card 外观）
 #[component]
 pub fn RailCard(album: Album) -> impl IntoView {
     let s = store();
@@ -68,8 +68,10 @@ pub fn RailCard(album: Album) -> impl IntoView {
     }
 }
 
+/// 紧凑封面卡：方形圆角 4、1px 边、hover 浮出播放遮罩（只动 opacity/transform）。
 #[component]
 pub fn AlbumCard(album: Album, #[prop(optional)] pick: Option<CardPick>) -> impl IntoView {
+    let s = store();
     let cover = album_cover(&album);
     let has_cover = !cover.is_empty();
     let cover_img = cover.clone();
@@ -77,6 +79,8 @@ pub fn AlbumCard(album: Album, #[prop(optional)] pick: Option<CardPick>) -> impl
     let name = album.name.clone();
     let name_title = name.clone();
     let name_aria = name.clone();
+    let name_aria_link = name.clone();
+    let name_aria_play = name.clone();
     let artist = if album.artist.is_empty() {
         "未知艺术家".to_string()
     } else {
@@ -88,8 +92,9 @@ pub fn AlbumCard(album: Album, #[prop(optional)] pick: Option<CardPick>) -> impl
     } else {
         format!("{} 首", album.track_count)
     };
+    let aid_play = StoredValue::new(album.id.clone());
 
-    // t151：多选态。选中时卡片描边 + 出现勾选框；点击卡片任意处切换勾选，
+    // t151：多选态。选中时封面描边 + 出现勾选框；点击卡片任意处切换勾选，
     // 不再跳转专辑详情（避免误触离开多选）。
     let id_flag = album.id.clone();
     let id_toggle = album.id.clone();
@@ -124,77 +129,120 @@ pub fn AlbumCard(album: Album, #[prop(optional)] pick: Option<CardPick>) -> impl
     let pick_aria = format!("选择专辑《{name_aria}》");
 
     view! {
-        <a
-            class="card album-card"
+        <div
+            class="card album-card wb-l-card"
             class:picking=picking
             class:on=checked
-            href=href
-            aria-label=format!("查看专辑《{name_aria}》")
-            aria-pressed=move || if picking.get() { Some(checked.get().to_string()) } else { None }
             on:click=on_card_click
         >
-            <Show when=move || picking.get()>
-                <input
-                    type="checkbox"
-                    class="pick-cb"
-                    aria-label=pick_aria.clone()
-                    prop:checked=move || checked.get()
-                    on:change=move |_| toggle.run(())
-                />
-            </Show>
-            <div class="rail-cover">
-                <Show
-                    when=move || has_cover
-                    fallback=move || view! { <span class="rail-ph" aria-hidden="true"><BrandDot /></span> }
+            <div class="wb-l-cover-wrap">
+                <Show when=move || picking.get()>
+                    <input
+                        type="checkbox"
+                        class="pick-cb wb-l-pick"
+                        aria-label=pick_aria.clone()
+                        prop:checked=move || checked.get()
+                        on:change=move |_| toggle.run(())
+                    />
+                </Show>
+                <a
+                    class="rail-cover"
+                    href=href.clone()
+                    aria-label=format!("查看专辑《{name_aria_link}》")
+                    aria-pressed=move || if picking.get() { Some(checked.get().to_string()) } else { None }
                 >
-                    <img src=cover_img.clone() alt="" loading="lazy" />
+                    <Show
+                        when=move || has_cover
+                        fallback=move || view! { <span class="rail-ph" aria-hidden="true"><BrandDot /></span> }
+                    >
+                        <img src=cover_img.clone() alt="" loading="lazy" />
+                    </Show>
+                </a>
+                <Show when=move || !picking.get() fallback=|| ()>
+                    <button
+                        class="wb-l-play"
+                        type="button"
+                        title="播放专辑"
+                        aria-label=format!("播放专辑《{name_aria_play}》")
+                        on:click=move |ev| {
+                            ev.prevent_default();
+                            ev.stop_propagation();
+                            crate::logic::library::play_album(s, aid_play.get_value());
+                        }
+                    >
+                        <Icon name="i-play" />
+                    </button>
                 </Show>
             </div>
-            <div class="t" title=name_title.clone()>{name}</div>
+            <a class="t" href=href title=name_title.clone()>{name.clone()}</a>
             <div class="s" title=artist_title.clone()>{artist}</div>
             <div class="s">{meta}</div>
-        </a>
+        </div>
     }
 }
 
 #[component]
 pub fn ArtistCard(artist: Artist) -> impl IntoView {
+    let s = store();
     let cover = artist_cover(&artist);
     let has_cover = !cover.is_empty();
     let cover_img = cover.clone();
     let href = format!("#/artist/{}", enc(&artist.id));
     let name = artist.name.clone();
     let name_title = name.clone();
+    let name_aria_link = name.clone();
+    let name_aria_play = name.clone();
     let meta = format!("{} 张专辑 · {} 首", artist.album_count, artist.track_count);
+    let aid_play = artist.id.clone();
 
     view! {
-        <a class="artist-card" href=href>
-            <Show
-                when=move || has_cover
-                fallback=move || {
-                    view! { <span class="artist-face artist-face-ph"><Icon name="i-artist" /></span> }
-                }
-            >
-                <span class="artist-face">
-                    <img src=cover_img.clone() alt="" loading="lazy" />
-                </span>
-            </Show>
-            <span class="artist-meta">
-                <span class="t" title=name_title.clone()>{name}</span>
-                <span class="s">{meta}</span>
-            </span>
-        </a>
+        <div class="artist-card card wb-l-card">
+            <div class="wb-l-cover-wrap">
+                <a
+                    class="rail-cover"
+                    href=href.clone()
+                    aria-label=format!("查看艺术家 {name_aria_link}")
+                >
+                    <Show
+                        when=move || has_cover
+                        fallback=move || {
+                            view! { <span class="rail-ph" aria-hidden="true"><Icon name="i-artist" /></span> }
+                        }
+                    >
+                        <img src=cover_img.clone() alt="" loading="lazy" />
+                    </Show>
+                </a>
+                <button
+                    class="wb-l-play"
+                    type="button"
+                    title="播放艺术家"
+                    aria-label=format!("播放艺术家 {name_aria_play}")
+                    on:click=move |ev| {
+                        ev.prevent_default();
+                        ev.stop_propagation();
+                        crate::logic::library::play_artist(s, aid_play.clone());
+                    }
+                >
+                    <Icon name="i-play" />
+                </button>
+            </div>
+            <a class="t" href=href title=name_title.clone()>{name.clone()}</a>
+            <div class="s">{meta}</div>
+        </div>
     }
 }
 
 #[component]
 pub fn PlaylistCard(pl: Playlist) -> impl IntoView {
+    let s = store();
     let cover = img_src(&pl.cover);
     let has_cover = !cover.is_empty();
     let cover_img = cover.clone();
     let href = format!("#/playlist/{}", enc(&pl.id));
     let name = pl.name.clone();
     let name_title = name.clone();
+    let name_aria_link = name.clone();
+    let name_aria_play = name.clone();
     let meta = format!("{} 首", pl.count());
     // 标签直接来自歌单备注里的 hashtag（`#流行`、`#女声` 这样写）。
     // 服务端还没有独立的 tags 字段，备注是最省事、也不改协议的位置。
@@ -202,28 +250,48 @@ pub fn PlaylistCard(pl: Playlist) -> impl IntoView {
     // `Vec` 不是 Copy：`when` 闭包会把它整个 move 走，后面的渲染就用不了了，
     // 所以副本放进 StoredValue，`when` 只读，渲染时再取一次。
     let tags_sv = StoredValue::new(tags);
+    let pid_play = pl.id.clone();
 
     view! {
-        <a class="card playlist-card" href=href>
-            <div class="rail-cover">
-                <Show
-                    when=move || has_cover
-                    fallback=move || view! { <span class="rail-ph"><Icon name="i-queue" /></span> }
+        <div class="card playlist-card wb-l-card">
+            <div class="wb-l-cover-wrap">
+                <a
+                    class="rail-cover"
+                    href=href.clone()
+                    aria-label=format!("查看歌单《{name_aria_link}》")
                 >
-                    <img src=cover_img.clone() alt="" loading="lazy" />
-                </Show>
+                    <Show
+                        when=move || has_cover
+                        fallback=move || view! { <span class="rail-ph" aria-hidden="true"><Icon name="i-queue" /></span> }
+                    >
+                        <img src=cover_img.clone() alt="" loading="lazy" />
+                    </Show>
+                </a>
+                <button
+                    class="wb-l-play"
+                    type="button"
+                    title="播放歌单"
+                    aria-label=format!("播放歌单《{name_aria_play}》")
+                    on:click=move |ev| {
+                        ev.prevent_default();
+                        ev.stop_propagation();
+                        crate::logic::library::play_playlist(s, pid_play.clone());
+                    }
+                >
+                    <Icon name="i-play" />
+                </button>
             </div>
-            <div class="t" title=name_title.clone()>{name}</div>
+            <a class="t" href=href title=name_title.clone()>{name.clone()}</a>
             <div class="s">{meta}</div>
             <Show when=move || !tags_sv.get_value().is_empty() fallback=|| ()>
-                <div class="pl-tags">
+                <div class="pl-tags wb-l-tags">
                     {tags_sv.get_value()
                         .iter()
                         .map(|t| view! { <span class="tag">{t.clone()}</span> })
                         .collect_view()}
                 </div>
             </Show>
-        </a>
+        </div>
     }
 }
 

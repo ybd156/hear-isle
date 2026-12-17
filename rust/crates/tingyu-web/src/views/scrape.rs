@@ -523,20 +523,22 @@ pub fn Scrape() -> impl IntoView {
     };
 
     view! {
-        <div class="ty-page ty-scrape">
+        <div class="ty-page ty-scrape wb-m-scrape">
             <PageHead title="刮削" sub="从在线源刮削曲目元数据" />
 
+            <div class="wb-m-scrape-cols">
+            <div class="wb-m-scrape-col">
             <section class="ty-sec">
                 <div class="ty-sec-head">
                     <h2>"选择范围"</h2>
                     <span class="dim small">{sel_text}</span>
                 </div>
-                <div class="ty-tabs" role="tablist">
+                <div class="ty-tabs wb-m-scrape-tabs" role="tablist">
                     {tab_btn(Kind::Tracks)}
                     {tab_btn(Kind::Albums)}
                     {tab_btn(Kind::Artists)}
                 </div>
-                <div class="ty-actions">
+                <div class="ty-actions wb-m-scrape-selact">
                     <button
                         class="ty-btn ghost"
                         on:click=move |_| {
@@ -565,10 +567,12 @@ pub fn Scrape() -> impl IntoView {
                 </Show>
                 <ErrLine err=list_err />
                 <Show when=move || !list_loading.get() fallback=|| ()>
-                    <div class="ty-list pick-list">{list_rows}</div>
+                    <div class="ty-list pick-list wb-m-scrape-picks">{list_rows}</div>
                 </Show>
             </section>
+            </div>
 
+            <div class="wb-m-scrape-col wb-m-scrape-opts">
             <section class="ty-sec">
                 <div class="ty-sec-head">
                     <h2>"刮削字段"</h2>
@@ -587,7 +591,7 @@ pub fn Scrape() -> impl IntoView {
                         "全选 / 反选"
                     </button>
                 </div>
-                <div class="ty-chips">{field_chips}</div>
+                <div class="ty-chips wb-m-scrape-chips">{field_chips}</div>
             </section>
 
             <section class="ty-sec">
@@ -600,13 +604,13 @@ pub fn Scrape() -> impl IntoView {
                     </p>
                 </Show>
                 <textarea
-                    class="ty-textarea"
+                    class="ty-textarea wb-m-scrape-ids"
                     rows="3"
                     placeholder="粘贴曲目 ID（逗号 / 空格 / 换行分隔）；与上面勾选的范围合并"
                     prop:value=move || ids.get()
                     on:input=move |ev| ids.set(event_target_value(&ev))
                 ></textarea>
-                <div class="ty-actions">
+                <div class="ty-actions wb-m-scrape-run">
                     <label class="ty-check">
                         <input
                             type="checkbox"
@@ -629,6 +633,8 @@ pub fn Scrape() -> impl IntoView {
                     </button>
                 </div>
             </section>
+            </div>
+            </div>
 
             <ErrLine err=err />
             <Show when=move || loading.get() fallback=|| ()>
@@ -676,12 +682,12 @@ pub fn Scrape() -> impl IntoView {
                         when=move || !result_rows().is_empty()
                         fallback=|| view! { <Empty text="没有可刮削的曲目" /> }
                     >
-                        <div class="ty-list">{result_rows}</div>
+                        <div class="ty-list wb-m-scrape-res">{result_rows}</div>
                     </Show>
                 </section>
             </Show>
 
-            <p class="dim small">
+            <p class="dim small wb-m-scrape-foot">
                 "刮削依赖在线源脚本，可在「设置 → 源」里管理。"
                 <a class="link" href="#/settings/sources">"去设置"</a>
             </p>

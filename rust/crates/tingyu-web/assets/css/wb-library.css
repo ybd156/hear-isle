@@ -1,0 +1,1098 @@
+/* ============================================================
+   听屿 Workbench · 曲库类页面（library / album / artist /
+   search / playlists / playlist · tracklist / cards / pager）
+   ------------------------------------------------------------
+   只放页面级与曲库组件样式；通用组件在 workbench.css。
+   全部规则带 .ty-shell 前缀抬权重（未用 !important），便于压过
+   ios.css / views.css 的旧页面规则。类名统一 wb-l- 前缀。
+   ============================================================ */
+
+/* ---------- 0. 页面根 / 工具条微调 ---------- */
+
+.ty-shell .ty-page > .ty-page-head {
+    margin-bottom: 0;
+}
+
+.ty-shell .wb-l-toolbar {
+    gap: 8px;
+}
+
+.ty-shell .ty-search.wb-l-search {
+    flex: 1 1 200px;
+    width: auto;
+    max-width: 340px;
+}
+
+.ty-shell .wb-l-select {
+    flex: 0 0 auto;
+    height: 30px;
+    min-height: 30px;
+    padding: 0 22px 0 8px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm);
+    background-color: var(--surface-raised);
+    color: var(--content);
+    font-family: var(--font-ui);
+    font-size: 12.5px;
+    line-height: 28px;
+    cursor: pointer;
+    transition: border-color var(--dur-1) var(--ease);
+}
+
+.ty-shell .wb-l-select:hover {
+    border-color: var(--line-strong);
+}
+
+.ty-shell .wb-l-select:focus-visible {
+    outline: 2px solid var(--accent-ring);
+    outline-offset: 1px;
+}
+
+/* 计数 / 辅助说明 */
+.ty-shell .wb-l-count {
+    flex: 0 0 auto;
+    font-family: var(--font-num);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0;
+    color: var(--content-secondary);
+    white-space: nowrap;
+}
+
+.ty-shell .wb-l-note {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--content-secondary);
+}
+
+/* 高亮命中（highlight.rs 的 <mark class="wb-l-mark">） */
+.ty-shell .wb-l-mark {
+    padding: 0 1px;
+    border-radius: 2px;
+    background: var(--accent-soft);
+    color: inherit;
+}
+
+/* ---------- 1. 空态容器 ---------- */
+
+.ty-shell .wb-l-empty.state-view,
+.ty-shell .wb-l-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 28px 16px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--surface-raised);
+    color: var(--content);
+    text-align: center;
+}
+
+.ty-shell .wb-l-empty .hint {
+    margin: 0;
+    max-width: 460px;
+    font-size: 13px;
+    line-height: 1.55;
+    color: var(--content-secondary);
+}
+
+.ty-shell .wb-l-empty .ty-actions,
+.ty-shell .wb-l-empty-actions {
+    margin-left: 0;
+    justify-content: center;
+}
+
+/* ---------- 2. 返回链接 / 面包屑 ---------- */
+
+.ty-shell .wb-l-crumbs {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    min-height: 24px;
+}
+
+.ty-shell .wb-l-back {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 8px 0 5px;
+    border-radius: var(--r-sm);
+    color: var(--content-secondary);
+    font-size: 12.5px;
+    line-height: 1;
+    text-decoration: none;
+    transition: background-color var(--dur-1) var(--ease),
+        color var(--dur-1) var(--ease);
+}
+
+.ty-shell .wb-l-back:hover {
+    background: var(--row-hover);
+    color: var(--content);
+    text-decoration: none;
+}
+
+.ty-shell .wb-l-back .ico {
+    width: 14px;
+    height: 14px;
+}
+
+/* ---------- 3. 紧凑详情头部（album / artist / playlist） ---------- */
+
+.ty-shell .wb-l-hero {
+    display: flex;
+    align-items: flex-start;
+    gap: 20px;
+    min-width: 0;
+    padding: 0 0 16px;
+    border-bottom: 1px solid var(--line);
+    border-radius: 0;
+    background: none;
+    box-shadow: none;
+}
+
+.ty-shell .wb-l-hero-cover {
+    flex: 0 0 168px;
+    width: 168px;
+    height: 168px;
+    aspect-ratio: auto;
+    display: grid;
+    place-items: center;
+    overflow: hidden;
+    border-radius: 4px;
+    background: var(--surface-sunken);
+    box-shadow: 0 0 0 1px var(--line);
+    color: var(--content-secondary);
+}
+
+.ty-shell .wb-l-hero-cover img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+.ty-shell .wb-l-hero-cover .brand-dot {
+    width: 64px;
+    height: 64px;
+    color: var(--accent);
+}
+
+.ty-shell .wb-l-hero-cover .brand-dot svg {
+    width: 100%;
+    height: 100%;
+}
+
+.ty-shell .wb-l-hero-cover > .ico {
+    width: 48px;
+    height: 48px;
+    color: var(--content-secondary);
+}
+
+.ty-shell .wb-l-hero-body {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 5px;
+    padding-top: 2px;
+}
+
+.ty-shell .wb-l-eyebrow {
+    margin: 0;
+    font-family: var(--font-ui);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.4;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--content-secondary);
+}
+
+.ty-shell .wb-l-hero-body h1 {
+    margin: 0;
+    max-width: 100%;
+    font-family: var(--font-display);
+    font-size: 22px;
+    font-weight: 600;
+    line-height: 1.25;
+    letter-spacing: var(--ls-display);
+    color: var(--content);
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+}
+
+.ty-shell .wb-l-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 3px 10px;
+    margin: 2px 0 0;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--content-secondary);
+}
+
+.ty-shell .wb-l-meta > * {
+    display: inline-flex;
+    align-items: center;
+    min-width: 0;
+    max-width: 100%;
+}
+
+.ty-shell .wb-l-meta > * + *::before {
+    content: "";
+    flex: 0 0 auto;
+    width: 3px;
+    height: 3px;
+    margin-right: 10px;
+    border-radius: 50%;
+    background: currentColor;
+    opacity: 0.55;
+}
+
+.ty-shell .wb-l-meta-link {
+    color: var(--content);
+    font-weight: 500;
+    text-decoration: none;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.ty-shell .wb-l-meta-link:hover {
+    color: var(--accent);
+    text-decoration: underline;
+}
+
+.ty-shell .wb-l-num {
+    font-family: var(--font-num);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.ty-shell .wb-l-hero-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 2px;
+}
+
+.ty-shell .wb-l-hero-tags .ty-chip {
+    height: 20px;
+    line-height: 18px;
+    padding: 0 6px;
+    font-size: 11px;
+}
+
+.ty-shell .wb-l-hero-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 8px;
+}
+
+/* ---------- 4. 曲库页：搜索 / 类型 / 文件夹 ---------- */
+
+.ty-shell .wb-l-genres {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+    gap: 1px;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--line);
+}
+
+.ty-shell .wb-l-genre {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    min-height: 38px;
+    padding: 0 12px;
+    background: var(--surface-raised);
+    color: var(--content);
+    font-size: 13px;
+    text-decoration: none;
+    transition: background-color var(--dur-1) var(--ease),
+        color var(--dur-1) var(--ease);
+}
+
+.ty-shell .wb-l-genre:hover {
+    background: var(--row-hover);
+    color: var(--accent);
+    text-decoration: none;
+}
+
+.ty-shell .wb-l-genre .ico {
+    flex: 0 0 auto;
+    width: 15px;
+    height: 15px;
+    color: var(--content-secondary);
+}
+
+.ty-shell .wb-l-genre:hover .ico {
+    color: var(--accent);
+}
+
+.ty-shell .wb-l-genre-name {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.ty-shell .wb-l-genre-n {
+    flex: 0 0 auto;
+    font-family: var(--font-num);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--content-secondary);
+}
+
+/* 文件夹：根目录 chips + 当前路径条 */
+.ty-shell .wb-l-rootbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
+.ty-shell .wb-l-rootbar .ty-chip {
+    max-width: 240px;
+    min-width: 0;
+}
+
+.ty-shell .wb-l-rootbar .ty-chip span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.ty-shell .wb-l-rootbar .ty-chip em {
+    margin-left: 2px;
+    font-style: normal;
+    font-family: var(--font-num);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    color: var(--content-secondary);
+}
+
+.ty-shell .wb-l-crumbbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    padding: 6px 8px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--surface-raised);
+}
+
+.ty-shell .wb-l-crumb-up {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 8px 0 5px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm);
+    background: var(--surface);
+    color: var(--content);
+    font-size: 12px;
+    line-height: 1;
+    text-decoration: none;
+    transition: background-color var(--dur-1) var(--ease),
+        border-color var(--dur-1) var(--ease);
+}
+
+.ty-shell .wb-l-crumb-up:hover {
+    border-color: var(--line-strong);
+    background: var(--row-hover);
+    color: var(--content);
+    text-decoration: none;
+}
+
+.ty-shell .wb-l-crumb-up .ico {
+    width: 13px;
+    height: 13px;
+}
+
+.ty-shell .wb-l-path {
+    flex: 1 1 160px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--font-num);
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--content-secondary);
+}
+
+/* 文件夹目录行（.wb-l-rows 也可用于其他简单列表） */
+.ty-shell .wb-l-rows {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--surface-raised);
+}
+
+.ty-shell .wb-l-row {
+    display: grid;
+    grid-template-columns: var(--wb-cols, minmax(0, 1fr));
+    align-items: center;
+    column-gap: 10px;
+    min-height: 34px;
+    padding: 0 10px;
+    border-top: 1px solid var(--line);
+    border-radius: 0;
+    background: none;
+    color: var(--content);
+    font-size: 13px;
+    line-height: 1.4;
+    text-decoration: none;
+    transition: background-color var(--dur-1) var(--ease);
+}
+
+.ty-shell .wb-l-row:first-child {
+    border-top: 0;
+}
+
+.ty-shell .wb-l-row:hover {
+    background: var(--row-hover);
+    color: var(--content);
+    text-decoration: none;
+}
+
+.ty-shell .wb-l-cell {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.ty-shell .wb-l-cell-main {
+    flex: 1 1 auto;
+}
+
+.ty-shell .wb-l-cell .ico {
+    flex: 0 0 auto;
+    width: 15px;
+    height: 15px;
+    color: var(--content-secondary);
+}
+
+.ty-shell .wb-l-cell-num {
+    justify-content: flex-end;
+    text-align: right;
+    font-family: var(--font-num);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--content-secondary);
+    white-space: nowrap;
+}
+
+.ty-shell .wb-l-ell {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.ty-shell .wb-l-row .wb-l-ell {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--content);
+}
+
+.ty-shell .wb-l-row:hover .wb-l-ell {
+    color: var(--accent);
+}
+
+/* ---------- 5. 卡片：封面方形 4px 圆角 + 1px 边 + hover 播放按钮 ---------- */
+
+/* 压掉旧 views.css `.artist-card:hover{transform:translateY(-1px)}` */
+.ty-shell .wb-l-card:hover {
+    transform: none;
+}
+
+.ty-shell .wb-l-cover-wrap {
+    position: relative;
+    width: 100%;
+    min-width: 0;
+}
+
+.ty-shell .wb-l-card .wb-l-cover-wrap > a.rail-cover {
+    display: block;
+    width: 100%;
+    height: auto;
+    aspect-ratio: 1 / 1;
+    border-radius: 4px;
+}
+
+.ty-shell .wb-l-card .wb-l-cover-wrap > a.rail-cover::after {
+    content: none;
+}
+
+.ty-shell .wb-l-card:hover .wb-l-cover-wrap > a.rail-cover::after {
+    content: none;
+}
+
+/* 多选勾选框：浮在封面左上角 */
+.ty-shell .wb-l-pick {
+    position: absolute;
+    top: 6px;
+    left: 6px;
+    z-index: 2;
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    accent-color: var(--accent-fill);
+    cursor: pointer;
+}
+
+.ty-shell .wb-l-card.picking .wb-l-cover-wrap > a.rail-cover {
+    cursor: pointer;
+}
+
+.ty-shell .wb-l-card.picking .wb-l-cover-wrap > a.rail-cover::after {
+    content: "";
+    inset: 0;
+    background: transparent;
+}
+
+/* 播放按钮：默认隐藏，hover / focus-within / 键盘聚焦时浮出；只动 opacity/transform */
+.ty-shell .wb-l-play {
+    position: absolute;
+    right: 6px;
+    bottom: 6px;
+    z-index: 2;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: 4px;
+    background: var(--accent-fill);
+    color: var(--accent-ink);
+    box-shadow: var(--shadow-1);
+    cursor: pointer;
+    opacity: 0;
+    transform: translateY(2px);
+    transition: opacity var(--dur-1) var(--ease),
+        transform var(--dur-1) var(--ease);
+}
+
+.ty-shell .wb-l-card:hover .wb-l-play,
+.ty-shell .wb-l-card:focus-within .wb-l-play,
+.ty-shell .wb-l-play:focus-visible {
+    opacity: 1;
+    transform: none;
+}
+
+.ty-shell .wb-l-play:hover {
+    background: var(--accent);
+}
+
+.ty-shell .wb-l-play:focus-visible {
+    outline: 2px solid var(--accent-ring);
+    outline-offset: 1px;
+}
+
+.ty-shell .wb-l-play .ico {
+    width: 14px;
+    height: 14px;
+}
+
+/* 触屏（无 hover）直接显示播放按钮，别让用户猜 */
+@media (hover: none) {
+    .ty-shell .wb-l-play {
+        opacity: 1;
+        transform: none;
+    }
+}
+
+/* 歌单卡片标签 */
+.ty-shell .wb-l-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 2px;
+    min-width: 0;
+}
+
+.ty-shell .wb-l-tags .tag {
+    display: inline-flex;
+    align-items: center;
+    height: 18px;
+    padding: 0 5px;
+    border: 1px solid var(--line);
+    border-radius: 3px;
+    background: var(--surface-sunken);
+    color: var(--content-secondary);
+    font-size: 10.5px;
+    line-height: 1;
+    white-space: nowrap;
+}
+
+/* ---------- 6. playlists.rs：紧凑封面卡网格 ---------- */
+
+.ty-shell .wb-l-plcard {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+    color: var(--content);
+    text-decoration: none;
+}
+
+.ty-shell .wb-l-plcard:hover {
+    color: var(--content);
+    text-decoration: none;
+}
+
+.ty-shell .wb-l-card-cover {
+    position: relative;
+    display: block;
+    flex: 0 0 auto;
+    width: 100%;
+    aspect-ratio: 1 / 1;
+    overflow: hidden;
+    border-radius: 4px;
+    background: var(--surface-sunken);
+    box-shadow: 0 0 0 1px var(--line);
+}
+
+.ty-shell .wb-l-card-cover img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+.ty-shell .wb-l-cover-ph {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    color: var(--content-secondary);
+}
+
+.ty-shell .wb-l-cover-ph .ico {
+    width: 26px;
+    height: 26px;
+}
+
+.ty-shell .wb-l-plcard:hover .wb-l-card-cover {
+    box-shadow: 0 0 0 1px var(--line-strong);
+}
+
+.ty-shell .wb-l-card-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--content);
+}
+
+.ty-shell .wb-l-plcard:hover .wb-l-card-name {
+    color: var(--accent);
+}
+
+.ty-shell .wb-l-card-sub {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+    line-height: 1.35;
+    color: var(--content-secondary);
+}
+
+/* ---------- 7. search.rs：歌单命中表 ---------- */
+
+.ty-shell .wb-l-tablewrap {
+    overflow-x: auto;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--surface-raised);
+}
+
+.ty-shell .wb-l-table {
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    font-size: 13px;
+}
+
+.ty-shell .wb-l-table th {
+    height: 32px;
+    padding: 0 10px;
+    border-bottom: 1px solid var(--line-strong);
+    background: var(--surface-sunken);
+    color: var(--content-secondary);
+    font-family: var(--font-ui);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-align: left;
+    white-space: nowrap;
+}
+
+.ty-shell .wb-l-table td {
+    height: 36px;
+    padding: 0 10px;
+    border-top: 1px solid var(--line);
+    color: var(--content-secondary);
+    font-size: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ty-shell .wb-l-table tbody tr:first-child td {
+    border-top: 0;
+}
+
+.ty-shell .wb-l-table tbody tr {
+    transition: background-color var(--dur-1) var(--ease);
+}
+
+.ty-shell .wb-l-table tbody tr:hover {
+    background: var(--row-hover);
+}
+
+.ty-shell .wb-l-table th.wb-l-cell-main,
+.ty-shell .wb-l-table td.wb-l-cell-main {
+    width: auto;
+}
+
+.ty-shell .wb-l-table td.wb-l-cell-main {
+    color: var(--content);
+}
+
+.ty-shell .wb-l-table th.wb-l-cell-owner {
+    width: 26%;
+}
+
+.ty-shell .wb-l-table th.wb-l-cell-num {
+    width: 96px;
+    text-align: right;
+}
+
+.ty-shell .wb-l-table td.wb-l-cell-num {
+    text-align: right;
+    font-family: var(--font-num);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: var(--content-secondary);
+}
+
+.ty-shell .wb-l-link {
+    color: var(--content);
+    font-weight: 500;
+    text-decoration: none;
+}
+
+.ty-shell .wb-l-link:hover {
+    color: var(--accent);
+    text-decoration: underline;
+}
+
+/* ---------- 8. 曲目表 #1：N2 四栏下的列宽与窄列收起 ---------- */
+
+/* 模板由 tracklist.rs 写成 --wb-tc（全量）/ --wb-tc-mid（无专辑）/
+   --wb-tc-narrow（无专辑·无源）。这里按视口宽度切换，并按列隐藏单元格
+   （列隐藏后网格轨道数必须与模板一致，否则错位）。 */
+.ty-shell .tracks {
+    --track-cols: var(--wb-tc, 52px minmax(0, 2.2fr) minmax(0, 1.2fr) 64px 52px 128px);
+}
+
+/* ≤1500px：收起「专辑」列（1440 屏内容宽 ≈892px） */
+@media (max-width: 1500px) {
+    .ty-shell .tracks {
+        --track-cols: var(--wb-tc-mid, var(--wb-tc));
+    }
+
+    .ty-shell .tracks .col-album {
+        display: none;
+    }
+}
+
+/* ≤1360px：再收起「源」列（1280 屏内容宽 ≈1016px / 732px 检查器可见时） */
+@media (max-width: 1360px) {
+    .ty-shell .tracks {
+        --track-cols: var(--wb-tc-narrow, var(--wb-tc));
+    }
+
+    .ty-shell .tracks .col-src {
+        display: none;
+    }
+}
+
+/* 行内网格：与 workbench.css 的 36px 行高、sticky 32px 表头配合 */
+.ty-shell .tracks thead tr,
+.ty-shell .tracks tbody tr {
+    padding-inline: 0;
+    width: 100%;
+    min-width: 0;
+}
+
+.ty-shell .tracks th,
+.ty-shell .tracks td {
+    min-width: 0;
+}
+
+/* 序号 / 时长：font-num 右对齐 */
+.ty-shell .tracks td.idx,
+.ty-shell .tracks th.idx,
+.ty-shell .tracks td.col-dur,
+.ty-shell .tracks th.col-dur,
+.ty-shell .tracks td.num {
+    font-family: var(--font-num);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0;
+    text-align: right;
+}
+
+.ty-shell .tracks td.idx .icon-btn {
+    font-family: var(--font-num);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--content-secondary);
+}
+
+.ty-shell .tracks tr.playing td.idx .icon-btn {
+    color: var(--accent);
+}
+
+.ty-shell .tracks td.col-album,
+.ty-shell .tracks td.col-artist {
+    color: var(--content-secondary);
+}
+
+.ty-shell .tracks td.col-album .dim-2,
+.ty-shell .tracks td.col-artist .dim-2 {
+    display: block;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12.5px;
+    color: var(--content-secondary);
+}
+
+.ty-shell .tracks td.col-src .tag.src {
+    display: inline-flex;
+    align-items: center;
+    max-width: 100%;
+    height: 18px;
+    padding: 0 5px;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: 3px;
+    background: var(--surface-sunken);
+    color: var(--content-secondary);
+    font-family: var(--font-ui);
+    font-size: 10.5px;
+    line-height: 1;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    vertical-align: middle;
+}
+
+/* 标题列：封面 + 标题单行省略 */
+.ty-shell .tracks td.col-title .tt {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.ty-shell .tracks td.col-title .row-cover {
+    flex: 0 0 auto;
+    width: 24px;
+    height: 24px;
+    border-radius: 3px;
+    overflow: hidden;
+    background: var(--surface-sunken);
+    box-shadow: 0 0 0 1px var(--line);
+}
+
+.ty-shell .tracks td.col-title .row-cover img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+.ty-shell .tracks td.col-title .tt-txt {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.ty-shell .tracks td.col-title .tt-name,
+.ty-shell .tracks td.col-title a.link {
+    display: block;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.4;
+    color: var(--content);
+    text-decoration: none;
+}
+
+.ty-shell .tracks td.col-title a.link:hover {
+    color: var(--accent);
+    text-decoration: underline;
+}
+
+/* 操作列：常显 .55，hover / 行聚焦 / 正在播放时全亮 */
+.ty-shell .tracks td.act {
+    gap: 2px;
+}
+
+.ty-shell .tracks td.act .icon-btn {
+    flex: 0 0 auto;
+}
+
+/* 正在播放行：accent wash + 左侧 2px 竖条（workbench 已给底色；这里补行内竖条） */
+.ty-shell .tracks tbody tr.playing td:first-child {
+    box-shadow: inset 2px 0 0 var(--accent);
+}
+
+/* 空列表 */
+.ty-shell .wb-l-tracks .empty {
+    padding: 24px 16px;
+    text-align: center;
+}
+
+.ty-shell .wb-l-tracks .empty .hint {
+    margin: 0;
+    font-size: 13px;
+    color: var(--content-secondary);
+}
+
+/* ---------- 9. 分页条 ---------- */
+
+.ty-shell .wb-l-pager {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 4px 0;
+}
+
+.ty-shell .wb-l-pager .hint {
+    font-family: var(--font-num);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: var(--content-secondary);
+    white-space: nowrap;
+}
+
+/* ---------- 10. 响应式 ---------- */
+
+@media (max-width: 760px) {
+    .ty-shell .wb-l-hero {
+        gap: 14px;
+        padding-bottom: 14px;
+    }
+
+    .ty-shell .wb-l-hero-cover {
+        flex-basis: 112px;
+        width: 112px;
+        height: 112px;
+    }
+
+    .ty-shell .wb-l-hero-body h1 {
+        font-size: 18px;
+    }
+
+    .ty-shell .wb-l-genres {
+        grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+    }
+}
+
+@media (max-width: 560px) {
+    .ty-shell .wb-l-hero {
+        flex-direction: column;
+        gap: 12px;
+    }
+
+    .ty-shell .wb-l-hero-cover {
+        flex-basis: auto;
+        width: 112px;
+        height: 112px;
+    }
+
+    .ty-shell .wb-l-meta > * + *::before {
+        margin-right: 8px;
+    }
+
+    .ty-shell .wb-l-meta {
+        gap: 3px 8px;
+    }
+
+    .ty-shell .wb-l-search {
+        flex: 1 1 100%;
+        max-width: none;
+        width: 100%;
+    }
+
+    .ty-shell .wb-l-toolbar .ty-actions {
+        margin-left: 0;
+    }
+
+    .ty-shell .wb-l-table th.wb-l-cell-owner,
+    .ty-shell .wb-l-table td.wb-l-cell-owner {
+        display: none;
+    }
+
+    .ty-shell .wb-l-row {
+        padding: 0 8px;
+        column-gap: 8px;
+    }
+}
+
+/* 降低动效偏好：去掉过渡 */
+@media (prefers-reduced-motion: reduce) {
+    .ty-shell .wb-l-play,
+    .ty-shell .wb-l-card,
+    .ty-shell .wb-l-row,
+    .ty-shell .wb-l-genre,
+    .ty-shell .wb-l-table tbody tr,
+    .ty-shell .wb-l-back,
+    .ty-shell .wb-l-crumb-up,
+    .ty-shell .wb-l-select {
+        transition: none;
+    }
+}

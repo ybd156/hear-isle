@@ -231,13 +231,15 @@ impl LxEngine {
     /// 其余请求等同一个结果。旧版没有这层，一首热门歌能同时起十几次取链。
     pub async fn resolve_link(&self, q: &LinkQuery, budget: &Budget) -> OnlineResult<Link> {
         // 不同策略（固定顺序 / 只用首选脚本）的结果分开记：改了开关不该命中旧脚本的直链。
+        // 音质也进键：auto/320k 取到的低档直链不能拿来应付 flac 请求。
+        let quality_key = super::types::normalize_quality(&q.quality).unwrap_or("auto");
         let memo_src = if q.fixed_order || q.top_only {
             format!(
-                "{}#f{}t{}",
-                q.source, q.fixed_order as u8, q.top_only as u8
+                "{}#q{}#f{}t{}",
+                q.source, quality_key, q.fixed_order as u8, q.top_only as u8
             )
         } else {
-            q.source.clone()
+            format!("{}#q{}", q.source, quality_key)
         };
         if let Some(hit) = self.memo_get(&memo_src, &q.id) {
             if !hit.is_empty() {
@@ -320,11 +322,16 @@ lx.on('request', (source, action, info) => {})
     async fn memo_hit_skips_the_chain() {
         let (eng, dir) = engine("memo");
         // 没有启用任何脚本：如果真去取链会 NotFound
-        eng.memo_put("wy", "42", Link::new("https://a.test/x.flac"));
+        eng.memo_put("wy#qauto", "42", Link::new("https://a.test/x.flac"));
         let budget = Budget::new(Duration::from_secs(5));
         let q = LinkQuery::new("wy", "42", "同花顺", "某某");
         let link = eng.resolve_link(&q, &budget).await.expect("memo hit");
         assert_eq!(link.url, "https://a.test/x.flac");
+        // auto 记住的直链不能被 flac 请求复用（会悄悄退回低档）
+        let mut qf = LinkQuery::new("wy", "42", "同花顺", "某某");
+        qf.quality = "flac".to_string();
+        let err = eng.resolve_link(&qf, &budget).await.unwrap_err();
+        assert_eq!(err.kind(), crate::online::error::ErrKind::NotFound);
         let _ = std::fs::remove_dir_all(dir);
     }
 

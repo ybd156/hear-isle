@@ -1,123 +1,117 @@
-/* =============================================================================
-   唯一变量表（tokens.css）
-   -----------------------------------------------------------------------------
-   约定：全站色值 / 尺寸 / 动效曲线只在这里定义，组件 CSS 里一律 var() 引用。
-   2026-12-15（t104）改版：暖色纸感 → 冷色 iOS 材料语言。
-   · 版式骨架（网格、顶栏高度关系、侧栏宽度、播放条位置）不动，只换皮。
-   · 强调色仍是「文本可读色」与「实心底色」两套：--accent 用于文字/图标，
-     --accent-fill 用于实心按钮底；两者不再混用同一个值。
-   · 高对比档 @media (prefers-contrast: more) 在文件末尾统一覆盖。
-   ============================================================================= */
+/* ==========================================================================
+   听屿 · Workbench 设计变量（tokens）
+   —— 音乐库资料管理器风格：克制、高信息密度、1px 线条分层、表格优先。
+   浅色为默认（html[data-theme="light"] / 缺省），深色为 html.dark / [data-theme="dark"]。
+   ========================================================================== */
 
 :root,
 html[data-theme="light"] {
   color-scheme: light;
 
-  /* ---- 表面与文字（冷色） ---- */
-  --surface: #f2f4f7;
+  /* ---- 表面 / 内容 ---- */
+  --surface: #f4f5f7;
   --surface-raised: #ffffff;
-  --surface-sunken: #e7ecf3;
+  --surface-sunken: #ebedf1;
   --surface-overlay: #ffffff;
-
-  --content: #0f1419;
-  --content-secondary: #5a6472;
+  --content: #171a1f;
+  --content-secondary: #5b6472;
   --muted: var(--content-secondary);
 
-  /* ---- 强调色（默认档 = 蓝） ---- */
-  --accent: #0a6ed1;          /* 文本/图标：白底 4.6:1 */
-  --accent-fill: #0066cc;     /* 实心底色 */
+  /* ---- 强调色（预设：blue） ---- */
+  --accent: #2563eb;
+  --accent-fill: #2563eb;
   --accent-ink: #ffffff;
-  --accent-wash: rgba(10, 132, 255, 0.08);
-  --accent-wash-strong: rgba(10, 132, 255, 0.14);
-  --accent-soft: rgba(10, 132, 255, 0.22);
-  --accent-ring: rgba(10, 132, 255, 0.55);
+  --accent-wash: rgba(37, 99, 235, 0.08);
+  --accent-wash-strong: rgba(37, 99, 235, 0.14);
+  --accent-soft: rgba(37, 99, 235, 0.16);
+  --accent-ring: rgba(37, 99, 235, 0.5);
+  --dot: var(--accent);
+  --dot-ink: var(--accent-ink);
 
-  /* ---- 语义色 ---- */
-  --signal: #d70015;          /* 危险文字 */
-  --signal-fill: #d70015;     /* 危险实心 */
-  --signal-wash: rgba(215, 0, 21, 0.08);
-  --signal-ink: #ffffff;
-  --success: #1e8e3e;
-  --success-wash: rgba(30, 142, 62, 0.10);
-  --warn: #b25000;
-  --warn-wash: rgba(178, 80, 0, 0.10);
+  /* ---- 线条 / 行状态 ---- */
+  --line: #dde1e7;
+  --line-strong: #b4bcc8;
+  --row-hover: rgba(17, 24, 39, 0.045);
+  --row-active: rgba(17, 24, 39, 0.08);
+  --track: rgba(17, 24, 39, 0.12);
+  --thumb-halo: #ffffff;
+  --hairline: 1px;
 
-  /* ---- 线条与轨道 ---- */
-  --line: #d9dfe8;
-  --line-strong: #8a94a3;
-  --track: rgba(15, 20, 25, 0.12);
-  --thumb-halo: rgba(255, 255, 255, 0.9);
+  /* ---- 半透明遮层 ---- */
+  --veil: rgba(244, 245, 247, 0.92);
+  --veil-raised: rgba(255, 255, 255, 0.96);
+  --scrim: rgba(15, 20, 30, 0.4);
 
-  /* ---- 半透明层 ---- */
-  --veil: rgba(242, 244, 247, 0.8);
-  --veil-raised: rgba(255, 255, 255, 0.78);
-  --scrim: rgba(15, 20, 25, 0.36);
-  --row-hover: rgba(15, 20, 25, 0.04);
-  --row-active: rgba(15, 20, 25, 0.075);
-
-  /* ---- 层次（阴影） ---- */
-  --shadow-1: 0 1px 2px rgba(16, 24, 40, 0.06), 0 0 0 0.5px rgba(16, 24, 40, 0.05);
-  --shadow-2: 0 8px 24px rgba(16, 24, 40, 0.1), 0 1px 3px rgba(16, 24, 40, 0.06);
-  --shadow-3: 0 20px 48px rgba(16, 24, 40, 0.16);
-  /* 语义别名：动效里用 elev-*，实现仍是上面三条 */
+  /* ---- 阴影（克制的三级） ---- */
+  --shadow-1: 0 1px 2px rgba(16, 24, 40, 0.06);
+  --shadow-2: 0 4px 14px rgba(16, 24, 40, 0.1);
+  --shadow-3: 0 16px 40px rgba(16, 24, 40, 0.18);
   --elev-1: var(--shadow-1);
   --elev-2: var(--shadow-2);
   --elev-3: var(--shadow-3);
 
-  /* ---- iOS 材料：顶栏 / 播放条 / 抽屉 ---- */
-  --glass-bg: rgba(255, 255, 255, 0.72);
-  --glass-blur: 24px;
-  --glass-saturate: 180%;
-  --hairline: inset 0 -0.5px 0 var(--line);
+  /* ---- 语义色 ---- */
+  --signal: #c62828;
+  --signal-fill: #c62828;
+  --signal-ink: #ffffff;
+  --signal-wash: rgba(198, 40, 40, 0.1);
+  --success: #16794a;
+  --success-wash: rgba(22, 121, 74, 0.1);
+  --warn: #a15c00;
+  --warn-wash: rgba(161, 92, 0, 0.1);
+
+  /* ---- 品牌 / 点标（Workbench 下收敛到强调色，不使用渐变） ---- */
+  --brand-a: var(--accent);
+  --brand-b: var(--accent);
+  --brand-ink: var(--accent-ink);
+
+  /* ---- 旧玻璃变量：统一退化为实色 / 零模糊 ---- */
+  --glass-bg: var(--surface-overlay);
+  --glass-blur: 0px;
+  --glass-saturate: 100%;
 
   /* ---- 焦点环 ---- */
   --ring-width: 2px;
   --ring-offset: 2px;
-  --ring-color: var(--accent);        /* 焦点环用不透明强调色，保证在任意底色上可见（--accent-ring 是晕环，太淡） */
+  --ring-color: var(--accent-ring);
   --ring: var(--ring-width) solid var(--ring-color);
 
-  /* ---- 品牌点缀（冷色渐变，用于头像/品牌点） ---- */
-  --brand-a: #0a84ff;
-  --brand-b: #5ac8fa;
-  --brand-ink: #ffffff;
+  /* ---- 歌词面板 ---- */
+  --ly-bg: var(--surface-raised);
+  --ly-content: var(--content);
+  --ly-content-secondary: var(--content-secondary);
+  --ly-accent: var(--accent);
+  --ly-line: var(--line);
+  --ly-track: var(--track);
 
-  /* ---- 歌词页（沉浸深色，统一到新深色档） ---- */
-  --ly-bg: #070a0e;
-  --ly-content: #f2f5f9;
-  --ly-content-secondary: #9aa5b4;
-  --ly-accent: #4ca2ff;
-  --ly-line: rgba(255, 255, 255, 0.10);
-  --ly-track: rgba(255, 255, 255, 0.16);
-
-  /* ---- 字体：iOS 系统栈，无衬线 ---- */
-  --font-ui: -apple-system, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI",
-    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei",
-    "Source Han Sans SC", sans-serif;
+  /* ---- 字体 ---- */
+  --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC",
+    "Helvetica Neue", Arial, sans-serif;
   --font-display: var(--font-ui);
-  --font-num: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+  --font-num: ui-monospace, "Cascadia Mono", "SF Mono", Consolas, "Liberation Mono",
+    monospace;
 
-  /* ---- 字距：大标题收紧，小字归零 ---- */
-  --ls-display: -0.015em;
-  --ls-label: 0;
-  --ls-caption: 0;
-
-  /* ---- 字号（iOS 尺度的 normal 档） ---- */
-  --fs-display: 28px;
-  --fs-title: 20px;
-  --fs-body: 15px;
+  /* ---- 字号 / 行高 / 字距 ---- */
+  --fs-display: 22px;
+  --fs-title: 17px;
+  --fs-body: 14px;
   --fs-label: 13px;
-  --fs-caption: 11px;
-
-  /* ---- 行高 ---- */
-  --lh-body: 1.45;
-  --lh-tight: 1.25;
+  --fs-caption: 11.5px;
+  --lh-display: 1.25;
+  --lh-title: 1.35;
+  --lh-body: 1.5;
+  --lh-label: 1.4;
   --lh-caption: 1.4;
-  --lh-snug: 1.35;
-  --lh-loose: 1.6;
-  --lh-display: 1.15;
-  --lh-prose: 1.7;
+  --lh-tight: 1.2;
+  --lh-snug: 1.3;
+  --lh-prose: 1.65;
+  --lh-loose: 1.7;
+  --ls-display: -0.01em;
+  --ls-label: 0;
+  --ls-caption: 0.01em;
 
-  /* ---- 间距（4 的倍数） ---- */
+  /* ---- 间距 ---- */
   --sp-1: 4px;
   --sp-2: 8px;
   --sp-3: 12px;
@@ -127,331 +121,326 @@ html[data-theme="light"] {
   --sp-7: 32px;
   --sp-8: 40px;
 
-  /* ---- 圆角（iOS：10 / 14 / 18） ---- */
-  --r-xs: 6px;
-  --r-sm: 10px;
-  --r-md: 14px;
-  --r-lg: 18px;
+  /* ---- 圆角（不超过 8px） ---- */
+  --r-xs: 3px;
+  --r-sm: 5px;
+  --r-md: 6px;
+  --r-lg: 8px;
   --r-pill: 999px;
 
-  /* ---- 命中区与行高 ---- */
-  --hit: 32px;
-  --row-h: 48px;
+  /* ---- 几何（DESIGN.md §7 四栏工作台：48 rail | 216 browse | 1fr main | 284 inspector） ---- */
+  --rail-w: 48px;
+  --browse-w: 216px;
+  --inspector-w: 284px;
+  --sidebar-w: 216px;
+  --topbar-h: 44px;
+  --player-h: 64px;
+  --player-inset: 0px;
+  --player-left: calc(var(--rail-w) + var(--browse-w));
+  --player-clearance: calc(var(--player-h) + var(--player-inset) + 24px);
+  --content-max: none;
+  --hit: 30px;
+  --row-h: 36px;
 
-  /* ---- 版式骨架（不动） ---- */
-  --sidebar-w: 236px;
-  --topbar-h: 56px;
-  --player-h: 84px;
-  --player-inset: var(--sp-3);
-  --player-clearance: calc(var(--player-h) + var(--player-inset) + var(--sp-6));
-  --content-max: 1080px;
-
-  /* ---- 图标尺寸 ---- */
+  /* ---- 图标 / 层级 / 动效 ---- */
   --ico-sm: 16px;
   --ico-md: 20px;
   --ico-lg: 24px;
-
-  /* ---- 层级 ---- */
-  --z-sticky: 20;
-  --z-player: 30;
-  --z-drawer: 40;
-  --z-dropdown: 45;
-  --z-modal: 50;
-  --z-toast: 60;
-  --z-debug: 70;
-  --z-max: 80;
-
-  /* ---- 动效（iOS 曲线；dur-1..4 = 120/200/320/420） ---- */
-  --dur-1: 120ms;
-  --dur-2: 200ms;
-  --dur-3: 320ms;
-  --dur-4: 420ms;
-  --ease-ios: cubic-bezier(0.32, 0.72, 0, 1);
-  --ease-ios-out: cubic-bezier(0.4, 0, 1, 1);
-  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
-  /* 兼容旧引用：老规则里写的是 --ease / --mo-* */
-  --ease: var(--ease-ios);
+  --z-sticky: 5;
+  --z-player: 40;
+  --z-drawer: 50;
+  --z-dropdown: 60;
+  --z-modal: 70;
+  --z-toast: 80;
+  --z-debug: 90;
+  --z-max: 100;
+  --dur-1: 90ms;
+  --dur-2: 140ms;
+  --dur-3: 200ms;
+  --dur-4: 280ms;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  --ease-ios: cubic-bezier(0.2, 0, 0, 1);
+  --ease-ios-out: cubic-bezier(0.2, 0, 0, 1);
+  --ease-spring: cubic-bezier(0.2, 0, 0, 1);
   --mo-state: var(--dur-2);
   --mo-micro: var(--dur-1);
-  --mo-ease: var(--ease-ios);
-  --mo-ease-micro: var(--ease-ios);
-  /* stagger 步长与上限（列表进场用） */
-  --stagger-step: 22ms;
-  --stagger-max: 264ms;
+  --mo-ease: var(--ease);
+  --mo-ease-micro: var(--ease);
+  --mo-overlay: var(--dur-3);
+  --stagger-step: 18ms;
+  --stagger-max: 180ms;
+
+  /* ---- 旧层兼容别名（旧 CSS / 内联样式仍可能引用；全部指向新体系） ---- */
+  --accent-weak: var(--accent-wash);
+  --bg-sunken: var(--surface-sunken);
+  --danger: var(--signal);
+  --danger-ink: var(--signal);
+  --fill: 0;
+  --font-mono: var(--font-num);
+  --ly-font: 16px;
+  --ly-ink: var(--ly-content);
+  --ly-ink-2: var(--ly-content-secondary);
+  --ly-signal: var(--signal);
+  --oas-live: var(--accent);
+  --z-lyrics: var(--z-drawer);
+  --z-pop: var(--z-dropdown);
+  --z-scrim: var(--z-modal);
+  --z-sidebar: var(--z-drawer);
 }
 
-/* =============================================================================
-   字号三档：small / normal / large（iOS 尺度）
-   ============================================================================= */
+/* ==========================================================================
+   深色主题
+   ========================================================================== */
+html.dark,
+html[data-theme="dark"] {
+  color-scheme: dark;
 
+  --surface: #131519;
+  --surface-raised: #1a1d22;
+  --surface-sunken: #0e1013;
+  --surface-overlay: #1f232a;
+  --content: #e9ecf1;
+  --content-secondary: #9aa3b0;
+
+  --accent: #7aa7ff;
+  --accent-fill: #3b82f6;
+  --accent-ink: #ffffff;
+  --accent-wash: rgba(122, 167, 255, 0.12);
+  --accent-wash-strong: rgba(122, 167, 255, 0.2);
+  --accent-soft: rgba(122, 167, 255, 0.24);
+  --accent-ring: rgba(122, 167, 255, 0.55);
+
+  --line: #262b33;
+  --line-strong: #475060;
+  --row-hover: rgba(255, 255, 255, 0.05);
+  --row-active: rgba(255, 255, 255, 0.09);
+  --track: rgba(255, 255, 255, 0.16);
+  --thumb-halo: #131519;
+
+  --veil: rgba(19, 21, 25, 0.92);
+  --veil-raised: rgba(26, 29, 34, 0.96);
+  --scrim: rgba(0, 0, 0, 0.5);
+
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.5);
+  --shadow-2: 0 6px 18px rgba(0, 0, 0, 0.45);
+  --shadow-3: 0 20px 48px rgba(0, 0, 0, 0.6);
+
+  --signal: #ff7b72;
+  --signal-fill: #e5484d;
+  --signal-ink: #ffffff;
+  --signal-wash: rgba(255, 123, 114, 0.12);
+  --success: #3fb950;
+  --success-wash: rgba(63, 185, 80, 0.12);
+  --warn: #d29922;
+  --warn-wash: rgba(210, 153, 34, 0.12);
+
+  --glass-bg: var(--surface-overlay);
+  --glass-blur: 0px;
+  --glass-saturate: 100%;
+
+  --ly-bg: var(--surface-raised);
+}
+
+/* ==========================================================================
+   字号档：small / large（默认中档即 :root）
+   ========================================================================== */
 html[data-fontsize="small"] {
-  --fs-display: 25px;
-  --fs-title: 18px;
+  --fs-display: 20px;
+  --fs-title: 15.5px;
   --fs-body: 13px;
   --fs-label: 12px;
   --fs-caption: 11px;
 }
 
 html[data-fontsize="large"] {
-  --fs-display: 34px;
-  --fs-title: 22px;
-  --fs-body: 17px;
-  --fs-label: 15px;
-  --fs-caption: 13px;
+  --fs-display: 24px;
+  --fs-title: 19px;
+  --fs-body: 15.5px;
+  --fs-label: 14px;
+  --fs-caption: 12.5px;
 }
 
-html:not([data-fontsize]) {
-  --fs-display: 28px;
-  --fs-title: 20px;
-  --fs-body: 15px;
-  --fs-label: 13px;
-  --fs-caption: 11px;
-}
-
-/* =============================================================================
-   列表密度
-   ============================================================================= */
-
+/* ==========================================================================
+   密度档：compact / cozy（默认即中等，见 :root）
+   ========================================================================== */
 html[data-density="compact"] {
-  --row-h: 38px;
+  --row-h: 32px;
   --hit: 28px;
+  --sp-3: 10px;
+  --sp-4: 12px;
+  --sp-5: 16px;
+  --sp-6: 20px;
 }
 
 html[data-density="cozy"] {
-  --row-h: 58px;
+  --row-h: 46px;
+  --hit: 36px;
+  --sp-3: 14px;
+  --sp-4: 20px;
+  --sp-5: 24px;
+  --sp-6: 28px;
 }
 
-/* =============================================================================
-   深色档（冷黑）
-   ============================================================================= */
-
-html.dark,
-html[data-theme="dark"] {
-  color-scheme: dark;
-
-  --surface: #0b0f14;
-  --surface-raised: #151b22;
-  --surface-sunken: #070a0e;
-  --surface-overlay: #1a2128;
-
-  --content: #f2f5f9;
-  --content-secondary: #9aa5b4;
-  --muted: var(--content-secondary);
-
-  --accent: #4ca2ff;
-    --accent-fill: #0a6ed1;
-  --accent-ink: #ffffff;
-  --accent-wash: rgba(76, 162, 255, 0.12);
-  --accent-wash-strong: rgba(76, 162, 255, 0.2);
-  --accent-soft: rgba(76, 162, 255, 0.3);
-  --accent-ring: rgba(76, 162, 255, 0.6);
-
-  --signal: #ff6b6b;
-  --signal-fill: #c62828;
-  --signal-wash: rgba(255, 107, 107, 0.14);
-  --signal-ink: #ffffff;
-  --success: #30d158;
-  --success-wash: rgba(48, 209, 88, 0.14);
-  --warn: #ffb340;
-  --warn-wash: rgba(255, 179, 64, 0.14);
-
-  --line: #25303b;
-  --line-strong: #6d7b8c;
-  --track: rgba(255, 255, 255, 0.16);
-  --thumb-halo: rgba(11, 15, 20, 0.9);
-
-  --veil: rgba(11, 15, 20, 0.78);
-  --veil-raised: rgba(21, 27, 34, 0.76);
-  --scrim: rgba(0, 0, 0, 0.48);
-  --row-hover: rgba(255, 255, 255, 0.05);
-  --row-active: rgba(255, 255, 255, 0.09);
-
-  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.5), 0 0 0 0.5px rgba(255, 255, 255, 0.06);
-  --shadow-2: 0 10px 30px rgba(0, 0, 0, 0.55), 0 1px 3px rgba(0, 0, 0, 0.4);
-  --shadow-3: 0 24px 60px rgba(0, 0, 0, 0.65);
-
-  --glass-bg: rgba(18, 24, 31, 0.72);
-  --glass-blur: 28px;
-
-  --brand-a: #4ca2ff;
-  --brand-b: #64d2ff;
-  --brand-ink: #0b0f14;
-
-  /* 歌词页与深色档同一套（不留暖色残留） */
-  --ly-bg: #070a0e;
-  --ly-content: #f2f5f9;
-  --ly-content-secondary: #9aa5b4;
-  --ly-accent: #4ca2ff;
-  --ly-line: rgba(255, 255, 255, 0.10);
-  --ly-track: rgba(255, 255, 255, 0.16);
-}
-
-/* =============================================================================
-   强调色预设：五档冷色（键名 cyan|blue|indigo|teal|slate）
-   每档都同时给“文本色 --accent”和“实心底 --accent-fill”。
-   ============================================================================= */
-
+/* ==========================================================================
+   强调色预设：blue / cyan / indigo / teal / slate
+   ========================================================================== */
 html[data-accent="blue"] {
-  --accent: #0a6ed1;
-  --accent-fill: #0066cc;
+  --accent: #2563eb;
+  --accent-fill: #2563eb;
   --accent-ink: #ffffff;
-  --accent-wash: rgba(10, 132, 255, 0.08);
-  --accent-wash-strong: rgba(10, 132, 255, 0.14);
-  --accent-soft: rgba(10, 132, 255, 0.22);
-  --accent-ring: rgba(10, 132, 255, 0.55);
-  --ly-accent: #4ca2ff;
+  --accent-wash: rgba(37, 99, 235, 0.08);
+  --accent-wash-strong: rgba(37, 99, 235, 0.14);
+  --accent-soft: rgba(37, 99, 235, 0.16);
+  --accent-ring: rgba(37, 99, 235, 0.5);
 }
 
 html[data-accent="cyan"] {
-  --accent: #0a6b8a;
-    --accent-fill: #0a6b8a;
+  --accent: #0e7490;
+  --accent-fill: #0e7490;
   --accent-ink: #ffffff;
-  --accent-wash: rgba(10, 167, 196, 0.08);
-  --accent-wash-strong: rgba(10, 167, 196, 0.14);
-  --accent-soft: rgba(10, 167, 196, 0.22);
-  --accent-ring: rgba(10, 167, 196, 0.55);
-  --ly-accent: #4fd2be;
+  --accent-wash: rgba(14, 116, 144, 0.08);
+  --accent-wash-strong: rgba(14, 116, 144, 0.14);
+  --accent-soft: rgba(14, 116, 144, 0.16);
+  --accent-ring: rgba(14, 116, 144, 0.5);
 }
 
 html[data-accent="indigo"] {
-  --accent: #3d5afe;
-    --accent-fill: #4250d8;
+  --accent: #4f46e5;
+  --accent-fill: #4f46e5;
   --accent-ink: #ffffff;
-  --accent-wash: rgba(61, 90, 254, 0.08);
-  --accent-wash-strong: rgba(61, 90, 254, 0.14);
-  --accent-soft: rgba(61, 90, 254, 0.22);
-  --accent-ring: rgba(61, 90, 254, 0.55);
-  --ly-accent: #8f9dff;
+  --accent-wash: rgba(79, 70, 229, 0.08);
+  --accent-wash-strong: rgba(79, 70, 229, 0.14);
+  --accent-soft: rgba(79, 70, 229, 0.16);
+  --accent-ring: rgba(79, 70, 229, 0.5);
 }
 
 html[data-accent="teal"] {
-  --accent: #0f7a63;
-    --accent-fill: #0d7a5f;
+  --accent: #0f766e;
+  --accent-fill: #0f766e;
   --accent-ink: #ffffff;
-  --accent-wash: rgba(16, 163, 127, 0.08);
-  --accent-wash-strong: rgba(16, 163, 127, 0.14);
-  --accent-soft: rgba(16, 163, 127, 0.22);
-  --accent-ring: rgba(16, 163, 127, 0.55);
-  --ly-accent: #46d3b0;
+  --accent-wash: rgba(15, 118, 110, 0.08);
+  --accent-wash-strong: rgba(15, 118, 110, 0.14);
+  --accent-soft: rgba(15, 118, 110, 0.16);
+  --accent-ring: rgba(15, 118, 110, 0.5);
 }
 
 html[data-accent="slate"] {
-  --accent: #4a5b6d;
-  --accent-fill: #5b6f85;
+  --accent: #475569;
+  --accent-fill: #475569;
   --accent-ink: #ffffff;
-  --accent-wash: rgba(91, 111, 133, 0.1);
-  --accent-wash-strong: rgba(91, 111, 133, 0.16);
-  --accent-soft: rgba(91, 111, 133, 0.24);
-  --accent-ring: rgba(91, 111, 133, 0.6);
-  --ly-accent: #9fb0c2;
+  --accent-wash: rgba(71, 85, 105, 0.08);
+  --accent-wash-strong: rgba(71, 85, 105, 0.14);
+  --accent-soft: rgba(71, 85, 105, 0.16);
+  --accent-ring: rgba(71, 85, 105, 0.5);
 }
 
-html.dark[data-accent="blue"] {
-  --accent: #4ca2ff;
-    --accent-fill: #0a6ed1;
-  --accent-wash: rgba(76, 162, 255, 0.12);
-  --accent-wash-strong: rgba(76, 162, 255, 0.2);
-  --accent-soft: rgba(76, 162, 255, 0.3);
-  --accent-ring: rgba(76, 162, 255, 0.6);
+/* 深色下的强调色预设 */
+html.dark[data-accent="blue"],
+html[data-theme="dark"][data-accent="blue"] {
+  --accent: #7aa7ff;
+  --accent-fill: #3b82f6;
+  --accent-wash: rgba(122, 167, 255, 0.12);
+  --accent-wash-strong: rgba(122, 167, 255, 0.2);
+  --accent-soft: rgba(122, 167, 255, 0.24);
+  --accent-ring: rgba(122, 167, 255, 0.55);
 }
 
-html.dark[data-accent="cyan"] {
-  --accent: #4fd2be;
-  --accent-fill: #0aa7c4;
-  --accent-ink: #06232b;
-  --accent-wash: rgba(79, 210, 190, 0.12);
-  --accent-wash-strong: rgba(79, 210, 190, 0.2);
-  --accent-soft: rgba(79, 210, 190, 0.3);
-  --accent-ring: rgba(79, 210, 190, 0.6);
+html.dark[data-accent="cyan"],
+html[data-theme="dark"][data-accent="cyan"] {
+  --accent: #67d4e8;
+  --accent-fill: #0891b2;
+  --accent-wash: rgba(103, 212, 232, 0.12);
+  --accent-wash-strong: rgba(103, 212, 232, 0.2);
+  --accent-soft: rgba(103, 212, 232, 0.24);
+  --accent-ring: rgba(103, 212, 232, 0.55);
 }
 
-html.dark[data-accent="indigo"] {
-  --accent: #8f9dff;
-  --accent-fill: #5a6bff;
-  --accent-ink: #0a0f1f;
-  --accent-wash: rgba(143, 157, 255, 0.12);
-  --accent-wash-strong: rgba(143, 157, 255, 0.2);
-  --accent-soft: rgba(143, 157, 255, 0.3);
-  --accent-ring: rgba(143, 157, 255, 0.6);
+html.dark[data-accent="indigo"],
+html[data-theme="dark"][data-accent="indigo"] {
+  --accent: #a5b4fc;
+  --accent-fill: #6366f1;
+  --accent-wash: rgba(165, 180, 252, 0.12);
+  --accent-wash-strong: rgba(165, 180, 252, 0.2);
+  --accent-soft: rgba(165, 180, 252, 0.24);
+  --accent-ring: rgba(165, 180, 252, 0.55);
 }
 
-html.dark[data-accent="teal"] {
-  --accent: #46d3b0;
-  --accent-fill: #10a37f;
-  --accent-ink: #05231c;
-  --accent-wash: rgba(70, 211, 176, 0.12);
-  --accent-wash-strong: rgba(70, 211, 176, 0.2);
-  --accent-soft: rgba(70, 211, 176, 0.3);
-  --accent-ring: rgba(70, 211, 176, 0.6);
+html.dark[data-accent="teal"],
+html[data-theme="dark"][data-accent="teal"] {
+  --accent: #5eead4;
+  --accent-fill: #0d9488;
+  --accent-wash: rgba(94, 234, 212, 0.12);
+  --accent-wash-strong: rgba(94, 234, 212, 0.2);
+  --accent-soft: rgba(94, 234, 212, 0.24);
+  --accent-ring: rgba(94, 234, 212, 0.55);
 }
 
-html.dark[data-accent="slate"] {
-  --accent: #9fb0c2;
-  --accent-fill: #5b6f85;
-  --accent-ink: #0b0f14;
-  --accent-wash: rgba(159, 176, 194, 0.12);
-  --accent-wash-strong: rgba(159, 176, 194, 0.2);
-  --accent-soft: rgba(159, 176, 194, 0.3);
-  --accent-ring: rgba(159, 176, 194, 0.6);
+html.dark[data-accent="slate"],
+html[data-theme="dark"][data-accent="slate"] {
+  --accent: #cbd5e1;
+  --accent-fill: #64748b;
+  --accent-wash: rgba(203, 213, 225, 0.12);
+  --accent-wash-strong: rgba(203, 213, 225, 0.2);
+  --accent-soft: rgba(203, 213, 225, 0.24);
+  --accent-ring: rgba(203, 213, 225, 0.55);
 }
 
-/* ---- 色点（设置页「强调色」预览）：只用变量，颜色跟档走 ---- */
-.acc-dot[data-accent-key="blue"] { --dot: #0a84ff; --dot-ink: #ffffff; }
-.acc-dot[data-accent-key="cyan"] { --dot: #0aa7c4; --dot-ink: #ffffff; }
-.acc-dot[data-accent-key="indigo"] { --dot: #5a6bff; --dot-ink: #ffffff; }
-.acc-dot[data-accent-key="teal"] { --dot: #10a37f; --dot-ink: #ffffff; }
-.acc-dot[data-accent-key="slate"] { --dot: #5b6f85; --dot-ink: #ffffff; }
+/* 设置页里的强调色预览点 */
+.acc-dot[data-accent-key="blue"] {
+  --dot: #2563eb;
+}
+.acc-dot[data-accent-key="cyan"] {
+  --dot: #0e7490;
+}
+.acc-dot[data-accent-key="indigo"] {
+  --dot: #4f46e5;
+}
+.acc-dot[data-accent-key="teal"] {
+  --dot: #0f766e;
+}
+.acc-dot[data-accent-key="slate"] {
+  --dot: #475569;
+}
+html.dark .acc-dot[data-accent-key="blue"] {
+  --dot: #7aa7ff;
+}
+html.dark .acc-dot[data-accent-key="cyan"] {
+  --dot: #67d4e8;
+}
+html.dark .acc-dot[data-accent-key="indigo"] {
+  --dot: #a5b4fc;
+}
+html.dark .acc-dot[data-accent-key="teal"] {
+  --dot: #5eead4;
+}
+html.dark .acc-dot[data-accent-key="slate"] {
+  --dot: #cbd5e1;
+}
 
-html.dark .acc-dot[data-accent-key="blue"] { --dot: #4ca2ff; --dot-ink: #0b0f14; }
-html.dark .acc-dot[data-accent-key="cyan"] { --dot: #4fd2be; --dot-ink: #06232b; }
-html.dark .acc-dot[data-accent-key="indigo"] { --dot: #8f9dff; --dot-ink: #0a0f1f; }
-html.dark .acc-dot[data-accent-key="teal"] { --dot: #46d3b0; --dot-ink: #05231c; }
-html.dark .acc-dot[data-accent-key="slate"] { --dot: #9fb0c2; --dot-ink: #0b0f14; }
-
-/* =============================================================================
-   高对比档：关掉磨砂（会糊字）、线条加深、二级文字提到 4.5:1、阴影加深一档
-   ============================================================================= */
-
+/* ==========================================================================
+   高对比度
+   ========================================================================== */
 @media (prefers-contrast: more) {
   :root,
   html[data-theme="light"] {
-    --glass-blur: 0px;
-    --surface: #ffffff;
-    --surface-raised: #ffffff;
-    --surface-sunken: #eef1f5;
-    --content: #000000;
-    --content-secondary: #3d4553;
-    --line: #b9c2ce;
-    --line-strong: #5b6675;
-    --veil: #ffffff;
-    --veil-raised: #ffffff;
-    --row-hover: rgba(0, 0, 0, 0.06);
-    --row-active: rgba(0, 0, 0, 0.1);
-    --shadow-1: var(--shadow-2);
-    --shadow-2: var(--shadow-3);
-    --shadow-3: 0 24px 60px rgba(16, 24, 40, 0.28);
+    --content: #0b0d10;
+    --content-secondary: #3a424e;
+    --line: #b4bcc8;
+    --line-strong: #6f7b8d;
+    --row-hover: rgba(17, 24, 39, 0.08);
+    --row-active: rgba(17, 24, 39, 0.14);
   }
 
   html.dark,
   html[data-theme="dark"] {
-    --glass-blur: 0px;
-    --surface: #000000;
-    --surface-raised: #131920;
-    --surface-sunken: #000000;
-    --content: #ffffff;
-    --content-secondary: #c3cdd9;
-    --line: #3a4756;
-    --line-strong: #7e8b9a;
-    --veil: #0b0f14;
-    --veil-raised: #131920;
-    --row-hover: rgba(255, 255, 255, 0.1);
+    --content: #f5f7fa;
+    --content-secondary: #c3cad6;
+    --line: #475060;
+    --line-strong: #77839a;
+    --row-hover: rgba(255, 255, 255, 0.09);
     --row-active: rgba(255, 255, 255, 0.16);
-    --shadow-1: var(--shadow-2);
-    --shadow-2: var(--shadow-3);
-    --shadow-3: 0 24px 60px rgba(0, 0, 0, 0.8);
   }
 
-  /* 高对比下焦点环加粗一档，保证「看不见焦点」永不发生 */
   :root {
     --ring-width: 3px;
   }

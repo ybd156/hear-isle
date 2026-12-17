@@ -38,6 +38,20 @@ fn matches(p: &api::Playlist, t: &str) -> bool {
         || count_hit(p.count(), t)
 }
 
+/// 紧凑歌单封面：有封面图用图，没有给一个中性占位（与资料库卡片同一语法）。
+fn pl_cover(cover: &str) -> AnyView {
+    if cover.is_empty() {
+        view! {
+            <span class="wb-l-cover-ph" aria-hidden="true">
+                <Icon name="i-queue" />
+            </span>
+        }
+        .into_any()
+    } else {
+        view! { <img src=cover.to_string() alt="" loading="lazy" /> }.into_any()
+    }
+}
+
 #[component]
 pub fn Playlists() -> impl IntoView {
     let s = store();
@@ -122,25 +136,27 @@ pub fn Playlists() -> impl IntoView {
             .into_iter()
             .map(|p| {
                 let href = format!("#/playlist/{}", crate::util::enc(&p.id));
+                let count = p.count();
                 let sub = if p.owner.is_empty() {
-                    format!("{} 首", p.count())
+                    format!("{count} 首")
                 } else {
-                    format!("{} · {} 首", p.owner, p.count())
+                    format!("{} · {count} 首", p.owner)
                 };
                 let name = highlight(&p.name, &t);
                 let tags = tags_of(&p.comment);
-                let cover = crate::util::img_src(&p.cover);
+                let tags_empty = tags.is_empty();
+                let cover = pl_cover(&crate::util::img_src(&p.cover));
                 view! {
-                    <a class="pl-hit" href=href>
-                        <img class="pl-hit-cover" src=cover alt="" loading="lazy" />
-                        <span class="pl-hit-name">{name}</span>
-                        <span class="pl-tags">
-                            {tags
-                                .iter()
-                                .map(|x| view! { <span class="tag">{x.clone()}</span> })
-                                .collect_view()}
-                        </span>
-                        <span class="dim small">{sub}</span>
+                    <a class="wb-l-card wb-l-plcard" href=href title=p.name.clone()>
+                        <span class="wb-l-card-cover">{cover}</span>
+                        <span class="wb-l-card-name">{name}</span>
+                        <span class="wb-l-card-sub">{sub}</span>
+                            <span class="wb-l-tags" class:hidden=tags_empty>
+                                {tags
+                                    .into_iter()
+                                    .map(|x| view! { <span class="ty-chip">{x}</span> })
+                                    .collect_view()}
+                            </span>
                     </a>
                 }
             })
@@ -160,12 +176,12 @@ pub fn Playlists() -> impl IntoView {
                     format!("{} · {} 首", p.owner, p.track_count)
                 };
                 let name = highlight(&p.name, &t);
-                let cover = crate::util::img_src(&p.cover);
+                let cover = pl_cover(&crate::util::img_src(&p.cover));
                 view! {
-                    <a class="pl-hit" href=href>
-                        <img class="pl-hit-cover" src=cover alt="" loading="lazy" />
-                        <span class="pl-hit-name">{name}</span>
-                        <span class="dim small">{sub}</span>
+                    <a class="wb-l-card wb-l-plcard" href=href title=p.name.clone()>
+                        <span class="wb-l-card-cover">{cover}</span>
+                        <span class="wb-l-card-name">{name}</span>
+                        <span class="wb-l-card-sub">{sub}</span>
                     </a>
                 }
             })
@@ -175,8 +191,8 @@ pub fn Playlists() -> impl IntoView {
     view! {
         <div class="ty-page">
             <PageHead title="歌单" sub="你创建的歌单" />
-            <div class="ty-toolbar">
-                <div class="ty-search inline">
+            <div class="ty-toolbar wb-l-toolbar">
+                <div class="ty-search inline wb-l-search">
                     <Icon name="i-search" />
                     <input
                         type="search"
@@ -186,7 +202,7 @@ pub fn Playlists() -> impl IntoView {
                         on:input=move |ev| q.set(event_target_value(&ev))
                     />
                 </div>
-                <span class="dim small">
+                <span class="wb-l-count" role="status">
                     {move || {
                         if hit_count.get() == 0 && remote_count.get() > 0 {
                             format!("本机 0 个 · 全局 {} 个", remote_count.get())
@@ -212,7 +228,7 @@ pub fn Playlists() -> impl IntoView {
                                         when=move || remote_count.get() != 0
                                         fallback=move || {
                                             view! {
-                                                <div class="empty state-view">
+                                                <div class="wb-l-empty state-view">
                                                     <p class="hint">
                                                         {move || {
                                                             format!(
@@ -221,7 +237,7 @@ pub fn Playlists() -> impl IntoView {
                                                             )
                                                         }}
                                                     </p>
-                                                    <div class="ty-actions">
+                                                    <div class="ty-actions wb-l-empty-actions">
                                                         <button
                                                             class="ty-btn ghost"
                                                             on:click=move |_| q.set(String::new())
@@ -233,15 +249,15 @@ pub fn Playlists() -> impl IntoView {
                                             }
                                         }
                                     >
-                                        <p class="dim small" role="status">
+                                        <p class="wb-l-note" role="status">
                                             "本机没有匹配的歌单，以下是全局搜索命中"
                                         </p>
-                                        <div class="pl-hits">{remote_cards()}</div>
+                                        <div class="grid-cards">{remote_cards()}</div>
                                     </Show>
                                 }
                             }
                         >
-                            <div class="pl-hits">{cards()}</div>
+                            <div class="grid-cards">{cards()}</div>
                         </Show>
                     }
                 }
