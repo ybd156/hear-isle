@@ -1,0 +1,1152 @@
+/* =============================================================================
+   在线页 · 「ON AIR 搜歌台」
+   heige-ui 方向：深夜电台调音台 / 墨黑控制台（用 --content/--surface 反色，
+   浅色主题=墨黑牌浅字，深色主题=浅牌墨字，两套主题自动成立）。
+   全部 .oas- 前缀，只作用于 views/online.rs 的在线页与 OnlineRow。
+   ============================================================================= */
+
+.oas {
+    --oas-live: #1fc46a;
+    gap: 18px;
+}
+
+/* ── 冷开场：墨牌控制台 ─────────────────────────────────────────────── */
+
+.oas-hero {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    padding: 26px 28px 0;
+    border-radius: 22px;
+    background: var(--content);
+    color: var(--surface);
+    overflow: hidden;
+    isolation: isolate;
+}
+
+.oas-hero-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 12px;
+    flex-wrap: wrap;
+}
+
+.oas-kicker {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font: 600 11px var(--font-num);
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    opacity: 0.62;
+}
+
+.oas-live {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 3px 10px;
+    border: 1px solid rgba(127, 127, 127, 0.45);
+    border-radius: 999px;
+    font-size: 11px;
+    letter-spacing: 0.04em;
+    opacity: 0.82;
+}
+
+.oas-live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+    opacity: 0.5;
+}
+
+.oas-live--on .oas-live-dot {
+    background: var(--oas-live);
+    opacity: 1;
+    animation: oas-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes oas-pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.35; transform: scale(0.7); }
+}
+
+.oas-title {
+    margin: 0;
+    font-family: var(--font-display);
+    font-weight: 800;
+    font-size: clamp(34px, 5.2vw, 58px);
+    line-height: 1.02;
+    letter-spacing: -0.035em;
+}
+
+.oas-title span {
+    display: block;
+}
+
+.oas-title-out {
+    color: transparent;
+    -webkit-text-stroke: 1.2px var(--surface);
+}
+
+@supports not (-webkit-text-stroke: 1px red) {
+    .oas-title-out {
+        color: inherit;
+    }
+}
+
+.oas-lede {
+    margin: 10px 0 0;
+    max-width: 48ch;
+    font-size: 13.5px;
+    line-height: 1.65;
+    opacity: 0.68;
+}
+
+/* 搜索台：输入 + 主按钮 */
+.oas-console {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 10px;
+}
+
+.oas-inputwrap {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 58px;
+    padding: 0 18px;
+    border-radius: 16px;
+    background: var(--surface);
+    color: var(--content);
+    min-width: 0;
+    transition: box-shadow 0.15s ease;
+}
+
+.oas-inputwrap:focus-within {
+    box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.oas-inputwrap > svg {
+    width: 20px;
+    height: 20px;
+    flex: none;
+    opacity: 0.55;
+}
+
+.oas-inputwrap input {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--content);
+    font: inherit;
+    font-size: 16px;
+}
+
+.oas-inputwrap input::placeholder {
+    color: var(--content-secondary);
+    opacity: 0.8;
+}
+
+.oas-mode {
+    flex: none;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--surface-sunken);
+    color: var(--content-secondary);
+    font: 600 10.5px var(--font-num);
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    white-space: nowrap;
+}
+
+.oas-go {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    height: 58px;
+    padding: 0 28px;
+    border: none;
+    border-radius: 16px;
+    background: var(--accent-fill);
+    color: var(--accent-ink);
+    font: inherit;
+    font-size: 15px;
+    font-weight: 750;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: transform 0.12s ease, filter 0.12s ease;
+}
+
+.oas-go svg {
+    width: 17px;
+    height: 17px;
+}
+
+.oas-go:hover {
+    filter: brightness(1.08);
+}
+
+.oas-go:active {
+    transform: scale(0.98);
+}
+
+.oas-go:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+
+.oas-go:focus-visible,
+.oas-preset:focus-visible,
+.oas-pref:focus-visible,
+.oas-src:focus-visible,
+.oas-hchip:focus-visible,
+.oas-hot:focus-visible,
+.oas-btn:focus-visible,
+.oas-act:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+/* 台面底栏：模式预置 + 下载偏好 */
+.oas-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 16px;
+    flex-wrap: wrap;
+    padding-bottom: 18px;
+    position: relative;
+    z-index: 1;
+}
+
+.oas-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.oas-preset {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 34px;
+    padding: 0 15px;
+    border: 1px solid rgba(127, 127, 127, 0.42);
+    border-radius: 999px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: 12.5px;
+    opacity: 0.72;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: opacity 0.15s ease, background-color 0.15s ease, color 0.15s ease,
+        border-color 0.15s ease;
+}
+
+.oas-preset:hover {
+    opacity: 1;
+    border-color: currentColor;
+}
+
+.oas-preset.active {
+    opacity: 1;
+    border-color: transparent;
+    background: var(--surface);
+    color: var(--content);
+    font-weight: 700;
+}
+
+.oas-preset-no {
+    font: 600 10px var(--font-num);
+    letter-spacing: 0.08em;
+    opacity: 0.6;
+}
+
+.oas-preset.active .oas-preset-no {
+    opacity: 0.55;
+}
+
+.oas-pref {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 34px;
+    padding: 0 14px;
+    border: 1px dashed rgba(127, 127, 127, 0.5);
+    border-radius: 999px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: 12px;
+    opacity: 0.72;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: opacity 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.oas-pref:hover {
+    opacity: 1;
+    border-style: solid;
+    border-color: currentColor;
+}
+
+.oas-pref[aria-expanded="true"] {
+    opacity: 1;
+    border-style: solid;
+    background: var(--surface);
+    color: var(--content);
+    border-color: transparent;
+}
+
+.oas-pref svg {
+    width: 14px;
+    height: 14px;
+}
+
+/* 签名时刻：底边调频刻度盘 */
+.oas-dial {
+    position: relative;
+    height: 34px;
+    margin: 0 -28px;
+    opacity: 0.34;
+    pointer-events: none;
+}
+
+.oas-dial::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-image:
+        repeating-linear-gradient(90deg, currentColor 0 1px, transparent 1px 18px),
+        repeating-linear-gradient(90deg, currentColor 0 1px, transparent 1px 90px);
+    background-size: 100% 12px, 100% 22px;
+    background-position: 0 100%, 0 100%;
+    background-repeat: no-repeat, no-repeat;
+    -webkit-mask-image: linear-gradient(90deg, transparent, #000 8%, #000 92%, transparent);
+    mask-image: linear-gradient(90deg, transparent, #000 8%, #000 92%, transparent);
+}
+
+/* ── 下载偏好面板 ───────────────────────────────────────────────────── */
+
+.oas-dl {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 16px;
+    padding: 12px 16px;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: var(--surface-raised);
+}
+
+.oas-dl-f {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--content-secondary);
+}
+
+.oas-dl-f .ty-select {
+    min-height: 32px;
+}
+
+.oas-dl-hint {
+    flex: 1 1 220px;
+    min-width: 0;
+    font-size: 11.5px;
+    color: var(--content-secondary);
+}
+
+/* ── 最近搜索 / 来源条 ──────────────────────────────────────────────── */
+
+.oas-strip {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 10px;
+    min-width: 0;
+}
+
+.oas-strip-label {
+    flex: none;
+    font: 600 10.5px var(--font-num);
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: var(--content-secondary);
+}
+
+.oas-srcs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+}
+
+.oas-src {
+    display: inline-flex;
+    align-items: center;
+    height: 30px;
+    padding: 0 14px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--surface-raised);
+    color: var(--content-secondary);
+    font: inherit;
+    font-size: 12.5px;
+    cursor: pointer;
+    transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+}
+
+.oas-src:hover {
+    border-color: var(--line-strong);
+    color: var(--content);
+}
+
+.oas-src.active {
+    border-color: transparent;
+    background: var(--content);
+    color: var(--surface);
+    font-weight: 650;
+}
+
+.oas-hchip {
+    height: 28px;
+    max-width: 220px;
+    padding: 0 12px;
+    border: 1px dashed var(--line-strong);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--content-secondary);
+    font: inherit;
+    font-size: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+}
+
+.oas-hchip:hover {
+    border-style: solid;
+    border-color: var(--accent);
+    color: var(--content);
+    background: var(--accent-wash);
+}
+
+.oas-clear {
+    margin-left: auto;
+    border: none;
+    background: none;
+    padding: 2px 6px;
+    color: var(--content-secondary);
+    font: inherit;
+    font-size: 11.5px;
+    cursor: pointer;
+}
+
+.oas-clear:hover {
+    color: var(--content);
+}
+
+/* ── 舞台（结果区）─────────────────────────────────────────────────── */
+
+.oas-stage {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    min-width: 0;
+}
+
+.oas .empty {
+    padding: 34px 20px;
+    border: 1px dashed var(--line);
+    border-radius: 18px;
+    background: var(--surface-raised);
+    text-align: center;
+    gap: 8px;
+}
+
+.oas .empty .hint {
+    font-size: 14px;
+    color: var(--content);
+}
+
+/* 待机面板：热门试搜 */
+.oas-idle {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 22px 22px 20px;
+    border: 1px solid var(--line);
+    border-radius: 18px;
+    background: var(--surface-raised);
+    overflow: hidden;
+}
+
+.oas-idle::before {
+    content: "STANDBY";
+    position: absolute;
+    right: 20px;
+    top: 16px;
+    font: 700 11px var(--font-num);
+    letter-spacing: 0.24em;
+    color: var(--content-secondary);
+    opacity: 0.42;
+    pointer-events: none;
+}
+
+.oas-idle-head {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.oas-idle-k {
+    font: 600 10.5px var(--font-num);
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: var(--accent);
+}
+
+.oas-idle-tt {
+    font-size: 16px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+}
+
+.oas-idle-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.oas-hot {
+    display: inline-flex;
+    align-items: center;
+    height: 36px;
+    padding: 0 16px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--content);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 550;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.oas-hot:hover {
+    background: var(--content);
+    color: var(--surface);
+    border-color: transparent;
+}
+
+/* 结果头：大数字 + 操作 */
+.oas-rhead {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 2px 2px 0;
+}
+
+.oas-rhead h2 {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: 1.35rem;
+    letter-spacing: -0.02em;
+    overflow-wrap: anywhere;
+}
+
+.oas-rcount {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+}
+
+.oas-rcount b {
+    font: 700 34px/1 var(--font-num);
+    letter-spacing: -0.04em;
+    font-variant-numeric: tabular-nums;
+}
+
+.oas-rcount span {
+    font-size: 12.5px;
+    color: var(--content-secondary);
+}
+
+.oas-rhead-r {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.oas-rtime {
+    font: 500 11px var(--font-num);
+    color: var(--content-secondary);
+    letter-spacing: 0.02em;
+    font-variant-numeric: tabular-nums;
+}
+
+.oas-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 34px;
+    padding: 0 14px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--surface-raised);
+    color: var(--content);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.oas-btn svg {
+    width: 14px;
+    height: 14px;
+}
+
+.oas-btn:hover {
+    border-color: var(--line-strong);
+}
+
+.oas-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+
+.oas-btn--solid {
+    border-color: transparent;
+    background: var(--accent-fill);
+    color: var(--accent-ink);
+}
+
+.oas-btn--solid:hover {
+    filter: brightness(1.06);
+}
+
+/* 提示条（仍在搜索 / 部分源失败） */
+.oas-notes {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 12px 14px;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: var(--surface-raised);
+}
+
+.oas-partial {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+    color: var(--content-secondary);
+    margin: 0;
+}
+
+.oas-err {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--content-secondary);
+}
+
+.oas-still {
+    margin: 0;
+    font-size: 12px;
+    color: var(--content-secondary);
+}
+
+/* ── 曲目行 ─────────────────────────────────────────────────────────── */
+
+.oas-list {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    overflow: hidden;
+    background: var(--line);
+    min-width: 0;
+}
+
+.oas-row {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-width: 0;
+    padding: 9px 14px;
+    background: var(--surface-raised);
+    cursor: pointer;
+    outline: none;
+    transition: background-color 0.12s ease;
+}
+
+.oas-row:hover {
+    background: var(--row-hover);
+}
+
+.oas-row:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+}
+
+.oas-row-cover {
+    position: relative;
+    flex: none;
+    width: 46px;
+    height: 46px;
+    border-radius: 10px;
+    overflow: hidden;
+    background: var(--surface-sunken);
+}
+
+.oas-row-cover img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+.oas-row-play {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    border-radius: 10px;
+    background: rgba(0, 0, 0, 0.45);
+    color: #fff;
+    opacity: 0;
+    transition: opacity 0.15s ease;
+}
+
+.oas-row-play svg {
+    width: 16px;
+    height: 16px;
+}
+
+.oas-row:hover .oas-row-play,
+.oas-row:focus-visible .oas-row-play {
+    opacity: 1;
+}
+
+.oas-row-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.oas-row-title {
+    font-size: 0.9rem;
+    font-weight: 600;
+    letter-spacing: -0.005em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.oas-row-sub {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 0.75rem;
+    color: var(--content-secondary);
+    overflow: hidden;
+    white-space: nowrap;
+}
+
+.oas-row-artist {
+    flex: 0 0 auto;
+    max-width: 16em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.oas-row-album {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.oas-dot {
+    flex: none;
+    opacity: 0.5;
+}
+
+.oas-q {
+    flex: none;
+    color: var(--accent);
+    font-family: var(--font-num);
+    font-size: 0.6875rem;
+    letter-spacing: 0.02em;
+    font-variant-numeric: tabular-nums;
+}
+
+.oas-src-tag {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    height: 19px;
+    padding: 0 7px;
+    border-radius: 6px;
+    background: var(--surface-sunken);
+    color: var(--content-secondary);
+    font-size: 0.6875rem;
+    letter-spacing: 0.02em;
+}
+
+.oas-row-acts {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    margin-left: auto;
+    flex: none;
+}
+
+.oas-act {
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--content-secondary);
+    cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.oas-act svg {
+    width: 16px;
+    height: 16px;
+    display: block;
+}
+
+.oas-act:hover {
+    background: var(--row-active);
+    color: var(--content);
+}
+
+/* ── 按源分组 ───────────────────────────────────────────────────────── */
+
+.oas-groups {
+    display: flex;
+    flex-direction: column;
+    gap: 26px;
+}
+
+.oas-block {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+}
+
+.oas-block-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 2px;
+}
+
+.oas-plat {
+    display: inline-flex;
+    align-items: center;
+    height: 22px;
+    padding: 0 10px;
+    border-radius: 999px;
+    background: var(--content);
+    color: var(--surface);
+    font-size: 11.5px;
+    font-weight: 650;
+    letter-spacing: 0.02em;
+}
+
+.oas-block-meta {
+    font: 500 11px var(--font-num);
+    color: var(--content-secondary);
+    letter-spacing: 0.02em;
+    font-variant-numeric: tabular-nums;
+}
+
+/* ── 卡片（榜单 / 搜歌单）──────────────────────────────────────────── */
+
+.oas-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+    gap: 18px 16px;
+}
+
+.oas-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+    padding: 10px;
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    background: var(--surface-raised);
+    color: var(--content);
+    text-decoration: none;
+    transition: transform 0.18s var(--ease, ease), border-color 0.18s ease;
+}
+
+.oas-card:hover {
+    transform: translateY(-3px);
+    border-color: var(--line-strong);
+}
+
+.oas-card:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+.oas-card-cover {
+    position: relative;
+    aspect-ratio: 1 / 1;
+    border-radius: 11px;
+    overflow: hidden;
+    background: var(--surface-sunken);
+}
+
+.oas-card-cover img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    transition: transform 0.35s var(--ease, ease);
+}
+
+.oas-card:hover .oas-card-cover img {
+    transform: scale(1.045);
+}
+
+.oas-card-no {
+    position: absolute;
+    left: 8px;
+    top: 8px;
+    padding: 1px 6px;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.55);
+    color: #fff;
+    font: 600 10px var(--font-num);
+    letter-spacing: 0.08em;
+}
+
+.oas-card-body {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+    padding: 0 2px 2px;
+}
+
+.oas-card-name {
+    font-size: 13.5px;
+    font-weight: 650;
+    line-height: 1.35;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.oas-card-meta {
+    font-size: 11.5px;
+    color: var(--content-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* ── 歌单链接面板 ───────────────────────────────────────────────────── */
+
+.oas-linkpanel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 18px;
+    border: 1px solid var(--line);
+    border-radius: 18px;
+    background: var(--surface-raised);
+}
+
+.oas-linkrow {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.oas-linkinput {
+    flex: 1 1 280px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 44px;
+    padding: 0 14px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--surface);
+    color: var(--content-secondary);
+    min-width: 0;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.oas-linkinput:focus-within {
+    border-color: var(--accent-ring);
+    box-shadow: 0 0 0 3px var(--accent-wash);
+}
+
+.oas-linkinput svg {
+    width: 16px;
+    height: 16px;
+    flex: none;
+}
+
+.oas-linkinput input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--content);
+    font: inherit;
+    font-size: 14px;
+}
+
+.oas-linkrow .oas-btn {
+    height: 44px;
+    padding: 0 20px;
+    border-radius: 12px;
+}
+
+.oas-linkhint {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.55;
+    color: var(--content-secondary);
+}
+
+/* ── 在线歌单详情页的衔接（行容器已换成 .oas-list）──────────────────── */
+
+.online-pl-page .pl-back-row {
+    margin: 0;
+}
+
+.online-pl-page .ty-hero-cover {
+    border-radius: 20px;
+}
+
+/* ── 响应式 ─────────────────────────────────────────────────────────── */
+
+@media (max-width: 720px) {
+    .oas-hero {
+        padding: 20px 16px 0;
+        border-radius: 18px;
+    }
+
+    .oas-dial {
+        margin: 0 -16px;
+        height: 28px;
+    }
+
+    .oas-title {
+        font-size: clamp(30px, 9vw, 42px);
+    }
+
+    .oas-console {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 8px;
+    }
+
+    .oas-inputwrap {
+        height: 50px;
+        padding: 0 14px;
+    }
+
+    .oas-go {
+        height: 48px;
+        justify-content: center;
+    }
+
+    .oas-row {
+        gap: 10px;
+        padding: 8px 10px;
+    }
+
+    .oas-row-album,
+    .oas-dot--album {
+        display: none;
+    }
+
+    .oas-act {
+        width: 30px;
+        height: 30px;
+    }
+
+    .oas-act--fav,
+    .oas-act--add {
+        display: none;
+    }
+
+    .oas-cards {
+        grid-template-columns: repeat(auto-fill, minmax(142px, 1fr));
+        gap: 12px 10px;
+    }
+
+    .oas-rcount b {
+        font-size: 28px;
+    }
+
+    .oas-linkrow .oas-btn {
+        width: 100%;
+    }
+
+    .oas-idle {
+        padding: 18px 16px 16px;
+    }
+}
+
+@media (hover: none) {
+    .oas-row-play {
+        display: none;
+    }
+
+    .oas-act {
+        width: 34px;
+        height: 34px;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .oas *,
+    .oas *::before,
+    .oas *::after {
+        transition: none !important;
+        animation: none !important;
+    }
+}
