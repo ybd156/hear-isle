@@ -208,6 +208,11 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
                 return;
             }
             s.playing.set(false);
+            // 加载中用户暂停：停掉「加载中…」。另外 load() 换源时浏览器可能补发
+            // 旧曲的 pause，此时新曲已经调用 play()（paused=false），不能误清新曲的 loading。
+            if a2.paused() {
+                s.loading.set(false);
+            }
             // 暂停是最可靠的落盘点（用户随时可能关页面）
             crate::persist::save(s);
         });
@@ -218,7 +223,17 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
             if !is_active(&a2) {
                 return;
             }
+            s.loading.set(false);
             FAILS.with(|c| c.set(0));
+        });
+    }
+    {
+        let a2 = a.clone();
+        on(a, "canplay", move || {
+            if !is_active(&a2) {
+                return;
+            }
+            s.loading.set(false);
         });
     }
     {
@@ -227,6 +242,7 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
             if !is_active(&a2) {
                 return;
             }
+            s.loading.set(false);
             on_ended(s);
         });
     }
@@ -239,6 +255,7 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
                 clear_prefetch();
                 return;
             }
+            me.loading.set(false);
             // 不静默跳歌：说清是哪个源的直链坏了；连续全坏就停下并解释。
             let n = FAILS.with(|c| {
                 let n = c.get() + 1;
@@ -413,6 +430,7 @@ fn swap_to_prefetched(s: Store, aux: HtmlAudioElement, ni: i32) {
     }
     let _ = aux.play();
     s.playing.set(true);
+    s.loading.set(false);
     s.pos.set(0.0);
     if let Some(t) = s.current() {
         s.dur.set(t.duration as f64);
@@ -772,6 +790,7 @@ pub fn restore_current(s: Store, pos: f64) {
         let _ = a.load();
         let _ = a.pause();
     s.playing.set(false);
+    s.loading.set(false);
     s.dur.set(t.duration as f64);
     s.lyric_for.set(t.id.clone());
     if pos > 0.0 {
@@ -841,6 +860,7 @@ pub fn load_current(s: Store) {
     // 手动换歌 / 点播放：预取的东西不再对应目标曲目，立刻丢弃（省一倍流量）
     clear_prefetch();
     let Some(a) = audio() else { return };
+    s.loading.set(true);
         a.set_src(&play_src(&t));
         let _ = a.load();
         s.pos.set(0.0);
@@ -890,6 +910,10 @@ pub fn toggle(s: Store) {
             }
             load_current(s);
         } else {
+            // 暂停时还没缓冲到可播就继续加载：重新亮起「加载中…」，等 canplay/playing 再收。
+            if a.ready_state() < 3 {
+                s.loading.set(true);
+            }
             let _ = a.play();
         }
     } else {
@@ -991,6 +1015,7 @@ pub fn remove_at(s: Store, idx: usize) {
     if empty {
         s.qindex.set(-1);
         s.playing.set(false);
+        s.loading.set(false);
         if let Some(a) = audio() {
             a.pause().ok();
             a.set_src("");
@@ -1008,6 +1033,7 @@ pub fn clear_queue(s: Store) {
     s.queue.set(Vec::new());
     s.qindex.set(-1);
     s.playing.set(false);
+    s.loading.set(false);
     if let Some(a) = audio() {
         a.pause().ok();
         a.set_src("");

@@ -15,6 +15,11 @@ pub async fn chart(source: &str, id: &str) -> Result<api::OnlineChart, String> {
     api::online_chart(source, id).await
 }
 
+/// 用户主动点「刷新」时用：带 `fresh=1` 跳过服务端短时缓存并回填。
+pub async fn chart_fresh(source: &str, id: &str) -> Result<api::OnlineChart, String> {
+    api::online_chart_fresh(source, id).await
+}
+
 pub async fn playlist(source: &str, id: &str) -> Result<api::OnlinePlaylist, String> {
     api::online_playlist(source, id).await
 }

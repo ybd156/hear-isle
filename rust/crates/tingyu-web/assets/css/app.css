@@ -685,6 +685,15 @@
     background: var(--row-hover);
 }
 
+.q-item.q-click {
+    cursor: pointer;
+}
+
+.q-item.q-click:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+}
+
 .q-cover {
     width: 40px;
     height: 40px;
@@ -1226,6 +1235,11 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+}
+
+.player .pl-loading {
+    color: var(--accent);
+    font-weight: 600;
 }
 
 .player .pl-center {

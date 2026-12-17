@@ -82,7 +82,9 @@ fn OnlineRow(
     let it_add = item.clone();
     let it_fav = item.clone();
     let fmt = format.clone();
-    let q = quality.clone();
+    // 点击即入队播放后，解析交给 `/api/online/preview` 在后台完成；
+    // `quality` 参数留给调用方（下载/偏好）保持一致，这里不再前置 await。
+    let _ = &quality;
     let cover = img_src(&item.cover);
     let dur = fmt_dur(item.duration_s);
     let dur_flag = dur.clone();
@@ -90,7 +92,32 @@ fn OnlineRow(
     let qflag = qtext.clone();
 
     view! {
-        <div class="q-item">
+        <div
+            class="q-item q-click"
+            role="button"
+            tabindex="0"
+            title="点击播放"
+            on:click=move |_| {
+                let it = it.get_value();
+                play_online(&it);
+            }
+            on:keydown=move |ev: web_sys::KeyboardEvent| {
+                // 只有焦点在整行本身时才响应；行内按钮的 Enter/Space 交给按钮自己。
+                let same_node = match (ev.target(), ev.current_target()) {
+                    (Some(t), Some(c)) => js_sys::Object::is(&t.into(), &c.into()),
+                    _ => false,
+                };
+                if !same_node {
+                    return;
+                }
+                let k = ev.key();
+                if k == "Enter" || k == " " {
+                    ev.prevent_default();
+                    let it = it.get_value();
+                    play_online(&it);
+                }
+            }
+        >
             <img class="q-cover" src=cover alt="" loading="lazy" />
             <div class="q-main">
                 <div class="q-title">{item.name.clone()}</div>
@@ -114,30 +141,24 @@ fn OnlineRow(
             <div class="q-acts">
                 <button
                     class="icon-btn"
+                    type="button"
                     title="试听"
-                    on:click=move |_| {
+                    aria-label="试听"
+                    on:click=move |ev| {
+                        ev.stop_propagation();
                         let it = it.get_value();
-                        let q = q.clone();
-                        spawn_local(async move {
-                            match online::resolve_full(&it, &q).await {
-                                Ok(r) => {
-                                    // 回退要说出来：走了哪个源、为什么换源
-                                    if let Some(msg) = r.notice() {
-                                        crate::state::toast(&msg);
-                                    }
-                                    play_online(&it);
-                                }
-                                Err(e) => crate::state::toast_err(&e),
-                            }
-                        });
+                        play_online(&it);
                     }
                 >
                     <Icon name="i-play" />
                 </button>
                 <button
                     class="icon-btn"
+                    type="button"
                     title="收藏"
-                    on:click=move |_| {
+                    aria-label="收藏"
+                    on:click=move |ev| {
+                        ev.stop_propagation();
                         let it = it_fav.clone();
                         spawn_local(async move {
                             let src = it.source.clone();
@@ -159,8 +180,11 @@ fn OnlineRow(
                 </button>
                 <button
                     class="icon-btn"
+                    type="button"
                     title="加入歌单"
-                    on:click=move |_| {
+                    aria-label="加入歌单"
+                    on:click=move |ev| {
+                        ev.stop_propagation();
                         s.pl_pick.set(None);
                         s.pl_pick_online.set(Some(vec![it_add.clone()]));
                     }
@@ -169,8 +193,11 @@ fn OnlineRow(
                 </button>
                 <button
                     class="icon-btn"
+                    type="button"
                     title="下载"
-                    on:click=move |_| {
+                    aria-label="下载"
+                    on:click=move |ev| {
+                        ev.stop_propagation();
                         let f = fmt.clone();
                         online::download(s, &it_dl, &f);
                     }
@@ -1019,14 +1046,20 @@ pub fn OnlinePlaylistPage(
     let src_sv = StoredValue::new(source.clone());
     let id_sv = StoredValue::new(id.clone());
 
-    Effect::new(move |_| {
-        let _ = s.reload.get();
+    // `fresh=false` 走服务端短时缓存（重复打开秒开）；用户点「刷新」时才传 `fresh=1`
+    // 跳过读缓存并重新向源站拉取、回填缓存。
+    let load_chart = std::rc::Rc::new(move |fresh: bool| {
         let source = src_sv.get_value();
         let id = id_sv.get_value();
         loading.set(true);
         err.set(String::new());
         spawn_local(async move {
-            match online::chart(&source, &id).await {
+            let res = if fresh {
+                online::chart_fresh(&source, &id).await
+            } else {
+                online::chart(&source, &id).await
+            };
+            match res {
                 Ok(c) => {
                     name.set(c.name);
                     cover.set(c.cover);
@@ -1037,6 +1070,14 @@ pub fn OnlinePlaylistPage(
             loading.set(false);
         });
     });
+    {
+        let load = load_chart.clone();
+        Effect::new(move |_| {
+            let _ = s.reload.get();
+            load(false);
+        });
+    }
+    let load_refresh = load_chart.clone();
 
     let rows = move || {
         let f = format.get();
@@ -1061,6 +1102,12 @@ pub fn OnlinePlaylistPage(
                     <h1>{move || if name.get().is_empty() && loading.get() { "加载中…".to_string() } else { name.get() }}</h1>
                     <p class="dim">{move || if loading.get() && items.get().is_empty() { String::new() } else { format!("{} 首", items.get().len()) }}</p>
                     <div class="ty-actions">
+                        <button
+                            class="ty-btn ghost"
+                            on:click=move |_| load_refresh(true)
+                        >
+                            "刷新"
+                        </button>
                         <button
                             class="ty-btn"
                             on:click=move |_| {

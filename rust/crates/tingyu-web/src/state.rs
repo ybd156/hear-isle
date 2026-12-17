@@ -98,6 +98,10 @@ pub struct Store {
     pub queue: RwSignal<Vec<Track>>,
     pub qindex: RwSignal<i32>,
     pub playing: RwSignal<bool>,
+    /// 当前曲目是否正在加载（`<audio>` 已挂 src/触发 play，但还不能出声）。
+    /// player.rs 维护：load_current 置 true；当前出声元素的
+    /// playing/canplay/ended/error/pause 或停止播放时置 false。
+    pub loading: RwSignal<bool>,
     pub pos: RwSignal<f64>,
     pub dur: RwSignal<f64>,
     pub volume: RwSignal<f64>,
@@ -152,6 +156,7 @@ impl Store {
             queue: RwSignal::new(Vec::new()),
             qindex: RwSignal::new(-1),
             playing: RwSignal::new(false),
+            loading: RwSignal::new(false),
             pos: RwSignal::new(0.0),
             dur: RwSignal::new(0.0),
             volume: RwSignal::new(vol.clamp(0.0, 1.0)),
@@ -318,6 +323,7 @@ impl Store {
         self.queue.set(Vec::new());
         self.qindex.set(-1);
         self.playing.set(false);
+        self.loading.set(false);
         if let Some(a) = crate::player::audio() {
             a.pause().ok();
         }

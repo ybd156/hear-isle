@@ -1986,6 +1986,16 @@ pub async fn online_charts() -> Result<OnlineChartList, String> {
 
 pub async fn online_chart(source: &str, id: &str) -> Result<OnlineChart, String> {
     get(&format!(
+        "/api/online/chart?source={}&id={}",
+        crate::util::enc(source),
+        crate::util::enc(id)
+    ))
+    .await
+}
+
+/// 强制刷新榜单/歌单详情：`fresh=1` 让服务端跳过读缓存、重新向源站拉取并回填缓存。
+pub async fn online_chart_fresh(source: &str, id: &str) -> Result<OnlineChart, String> {
+    get(&format!(
         "/api/online/chart?source={}&id={}&fresh=1",
         crate::util::enc(source),
         crate::util::enc(id)

@@ -44,6 +44,68 @@ pub struct CoreBackend {
     /// fnos / Subsonic 拿到的 `online_id` 不带源前缀，取链要按降级顺序逐个源试；
     /// 一旦全失败，客户端每次 302 前都会再来问一遍，不加负缓存就会把外部源打满。
     url_neg: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    /// 歌单/榜单内容（`(source, id)` → name/cover/tracks）的进程内短时缓存。
+    ///
+    /// 榜单本质就是固定 id 的歌单，详情页重复打开会反复打上游（实测 0.5–1.7s，
+    /// 跨网首开 7.5s）。只缓存成功且曲目非空的结果；`fresh`/`force` 为真时跳过读
+    /// 缓存直接回源，并在成功后回填。容量上限 [`PLAYLIST_CACHE_CAP`]，TTL
+    /// [`PLAYLIST_CACHE_TTL`]（LRU 淘汰由 `LruTtl` 负责）。
+    playlist_cache: std::sync::Mutex<tingyu_sources::cache::LruTtl<PlaylistBody>>,
+}
+
+/// 歌单/榜单内容的响应体三元组：`(name, cover, tracks)`。
+type PlaylistBody = (String, String, Vec<Value>);
+/// 歌单/榜单内容缓存 TTL（秒级 5 分钟）。
+const PLAYLIST_CACHE_TTL: Duration = Duration::from_secs(300);
+/// 歌单/榜单内容缓存容量上限。
+const PLAYLIST_CACHE_CAP: usize = 64;
+
+/// 请求里的开关值是否为「真」：兼容 query 字符串（`1/true/yes/on`）与 JSON 布尔/数字。
+fn flag_is_true(req: &Value, key: &str) -> bool {
+    match req.get(key) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64().map(|v| v != 0).unwrap_or(false),
+        Some(Value::String(s)) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        _ => false,
+    }
+}
+
+/// `fresh` 或 `force` 为真 → 显式绕过读缓存（仍回填）。缺省/空/假 → 走缓存。
+fn wants_fresh(req: &Value) -> bool {
+    flag_is_true(req, "fresh") || flag_is_true(req, "force")
+}
+
+/// 读缓存或回源，只回填成功且曲目非空的结果。
+async fn cached_playlist<F, Fut>(
+    cache: &std::sync::Mutex<tingyu_sources::cache::LruTtl<PlaylistBody>>,
+    key: &str,
+    fresh: bool,
+    fetch: F,
+) -> Result<PlaylistBody, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<PlaylistBody, String>>,
+{
+    if !fresh {
+        let hit = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key);
+        if let Some(v) = hit {
+            return Ok(v);
+        }
+    }
+    let body = fetch().await?;
+    if !body.2.is_empty() {
+        cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .put(key.to_string(), body.clone());
+    }
+    Ok(body)
 }
 
 /// 一次刮削请求的参数（已校验、已归一）。
@@ -191,6 +253,10 @@ impl CoreBackend {
             core,
             deps: None,
             url_neg: std::sync::Mutex::new(std::collections::HashMap::new()),
+            playlist_cache: std::sync::Mutex::new(tingyu_sources::cache::LruTtl::new(
+                PLAYLIST_CACHE_CAP,
+                Some(PLAYLIST_CACHE_TTL),
+            )),
         }
     }
 
@@ -621,18 +687,27 @@ impl CoreBackend {
         &self,
         source: &str,
         id: &str,
-    ) -> Result<(String, String, Vec<Value>), String> {
-        let src = self
-            .core
-            .registry
-            .get(source)
-            .ok_or_else(|| format!("未知音源：{source}"))?;
-        let pl = src
-            .playlist(&self.core.ctx, id)
-            .await
-            .map_err(|e| e.to_string())?;
-        let tracks = playlist_tracks(&pl);
-        Ok((pl.name, pl.cover, tracks))
+        fresh: bool,
+    ) -> Result<PlaylistBody, String> {
+        let key = format!(
+            "{}:{}",
+            tingyu_sources::normalize_source(source).unwrap_or(source),
+            id
+        );
+        cached_playlist(&self.playlist_cache, &key, fresh, || async {
+            let src = self
+                .core
+                .registry
+                .get(source)
+                .ok_or_else(|| format!("未知音源：{source}"))?;
+            let pl = src
+                .playlist(&self.core.ctx, id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let tracks = playlist_tracks(&pl);
+            Ok((pl.name, pl.cover, tracks))
+        })
+        .await
     }
 
     /// `/api/online/chart`：榜单内容。
@@ -642,10 +717,11 @@ impl CoreBackend {
         if id.is_empty() {
             return Err("缺少榜单 id".to_string());
         }
+        let fresh = wants_fresh(req);
         // 先走歌单接口（老路径）；它取不到（如 QQ 榜单没有可播歌单、或源站
         // 限流）或返回空曲目时，退回榜单真取数，并注明这次用了哪条路。
         let mut note = String::new();
-        let (mut name, mut cover, mut items) = match self.playlist_body(source, id).await {
+        let (mut name, mut cover, mut items) = match self.playlist_body(source, id, fresh).await {
             Ok(v) => v,
             Err(e) => {
                 note = format!("歌单接口取不到（{e}），改用榜单接口");
@@ -653,7 +729,7 @@ impl CoreBackend {
             }
         };
         if items.is_empty() {
-            let d = chart_data::get(&self.core.ctx, source, id, false).await;
+            let d = chart_data::get(&self.core.ctx, source, id, fresh).await;
             if d.items.is_empty() {
                 let why = d
                     .error
@@ -701,7 +777,8 @@ impl CoreBackend {
         if id.is_empty() {
             return Err("缺少歌单 id".to_string());
         }
-        let (name, cover, tracks) = self.playlist_body(source, id).await?;
+        let fresh = wants_fresh(req);
+        let (name, cover, tracks) = self.playlist_body(source, id, fresh).await?;
         Ok(json!({
             "name": name,
             "cover": cover,
@@ -4507,6 +4584,149 @@ mod tests_charts {
         }
         assert_eq!(items[0]["duration"], json!(269));
         assert_eq!(items[0]["duration_s"], json!(269.0));
+    }
+}
+
+#[cfg(test)]
+mod playlist_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    type TestCache = std::sync::Mutex<tingyu_sources::cache::LruTtl<PlaylistBody>>;
+
+    fn cache(ttl_ms: u64) -> TestCache {
+        std::sync::Mutex::new(tingyu_sources::cache::LruTtl::new(
+            PLAYLIST_CACHE_CAP,
+            Some(Duration::from_millis(ttl_ms)),
+        ))
+    }
+
+    fn body(name: &str, n: usize) -> PlaylistBody {
+        let tracks: Vec<Value> = (0..n)
+            .map(|i| json!({ "id": i.to_string(), "name": format!("歌{i}") }))
+            .collect();
+        (name.to_string(), "https://cover/x.jpg".to_string(), tracks)
+    }
+
+    async fn call<R>(
+        cache: &TestCache,
+        key: &str,
+        fresh: bool,
+        calls: &AtomicUsize,
+        make: R,
+    ) -> Result<PlaylistBody, String>
+    where
+        R: Fn() -> Result<PlaylistBody, String>,
+    {
+        cached_playlist(cache, key, fresh, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            make()
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn two_consecutive_calls_hit_upstream_once() {
+        let c = cache(60_000);
+        let calls = AtomicUsize::new(0);
+        let first = call(&c, "wy:3778678", false, &calls, || Ok(body("飙升榜", 2)))
+            .await
+            .expect("首次应成功");
+        let second = call(&c, "wy:3778678", false, &calls, || Ok(body("别打上游", 1)))
+            .await
+            .expect("二次应命中缓存");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "第二次必须走缓存，不再打上游");
+        assert_eq!(first, second, "两次返回同一份缓存内容");
+        assert_eq!(second.0, "飙升榜");
+        assert_eq!(second.2.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn fresh_bypasses_read_but_refills_cache() {
+        let c = cache(60_000);
+        let calls = AtomicUsize::new(0);
+        let old = call(&c, "wy:3778678", false, &calls, || Ok(body("旧版", 1)))
+            .await
+            .unwrap();
+        assert_eq!(old.0, "旧版");
+        let new = call(&c, "wy:3778678", true, &calls, || Ok(body("新版", 3)))
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "fresh=true 必须回源");
+        assert_eq!(new.0, "新版");
+        let after = call(&c, "wy:3778678", false, &calls, || Ok(body("不该出现", 1)))
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "fresh 回源结果应已回填缓存");
+        assert_eq!(after.0, "新版");
+        assert_eq!(after.2.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn expired_entry_is_refetched() {
+        let c = cache(25);
+        let calls = AtomicUsize::new(0);
+        let a = call(&c, "wy:1", false, &calls, || Ok(body("第一版", 1)))
+            .await
+            .unwrap();
+        assert_eq!(a.0, "第一版");
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let b = call(&c, "wy:1", false, &calls, || Ok(body("第二版", 2)))
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "TTL 过期后必须重取上游");
+        assert_eq!(b.0, "第二版");
+    }
+
+    #[tokio::test]
+    async fn failed_result_is_not_cached() {
+        let c = cache(60_000);
+        let calls = AtomicUsize::new(0);
+        let e = call(&c, "wy:404", false, &calls, || Err("上游限流".to_string()))
+            .await
+            .expect_err("首次返回错误");
+        assert_eq!(e, "上游限流");
+        assert_eq!(c.lock().unwrap().len(), 0, "失败结果不得入缓存");
+        let ok = call(&c, "wy:404", false, &calls, || Ok(body("恢复", 1)))
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "失败后下一次必须重试上游");
+        assert_eq!(ok.0, "恢复");
+        assert_eq!(c.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn empty_tracks_result_is_not_cached() {
+        let c = cache(60_000);
+        let calls = AtomicUsize::new(0);
+        let empty = call(&c, "qq:26", false, &calls, || Ok(body("空榜单", 0)))
+            .await
+            .unwrap();
+        assert_eq!(empty.2.len(), 0);
+        assert_eq!(c.lock().unwrap().len(), 0, "曲目为空的结果不得入缓存");
+        let full = call(&c, "qq:26", false, &calls, || Ok(body("有歌了", 2)))
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "空结果后下一次必须回源");
+        assert_eq!(full.2.len(), 2);
+        assert_eq!(c.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn wants_fresh_parses_query_and_body_flags() {
+        assert!(!wants_fresh(&json!({})));
+        assert!(!wants_fresh(&json!({ "fresh": "" })));
+        assert!(!wants_fresh(&json!({ "fresh": "0" })));
+        assert!(!wants_fresh(&json!({ "fresh": false })));
+        assert!(!wants_fresh(&json!({ "force": "false" })));
+        assert!(wants_fresh(&json!({ "fresh": "1" })));
+        assert!(wants_fresh(&json!({ "fresh": "true" })));
+        assert!(wants_fresh(&json!({ "fresh": "TRUE" })));
+        assert!(wants_fresh(&json!({ "fresh": true })));
+        assert!(wants_fresh(&json!({ "force": "yes" })));
+        assert!(wants_fresh(&json!({ "force": "on" })));
+        assert!(wants_fresh(&json!({ "force": 1 })));
+        assert!(wants_fresh(&json!({ "fresh": "1", "force": "0" })));
     }
 }
 

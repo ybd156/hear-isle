@@ -136,7 +136,14 @@ pub fn PlayerBar() -> impl IntoView {
                     on:keydown=now_key
                 >
                     <div class="pl-title" title=title>{title}</div>
-                    <div class="pl-sub" title=sub>{sub}</div>
+                    <div class="pl-sub" title=sub>
+                        <Show when=move || s.loading.get() fallback=|| ()>
+                            <span class="pl-loading" role="status" aria-live="polite">
+                                "加载中… · "
+                            </span>
+                        </Show>
+                        {sub}
+                    </div>
                 </div>
                 <button
                     class="icon-btn fav"
