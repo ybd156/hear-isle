@@ -294,7 +294,7 @@ fn worker(rx: Receiver<Cmd>) {
                 let _ = reply.send(out);
             }
             Cmd::Run {
-                name,
+                name: _,
                 code,
                 action,
                 source,
@@ -307,6 +307,7 @@ fn worker(rx: Receiver<Cmd>) {
                 // 单线程串行时一个脚本的慢 HTTP 会把后面所有脚本一起拖到外层超时，
                 // 表现成「全部自定义源超时」。独立线程 + deadline 感知的 __http
                 // 让每个脚本各自在预算内跑，超时也只影响它自己。
+                let reply_err = reply.clone();
                 let spawned = std::thread::Builder::new()
                     .name("tingyu-lx-run".to_string())
                     .spawn(move || {
@@ -326,7 +327,7 @@ fn worker(rx: Receiver<Cmd>) {
                         let _ = reply.send(out);
                     });
                 if let Err(e) = spawned {
-                    let _ = reply.send(Err(format!("启动内嵌引擎执行线程失败：{e}")));
+                    let _ = reply_err.send(Err(format!("启动内嵌引擎执行线程失败：{e}")));
                 }
             }
             Cmd::Shutdown => break,
