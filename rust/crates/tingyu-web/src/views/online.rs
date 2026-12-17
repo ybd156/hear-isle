@@ -16,6 +16,8 @@ use crate::views::{Empty, ErrLine, PageHead, Spinner};
 const SEARCH_Q_KEY: &str = "ty_online_q";
 /// 搜索历史（localStorage，最多 8 条）。
 const SEARCH_HIST_KEY: &str = "ty_online_hist";
+/// 歌单搜索历史（localStorage，最多 8 条）：和曲目搜索分开记，互不污染。
+const PL_HIST_KEY: &str = "ty_online_pl_hist";
 const SEARCH_HIST_MAX: usize = 8;
 
 thread_local! {
@@ -24,6 +26,20 @@ thread_local! {
     /// `on:click` 只调 `run_search()`，不捕获它。
     static SEARCH_ACTION: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> =
         const { std::cell::RefCell::new(None) };
+    /// 在线页最近一次曲目搜索结果快照：从歌单详情返回时直接恢复，不重新发一遍搜索。
+    static LAST_SEARCH: std::cell::RefCell<Option<SearchCache>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 曲目搜索的最后结果（进歌单详情再返回时复用，避免「返回又刷新一遍」）。
+#[derive(Clone, Default)]
+struct SearchCache {
+    term: String,
+    items: Vec<OnlineItem>,
+    blocks: Vec<api::SourceBlock>,
+    stream_errs: Vec<(String, String, String)>,
+    done: Option<(usize, i64, bool)>,
+    errors: Vec<String>,
 }
 
 fn run_search() {
@@ -33,20 +49,28 @@ fn run_search() {
     }
 }
 
-fn hist_load() -> Vec<String> {
-    crate::util::ls_get(SEARCH_HIST_KEY)
+fn hist_load_key(key: &str) -> Vec<String> {
+    crate::util::ls_get(key)
         .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
         .unwrap_or_default()
 }
 
-fn hist_record(term: &str) {
-    let mut list = hist_load();
+fn hist_record_key(key: &str, term: &str) {
+    let mut list = hist_load_key(key);
     list.retain(|x| x != term);
     list.insert(0, term.to_string());
     list.truncate(SEARCH_HIST_MAX);
     if let Ok(s) = serde_json::to_string(&list) {
-        crate::util::ls_set(SEARCH_HIST_KEY, &s);
+        crate::util::ls_set(key, &s);
     }
+}
+
+fn hist_load() -> Vec<String> {
+    hist_load_key(SEARCH_HIST_KEY)
+}
+
+fn hist_record(term: &str) {
+    hist_record_key(SEARCH_HIST_KEY, term);
 }
 
 /// 在线曲目试听：构造成虚拟 Track 交给播放队列，让播放条与队列状态一起刷新。
@@ -283,6 +307,7 @@ pub fn Online() -> impl IntoView {
     let pl_busy = RwSignal::new(false);
     let pl_searched = RwSignal::new(false);
     let pl_err = RwSignal::new(String::new());
+    let pl_hist = RwSignal::new(hist_load_key(PL_HIST_KEY));
     let err = RwSignal::new(String::new());
     let loading = RwSignal::new(false);
     let tab = RwSignal::new("search");
@@ -409,6 +434,16 @@ pub fn Online() -> impl IntoView {
                         live.set(false);
                         pending.set(0);
                         retrying.set(Vec::new());
+                        LAST_SEARCH.with(|c| {
+                            *c.borrow_mut() = Some(SearchCache {
+                                term: term_ev.clone(),
+                                items: items.get_untracked(),
+                                blocks: blocks.get_untracked(),
+                                stream_errs: stream_errs.get_untracked(),
+                                done: done.get_untracked(),
+                                errors: errors.get_untracked(),
+                            });
+                        });
                     }
                     api::SearchEvent::Fallback => {
                         // 流式不可用：回退到非流式接口，行为与改造前一致
@@ -434,6 +469,17 @@ pub fn Online() -> impl IntoView {
                                             .collect(),
                                     );
                                     items.set(v.items);
+                                    LAST_SEARCH.with(|c| {
+                                        let its = items.get_untracked();
+                                        *c.borrow_mut() = Some(SearchCache {
+                                            term: t.clone(),
+                                            items: its.clone(),
+                                            blocks: Vec::new(),
+                                            stream_errs: Vec::new(),
+                                            done: Some((its.len(), 0, false)),
+                                            errors: errors.get_untracked(),
+                                        });
+                                    });
                                 }
                                 Err(e) => {
                                     if generation.get_untracked() == my {
@@ -500,14 +546,36 @@ pub fn Online() -> impl IntoView {
                 let raw = tail.split('&').next().unwrap_or("");
                 crate::util::dec(raw).trim().to_string()
             });
+            // 从歌单详情返回：先用上一轮结果快照恢复，避免整页重新请求一遍。
+            let restore = |term: &str| -> bool {
+                if items.get_untracked().is_empty() {
+                    let hit = LAST_SEARCH.with(|c| {
+                        c.borrow()
+                            .as_ref()
+                            .filter(|x| x.term == term && !x.items.is_empty())
+                            .cloned()
+                    });
+                    if let Some(c) = hit {
+                        items.set(c.items);
+                        blocks.set(c.blocks);
+                        stream_errs.set(c.stream_errs);
+                        done.set(c.done);
+                        errors.set(c.errors);
+                        return true;
+                    }
+                }
+                false
+            };
             match hash_q {
                 Some(term) if !term.is_empty() => {
                     if kw.get_untracked() == term {
                         return;
                     }
-                    kw.set(term);
+                    kw.set(term.clone());
                     tab.set("search");
-                    ds();
+                    if !restore(&term) {
+                        ds();
+                    }
                 }
                 _ => {
                     // 没有深链关键词：回填上次搜索上下文（只填输入框，不自动发请求）
@@ -516,8 +584,9 @@ pub fn Online() -> impl IntoView {
                             .map(|v| v.trim().to_string())
                             .filter(|v| !v.is_empty())
                         {
-                            kw.set(prev);
+                            kw.set(prev.clone());
                             tab.set("search");
+                            let _ = restore(&prev);
                         }
                     }
                 }
@@ -636,6 +705,8 @@ pub fn Online() -> impl IntoView {
         if term.is_empty() {
             return;
         }
+        hist_record_key(PL_HIST_KEY, &term);
+        pl_hist.set(hist_load_key(PL_HIST_KEY));
         let mut srcs: Vec<String> = picked.get_untracked().into_iter().collect();
         if srcs.is_empty() {
             srcs = sources.get_untracked();
@@ -849,8 +920,14 @@ pub fn Online() -> impl IntoView {
             } else {
                 "搜索中…".to_string()
             }
-        } else if !items.get().is_empty() {
-            format!("{} 条结果", items.get().len())
+        } else if tab.get() == "pls" {
+            if pl_busy.get() {
+                "搜索歌单中…".to_string()
+            } else if pl_searched.get() {
+                format!("{} 个歌单", pl_hits.get().len())
+            } else {
+                "多源待命".to_string()
+            }
         } else {
             "多源待命".to_string()
         }
@@ -1015,51 +1092,71 @@ pub fn Online() -> impl IntoView {
                 </div>
             </Show>
 
-            // 搜索历史：点一条直接重搜；没有历史时整条不渲染，不占高度。
+            // 搜索历史：曲目搜索与歌单搜索各记一份，各自 tab 下显示；点一条直接重搜。
             {move || {
-                if tab.get() == "search" && !hist.get().is_empty() && !loading.get() {
-                    view! {
-                        <div class="oas-strip">
-                            <span class="oas-strip-label">"最近搜索"</span>
-                            <div class="ty-chips oas-hchips">
-                                {hist
-                                    .get()
-                                    .into_iter()
-                                    .map(|h| {
-                                        let term = h.clone();
-                                        let hint = h.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class="ty-chip oas-hchip"
-                                                title=hint
-                                                on:click=move |_| {
-                                                    kw.set(term.clone());
-                                                    run_search();
-                                                }
-                                            >
-                                                {h}
-                                            </button>
-                                        }
-                                    })
-                                    .collect_view()}
-                            </div>
-                            <button
-                                type="button"
-                                class="ty-link-btn oas-clear"
-                                on:click=move |_| {
-                                    crate::util::ls_del(SEARCH_HIST_KEY);
-                                    hist.set(Vec::new());
-                                }
-                            >
-                                "清空"
-                            </button>
-                        </div>
-                    }
-                        .into_any()
-                } else {
-                    ().into_any()
+                let in_song = tab.get() == "search";
+                let in_pls = tab.get() == "pls";
+                if !in_song && !in_pls {
+                    return ().into_any();
                 }
+                if !loading.get() && !(in_pls && pl_busy.get()) {
+                    let list = if in_pls {
+                        pl_hist.get()
+                    } else {
+                        hist.get()
+                    };
+                    if !list.is_empty() {
+                        return view! {
+                            <div class="oas-strip">
+                                <span class="oas-strip-label">"最近搜索"</span>
+                                <div class="ty-chips oas-hchips">
+                                    {list
+                                        .into_iter()
+                                        .map(|h| {
+                                            let term = h.clone();
+                                            let hint = h.clone();
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class="ty-chip oas-hchip"
+                                                    title=hint
+                                                    on:click=move |_| {
+                                                        if in_pls {
+                                                            pl_kw.set(term.clone());
+                                                            do_pl_search();
+                                                        } else {
+                                                            kw.set(term.clone());
+                                                            run_search();
+                                                        }
+                                                    }
+                                                >
+                                                    {h}
+                                                </button>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </div>
+                                <button
+                                    type="button"
+                                    class="ty-link-btn oas-clear"
+                                    on:click=move |_| {
+                                        if in_pls {
+                                            crate::util::ls_del(PL_HIST_KEY);
+                                            pl_hist.set(Vec::new());
+                                        } else {
+                                            crate::util::ls_del(SEARCH_HIST_KEY);
+                                            hist.set(Vec::new());
+                                        }
+                                    }
+                                >
+                                    "清空"
+                                </button>
+                            </div>
+                        }
+                            .into_any();
+                    }
+                }
+                ().into_any()
             }}
 
             // 来源筛选条：无论哪个模式都可用（歌单链接的裸 ID 也会用唯一勾选的源兜底）。
@@ -1229,7 +1326,40 @@ pub fn Online() -> impl IntoView {
                     <Show
                         when=move || !pl_hits.get().is_empty()
                         fallback=move || view! {
-                            <Show when=move || pl_searched.get() && !pl_busy.get() fallback=|| ()>
+                            <Show
+                                when=move || pl_searched.get() && !pl_busy.get()
+                                fallback=move || view! {
+                                    <Show when=move || !pl_busy.get() fallback=|| ()>
+                                        <div class="oas-idle">
+                                            <p class="oas-idle-tt">
+                                                "还没搜歌单？在上面的搜索框输入关键词回车，或点一个词马上搜"
+                                            </p>
+                                            <div class="ty-chips oas-hot-chips">
+                                                {["周杰伦", "华语流行", "摇滚", "纯音乐", "粤语", "民谣"]
+                                                    .into_iter()
+                                                    .map(|t| {
+                                                        let label = t.to_string();
+                                                        let term = t.to_string();
+                                                        view! {
+                                                            <button
+                                                                type="button"
+                                                                class="ty-chip oas-hot"
+                                                                on:click=move |_| {
+                                                                    pl_kw.set(term.clone());
+                                                                    tab.set("pls");
+                                                                    do_pl_search();
+                                                                }
+                                                            >
+                                                                {label}
+                                                            </button>
+                                                        }
+                                                    })
+                                                    .collect_view()}
+                                            </div>
+                                        </div>
+                                    </Show>
+                                }
+                            >
                                 <Empty text="没有搜到歌单（换个关键词或勾选更多源试试）" />
                             </Show>
                         }
@@ -1400,7 +1530,7 @@ pub fn OnlinePlaylistPage(
     };
 
     view! {
-        <div class="ty-page online-pl-page">
+        <div class="ty-page oas online-pl-page">
             <header class="oas-plhead">
                 <div class="oas-plhead-cover">
                     <img src=move || img_src(&cover.get()) alt="" />

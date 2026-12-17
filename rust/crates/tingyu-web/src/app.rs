@@ -32,26 +32,6 @@ use crate::theme;
 use crate::util::{self, navigate};
 use crate::views;
 
-/// 左侧 rail：常驻快捷入口（图标按钮）。
-const RAIL_QUICK: &[(&str, &str, &str)] = &[
-    ("#/home", "i-home", "首页"),
-    ("#/albums", "i-album", "专辑"),
-    ("#/artists", "i-artist", "艺术家"),
-    ("#/tracks", "i-music", "曲目"),
-    ("#/favorites", "i-heart", "收藏"),
-    ("#/playlists", "i-queue", "歌单"),
-    ("#/online", "i-cloud", "在线"),
-];
-
-/// rail 下段：仅管理员可见。
-const RAIL_ADMIN: &[(&str, &str, &str)] = &[
-    ("#/folders", "i-folder", "文件夹"),
-    ("#/scrape", "i-sparkle", "刮削"),
-    ("#/downloads", "i-download", "下载"),
-    ("#/logs", "i-log", "日志"),
-    ("#/settings", "i-settings", "设置"),
-];
-
 /// 资料库分组导航项：(路由, 图标, 文案, 仅管理员)
 const NAV_LIB: &[(&str, &str, &str, bool)] = &[
     ("#/home", "i-home", "首页", false),
@@ -163,17 +143,18 @@ pub fn App() -> impl IntoView {
                     </a>
                 </div>
                 <div class="ty-rail-nav">
-                    {RAIL_QUICK
-                        .iter()
-                        .map(|(href, icon, label)| rail_item(*href, *icon, *label, s))
-                        .collect_view()}
-                    <Show when=move || s.admin.get()>
-                        <div class="ty-rail-sep" aria-hidden="true"></div>
-                        {RAIL_ADMIN
-                            .iter()
-                            .map(|(href, icon, label)| rail_item(*href, *icon, *label, s))
-                            .collect_view()}
-                    </Show>
+                    // 导航只在 browse 栏出现一次（两栏都摆同一套导航就是重复）。
+                    // rail 只留一个「正在播放」入口，其余空间给主区。
+                    <a
+                        class="ty-rail-item"
+                        class:on=move || matches!(s.route.get(), Route::Now)
+                        href="#/now"
+                        title="正在播放"
+                        aria-label="正在播放"
+                        on:click=move |_| s.sidebar.set(false)
+                    >
+                        <Icon name="i-play" />
+                    </a>
                 </div>
                 <div class="ty-rail-foot">
                     <button
@@ -243,27 +224,6 @@ pub fn App() -> impl IntoView {
         // 用户看到的就是「点了登录，什么都没发生」（2026-12-15 上线首日反馈）。
         <Toast />
         </>
-    }
-}
-
-/// rail 图标按钮：`title` + `aria-label` 作提示，`.on` 跟随 `router::nav_key`。
-fn rail_item(
-    href: &'static str,
-    icon: &'static str,
-    label: &'static str,
-    s: Store,
-) -> impl IntoView {
-    view! {
-        <a
-            class="ty-rail-item"
-            class:on=move || nav_key(&s.route.get()) == href
-            href=href
-            title=label
-            aria-label=label
-            on:click=move |_| s.sidebar.set(false)
-        >
-            <Icon name=icon />
-        </a>
     }
 }
 
