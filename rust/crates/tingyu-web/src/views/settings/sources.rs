@@ -81,7 +81,7 @@ fn platform_label(key: &str, platform: &str) -> String {
 }
 
 /// `/api/lx/routing` 的 config 段（字段名严格按后端契约，不写死展示值）。
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 struct LxRoutingConfig {
     wave: u32,
@@ -97,7 +97,7 @@ struct LxRoutingConfig {
 
 /// 某个平台下的脚本胶囊数据（尝试顺序已由后端按「平滑成功率降序 → rank 升序 → 加入时间早」排好，
 /// 这里仍按 `order` 兜底排序）。
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 struct LxRoutingScript {
     #[allow(dead_code)]
@@ -113,7 +113,7 @@ struct LxRoutingScript {
     order: i64,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 struct LxRoutingSource {
     source: String,
@@ -122,7 +122,7 @@ struct LxRoutingSource {
     scripts: Vec<LxRoutingScript>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 struct LxRouting {
     config: LxRoutingConfig,
@@ -202,15 +202,21 @@ pub fn Sources() -> impl IntoView {
     let host_err = RwSignal::new(String::new());
 
     // 拉取匹配配置 + 各平台优先顺序（先试 `get_any`：轮询遇到 401 不触发登出，仍带 auth 头）。
+    // 注意：`fetch_routing` 也会在 `Effect` 同步体里调用；这里必须 `get_untracked`，
+    // 否则 effect 会订阅 routing_busy，而异步完成时 `set(false)` 又反过来触发
+    // effect → loading 反复 true/false、Spinner 一直闪 + 无限重拉。
     let fetch_routing = move || {
-        if routing_busy.get() {
+        if routing_busy.get_untracked() {
             return;
         }
         routing_busy.set(true);
         spawn_local(async move {
             match api::get_any::<LxRouting>("/api/lx/routing").await {
                 Ok(v) => {
-                    routing.set(Some(v));
+                    // 数据没变就别 set：每次轮询都重建 DOM 会让面板闪一下。
+                    if routing.get_untracked().as_ref() != Some(&v) {
+                        routing.set(Some(v));
+                    }
                     routing_err.set(String::new());
                 }
                 Err(e) => {
@@ -844,7 +850,9 @@ pub fn Sources() -> impl IntoView {
     view! {
         <div class="ty-settings">
             <ErrLine err=err />
-            <Show when=move || loading.get() fallback=|| ()>
+            // 只在首次还没有数据时显示整页 Spinner；后台刷新（切歌写历史会 bump
+            // s.reload）不清空内容、不闪。
+            <Show when=move || loading.get() && resp.get().is_none() fallback=|| ()>
                 <Spinner />
             </Show>
 
@@ -1191,6 +1199,9 @@ pub fn Sources() -> impl IntoView {
                         {move || format!("最近一次刷新失败：{}（保留上次数据）", routing_err.get())}
                     </p>
                 </Show>
+                <p class="dim small lxr-hint">
+                    "序号 1、2、3… 是取直链时实际尝试的先后顺序（越小越先试）：同一平台下脚本按平滑成功率从高到低排，所以播放取链的成功/失败会实时改变顺序——它本来就会动，不是固定清单；灰色的是未启用、不参与尝试的脚本。"
+                </p>
                 {routing_view}
             </section>
         </div>
