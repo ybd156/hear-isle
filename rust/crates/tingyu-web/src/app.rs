@@ -5,13 +5,13 @@
 //! │ 228 sidebar  │ 顶栏 44px（面包屑 · 搜索 · 用户）│               │
 //! │ 品牌          ├───────────────────────────────┤  inspector    │
 //! │ 分组导航(带计数) │ 主区（根内容滚动）               │  284px        │
-//! │ 专辑分节       │                               │  正在播放      │
+//! │ 歌单分节       │                               │  正在播放      │
 //! ├──────────────┴───────────────────────────────┴───────────────┤
 //! │ 播放条 64px（fixed，left = 228）                                 │
 //! └───────────────────────────────────────────────────────────────┘
 //! ```
 //!
-//! - 左侧栏合并为单列：品牌 + 分组导航（资料库 / 在线 / 管理，带计数）+ 专辑分节；
+//! - 左侧栏合并为单列：品牌 + 分组导航（资料库 / 在线 / 管理，带计数）+ 歌单分节；
 //!   管理员段仅在 `s.admin` 为真时渲染，普通用户看不到任何管理痕迹。
 //! - 顶栏：面包屑（父 / 当前）+ 全局搜索 + 用户区。
 //! - 检查器：`components::inspector::Inspector`。
@@ -218,21 +218,21 @@ fn crumb(r: &Route) -> (&'static str, String) {
     }
 }
 
-/// browse 栏：资料库导航（带计数）+ 专辑分节（可筛选，前 60 张）+ 底部统计。
+/// browse 栏：资料库导航（带计数）+ 歌单分节（可筛选，前 60 个）+ 底部统计。
 #[component]
 fn Browse(s: Store, counts: NavCounts) -> impl IntoView {
     let filter = RwSignal::new(String::new());
     let theme_label = RwSignal::new(theme::label());
-    // None = 加载中 / 失败；Some(Ok(list)) = 已排序的全量列表。
-    let albums: RwSignal<Option<Result<Vec<api::Album>, ()>>> = RwSignal::new(None);
+    // None = 加载中；Some(Ok(list)) = 已排序的全量歌单；Some(Err(())) = 加载失败。
+    let playlists: RwSignal<Option<Result<Vec<api::Playlist>, ()>>> = RwSignal::new(None);
     Effect::new(move |_| {
         let _ = s.reload.get();
         if s.auth.get() != Auth::LoggedIn {
-            albums.set(None);
+            playlists.set(None);
             return;
         }
         leptos::task::spawn_local(async move {
-            let r = api::albums("").await.map(|l| {
+            let r = api::playlists().await.map(|l| {
                 let mut items = l.items;
                 items.sort_by(|a, b| {
                     a.name
@@ -242,47 +242,53 @@ fn Browse(s: Store, counts: NavCounts) -> impl IntoView {
                 });
                 items
             });
-            albums.set(Some(r.map_err(|_| ())));
+            playlists.set(Some(r.map_err(|_| ())));
         });
     });
 
     let rows = move || {
-        match albums.get() {
-            None => view! { <div class="ty-browse-empty">"正在加载专辑…"</div> }.into_any(),
+        match playlists.get() {
+            None => view! { <div class="ty-browse-empty">"正在加载歌单…"</div> }.into_any(),
             Some(Err(())) => {
-                view! { <div class="ty-browse-empty">"专辑列表加载失败"</div> }.into_any()
+                view! { <div class="ty-browse-empty">"歌单列表加载失败"</div> }.into_any()
             }
             Some(Ok(list)) => {
                 let f = filter.get().trim().to_lowercase();
-                let mut shown: Vec<api::Album> = list
+                let mut shown: Vec<api::Playlist> = list
                     .iter()
-                    .filter(|a| f.is_empty() || a.name.to_lowercase().contains(&f))
+                    .filter(|p| f.is_empty() || p.name.to_lowercase().contains(&f))
                     .cloned()
                     .collect();
                 if shown.is_empty() {
                     let msg = if list.is_empty() {
-                        "曲库还没有专辑"
+                        "还没有歌单，点右上角 + 新建"
                     } else {
-                        "没有匹配的专辑"
+                        "没有匹配的歌单"
                     };
                     return view! { <div class="ty-browse-empty">{msg}</div> }.into_any();
                 }
                 shown.truncate(60);
                 shown
                     .into_iter()
-                    .map(|a| browse_album_row(a, s))
+                    .map(|p| browse_playlist_row(p, s))
                     .collect_view()
                     .into_any()
             }
         }
     };
 
-    let album_count = move || match albums.get() {
+    let playlist_count = move || match playlists.get() {
         Some(Ok(list)) => list.len().to_string(),
         _ => "—".to_string(),
     };
     let foot = move || match counts.get() {
-        Some(c) => format!("{} 首 · {} 张专辑", c.0, c.1),
+        Some(c) => {
+            let n = match playlists.get() {
+                Some(Ok(list)) => list.len().to_string(),
+                _ => "—".to_string(),
+            };
+            format!("{} 首 · {} 个歌单", c.0, n)
+        }
         None => String::new(),
     };
 
@@ -385,7 +391,7 @@ fn Browse(s: Store, counts: NavCounts) -> impl IntoView {
                 <input
                     type="search"
                     placeholder="筛选…"
-                    aria-label="筛选专辑"
+                    aria-label="筛选歌单"
                     prop:value=move || filter.get()
                     on:input=move |ev| filter.set(event_target_value(&ev))
                 />
@@ -396,13 +402,13 @@ fn Browse(s: Store, counts: NavCounts) -> impl IntoView {
                         let f = filter.get();
                         let f = f.trim();
                         if f.is_empty() {
-                            "专辑".to_string()
+                            "歌单".to_string()
                         } else {
-                            format!("专辑 · {}", f)
+                            format!("歌单 · {}", f)
                         }
                     }}
                 </span>
-                <span class="ty-browse-sec-n">{album_count}</span>
+                <span class="ty-browse-sec-n">{playlist_count}</span>
             </div>
             <div class="ty-browse-albums">{rows}</div>
             <div class="ty-browse-foot">
@@ -425,23 +431,23 @@ fn Browse(s: Store, counts: NavCounts) -> impl IntoView {
     }
 }
 
-/// browse 专辑行：14px 封面 + 名称 + 右侧曲目数，点击跳 `#/album/{id}` 并收起窄屏抽屉。
-fn browse_album_row(a: api::Album, s: Store) -> impl IntoView {
-    let href = format!("#/album/{}", util::enc(&a.id));
-    let name = a.name.clone();
-    let title = if a.name.trim().is_empty() {
-        "未命名专辑".to_string()
+/// browse 歌单行：14px 封面 + 名称 + 右侧曲目数，点击跳 `#/playlist/{id}` 并收起窄屏抽屉。
+fn browse_playlist_row(p: api::Playlist, s: Store) -> impl IntoView {
+    let href = format!("#/playlist/{}", util::enc(&p.id));
+    let name = p.name.clone();
+    let title = if p.name.trim().is_empty() {
+        "未命名歌单".to_string()
     } else {
-        a.name.clone()
+        p.name.clone()
     };
-    let cov = util::album_cover(&a);
-    let n = a.track_count;
-    let on_id = a.id.clone();
-    let has_cover = !cov.is_empty();
+    let n = p.count() as i64;
+    let has_cover = !p.cover.trim().is_empty();
+    let cov = util::img_src(&p.cover);
+    let on_id = p.id.clone();
     view! {
         <a
             class="ty-browse-album"
-            class:on=move || matches!(s.route.get(), Route::Album(ref x) if *x == on_id)
+            class:on=move || matches!(s.route.get(), Route::Playlist(ref x) if *x == on_id)
             href=href
             title=title
             on:click=move |_| s.sidebar.set(false)
@@ -450,7 +456,7 @@ fn browse_album_row(a: api::Album, s: Store) -> impl IntoView {
                 {has_cover
                     .then(|| view! { <img src=cov.clone() alt="" loading="lazy" /> })}
                 {(!has_cover)
-                    .then(|| view! { <Icon name="i-album" /> })}
+                    .then(|| view! { <Icon name="i-queue" /> })}
             </span>
             <span class="ty-browse-name">{name}</span>
             <span class="ty-browse-n">{n}</span>

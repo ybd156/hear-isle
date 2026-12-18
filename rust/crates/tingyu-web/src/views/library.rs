@@ -715,6 +715,7 @@ pub fn History() -> impl IntoView {
 
     Effect::new(move |_| {
         let _ = s.reload.get();
+        let _ = s.history_rev.get();
         loading.set(true);
         err.set(String::new());
         spawn_local(async move {

@@ -189,6 +189,9 @@ pub struct Store {
     pub pl_pick_online: RwSignal<Option<Vec<api::OnlineItem>>>,
     /// 递增计数：任何需要整页重取的数据都靠它触发
     pub reload: RwSignal<u32>,
+    /// 播放历史版本号：切歌上报 `/api/history` 后递增，只驱动「最近播放 / 播放历史」
+    /// 这类局部视图刷新，不触发整页重取（否则切歌时列表页会闪一下骨架屏）。
+    pub history_rev: RwSignal<u32>,
     /// 睡眠定时器状态。**不持久化**（理由见 `sleep.rs` 文件头：跨会话的定时器会让人
     /// 第二天打开页面莫名其妙暂停）。
     pub sleep: RwSignal<crate::sleep::Kind>,
@@ -236,6 +239,7 @@ impl Store {
             pl_pick: RwSignal::new(None),
             pl_pick_online: RwSignal::new(None),
             reload: RwSignal::new(0),
+            history_rev: RwSignal::new(0),
             sleep: RwSignal::new(crate::sleep::Kind::Off),
             sleep_open: RwSignal::new(false),
             now_info: RwSignal::new(None),

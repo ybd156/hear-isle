@@ -35,6 +35,13 @@ thread_local! {
     /// 结果是 2 首 240KB 的曲子下成 480KB。改用 Blob：一次 `fetch` 拿到内存，交接时
     /// `src` 指向 `blob:` URL，媒体管线直接从内存读，不会再走网络。
     static PREFETCH_BLOB: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+    /// 会话恢复时的「待定位」：(曲目 id, 秒)。
+    ///
+    /// 只在对应曲目的 `loadedmetadata` 上消费一次并清空。早先这里是
+    /// `restore_current` 里直接 `add_event_listener("loadedmetadata")` 永久挂载、
+    /// 不摘除：之后切到任何一首新歌，加载完元数据都会被这个残留监听器
+    /// `set_current_time(上次保存的进度)` 拉走 —— 表现就是「换歌不是从零开始」。
+    static RESTORE_SEEK: RefCell<Option<(String, f64)>> = const { RefCell::new(None) };
 }
 
 /// 取得全站唯一的 `<audio>`：先复用 `index.html` 里已写好的 `<audio id="audio">`，
@@ -189,6 +196,23 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
             let d = a2.duration();
             if d.is_finite() && d > 0.0 {
                 s.dur.set(d);
+            }
+        });
+    }
+    {
+        // 会话恢复：只对「恢复的那一首」跳回上次进度，新曲加载元数据不受影响。
+        let a2 = a.clone();
+        on(a, "loadedmetadata", move || {
+            if !is_active(&a2) {
+                return;
+            }
+            let Some((id, pos)) = RESTORE_SEEK.with(|c| c.borrow_mut().take()) else {
+                return;
+            };
+            let same = s.current().map(|t| t.id == id).unwrap_or(false);
+            if same {
+                let _ = a2.set_current_time(pos);
+                s.pos.set(pos);
             }
         });
     }
@@ -403,6 +427,7 @@ fn ready_to_take(a: &HtmlAudioElement) -> bool {
 /// 把预取元素接上来当主播放器：两个元素互换角色，不做 src 重载。
 fn swap_to_prefetched(s: Store, aux: HtmlAudioElement, ni: i32) {
     let old = audio();
+    RESTORE_SEEK.with(|c| *c.borrow_mut() = None);
     // 立刻放掉老元素：它已经 ended，不会有第二份声音；拖到之后再 pause
     // 反而实测更差（2.2s 级别的抖动）。
     if let Some(old) = old.clone() {
@@ -792,6 +817,10 @@ pub fn update_position_state(s: Store) {
 pub fn restore_current(s: Store, pos: f64) {
     let Some(t) = s.current() else { return };
     let Some(a) = audio() else { return };
+    if pos > 0.0 {
+        // 先登记再 load：元数据事件是异步的，但登记在 load 之前最稳。
+        RESTORE_SEEK.with(|c| *c.borrow_mut() = Some((t.id.clone(), pos)));
+    }
         a.set_src(&play_src(&t));
         let _ = a.load();
         let _ = a.pause();
@@ -802,13 +831,6 @@ pub fn restore_current(s: Store, pos: f64) {
     // 恢复会话同样要有歌词与在线播放信息（之前只设了 lyric_for，刷新后歌词一直空着）
     crate::lyrics::load(s, &t);
     crate::online_info::load(s, &t);
-    if pos > 0.0 {
-        // metadata 到位前 seek 会被丢掉，等 `loadedmetadata` 再跳
-        let a2 = a.clone();
-        on(&a, "loadedmetadata", move || {
-            let _ = a2.set_current_time(pos);
-        });
-    }
     install_media_session(s);
 }
 
@@ -866,6 +888,8 @@ pub fn install_media_session(s: Store) {
 /// 载入队列当前位置并开始播放
 pub fn load_current(s: Store) {
     let Some(t) = s.current() else { return };
+    // 手动换歌：丢弃上一次会话恢复的待定位（哪怕它还没等到 loadedmetadata）。
+    RESTORE_SEEK.with(|c| *c.borrow_mut() = None);
     // 手动换歌 / 点播放：预取的东西不再对应目标曲目，立刻丢弃（省一倍流量）
     clear_prefetch();
     let Some(a) = audio() else { return };
@@ -941,7 +965,8 @@ fn report_history(s: Store, t: &Track) {
     let me = s;
     leptos::task::spawn_local(async move {
         let _ = api::post_json::<serde_json::Value>("/api/history", &body).await;
-        me.reload.update(|n| *n += 1);
+        // 只通知「最近播放 / 播放历史」刷新，不整页重取（否则切歌时页面闪一下）。
+        me.history_rev.update(|n| *n += 1);
     });
 }
 

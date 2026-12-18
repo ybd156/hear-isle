@@ -273,9 +273,9 @@ pub fn Home() -> impl IntoView {
         let _ = s.reload.get();
         loading.set(true);
         order.set(prefs::home_cards_shown());
-        // 6 个请求互不依赖：并发发出，全部回来后关 loading。
+        // 5 个请求互不依赖：并发发出，全部回来后关 loading。
         // 原来串行 await，任一接口慢都会把整页拖在「加载中」。
-        let bar = crate::logic::par::Barrier::new(6, move || loading.set(false));
+        let bar = crate::logic::par::Barrier::new(5, move || loading.set(false));
         let b = bar.clone();
         leptos::task::spawn_local(async move {
             match crate::api::stats().await {
@@ -288,14 +288,6 @@ pub fn Home() -> impl IntoView {
         leptos::task::spawn_local(async move {
             match library::albums("?sort=recent&limit=12").await {
                 Ok(v) => albums.set(v),
-                Err(e) => err.set(e),
-            }
-            b.finish();
-        });
-        let b = bar.clone();
-        leptos::task::spawn_local(async move {
-            match crate::api::stats_recent(STAT_N).await {
-                Ok(v) => recents.set(v),
                 Err(e) => err.set(e),
             }
             b.finish();
@@ -320,6 +312,21 @@ pub fn Home() -> impl IntoView {
                 Err(e) => err.set(e),
             }
             b.finish();
+        });
+    });
+
+    // 「最近播放」单独刷新：切歌上报历史后只重取这一块，不整页 loading。
+    Effect::new(move |_| {
+        let _ = s.reload.get();
+        let _ = s.history_rev.get();
+        if s.auth.get() != crate::state::Auth::LoggedIn {
+            return;
+        }
+        leptos::task::spawn_local(async move {
+            match crate::api::stats_recent(STAT_N).await {
+                Ok(v) => recents.set(v),
+                Err(e) => err.set(e),
+            }
         });
     });
 
