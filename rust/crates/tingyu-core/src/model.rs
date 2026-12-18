@@ -279,7 +279,7 @@ pub struct Settings {
     pub lx_auto_update: bool,
     /// 在线源取链策略三开关（详见 `online::LxPolicy`）：
     /// 优先自定义脚本、固定脚本顺序、只用排最前的脚本。
-    #[serde(rename = "lxFirst", default = "default_true")]
+    #[serde(rename = "lxFirst", default)]
     pub lx_first: bool,
     #[serde(rename = "lxFixedOrder", default = "default_true")]
     pub lx_fixed_order: bool,
@@ -355,7 +355,7 @@ impl Default for Settings {
             lyric_prefer: "auto".into(),
             lx_only: false,
             lx_auto_update: true,
-            lx_first: true,
+        lx_first: false,
             lx_fixed_order: true,
             lx_top_only: false,
             delete_mode: "ask".into(),

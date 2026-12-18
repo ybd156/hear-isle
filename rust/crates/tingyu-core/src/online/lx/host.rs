@@ -64,7 +64,12 @@ impl LxHost for LxEngine {
                 // 仍会跑完当前调用（QuickJS 中断靠 payload 的 timeout 先触发，且
                 // 下次 Load/Invoke 会重新进 worker 队列）；最坏情况是后续调用排队
                 // 到同一 worker，此时各自的外层 timeout 仍会按预算超时，不会无限挂。
-                let inline = match tokio::time::timeout(timeout, inline).await {
+                // 外层上限 = 尝试超时 + 脚本首次装载宽限：脚本常驻线程第一次装载
+                // 可能要做版本检查等网络请求（实测约 5s），这段不能算进取链超时；
+                // 装载完成后每次派发只按 payload.timeout（JS 中断处理器）计时。
+                const EMBEDDED_LOAD_GRACE: Duration = Duration::from_secs(9);
+                let outer = timeout + EMBEDDED_LOAD_GRACE;
+                let inline = match tokio::time::timeout(outer, inline).await {
                     Ok(joined) => joined
                         .map_err(|e| OnlineError::internal(format!("内嵌引擎任务失败：{e}")))?,
                     Err(_) => {

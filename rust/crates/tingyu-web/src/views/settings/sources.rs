@@ -1248,13 +1248,13 @@ pub fn Sources() -> impl IntoView {
                         "完全不使用内置原生解析，所有在线歌曲只从自定义脚本取链；脚本全失败时直接报错。",
                         |st| st.lx_only,
                     )}
-                    {policy_card(
-                        "st-sources-lxFirst",
-                        "lxFirst",
-                        "优先自定义脚本",
-                        "先试 LX 自定义脚本，全部取不到才回退内置原生解析。关闭时相反：先原生，失败或超时才走脚本。",
-                        |st| st.lx_first,
-                    )}
+{policy_card(
+"st-sources-lxFirst",
+"lxFirst",
+"优先自定义脚本",
+"开启后先试 LX 自定义脚本，全部取不到才回退内置原生解析。关闭（默认）时相反：网易 / 酷我 / 咪咕 / 酷狗先走内置原生解析，失败或超时才走脚本；QQ 音乐没有原生解析，始终走脚本。",
+|st| st.lx_first,
+)}
                     {policy_card(
                         "st-sources-lxFixedOrder",
                         "lxFixedOrder",

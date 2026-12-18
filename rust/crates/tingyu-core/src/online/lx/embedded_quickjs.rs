@@ -22,8 +22,9 @@
 //! 垫片能力差异见 `embedded_probe::api_gaps()`。
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -44,6 +45,86 @@ use super::host_api::HostRequest;
 
 /// 单条命令的等待上限。取链本身有 budget，这里只防「工作线程卡死」。
 const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 脚本首次装载的宽限期：不少 LX 脚本在装载/`inited` 阶段会做版本检查、取 IP 等
+/// 网络请求（实测星海音乐源约 5s）。装载耗时不能算进取链的尝试超时，否则脚本
+/// 每次都在「刚装好就被外层超时杀掉」，表现成所有自定义源全部超时。
+pub const LOAD_GRACE: Duration = Duration::from_secs(9);
+
+/// 一条派给某个脚本常驻线程的请求。
+struct Job {
+    action: String,
+    source: String,
+    info: Value,
+    timeout_ms: u64,
+    reply: Sender<Result<Value, String>>,
+    cancel: Arc<AtomicBool>,
+}
+
+/// 每个脚本一个常驻线程：第一次调用时装载一次 `ProbeSession`，之后复用同一会话。
+/// 不同脚本互不阻塞，同一脚本的并发调用按到达顺序排队。
+static SCRIPT_WORKERS: OnceLock<Mutex<HashMap<String, Sender<Job>>>> = OnceLock::new();
+
+fn workers() -> &'static Mutex<HashMap<String, Sender<Job>>> {
+    SCRIPT_WORKERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remove_worker(key: &str) {
+    if let Ok(mut map) = workers().lock() {
+        map.remove(key);
+    }
+}
+
+fn script_sender(key: &str, code: &str) -> Result<Sender<Job>, String> {
+    let mut map = workers()
+        .lock()
+        .map_err(|_| "内嵌脚本线程表锁中毒".to_string())?;
+    if let Some(tx) = map.get(key) {
+        return Ok(tx.clone());
+    }
+    let (tx, rx) = mpsc::channel::<Job>();
+    let k = key.to_string();
+    let body = code.to_string();
+    std::thread::Builder::new()
+        .name("tingyu-lx-script".to_string())
+        .spawn(move || script_worker_loop(k, body, rx))
+        .map_err(|e| format!("启动内嵌脚本线程失败：{e}"))?;
+    map.insert(key.to_string(), tx.clone());
+    Ok(tx)
+}
+
+/// 脚本常驻线程：装载一次，之后逐条派发（每次派发只按该条自己的 timeout 计时）。
+fn script_worker_loop(key: String, code: String, rx: Receiver<Job>) {
+    let session = ProbeSession::load(&code).map(|s| {
+        let _ = s.pump(64);
+        s
+    });
+    match session {
+        Ok(s) => {
+            while let Ok(job) = rx.recv() {
+                if job.cancel.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let limit = if job.timeout_ms == 0 {
+                    None
+                } else {
+                    Some(Duration::from_millis(job.timeout_ms))
+                };
+                let out = s.dispatch_with_timeout(&job.action, &job.source, &job.info, limit);
+                let _ = job.reply.send(out);
+            }
+        }
+        Err(e) => {
+            // 装载失败：把排队的调用都回以同一个错误，并把自己从表里摘掉，
+            // 下次调用会重新建线程再试（脚本可能刚更新修好了）。
+            remove_worker(&key);
+            while let Ok(job) = rx.recv() {
+                let _ = job.reply.send(Err(e.clone()));
+            }
+        }
+    }
+    remove_worker(&key);
+}
 
 /// 命令：只有装载与派发两种，外加一个退出。
 enum Cmd {
@@ -160,8 +241,11 @@ impl RquickjsBackend {
             cancel,
         })
         .map_err(|_| "内嵌引擎线程已退出".to_string())?;
+        let wait = timeout
+            .map(|d| (d + LOAD_GRACE).min(REPLY_TIMEOUT))
+            .unwrap_or(REPLY_TIMEOUT);
         let out = rrx
-            .recv_timeout(REPLY_TIMEOUT)
+            .recv_timeout(wait)
             .map_err(|_| format!("内嵌引擎派发超时（{}s）", REPLY_TIMEOUT.as_secs()))??;
         if let Ok(mut slot) = self.loaded.lock() {
             *slot = Some(name.to_string());
@@ -294,7 +378,7 @@ fn worker(rx: Receiver<Cmd>) {
                 let _ = reply.send(out);
             }
             Cmd::Run {
-                name: _,
+                name,
                 code,
                 action,
                 source,
@@ -302,32 +386,41 @@ fn worker(rx: Receiver<Cmd>) {
                 timeout_ms,
                 reply,
                 cancel,
-            } => {
-                // 每个 Run 在独立线程里建自己的 Runtime/Context：
-                // 单线程串行时一个脚本的慢 HTTP 会把后面所有脚本一起拖到外层超时，
-                // 表现成「全部自定义源超时」。独立线程 + deadline 感知的 __http
-                // 让每个脚本各自在预算内跑，超时也只影响它自己。
-                let reply_err = reply.clone();
-                let spawned = std::thread::Builder::new()
-                    .name("tingyu-lx-run".to_string())
-                    .spawn(move || {
-                        if cancel.load(Ordering::Relaxed) {
-                            return;
+                } => {
+                // 按脚本分发到各自的常驻线程：脚本只装载一次（装载阶段可能做 5s
+                // 左右的版本检查），之后复用会话、只按本次派发的 timeout 计时；
+                // 不同脚本并行，互不阻塞。以前每次调用新开线程重新装载，装载 5s +
+                // 派发 0.5s 必然超过 2.5s/6s 的尝试超时，导致所有脚本全超时。
+                let key = format!("{name}#{}", short_hash(&code));
+                let job = Job {
+                    action,
+                    source,
+                    info,
+                    timeout_ms,
+                    reply,
+                    cancel,
+                };
+                match script_sender(&key, &code) {
+                    Ok(tx) => {
+                        if let Err(mpsc::SendError(job)) = tx.send(job) {
+                            remove_worker(&key);
+                            match script_sender(&key, &code) {
+                                Ok(tx2) => {
+                                    if let Err(mpsc::SendError(job)) = tx2.send(job) {
+                                        let _ = job.reply.send(Err(
+                                            "内嵌脚本线程已退出".to_string(),
+                                        ));
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = job.reply.send(Err(e));
+                                }
+                            }
                         }
-                        let out = (|| -> Result<Value, String> {
-                            let s = ProbeSession::load(&code)?;
-                            let _ = s.pump(64);
-                            let limit = if timeout_ms == 0 {
-                                None
-                            } else {
-                                Some(Duration::from_millis(timeout_ms))
-                            };
-                            s.dispatch_with_timeout(&action, &source, &info, limit)
-                        })();
-                        let _ = reply.send(out);
-                    });
-                if let Err(e) = spawned {
-                    let _ = reply_err.send(Err(format!("启动内嵌引擎执行线程失败：{e}")));
+                    }
+                    Err(e) => {
+                        let _ = job.reply.send(Err(e));
+                    }
                 }
             }
             Cmd::Shutdown => break,
