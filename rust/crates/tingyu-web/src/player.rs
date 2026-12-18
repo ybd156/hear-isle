@@ -417,7 +417,10 @@ fn swap_to_prefetched(s: Store, aux: HtmlAudioElement, ni: i32) {
     });
     // 有 Blob 就改成从内存喂（`src = blob:`）：媒体管线不再发网络请求，
     // 也就不会出现「挂起后被整份重取」（见 `PREFETCH_BLOB` 的注释）。
-    if let Some(u) = PREFETCH_BLOB.with(|c| c.borrow().as_ref().map(|(_, u)| u.clone())) {
+    // 交接后这个 Blob URL 就归正在播的元素用了：从预取槽里**取走**（不 revoke），
+    // 否则为下一首预取时会把「正在播的 URL」当成旧预取释放掉（播放中途卡死）。
+    let handoff_blob = PREFETCH_BLOB.with(|c| c.borrow_mut().take());
+    if let Some((_, u)) = handoff_blob {
         aux.set_src(&u);
         let _ = aux.load();
         dbg_count("pf_blob_use");
@@ -455,6 +458,8 @@ fn swap_to_prefetched(s: Store, aux: HtmlAudioElement, ni: i32) {
         });
     }
     clear_prefetch_state_only();
+    // 新曲目还没为它预取过：清掉「已为哪首预取」的标记，播到后段时才会去备下一首
+    PREFETCHED.with(|c| c.borrow_mut().clear());
     maybe_prefetch(s, 0.0);
 }
 
@@ -865,11 +870,45 @@ pub fn load_current(s: Store) {
     clear_prefetch();
     let Some(a) = audio() else { return };
     s.loading.set(true);
-        a.set_src(&play_src(&t));
-        let _ = a.load();
-        s.pos.set(0.0);
+    // 正在播时切歌：先停掉旧曲再换源（不 pause 直接 load 时部分浏览器会把旧曲的
+    // 缓冲/播放状态拖进新曲，表现为切歌后一直转圈）。
+    let _ = a.pause();
+    a.set_src(&play_src(&t));
+    let _ = a.load();
+    s.pos.set(0.0);
     s.dur.set(t.duration as f64);
-    let _ = a.play();
+    let want_id = t.id.clone();
+    let s2 = s;
+    match a.play() {
+        Ok(promise) => {
+            // 播放被拒（自动播放策略 / 被下一次切歌打断 / 源不可用）时别把 UI
+            // 永远卡在「播放中 · 加载中」：还是同一首且元素没在播，就落回暂停态。
+            let a2 = a.clone();
+            leptos::task::spawn_local(async move {
+                if wasm_bindgen_futures::JsFuture::from(promise).await.is_ok() {
+                    return;
+                }
+                let same_track = {
+                    let i = s2.qindex.get_untracked();
+                    i >= 0
+                        && s2
+                            .queue
+                            .get_untracked()
+                            .get(i as usize)
+                            .map(|c| c.id == want_id)
+                            .unwrap_or(false)
+                };
+                if same_track && a2.paused() && is_active(&a2) {
+                    s2.loading.set(false);
+                    s2.playing.set(false);
+                }
+            });
+        }
+        Err(_) => {
+            s.loading.set(false);
+            s.playing.set(false);
+        }
+    }
     s.playing.set(true);
     s.lyric_for.set(t.id.clone());
     crate::lyrics::load(s, &t);

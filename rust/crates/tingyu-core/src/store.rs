@@ -1030,6 +1030,9 @@ fn reindex_locked(inner: &mut Inner) {
     if dedupe {
         let mut best: HashMap<String, usize> = HashMap::with_capacity(data.tracks.len());
         for (i, t) in data.tracks.iter().enumerate() {
+            if t.is_virtual() {
+                continue; // 在线虚拟曲目不参与去重：它们只活在歌单/收藏里
+            }
             let k = dedupe_key(t);
             match best.get(&k).copied() {
                 Some(j) if !better_quality(t, &data.tracks[j]) => {}
@@ -1039,6 +1042,9 @@ fn reindex_locked(inner: &mut Inner) {
             }
         }
         for i in 0..data.tracks.len() {
+            if data.tracks[i].is_virtual() {
+                continue;
+            }
             let k = dedupe_key(&data.tracks[i]);
             if let Some(&j) = best.get(&k) {
                 if j != i {
@@ -1052,6 +1058,7 @@ fn reindex_locked(inner: &mut Inner) {
     let mut artist_map: HashMap<String, Artist> = HashMap::new();
 
     for i in 0..data.tracks.len() {
+        let is_virtual = data.tracks[i].is_virtual();
         let (id, hidden, album_artist, artist, album, title, year, genre, cover, added, dur) = {
             let t = &data.tracks[i];
             (
@@ -1070,6 +1077,13 @@ fn reindex_locked(inner: &mut Inner) {
         };
 
         by_id.insert(id.clone(), i);
+        if is_virtual {
+            // 在线曲目没有本地文件，不进专辑 / 艺术家索引（否则侧栏会冒出一堆
+            // 只有一首在线歌的「专辑」和没有头像的「歌手」）。
+            data.tracks[i].album_id.clear();
+            data.tracks[i].artist_id.clear();
+            continue;
+        }
         if hidden {
             continue; // 重复副本不进专辑/艺术家统计
         }
@@ -1696,5 +1710,24 @@ mod tests {
         let first = db.history_tracks("admin", 1);
         assert_eq!(first[0].title, "一");
         assert_eq!(first[0].artist, "甲");
+    }
+
+    /// 在线虚拟曲目只在歌单/收藏里出现：不能把它的专辑/歌手塞进资料库索引，
+    /// 否则侧栏/统计会冒出一堆只有一个在线歌的「专辑」。
+    #[test]
+    fn virtual_tracks_stay_out_of_album_and_artist_index() {
+        let dir = tmpdir("virtual-index");
+        let db = Db::open(&dir).unwrap();
+        db.upsert_track(local_track("t-local", "夜曲", "周杰伦"));
+        db.upsert_track(virtual_track("on-v1", "netease", "2614435703", "弱水三千", "某歌手"));
+        db.reindex();
+
+        assert_eq!(db.albums().len(), 1, "只有本地曲目那一张专辑");
+        assert_eq!(db.artists().len(), 1, "只有本地曲目那位歌手");
+        let v = db.track("on-v1").expect("虚拟曲目本身还要保留");
+        assert!(v.album_id.is_empty() && v.artist_id.is_empty());
+        assert_eq!(db.albums()[0].name, "下载");
+        let s = db.stats();
+        assert_eq!((s.albums, s.artists), (1, 1));
     }
 }

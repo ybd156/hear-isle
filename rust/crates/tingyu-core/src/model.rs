@@ -111,6 +111,17 @@ pub struct Track {
     pub artist_id: String,
 }
 
+impl Track {
+    /// 在线虚拟曲目：没有本地文件，只记着源站与那首歌的 id。
+    ///
+    /// 这类曲目进歌单、能播放，但**不是**曲库专辑 / 艺术家索引的成员 ——
+    /// 专辑与艺术家是本地文件的派生结构，不能因为一首在线歌就在侧栏多出
+    /// 一张专辑和一个歌手。
+    pub fn is_virtual(&self) -> bool {
+        !self.online_source.is_empty() && self.path.is_empty()
+    }
+}
+
 /// 专辑是 `reindex` 现算的派生结构，任何字段都允许缺失（下次索引会覆盖）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -155,6 +166,13 @@ pub struct Artist {
     pub track_count: i32,
     #[serde(default, deserialize_with = "de_default")]
     pub cover_key: String,
+    /// 派生封面地址（由服务端用该艺术家的专辑封面回退填充，不是持久字段）。
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "de_default"
+    )]
+    pub cover: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

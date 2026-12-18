@@ -259,6 +259,9 @@ pub struct Artist {
     pub track_count: i64,
     #[serde(rename = "coverKey")]
     pub cover_key: String,
+    /// 服务端派生的封面地址（取该艺术家某张专辑的封面）。
+    #[serde(default)]
+    pub cover: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

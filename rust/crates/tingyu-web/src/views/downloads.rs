@@ -123,6 +123,16 @@ pub fn Downloads() -> impl IntoView {
         tasks
             .get()
             .into_iter()
+            // 「进行中」只列真正还在跑的：队列内存里的历史任务（done/failed/cancelled）
+            // 已经由下方「下载记录」展示，再列在这里会让人以为下载没结束。
+            .filter(|t| {
+                let st = t
+                    .get("status")
+                    .or_else(|| t.get("state"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                !matches!(st, "done" | "failed" | "cancelled")
+            })
             .map(|t| {
                 let name = t
                     .get("title")
@@ -164,8 +174,11 @@ pub fn Downloads() -> impl IntoView {
                     .unwrap_or("")
                     .to_string();
                 let id_sv = StoredValue::new(id.clone());
-                // t110：t6 在任务行上加了 percent（0..1）；老服务端没有这个键 → None，退回 sizeText。
-                let pct = t.get("percent").and_then(|v| v.as_f64());
+                // 服务端 `TaskSnapshot::percent()` 是 0..100 的整数；旧版本/飞牛 App 的
+                // 0..1 小数也兼容一下。没有这个键 → None，退回 sizeText。
+                let pct = t.get("percent").and_then(|v| v.as_f64()).map(|p| {
+                    if p > 0.0 && p <= 1.0 { p * 100.0 } else { p }
+                });
                 let guid = t
                     .get("guid")
                     .and_then(|v| v.as_str())
@@ -227,7 +240,7 @@ pub fn Downloads() -> impl IntoView {
                                 {pct.map(|p| {
                                     view! {
                                         <span class="num wb-m-dl-pct">
-                                            {format!("{:.0}%", (p * 100.0).clamp(0.0, 100.0))}
+                                            {format!("{:.0}%", p.clamp(0.0, 100.0))}
                                         </span>
                                     }
                                 })}
@@ -237,7 +250,7 @@ pub fn Downloads() -> impl IntoView {
                                     <i style=move || {
                                         format!(
                                             "width:{:.0}%",
-                                            (pct.unwrap_or(0.0) * 100.0).clamp(0.0, 100.0),
+                                            pct.unwrap_or(0.0).clamp(0.0, 100.0),
                                         )
                                     }></i>
                                 </div>
@@ -344,13 +357,26 @@ pub fn Downloads() -> impl IntoView {
                         <td class="col-acts">
                             <button
                                 class="icon-btn"
-                                title="删除记录（保留文件）"
+                                title="删除这条下载记录"
                                 on:click=move |_| {
                                     let id = id_sv.get_value();
-                                    spawn_local(async move {
-                                        let _ = api::download_delete(&id, false).await;
-                                    });
-                                    reload();
+                                    let mode = s.settings.get().delete_mode.trim().to_ascii_lowercase();
+                                    if mode == "ask" {
+                                        let id = id.clone();
+                                        s.confirm(
+                                            "删除下载记录",
+                                            "同时删除已下载到磁盘的文件？",
+                                            "删除记录和文件",
+                                            true,
+                                            move || delete_download_record(id.clone(), true, reload),
+                                        );
+                                    } else {
+                                        delete_download_record(
+                                            id,
+                                            mode == "file" || mode == "purge",
+                                            reload,
+                                        );
+                                    }
                                 }
                             >
                                 <Icon name="i-trash" />
@@ -493,15 +519,20 @@ pub fn Downloads() -> impl IntoView {
                     <button
                         class="ty-btn ghost"
                         on:click=move |_| {
+                            let mode = s.settings.get().delete_mode.trim().to_ascii_lowercase();
+                            let with_file = mode == "file" || mode == "purge";
+                            let msg = if with_file {
+                                "将清空全部下载记录，并按当前删除方式同时删除磁盘上的已下载文件（不可恢复）。"
+                            } else {
+                                "将清空全部下载记录（保留磁盘文件）。"
+                            };
                             s.confirm(
-                                "清空记录",
-                                "将清空全部下载记录（文件保留）。",
+                                "清空下载记录",
+                                msg,
                                 "清空",
                                 true,
                                 move || {
-                                    spawn_local(async move {
-                                        let _ = api::downloads_clear(false).await;
-                                    });
+                                    clear_download_records(with_file, reload);
                                 },
                             );
                         }
@@ -557,4 +588,45 @@ pub fn Downloads() -> impl IntoView {
             </section>
         </div>
     }
+}
+
+/// 删除一条下载记录：必等接口返回后再刷新列表（旧实现先刷新后请求，
+/// 第一次点看起来没反应、要点两次），并按全局「删除方式」决定是否连带删文件。
+fn delete_download_record<F: Fn() + Copy + 'static>(id: String, with_file: bool, reload: F) {
+    spawn_local(async move {
+        match api::download_delete(&id, with_file).await {
+            Ok(v) => {
+                let failed = v.get("filesFailed").and_then(|x| x.as_i64()).unwrap_or(0);
+                if failed > 0 {
+                    crate::state::toast_err(&format!("记录已删除，但有 {failed} 个文件没删掉"));
+                } else if with_file {
+                    crate::state::toast("已删除下载记录和文件");
+                } else {
+                    crate::state::toast("已删除下载记录");
+                }
+            }
+            Err(e) => crate::state::toast_err(&format!("删除失败：{e}")),
+        }
+        reload();
+    });
+}
+
+fn clear_download_records<F: Fn() + Copy + 'static>(with_file: bool, reload: F) {
+    spawn_local(async move {
+        match api::downloads_clear(with_file).await {
+            Ok(v) => {
+                let removed = v.get("removed").and_then(|x| x.as_i64()).unwrap_or(0);
+                let failed = v.get("filesFailed").and_then(|x| x.as_i64()).unwrap_or(0);
+                if failed > 0 {
+                    crate::state::toast_err(&format!(
+                        "已清空 {removed} 条记录，但有 {failed} 个文件没删掉"
+                    ));
+                } else {
+                    crate::state::toast(&format!("已清空 {removed} 条下载记录"));
+                }
+            }
+            Err(e) => crate::state::toast_err(&format!("清空失败：{e}")),
+        }
+        reload();
+    });
 }

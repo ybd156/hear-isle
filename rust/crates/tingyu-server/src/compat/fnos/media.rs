@@ -76,25 +76,106 @@ fn resolve_key(st: &AppState, cover_id: &str) -> Option<String> {
     if lower.starts_with("playlist_") {
         let id = strip_cover_prefix(raw);
         let p = st.db.playlist(id)?;
-        return (!p.cover.trim().is_empty()).then(|| p.cover.clone());
+        let c = normalize_stored_cover(&p.cover);
+        return (!c.is_empty()).then_some(c);
+    }
+    if lower.starts_with("artist_") {
+        let id = strip_cover_prefix(raw);
+        // 歌手头像：显式封面 → 库里存的派生封面（某张专辑的封面）→ 现找第一张有封面的专辑。
+        if let Some(a) = st.lib.artist(id) {
+            if !a.cover_key.trim().is_empty() {
+                return Some(normalize_stored_cover(&a.cover_key));
+            }
+            let c = normalize_stored_cover(&a.cover);
+            if !c.is_empty() {
+                return Some(c);
+            }
+            return st.lib.artist_cover_fallback(&a.name).map(|u| normalize_stored_cover(&u));
+        }
+        return st.lib.artist_cover_fallback(id).map(|u| normalize_stored_cover(&u));
     }
     if lower.starts_with("album_") {
         let id = strip_cover_prefix(raw);
         // 专辑封面取同专辑任意带封面的曲目，再退到在线封面。
         let a = st.lib.album(id)?;
         if !a.cover_key.trim().is_empty() {
-            return Some(a.cover_key);
+            return Some(normalize_stored_cover(&a.cover_key));
         }
         for t in st.lib.album_tracks(id) {
             if !t.cover_key.trim().is_empty() {
                 return Some(t.cover_key);
             }
         }
-        return st.lib.album_online_cover(id);
+        return st.lib.album_online_cover(id).map(|u| normalize_stored_cover(&u));
     }
-    // 裸 key（`v3…`）或 `cover_` 前缀。
-    let bare = strip_cover_prefix(raw);
+    // 裸 key（`v3…`）、`cover_` 前缀，或 `/api/cover/<key>` 形式。
+    let bare = strip_cover_prefix(raw.strip_prefix("/api/cover/").unwrap_or(raw));
     cover::valid_key(bare).then(|| bare.to_string())
+}
+
+/// 歌单 / 专辑 / 歌手表里存的封面值取值不一：
+/// 老的完整 URL、Web 用的 `/api/proxy/image?url=…`、新的 `/api/cover/<key>`、裸 key。
+/// 这里统一成「本地 key」或「可远程拉取的 http(s) URL」。
+fn normalize_stored_cover(raw: &str) -> String {
+    let c = raw.trim();
+    if c.is_empty() {
+        return String::new();
+    }
+    if c.starts_with("http://") || c.starts_with("https://") {
+        return c.to_string();
+    }
+    if let Some(rest) = c.strip_prefix("//") {
+        return format!("https://{rest}");
+    }
+    if let Some(q) = c.find("/api/proxy/image?") {
+        for pair in c[q + "/api/proxy/image?".len()..].split('&') {
+            if let Some(v) = pair.strip_prefix("url=") {
+                let u = percent_decode(v);
+                if let Some(rest) = u.strip_prefix("//") {
+                    return format!("https://{rest}");
+                }
+                if u.starts_with("http://") || u.starts_with("https://") {
+                    return u;
+                }
+            }
+        }
+    }
+    if let Some(k) = c.strip_prefix("/api/cover/") {
+        return k.to_string();
+    }
+    c.to_string()
+}
+
+/// 只有解析结果是外链 http(s) 时才需要服务端代取。
+fn remote_of(k: &str) -> Option<String> {
+    (k.starts_with("http://") || k.starts_with("https://")).then(|| k.to_string())
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(x), Some(y)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                out.push(x * 16 + y);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn read_cover(st: &AppState, key: &str) -> Option<(Vec<u8>, &'static str)> {
@@ -212,6 +293,30 @@ mod tests {
         assert!(!looks_like_svg(b"\x89PNG\r\n\x1a\n...."));
         assert!(!looks_like_svg(b"not an image at all"));
     }
+
+    /// 歌单/专辑/歌手表里存的封面取值形态各异：统一成「本地 key」或「外链 URL」。
+    #[test]
+    fn stored_cover_normalizes_urls_proxy_links_and_keys() {
+        assert_eq!(
+            normalize_stored_cover("https://p1.music.126.net/a.jpg"),
+            "https://p1.music.126.net/a.jpg"
+        );
+        assert_eq!(
+            normalize_stored_cover("//p1.music.126.net/a.jpg"),
+            "https://p1.music.126.net/a.jpg"
+        );
+        assert_eq!(
+            normalize_stored_cover(
+                "/api/proxy/image?url=https%3A%2F%2Fp1.music.126.net%2Fa.jpg%3Fparam%3D100"
+            ),
+            "https://p1.music.126.net/a.jpg?param=100"
+        );
+        assert_eq!(normalize_stored_cover("/api/cover/v3abcd"), "v3abcd");
+        assert_eq!(normalize_stored_cover("v3abcd"), "v3abcd");
+        assert_eq!(normalize_stored_cover("  "), "");
+        assert!(remote_of("https://p1.music.126.net/a.jpg").is_some());
+        assert!(remote_of("v3abcd").is_none());
+    }
 }
 
 /// `GET /static/cover?coverId&size&t` —— 需要 Cookie 认证（红线 10）。
@@ -229,6 +334,18 @@ pub async fn static_cover(
     let Some(key) = resolve_key(&st, &cid) else {
         return envelope::fail(envelope::CODE_NOT_FOUND, "cover not found");
     };
+    if let Some(url) = remote_of(&key) {
+        // 在线歌单封面 / 在线曲目封面是外链：服务端代取（与 /api/proxy/image 同规则）。
+        return match crate::api::media_api::fetch_remote_image(&st, &url).await {
+            Ok((data, mime)) => envelope::no_sniff(envelope::bytes_response(
+                StatusCode::OK,
+                &mime,
+                data,
+                true,
+            )),
+            Err(_) => envelope::fail(envelope::CODE_NOT_FOUND, "cover not found"),
+        };
+    }
     match read_cover(&st, &key) {
         Some((data, mime)) => {
             let resp = envelope::no_sniff(envelope::bytes_response(

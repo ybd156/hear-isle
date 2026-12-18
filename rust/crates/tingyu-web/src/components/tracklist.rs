@@ -3,7 +3,7 @@ use leptos::prelude::*;
 use crate::api::Track;
 use crate::components::icons::Icon;
 use crate::state::{store, Store};
-use crate::util::{enc, fmt_dur, track_cover};
+use crate::util::{fmt_dur, track_cover};
 
 /// 多选态控制（由曲库页注入；`None` = 这个列表不支持多选）。
 ///
@@ -161,7 +161,6 @@ fn TrackRow(
         track.title.clone()
     };
     let album = track.album.clone();
-    let album_id = track.album_id.clone();
     let artist = artist_of(&track);
     let dur = fmt_dur(track.duration as f64);
     // 源那一列：本地曲目留空（本地就没有「源」这回事），在线曲目显示中文源名。
@@ -263,14 +262,17 @@ fn TrackRow(
                         <img src=cover.clone() alt="" loading="lazy" />
                     </span>
                     <span class="tt-txt">
-                        {if album_id.is_empty() {
-                            view! { <span class="tt-name">{title.clone()}</span> }.into_any()
-                        } else {
-                            view! {
-                                <a class="link" href=format!("#/album/{}", enc(&album_id))>{title.clone()}</a>
+                        <button
+                            class="link tt-name tt-play"
+                            type="button"
+                            title=title.clone()
+                            on:click=move |_| {
+                                let l = list.get_untracked();
+                                s.play_list(l, index);
                             }
-                            .into_any()
-                        }}
+                        >
+                            {title.clone()}
+                        </button>
                     </span>
                 </div>
             </td>

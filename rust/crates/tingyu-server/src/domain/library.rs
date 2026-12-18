@@ -334,7 +334,14 @@ impl Library {
     // ── 专辑 ───────────────────────────────────────────────────────────────
 
     pub fn album(&self, id: &str) -> Option<Album> {
-        self.db.albums().into_iter().find(|a| a.id == id)
+        let mut a = self.db.albums().into_iter().find(|a| a.id == id)?;
+        // 与 albums() 同一口径：没本地封面的专辑用在线封面的代理地址兜底。
+        if a.cover_key.trim().is_empty() && a.cover.trim().is_empty() {
+            if let Some(u) = self.album_online_cover(&a.id) {
+                a.cover = u;
+            }
+        }
+        Some(a)
     }
 
     /// sort: name（默认）| artist | recent
@@ -395,11 +402,17 @@ impl Library {
     // ── 艺术家 ─────────────────────────────────────────────────────────────
 
     pub fn artist(&self, id: &str) -> Option<Artist> {
-        self.db.artists().into_iter().find(|a| a.id == id)
+        let mut a = self.db.artists().into_iter().find(|x| x.id == id)?;
+        if a.cover_key.trim().is_empty() && a.cover.trim().is_empty() {
+            if let Some(u) = self.artist_cover_fallback(&a.name) {
+                a.cover = u;
+            }
+        }
+        Some(a)
     }
 
     pub fn artists(&self, sort: &str, limit: usize, offset: usize) -> Page<Artist> {
-        self.with_index(|ix, _tracks, _albums, artists| {
+        let mut page = self.with_index(|ix, _tracks, _albums, artists| {
             let mut order: Vec<usize> = (0..artists.len()).collect();
             library_index::sort_artist_order(ix, artists, &mut order, sort);
             let total = artists.len();
@@ -409,7 +422,37 @@ impl Library {
                 .map(|&i| artists[i].clone())
                 .collect();
             Page::new(total, items)
-        })
+        });
+        // 歌手头像兜底：曲库里通常只有专辑封面（或在线封面的代理地址），
+        // 取该歌手第一张有封面的专辑当头像；都没封面时保持空（前端显示占位图标）。
+        for a in page.items.iter_mut() {
+            if a.cover_key.trim().is_empty() && a.cover.trim().is_empty() {
+                if let Some(u) = self.artist_cover_fallback(&a.name) {
+                    a.cover = u;
+                }
+            }
+        }
+        page
+    }
+
+    /// 歌手头像兜底：该歌手名下第一张带封面（本地封面库或在线封面）的专辑。
+    pub fn artist_cover_fallback(&self, name: &str) -> Option<String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        for a in self.db.albums() {
+            if !a.artist.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            if !a.cover_key.trim().is_empty() {
+                return Some(format!("/api/cover/{}", a.cover_key));
+            }
+            if let Some(u) = self.album_online_cover(&a.id) {
+                return Some(u);
+            }
+        }
+        None
     }
 
     pub fn artist_tracks(&self, artist_id: &str) -> Vec<Track> {
@@ -823,9 +866,9 @@ pub fn dedupe_key(t: &Track) -> String {
 /// 改口径时两处一起改 —— 单测 `search_playlist_cover_matches_list_page_rules`
 /// 钉的是这里的顺序。
 fn playlist_cover(p: &Playlist, by_id: &HashMap<&str, &Track>) -> String {
-    let explicit = p.cover.trim();
+    let explicit = super::collections::stored_cover_url(&p.cover);
     if !explicit.is_empty() {
-        return format!("/api/proxy/image?url={}", crate::util::q_escape(explicit));
+        return explicit;
     }
     for id in p.track_ids.iter() {
         if let Some(t) = by_id.get(id.as_str()) {
@@ -2104,5 +2147,41 @@ mod tests {
         );
         assert_eq!(by_id("p-key"), "/api/cover/ck-1");
         assert_eq!(by_id("p-none"), "");
+    }
+
+    /// 歌手没有自己的封面时，用他名下第一张有封面的专辑兜底（在线专辑封面也算）。
+    #[test]
+    fn artist_cover_falls_back_to_album_cover() {
+        let dir = tmpdir("artist-cover");
+        let db = std::sync::Arc::new(Db::open(&dir).unwrap());
+        db.upsert_track(Track {
+            id: "t-online".to_string(),
+            path: "D:/Music/在线/a.flac".to_string(),
+            rel_path: "在线/a.flac".to_string(),
+            root: "D:/Music".to_string(),
+            title: "夜曲".to_string(),
+            artist: "周杰伦".to_string(),
+            album: "十一月的萧邦".to_string(),
+            // 本地文件没有 cover_key，但下载/在线元数据里带了在线封面
+            online_cover: "https://p1.music.126.net/abc.jpg".to_string(),
+            ..Default::default()
+        });
+        db.reindex();
+        let lib = Library::new(db);
+
+        // 专辑层：先用在线封面兜底
+        let album = lib.albums("name", 10, 0).items.remove(0);
+        assert!(album.cover.contains("/api/proxy/image?url="));
+        // 歌手层：cover_key 为空，靠 artist_cover_fallback 拿专辑封面
+        let ar = lib
+            .artists("name", 10, 0)
+            .items
+            .into_iter()
+            .find(|a| a.name == "周杰伦")
+            .unwrap();
+        assert!(ar.cover_key.is_empty(), "该夹具里歌手本身没有独立封面 key");
+        let fb = lib.artist_cover_fallback("周杰伦").expect("应回退到专辑封面");
+        assert!(fb.starts_with("/api/proxy/image?url="), "回退值应是代理地址：{fb}");
+        assert!(lib.artist_cover_fallback("查无此人").is_none());
     }
 }

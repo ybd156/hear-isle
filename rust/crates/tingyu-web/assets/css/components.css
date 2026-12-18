@@ -520,6 +520,20 @@ input[type="range"]::-moz-range-thumb {
 
 .link:hover { color: var(--accent); }
 
+/* 列表里的歌名是播放按钮（点它播这首，而不是跳去专辑页）：去掉 button 的默认外观 */
+button.tt-play {
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+button.tt-play:hover { color: var(--accent); }
+
 /* 列表标题单行截断：行高稳定在 48/56，长标题不挤行；完整名在专辑页头部可见 */
 .tt-txt .link {
   white-space: nowrap;

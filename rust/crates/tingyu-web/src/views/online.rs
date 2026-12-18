@@ -1589,12 +1589,26 @@ pub fn OnlinePlaylistPage(
                                 if list.is_empty() {
                                     return;
                                 }
-                                s.pl_pick.set(None);
-                                s.pl_pick_online.set(Some(list));
+                                let nm = {
+                                    let n = name.get_untracked();
+                                    if n.trim().is_empty() { "在线歌单".to_string() } else { n }
+                                };
+                                let cv = cover.get_untracked();
+                                let n = list.len();
+                                crate::state::toast(&format!("正在保存歌单《{nm}》（{n} 首）…"));
+                                spawn_local(async move {
+                                    match api::online_add_to_playlist("", &nm, &cv, &list).await {
+                                        Ok(_) => {
+                                            crate::state::toast(&format!("已保存歌单《{nm}》（{n} 首）"));
+                                            s.reload.update(|x| *x = x.wrapping_add(1));
+                                        }
+                                        Err(e) => crate::state::toast_err(&format!("保存歌单失败：{e}")),
+                                    }
+                                });
                             }
                         >
                             <Icon name="i-plus" />
-                            "加入歌单"
+                            "保存为歌单"
                         </button>
                         <button
                             type="button"

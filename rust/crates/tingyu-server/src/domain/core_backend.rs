@@ -1366,6 +1366,27 @@ impl CoreBackend {
         let deps = self.deps.as_ref().ok_or_else(|| IMPORT_NO_DEPS.to_string())?;
         let coll = Collections::new(deps.db.clone());
         let pid = import_playlist(req, &coll, deps.db.as_ref(), &owner, admin)?;
+        // 歌单封面：下载进共享封面库，歌单 cover 存 key（Web 走 /api/cover/<key>，
+        // 飞牛端封面接口读同一个 key）；下载失败则退回存原始 URL（Web 代理显示）。
+        let cover_src = v_str(req, "cover");
+        if !cover_src.trim().is_empty() {
+            let existing = deps
+                .db
+                .playlist(&pid)
+                .map(|p| p.cover.clone())
+                .unwrap_or_default();
+            if existing.trim().is_empty() {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+                match self.scrape_cover(&cover_src, deps, deadline).await {
+                    Some(key) => {
+                        coll.set_cover(&pid, &key);
+                    }
+                    None => {
+                        coll.set_cover(&pid, cover_src.trim());
+                    }
+                }
+            }
+        }
         let target = format!("{}{pid}", pending::TARGET_PLAYLIST);
         let download_all = req.get("download").and_then(Value::as_bool).unwrap_or(false);
         let now = crate::util::now_unix();

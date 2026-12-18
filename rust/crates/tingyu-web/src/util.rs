@@ -297,10 +297,12 @@ pub fn album_cover(a: &crate::api::Album) -> String {
 }
 
 pub fn artist_cover(a: &crate::api::Artist) -> String {
-    if a.cover_key.is_empty() {
-        String::new()
-    } else {
+    if !a.cover_key.is_empty() {
         cover_url(&a.cover_key)
+    } else if !a.cover.is_empty() {
+        img_src(&a.cover)
+    } else {
+        String::new()
     }
 }
 

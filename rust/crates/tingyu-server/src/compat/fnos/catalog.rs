@@ -122,6 +122,7 @@ pub async fn artist_create(
         album_count: 0,
         track_count: 0,
         cover_key,
+        ..Default::default()
     };
     remember_artist(&st, &a);
     let view = View::new(&st, &who.user);

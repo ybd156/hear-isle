@@ -139,7 +139,7 @@ impl<'a> View<'a> {
             vec![json!({
                 "guid": t.artist_id,
                 "name": t.artist,
-                "coverId": cover_id("artist", &t.artist_id, false),
+                "coverId": cover_id("artist", &t.artist_id, self.artist_has_cover(&t.artist_id, &t.artist)),
                 "trackCount": track_count,
                 "albumCount": album_count,
             })]
@@ -199,9 +199,21 @@ impl<'a> View<'a> {
             return json!(format!("album_{album_id}"));
         }
         match self.st.lib.album(album_id) {
-            Some(a) if !a.cover_key.is_empty() => json!(format!("album_{album_id}")),
+            Some(a) if !a.cover_key.is_empty() || !a.cover.is_empty() => {
+                json!(format!("album_{album_id}"))
+            }
             _ => Value::Null,
         }
+    }
+
+    /// 歌手有没有可用头像：本地封面 key、派生封面，或任一张带封面的专辑。
+    fn artist_has_cover(&self, artist_id: &str, name: &str) -> bool {
+        if let Some(a) = self.st.lib.artist(artist_id) {
+            if !a.cover_key.trim().is_empty() || !a.cover.trim().is_empty() {
+                return true;
+            }
+        }
+        self.st.lib.artist_cover_fallback(name).is_some()
     }
 
     pub fn album(&self, a: &Album) -> Value {
@@ -239,7 +251,13 @@ impl<'a> View<'a> {
         json!({
             "guid": a.id,
             "name": a.name,
-            "coverId": cover_id("artist", &a.id, !a.cover_key.is_empty()),
+            "coverId": cover_id(
+                "artist",
+                &a.id,
+                !a.cover_key.trim().is_empty()
+                    || !a.cover.trim().is_empty()
+                    || self.st.lib.artist_cover_fallback(&a.name).is_some(),
+            ),
             "trackCount": track_count,
             "albumCount": album_count,
         })

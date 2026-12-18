@@ -792,7 +792,11 @@ fn remove_download_files(st: &crate::state::AppState, paths: &[String]) -> (usiz
         if p.is_empty() || !seen.insert(p.clone()) {
             continue;
         }
-        if !st.ops.within_roots(&p) {
+        // 允许删曲库里的文件，以及下载队列自己的落盘目录（默认 <data>/downloads，
+        // 它不在曲库 root 里 —— 之前这里把下载文件全判成「越界」导致删不掉）。
+        let dl_dir = st.dl_queue.config().dir.clone();
+        let under_downloads = std::path::Path::new(&p).starts_with(&dl_dir);
+        if !st.ops.within_roots(&p) && !under_downloads {
             failed += 1;
             continue;
         }
@@ -817,6 +821,15 @@ fn remove_download_files(st: &crate::state::AppState, paths: &[String]) -> (usiz
     (removed, failed)
 }
 
+/// 删下载记录时是否连带删磁盘文件：显式 `?file=1/0` 优先，缺省跟随全局删除方式。
+fn want_download_files(st: &crate::state::AppState, q: &HashMap<String, String>) -> bool {
+    match crate::util::q_get(q, "file") {
+        "1" => true,
+        "0" => false,
+        _ => matches!(st.ops.delete_mode("").as_str(), "file" | "purge"),
+    }
+}
+
 pub async fn purge_downloads(
     State(st): State<St>,
     headers: HeaderMap,
@@ -824,7 +837,7 @@ pub async fn purge_downloads(
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     admin(&st, &headers, &method, &q)?;
-    let remove_files = crate::util::q_get(&q, "file") == "1";
+    let remove_files = want_download_files(&st, &q);
     let mut paths: Vec<String> = Vec::new();
     if remove_files {
         for d in st.downloads.raw() {
@@ -855,7 +868,7 @@ pub async fn delete_download(
         return Err(ApiError::not_found("下载记录不存在"));
     };
     let (removed, failed) =
-        if crate::util::q_get(&q, "file") == "1" && !rec.path.trim().is_empty() {
+        if want_download_files(&st, &q) && !rec.path.trim().is_empty() {
             remove_download_files(&st, &[rec.path])
         } else {
             (0, 0)
@@ -944,7 +957,7 @@ pub async fn batch_delete_downloads(
     if b.ids.is_empty() {
         return Err(ApiError::bad_request("没有选中记录"));
     }
-    let with_file = crate::util::q_get(&q, "file") == "1";
+    let with_file = want_download_files(&st, &q);
     let mut paths: Vec<String> = Vec::new();
     let mut deleted = 0usize;
     for id in b.ids.iter() {

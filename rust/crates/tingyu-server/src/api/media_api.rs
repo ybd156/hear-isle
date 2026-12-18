@@ -544,6 +544,70 @@ pub async fn proxy_image(
     proxy_fetch_pinned(&url, Some((host, SocketAddr::new(ips[0], port)))).await
 }
 
+/// 给兼容层（飞牛封面接口）复用：按与 `/api/proxy/image` 相同的白名单 +
+/// 内网拦截 + 钉 IP 规则拉一张外链封面，直接返回字节与 MIME。
+///
+/// 飞牛端只拿得到 `coverId`，无法自己拼 `/api/proxy/image`，所以在线歌单封面、
+/// 在线曲目封面这类外链图必须由服务端代取后再回给客户端。
+pub(crate) async fn fetch_remote_image(
+    st: &crate::state::AppState,
+    url: &str,
+) -> Result<(Vec<u8>, String), ApiError> {
+    let (host, port) = proxy_host_port(url)?;
+    let policy: DirectPolicy = st.cfg.direct_policy();
+    if !proxy_host_allowed(&policy, &host) {
+        return Err(ApiError::bad_request(format!(
+            "域名 {host} 不在直链白名单：{PROXY_ALLOW_HINT}"
+        )));
+    }
+    let addrs = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|_| ApiError::bad_request(format!("目标主机无法解析：{host}")))?;
+    let ips: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
+    if !all_ips_public(&ips) {
+        return Err(ApiError::bad_request(
+            "目标地址指向内网/回环/链路本地地址，已按 SSRF 防护拒绝",
+        ));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve(&host, SocketAddr::new(ips[0], port))
+        .build()
+        .map_err(|_| ApiError::internal("网络组件初始化失败"))?;
+    // 网易云图床对 Referer 敏感，不带会回一张占位图
+    let resp = client
+        .get(url)
+        .header(reqwest::header::REFERER, "https://music.163.com/")
+        .send()
+        .await
+        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "上游不可用"))?;
+    let status = resp.status();
+    let upstream_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "上游不可用"))?;
+    if bytes.len() > 12 * 1024 * 1024 {
+        return Err(ApiError::bad_request("图片过大"));
+    }
+    if !status.is_success() {
+        return Err(ApiError::new(StatusCode::BAD_GATEWAY, "上游不可用"));
+    }
+    // 兼容层封面不走沙箱 CSP，SVG 一律不接
+    if looks_like_svg(&bytes) {
+        return Err(ApiError::bad_request("不支持的图片格式"));
+    }
+    let mime = pick_mime(&upstream_type, &bytes)?;
+    Ok((bytes.to_vec(), mime))
+}
+
 /// 上游状态码 → 我们的状态码。
 ///
 /// 4xx（404 居多：封面在源站被删）**原样透传** —— 前端据此走「没图」分支；

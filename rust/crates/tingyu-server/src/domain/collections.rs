@@ -12,6 +12,25 @@ use tingyu_core::{Db, HistoryEntry, Playlist, Track};
 use super::library::Library;
 use super::Page;
 
+/// 歌单表里存的 `cover` 转成前端可用的地址。
+///
+/// 三种取值都要认：
+/// * 完整 URL（旧的在线封面直链）→ 走同源图片代理；
+/// * `/api/...` 已是接口路径 → 原样返回；
+/// * 其余视为共享封面库的 key（导入时下载入库的新格式）→ `/api/cover/<key>`。
+pub(crate) fn stored_cover_url(raw: &str) -> String {
+    let c = raw.trim();
+    if c.is_empty() {
+        String::new()
+    } else if c.starts_with("http://") || c.starts_with("https://") || c.starts_with("//") {
+        format!("/api/proxy/image?url={}", crate::util::q_escape(c))
+    } else if c.starts_with("/api/") || c.starts_with("/music/") || c.starts_with("data:") {
+        c.to_string()
+    } else {
+        format!("/api/cover/{c}")
+    }
+}
+
 /// 列表里的歌单项（对外字段固定，飞牛层也用这几个）。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,9 +117,9 @@ impl Collections {
 
     /// 歌单封面：显式 cover → 第一首带 cover_key 的曲目 → 第一首带在线封面。
     pub fn cover_url(&self, p: &Playlist) -> String {
-        let explicit = p.cover.trim();
+        let explicit = stored_cover_url(&p.cover);
         if !explicit.is_empty() {
-            return format!("/api/proxy/image?url={}", crate::util::q_escape(explicit));
+            return explicit;
         }
         let tracks = self.lib.tracks_by_ids(&p.track_ids);
         for t in tracks.iter() {
