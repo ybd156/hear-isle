@@ -76,7 +76,8 @@ fn resolve_key(st: &AppState, cover_id: &str) -> Option<String> {
     if lower.starts_with("playlist_") {
         let id = strip_cover_prefix(raw);
         let p = st.db.playlist(id)?;
-        let c = normalize_stored_cover(&p.cover);
+        // 与 Web 歌单列表同一口径：显式封面 → 首曲 cover_key → 首曲在线封面。
+        let c = normalize_stored_cover(&st.coll.cover_url(&p));
         return (!c.is_empty()).then_some(c);
     }
     if lower.starts_with("artist_") {
