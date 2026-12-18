@@ -281,7 +281,10 @@ pub fn Downloads() -> impl IntoView {
                                             )
                                             .await
                                             {
-                                                Ok(_) => s.toast("已重新加入下载队列"),
+                                                Ok(_) => {
+                                                    s.toast("已重新加入下载队列");
+                                                    reload();
+                                                }
                                                 Err(e) => crate::state::toast_err(&format!("重试失败：{e}")),
                                             }
                                         });
