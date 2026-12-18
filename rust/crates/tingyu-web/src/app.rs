@@ -1,18 +1,18 @@
-//! 根组件与布局壳：四栏工作台（DESIGN.md §7）。
+//! 根组件与布局壳：单一左栏资料库工作台。
 //!
 //! ```text
-//! ┌────┬──────────┬───────────────────────────────┬───────────────┐
-//! │ 48 │ 216      │ 顶栏 44px（面包屑 · 搜索 · 用户）│               │
-//! │rail│ browse   ├───────────────────────────────┤  inspector    │
-//! │图标│ 资料库导航 │ 主区（根内容滚动）               │  284px        │
-//! │    │ + 专辑列表 │                               │  正在播放      │
-//! ├────┴──────────┴───────────────────────────────┴───────────────┤
-//! │ 播放条 64px（fixed，left = 48 + 216）                             │
+//! ┌──────────────┬───────────────────────────────┬───────────────┐
+//! │ 228 sidebar  │ 顶栏 44px（面包屑 · 搜索 · 用户）│               │
+//! │ 品牌          ├───────────────────────────────┤  inspector    │
+//! │ 分组导航(带计数) │ 主区（根内容滚动）               │  284px        │
+//! │ 专辑分节       │                               │  正在播放      │
+//! ├──────────────┴───────────────────────────────┴───────────────┤
+//! │ 播放条 64px（fixed，left = 228）                                 │
 //! └───────────────────────────────────────────────────────────────┘
 //! ```
 //!
-//! - 侧栏只放图标（32×32，title + aria-label 作提示），资料库导航与其计数移到
-//!   browse 栏；管理员段仅在 `s.admin` 为真时渲染，普通用户看不到任何管理痕迹。
+//! - 左侧栏合并为单列：品牌 + 分组导航（资料库 / 在线 / 管理，带计数）+ 专辑分节；
+//!   管理员段仅在 `s.admin` 为真时渲染，普通用户看不到任何管理痕迹。
 //! - 顶栏：面包屑（父 / 当前）+ 全局搜索 + 用户区。
 //! - 检查器：`components::inspector::Inspector`。
 
@@ -61,9 +61,6 @@ type NavCounts = RwSignal<Option<(i64, i64, i64)>>;
 #[component]
 pub fn App() -> impl IntoView {
     let s = store();
-    // t112：主题按钮要显示当前值；theme::current() 读的是 localStorage、不是信号，
-    // 所以点一次就把返回的人话写进这个本地信号，按钮文案才会跟着变。
-    let theme_label = RwSignal::new(theme::label());
     // t160：登录态是三态（Unknown / LoggedOut / LoggedIn）。`logged` 只看信号，
     // 不再从 `user` 是否有值推断——那会让「还没判定完」被当成「未登录」，
     // 刷新时先画登录页再切主界面（闪一下）。
@@ -129,62 +126,7 @@ pub fn App() -> impl IntoView {
             class:side-open=move || s.sidebar.get()
             class:now-open=move || matches!(s.route.get(), Route::Now)
         >
-            // ---- 1. rail：48px 图标栏 ------------------------------------
-            <nav class="ty-rail" aria-label="主导航">
-                <div class="ty-rail-head">
-                    <a
-                        class="ty-brand"
-                        href="#/home"
-                        title="听屿 · 音乐库"
-                        aria-label="听屿 · 音乐库"
-                        on:click=move |_| s.sidebar.set(false)
-                    >
-                        <BrandDot />
-                    </a>
-                </div>
-                <div class="ty-rail-nav">
-                    // 图标轨：资料库 + 在线 的全部入口（线框图标 + title 提示），
-                    // 管理员项收在分隔线下。
-                    {NAV_LIB
-                        .iter()
-                        .filter(|(_, _, _, admin)| !*admin)
-                        .map(|(href, icon, label, _)| rail_item(*href, *icon, *label, s))
-                        .collect_view()}
-                    {NAV_ONLINE
-                        .iter()
-                        .map(|(href, icon, label, _)| rail_item(*href, *icon, *label, s))
-                        .collect_view()}
-                    <Show when=move || s.admin.get()>
-                        <div class="ty-rail-sep" aria-hidden="true"></div>
-                        {NAV_LIB
-                            .iter()
-                            .filter(|(_, _, _, admin)| *admin)
-                            .map(|(href, icon, label, _)| rail_item(*href, *icon, *label, s))
-                            .collect_view()}
-                        {NAV_ADMIN
-                            .iter()
-                            .map(|(href, icon, label, _)| rail_item(*href, *icon, *label, s))
-                            .collect_view()}
-                    </Show>
-                </div>
-                <div class="ty-rail-foot">
-                    <button
-                        class="ty-rail-item as-btn"
-                        on:click=move |_| {
-                            theme_label.set(theme::cycle());
-                        }
-                        title=move || format!("{}（点击切换）", theme_label.get())
-                        aria-label=move || theme_label.get()
-                    >
-                        {move || {
-                            let name = theme_icon(theme_label.get());
-                            view! { <Icon name=name /> }
-                        }}
-                    </button>
-                </div>
-            </nav>
-
-            // ---- 2. browse：216px 资料库导航 + 专辑列表 -------------------
+            // ---- 1. 单一左侧栏：品牌 + 分组导航（带计数）+ 专辑分节 ---------
             <Browse s=s counts=counts />
 
             // ---- 3. top：44px 面包屑 + 搜索 + 用户区 -----------------------
@@ -280,6 +222,7 @@ fn crumb(r: &Route) -> (&'static str, String) {
 #[component]
 fn Browse(s: Store, counts: NavCounts) -> impl IntoView {
     let filter = RwSignal::new(String::new());
+    let theme_label = RwSignal::new(theme::label());
     // None = 加载中 / 失败；Some(Ok(list)) = 已排序的全量列表。
     let albums: RwSignal<Option<Result<Vec<api::Album>, ()>>> = RwSignal::new(None);
     Effect::new(move |_| {
@@ -344,9 +287,21 @@ fn Browse(s: Store, counts: NavCounts) -> impl IntoView {
     };
 
     view! {
-        <aside class="ty-browse" aria-label="资料库浏览器">
+        <aside class="ty-browse" aria-label="主导航与资料库">
             <div class="ty-browse-head">
-                <span class="ty-browse-title">"资料库"</span>
+                <a
+                    class="ty-brand"
+                    href="#/home"
+                    title="听屿 · 音乐库"
+                    aria-label="听屿 · 音乐库"
+                    on:click=move |_| s.sidebar.set(false)
+                >
+                    <BrandDot />
+                    <span class="ty-brand-txt">
+                        <span class="ty-brand-name">"听屿"</span>
+                        <span class="ty-brand-sub">"音乐库"</span>
+                    </span>
+                </a>
                 <button
                     class="ty-browse-add"
                     title="新建歌单"
@@ -380,6 +335,51 @@ fn Browse(s: Store, counts: NavCounts) -> impl IntoView {
                     <Icon name="i-plus" />
                 </button>
             </div>
+            <nav class="ty-nav" aria-label="主导航">
+                <div class="ty-nav-group">
+                    <div class="ty-nav-title">"资料库"</div>
+                    {NAV_LIB
+                        .iter()
+                        .filter(|(_, _, _, admin)| !*admin)
+                        .map(|(href, icon, label, _)| match *href {
+                            "#/albums" => {
+                                nav_item_count(*href, *icon, *label, s, counts, |c| c.1)
+                                    .into_any()
+                            }
+                            "#/artists" => {
+                                nav_item_count(*href, *icon, *label, s, counts, |c| c.2)
+                                    .into_any()
+                            }
+                            "#/tracks" => {
+                                nav_item_count(*href, *icon, *label, s, counts, |c| c.0)
+                                    .into_any()
+                            }
+                            _ => nav_item(*href, *icon, *label, s).into_any(),
+                        })
+                        .collect_view()}
+                </div>
+                <div class="ty-nav-group">
+                    <div class="ty-nav-title">"在线"</div>
+                    {NAV_ONLINE
+                        .iter()
+                        .map(|(href, icon, label, _)| nav_item(*href, *icon, *label, s))
+                        .collect_view()}
+                </div>
+                <Show when=move || s.admin.get()>
+                    <div class="ty-nav-group">
+                        <div class="ty-nav-title">"管理"</div>
+                        {NAV_LIB
+                            .iter()
+                            .filter(|(_, _, _, admin)| *admin)
+                            .map(|(href, icon, label, _)| nav_item(*href, *icon, *label, s))
+                            .collect_view()}
+                        {NAV_ADMIN
+                            .iter()
+                            .map(|(href, icon, label, _)| nav_item(*href, *icon, *label, s))
+                            .collect_view()}
+                    </div>
+                </Show>
+            </nav>
             <div class="ty-browse-filter">
                 <Icon name="i-search" />
                 <input
@@ -405,7 +405,22 @@ fn Browse(s: Store, counts: NavCounts) -> impl IntoView {
                 <span class="ty-browse-sec-n">{album_count}</span>
             </div>
             <div class="ty-browse-albums">{rows}</div>
-            <div class="ty-browse-foot">{foot}</div>
+            <div class="ty-browse-foot">
+                <span class="ty-browse-foot-txt">{foot}</span>
+                <button
+                    class="ty-browse-theme"
+                    on:click=move |_| {
+                        theme_label.set(theme::cycle());
+                    }
+                    title=move || format!("{}（点击切换）", theme_label.get())
+                    aria-label=move || format!("切换主题，当前：{}", theme_label.get())
+                >
+                    {move || {
+                        let name = theme_icon(theme_label.get());
+                        view! { <Icon name=name /> }
+                    }}
+                </button>
+            </div>
         </aside>
     }
 }
@@ -443,19 +458,54 @@ fn browse_album_row(a: api::Album, s: Store) -> impl IntoView {
     }
 }
 
-/// 图标轨导航项：只画图标，名称走 title / aria-label。
-fn rail_item(href: &'static str, icon: &'static str, label: &'static str, s: Store) -> impl IntoView {
+/// 导航项（图标 + 文案）。
+fn nav_item(href: &'static str, icon: &'static str, label: &'static str, s: Store) -> impl IntoView {
     view! {
         <a
-            class="ty-rail-item"
+            class="ty-nav-item"
             class:on=move || nav_key(&s.route.get()) == href
             href=href
-            title=label
-            aria-label=label
             on:click=move |_| s.sidebar.set(false)
         >
             <Icon name=icon />
+            <span class="ty-nav-txt">{label}</span>
         </a>
+    }
+}
+
+/// 带右侧数量徽标的导航项（专辑 / 艺术家 / 曲目）。
+fn nav_item_count(
+    href: &'static str,
+    icon: &'static str,
+    label: &'static str,
+    s: Store,
+    counts: NavCounts,
+    pick: fn((i64, i64, i64)) -> i64,
+) -> impl IntoView {
+    view! {
+        <a
+            class="ty-nav-item"
+            class:on=move || nav_key(&s.route.get()) == href
+            href=href
+            on:click=move |_| s.sidebar.set(false)
+        >
+            <Icon name=icon />
+            <span class="ty-nav-txt">{label}</span>
+            <span class="ty-nav-count">
+                {move || counts.get().map(|c| fmt_count(pick(c))).unwrap_or_default()}
+            </span>
+        </a>
+    }
+}
+
+/// 计数缩写：≥1_000_000 → 1.2M，≥1_000 → 3.4k。
+fn fmt_count(n: i64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
     }
 }
 

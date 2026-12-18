@@ -128,15 +128,15 @@ html[data-theme="light"] {
   --r-lg: 8px;
   --r-pill: 999px;
 
-  /* ---- 几何（DESIGN.md §7 四栏工作台：48 rail | 216 browse | 1fr main | 284 inspector） ---- */
+  /* ---- 几何（单一左栏 228 | 1fr main | 284 inspector） ---- */
   --rail-w: 48px;
-  --browse-w: 216px;
+  --browse-w: 228px;
   --inspector-w: 284px;
-  --sidebar-w: 216px;
+  --sidebar-w: 228px;
   --topbar-h: 44px;
   --player-h: 64px;
   --player-inset: 0px;
-  --player-left: calc(var(--rail-w) + var(--browse-w));
+  --player-left: var(--browse-w);
   --player-clearance: calc(var(--player-h) + var(--player-inset) + 24px);
   --content-max: none;
   --hit: 30px;
