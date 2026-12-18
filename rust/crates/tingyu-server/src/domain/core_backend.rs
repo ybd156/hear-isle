@@ -1725,6 +1725,41 @@ pub(crate) async fn backfill_after_download(
     hit
 }
 
+/// 下载落地并被扫进曲库后，把在线曲目带的封面补到本地曲目上（只补 `online_cover`，
+/// `online_source` 保持为空 —— `local_track_for_online` 靠这个判定「这是本地文件」）。
+///
+/// 不补的话，网易/QQ 下载的 flac 多数没嵌封面，进了库就是一张张灰封面。
+pub(crate) fn attach_online_cover_after_download(db: &Db, source: &str, track_id: &str, path: &str) {
+    let (source, track_id, path) = (source.trim(), track_id.trim(), path.trim());
+    if source.is_empty() || track_id.is_empty() || path.is_empty() {
+        return;
+    }
+    let cover = db
+        .tracks()
+        .into_iter()
+        .find(|t| {
+            t.path.is_empty()
+                && t.online_source == source
+                && t.online_id == track_id
+                && !t.online_cover.trim().is_empty()
+        })
+        .map(|t| t.online_cover)
+        .unwrap_or_default();
+    if cover.is_empty() {
+        return;
+    }
+    if let Some(mut local) = db
+        .tracks()
+        .into_iter()
+        .find(|t| t.path == path && t.online_source.is_empty())
+    {
+        if local.online_cover.trim() != cover.trim() {
+            local.online_cover = cover;
+            db.upsert_track(local);
+            db.save();
+        }
+    }
+}
 /// 歌单导入作业的对外形状，与 `tingyu-web/src/api.rs` 的 `ImportJob` 逐字段对齐：
 /// `{id, state, total, done, failed, added, error, playlistId}`。
 ///
@@ -6097,5 +6132,54 @@ mod dispatch_table_tests {
             Err(e) => assert!(!e.contains(GENERIC_ARM), "{e}"),
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod download_cover_tests {
+    use super::*;
+
+    #[test]
+    fn downloaded_track_inherits_online_cover_from_virtual() {
+        let dir = std::env::temp_dir().join(format!("tingyu-dlcover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir).unwrap();
+        // 在线歌单里的虚拟曲目（带在线封面）
+        db.upsert_track(Track {
+            id: "on-virtual".into(),
+            title: "夜曲".into(),
+            artist: "周杰伦".into(),
+            album: "十一月的萧邦".into(),
+            online_source: "wy".into(),
+            online_id: "186016".into(),
+            online_cover: "https://p1.music.126.net/a.jpg".into(),
+            ..Default::default()
+        });
+        db.reindex();
+        // 下载落地后被扫进曲库的本地曲目（文件没嵌封面）
+        let path = dir.join("周杰伦 - 夜曲.flac");
+        std::fs::write(&path, b"fake").unwrap();
+        let pstr = path.to_string_lossy().to_string();
+        db.upsert_track(Track {
+            id: "local-1".into(),
+            path: pstr.clone(),
+            rel_path: "周杰伦 - 夜曲.flac".into(),
+            title: "夜曲".into(),
+            artist: "周杰伦".into(),
+            album: "十一月的萧邦".into(),
+            ..Default::default()
+        });
+        db.reindex();
+
+        attach_online_cover_after_download(&db, "wy", "186016", &pstr);
+
+        let local = db.track("local-1").unwrap();
+        assert_eq!(local.online_cover, "https://p1.music.126.net/a.jpg");
+        assert!(local.online_source.is_empty(), "本地曲目不能带 online_source");
+
+        // 对不上 id 的调用不覆盖已有封面
+        attach_online_cover_after_download(&db, "wy", "999", &pstr);
+        assert_eq!(db.track("local-1").unwrap().online_cover, "https://p1.music.126.net/a.jpg");
     }
 }

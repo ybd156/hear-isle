@@ -901,6 +901,10 @@ mod tests {
         // 没配曲库根时：明确回 404「没有配置曲库目录」，而不是空列表 ——
         // 客户端据此区分「目录为空」和「还没授权音乐应用」。
         let h = harness("authedsub").await;
+        // 启动时会把 data/downloads 自动纳入曲库根；这里清掉根，模拟「一个根都没配」。
+        for r in h.st.db.roots() {
+            h.st.db.remove_root(&r);
+        }
         assert!(h.st.ops.roots().is_empty(), "测试环境不该带根");
         let v = h
             .get("/music/api/v1/app-center/authed-dir/sub/list?parent=/vol1/1000/music")

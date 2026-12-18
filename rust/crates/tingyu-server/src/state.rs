@@ -216,7 +216,23 @@ impl AppState {
                 seeded = true;
             }
         }
-        if seeded {
+        // 下载落盘目录也纳入曲库根：下载完成的文件不用手工去「设置 → 添加目录」，
+        // 下一次扫描（下载完成会自动触发）就进曲库，专辑 / 艺术家 / 搜索都能看到。
+        // 放在 `if seeded` 之前：`add_root` 自己会保存并起一次扫描。
+        {
+            let dl_dir = st.cfg.data_dir.join("downloads");
+            let _ = std::fs::create_dir_all(&dl_dir);
+            let raw = dl_dir.to_string_lossy().to_string();
+            if dl_dir.is_dir() && !st.db.roots().iter().any(|r| crate::util::within(&raw, r)) {
+                match st.ops.add_root(&raw) {
+                    Ok(res) if res.added => {
+                        tracing::info!("[boot] 下载目录已纳入曲库根：{}", res.path)
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("[boot] 下载目录未能纳入曲库根：{e}"),
+                }
+            }
+        }        if seeded {
             st.db.save();
             st.ops.start_scan(false);
         }
@@ -294,6 +310,16 @@ impl AppState {
                         &ev.error,
                     )
                     .await;
+                    // 扫库把落地文件收进曲库后，把在线曲目的封面补到这条本地曲目上，
+                    // 下载的 flac 没嵌封面也能在专辑页显示封面。
+                    if ev.state == TaskState::Done {
+                        crate::domain::core_backend::attach_online_cover_after_download(
+                            db.as_ref(),
+                            &t.source,
+                            &t.track_id,
+                            &ev.path,
+                        );
+                    }
                 }
             });
         }
