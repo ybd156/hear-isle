@@ -407,7 +407,7 @@ pub async fn search_playlist(
     let total = hits.len();
     let list: Vec<Value> = crate::domain::paginate(&hits, limit, offset)
         .iter()
-        .map(super::collection::playlist_json)
+        .map(|p| super::collection::playlist_json(&st, p))
         .collect();
     envelope::ok(json!({"list": list, "total": total}))
 }

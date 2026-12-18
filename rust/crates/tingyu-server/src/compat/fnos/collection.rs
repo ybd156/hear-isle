@@ -24,11 +24,13 @@ fn body_json(body: &Bytes) -> Option<Value> {
     serde_json::from_slice(body).ok()
 }
 
-pub(super) fn playlist_json(p: &Playlist) -> Value {
+pub(super) fn playlist_json(st: &AppState, p: &Playlist) -> Value {
+    // 封面判定与 Web / 列表同口径：显式 cover、首曲 cover_key、首曲在线封面都算有封面。
+    let has_cover = !st.coll.cover_url(p).trim().is_empty();
     json!({
         "guid": p.id,
         "name": p.name,
-        "coverId": cover_id("playlist", &p.id, !p.cover.trim().is_empty()),
+        "coverId": cover_id("playlist", &p.id, has_cover),
         "trackCount": p.track_ids.len(),
         "createdAt": p.created_at.saturating_mul(1000),
         "updatedAt": p.updated_at.saturating_mul(1000),
@@ -103,7 +105,7 @@ pub async fn playlist_create(
         }
     }
     let p = st.db.playlist(&p.id).unwrap_or(p);
-    envelope::ok(playlist_json(&p))
+    envelope::ok(playlist_json(&st, &p))
 }
 
 /// `POST /playlist/delete`：`{guid}`。
@@ -157,7 +159,7 @@ pub async fn playlist_edit(
         }
     }
     match st.db.playlist(guid) {
-        Some(p) => envelope::ok(playlist_json(&p)),
+        Some(p) => envelope::ok(playlist_json(&st, &p)),
         None => envelope::ok_empty(),
     }
 }
@@ -438,7 +440,7 @@ pub async fn playlist_detail(
         return envelope::bad_param("guid required");
     }
     match st.coll.detail(id, &who.user, who.admin) {
-        Ok(d) => envelope::ok(playlist_json(&d.playlist)),
+        Ok(d) => envelope::ok(playlist_json(&st, &d.playlist)),
         Err(crate::domain::collections::ViewError::NotFound) => {
             envelope::fail(envelope::CODE_NOT_FOUND, "歌单不存在")
         }
@@ -468,7 +470,7 @@ pub async fn playlist_batch(
         if !st.coll.can_view(&p, &who.user, who.admin) {
             continue;
         }
-        list.push(playlist_json(&p));
+        list.push(playlist_json(&st, &p));
     }
     envelope::ok(json!({"list": list}))
 }
