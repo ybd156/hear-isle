@@ -114,35 +114,57 @@ pub async fn playlist_link(
     api::online_playlist(&source, &id).await
 }
 
-/// 下载一首在线曲目；`format` 是首选格式（flac/mp3/320/128 …）
-pub fn download(s: Store, it: &OnlineItem, format: &str) {
+/// 下载一首在线曲目；`format` 是首选格式（flac/mp3/320/128 …），`quality` 是首选音质档。
+///
+/// 解析取链可能要 8–15 秒（要先向各源脚本/原生源要直链），所以先给一条即时提示，
+/// 免得用户以为点了没反应；失败时把原因原样带出来（"下载失败：…"）。
+pub fn download(s: Store, it: &OnlineItem, format: &str, quality: &str) {
     let it = it.clone();
     let format = format.to_string();
+    let quality = quality.to_string();
+    crate::state::toast(&format!("正在解析并加入下载：{}…", it.name));
     leptos::task::spawn_local(async move {
-        match api::online_download(&it, &format, &it.source).await {
+        match api::online_download(&it, &format, &quality, &it.source).await {
             Ok(_) => {
                 s.toast(format!("已加入下载队列：{}", it.name));
                 s.reload.update(|v| *v += 1);
             }
-            Err(e) => s.toast(e),
+            Err(e) => crate::state::toast_err(&format!("下载失败：{e}")),
         }
     });
 }
 
-pub fn download_batch(s: Store, items: Vec<OnlineItem>, format: &str) {
+pub fn download_batch(s: Store, items: Vec<OnlineItem>, format: &str, quality: &str) {
     if items.is_empty() {
         return;
     }
     let n = items.len();
     let format = format.to_string();
+    let quality = quality.to_string();
     let source = items.first().map(|i| i.source.clone()).unwrap_or_default();
+    crate::state::toast(&format!("正在解析 {n} 首并加入下载…"));
     leptos::task::spawn_local(async move {
-        match api::online_download_batch(&items, &format, &source).await {
-            Ok(_) => {
-                s.toast(format!("已提交 {n} 首下载"));
+        match api::online_download_batch(&items, &format, &quality, &source).await {
+            Ok(v) => {
+                let queued = v
+                    .get("queued")
+                    .and_then(|x| x.as_i64())
+                    .unwrap_or(n as i64);
+                let failed = v
+                    .get("failed")
+                    .and_then(|x| x.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                if failed > 0 {
+                    crate::state::toast_err(&format!(
+                        "已加入 {queued} 首，{failed} 首解析失败（可在下载页重试）"
+                    ));
+                } else {
+                    s.toast(format!("已加入下载队列 {queued} 首"));
+                }
                 s.reload.update(|v| *v += 1);
             }
-            Err(e) => s.toast(e),
+            Err(e) => crate::state::toast_err(&format!("下载失败：{e}")),
         }
     });
 }

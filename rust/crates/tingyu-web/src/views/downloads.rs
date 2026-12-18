@@ -274,6 +274,7 @@ pub fn Downloads() -> impl IntoView {
                                             s.toast("这一行没有在线源信息，无法重试");
                                             return;
                                         }
+                                        s.toast("正在重新解析并加入下载…");
                                         spawn_local(async move {
                                             match crate::api::download_retry(
                                                 &src, &guid, &name, &singer, &album, dur,
@@ -281,10 +282,9 @@ pub fn Downloads() -> impl IntoView {
                                             .await
                                             {
                                                 Ok(_) => s.toast("已重新加入下载队列"),
-                                                Err(e) => s.toast(e),
+                                                Err(e) => crate::state::toast_err(&format!("重试失败：{e}")),
                                             }
                                         });
-                                        reload();
                                     }
                                 >
                                     <Icon name="i-swap" />

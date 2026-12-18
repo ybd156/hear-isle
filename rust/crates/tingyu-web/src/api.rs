@@ -2162,7 +2162,18 @@ pub async fn online_enrich(name: &str, singer: &str) -> Result<Value, String> {
     .await
 }
 
-pub async fn online_download(item: &OnlineItem, format: &str, source: &str) -> Result<Value, String> {
+pub async fn online_download(
+    item: &OnlineItem,
+    format: &str,
+    quality: &str,
+    source: &str,
+) -> Result<Value, String> {
+    // 用户在下拉里选了具体音质档（如「无损 FLAC」）就按它取链；留在「自动」时用首选格式兜底。
+    let q = if quality.is_empty() || quality == "auto" {
+        format
+    } else {
+        quality
+    };
     post(
         "/api/online/download",
         &json!({
@@ -2171,7 +2182,7 @@ pub async fn online_download(item: &OnlineItem, format: &str, source: &str) -> R
             "cover": item.cover, "duration": item.duration,
             // 服务端（online_api::download 的 `In`）只读 `quality`；`prefer_*` 保留给
             // 旧/Go 侧实现，双写以免首选格式被静默忽略。
-            "prefer_source": source, "prefer_format": format, "quality": format,
+            "prefer_source": source, "prefer_format": format, "quality": q,
         }),
     )
     .await
@@ -2180,8 +2191,14 @@ pub async fn online_download(item: &OnlineItem, format: &str, source: &str) -> R
 pub async fn online_download_batch(
     items: &[OnlineItem],
     format: &str,
+    quality: &str,
     source: &str,
 ) -> Result<Value, String> {
+    let q = if quality.is_empty() || quality == "auto" {
+        format
+    } else {
+        quality
+    };
     let list: Vec<Value> = items
         .iter()
         .map(|t| {
@@ -2194,7 +2211,7 @@ pub async fn online_download_batch(
         .collect();
     post(
         "/api/online/download/batch",
-        &json!({ "items": list, "prefer_source": source, "prefer_format": format }),
+        &json!({ "items": list, "prefer_source": source, "prefer_format": format, "quality": q }),
     )
     .await
 }

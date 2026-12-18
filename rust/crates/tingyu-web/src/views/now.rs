@@ -335,8 +335,10 @@ pub fn NowPage() -> impl IntoView {
                                                 return;
                                             }
                                             let it = track_as_online_item(&t);
-                                            let f = s.settings.get_untracked().prefer_format;
-                                            crate::logic::online::download(s, &it, &f);
+                                            let st = s.settings.get_untracked();
+                                            let f = st.prefer_format;
+                                            let q = st.preview_quality;
+                                            crate::logic::online::download(s, &it, &f, &q);
                                         }
                                     }
                                 >

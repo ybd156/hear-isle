@@ -55,7 +55,7 @@ pub struct ApiGap {
 /// 宿主注入项清单：`host.mjs:532-560` 的快照 + 评估。
 pub fn api_gaps() -> Vec<ApiGap> {
     vec![
-        ApiGap { name: "console", status: "shim", note: "四个级别转发到 Rust 侧日志采集，够脚本用" },
+        ApiGap { name: "console", status: "shim", note: "五个级别转发到 Rust 侧日志采集，group/table/dir/time 等其余方法补齐" },
         ApiGap { name: "setTimeout", status: "partial", note: "宿主驱动：Rust 侧反复调 `__pump()`，按虚拟到期时间排序执行；不按真实毫秒等待（脚本用它做顺序而非节流），一次装载限 4096 个回调" },
         ApiGap { name: "clearTimeout", status: "shim", note: "从待跑队列里删 id" },
         ApiGap { name: "setInterval", status: "partial", note: "会重复触发，但每轮 pump 只跑一次、总预算 4096；不按真实毫秒等待" },
@@ -501,6 +501,14 @@ const PRELUDE: &str = r#"
       const text = args.map((a) => (typeof a === 'string' ? a : (() => { try { return JSON.stringify(a); } catch (e) { return String(a); } })())).join(' ');
       __log(lv, text);
     };
+  });
+  // Console 的其余方法补全：不少源脚本在 request 处理器里调 console.group/groupEnd，
+  // 缺了会直接抛 "not a function" 让整条取链失败。分组/计时类做空操作，其余转发 debug。
+  ['group', 'groupCollapsed', 'groupEnd', 'time', 'timeLog', 'timeEnd', 'count', 'countReset', 'assert', 'clear'].forEach((m) => {
+    console[m] = () => {};
+  });
+  ['trace', 'dir', 'table'].forEach((m) => {
+    console[m] = (...args) => console.debug(...args);
   });
   g.console = console;
 
@@ -1172,6 +1180,12 @@ lx.send(lx.EVENT_NAMES.inited, { sources: {} });
                 ctx.eval::<String, _>(
                     r#"JSON.stringify({
                         console: typeof console.log,
+                        consoleGroup: typeof console.group,
+                        consoleGroupEnd: typeof console.groupEnd,
+                        consoleTable: typeof console.table,
+                        consoleDir: typeof console.dir,
+                        consoleTime: typeof console.time,
+                        consoleTrace: typeof console.trace,
                         setTimeout: typeof setTimeout,
                         setInterval: typeof setInterval,
                         URL: typeof URL,

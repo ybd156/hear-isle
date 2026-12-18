@@ -146,9 +146,9 @@ fn OnlineRow(
     let it_add = item.clone();
     let it_fav = item.clone();
     let fmt = format.clone();
+    let qul2 = quality.clone();
     // 点击即入队播放后，解析交给 `/api/online/preview` 在后台完成；
     // `quality` 参数留给调用方（下载/偏好）保持一致，这里不再前置 await。
-    let _ = &quality;
     let cover = img_src(&item.cover);
     let dur = fmt_dur(item.duration_s);
     let dur_flag = dur.clone();
@@ -277,7 +277,8 @@ fn OnlineRow(
                     on:click=move |ev| {
                         ev.stop_propagation();
                         let f = fmt.clone();
-                        online::download(s, &it_dl, &f);
+                        let q = qul2.clone();
+                        online::download(s, &it_dl, &f, &q);
                     }
                 >
                     <Icon name="i-download" />
@@ -1273,7 +1274,8 @@ pub fn Online() -> impl IntoView {
                                     class="ty-btn oas-btn"
                                     on:click=move |_| {
                                         let f = format.get();
-                                        online::download_batch(s, items.get(), &f);
+                                        let q = quality.get();
+                                        online::download_batch(s, items.get(), &f, &q);
                                     }
                                 >
                                     <Icon name="i-download" />
@@ -1425,8 +1427,9 @@ pub fn Online() -> impl IntoView {
                                     class="ty-btn oas-btn"
                                     on:click=move |_| {
                                         let f = format.get();
+                                        let q = quality.get();
                                         if let Some(p) = pl.get() {
-                                            online::download_batch(s, p.items, &f);
+                                            online::download_batch(s, p.items, &f, &q);
                                         }
                                     }
                                 >
@@ -1570,7 +1573,8 @@ pub fn OnlinePlaylistPage(
                             class="ty-btn small"
                             on:click=move |_| {
                                 let f = format.get();
-                                online::download_batch(s, items.get(), &f);
+                                let q = quality.get();
+                                online::download_batch(s, items.get(), &f, &q);
                             }
                         >
                             <Icon name="i-download" />

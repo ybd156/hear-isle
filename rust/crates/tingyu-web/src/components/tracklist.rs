@@ -329,6 +329,7 @@ fn TrackRow(
                             let Some((src, oid, name, singer, album, dur)) = dl_sv.get_value() else {
                                 return;
                             };
+                            s.toast("正在解析并加入下载…");
                             leptos::task::spawn_local(async move {
                                 match crate::api::download_retry(
                                     &src, &oid, &name, &singer, &album, dur,
@@ -336,7 +337,7 @@ fn TrackRow(
                                 .await
                                 {
                                     Ok(_) => s.toast("已加入下载队列"),
-                                    Err(e) => s.toast(e),
+                                    Err(e) => crate::state::toast_err(&format!("下载失败：{e}")),
                                 }
                             });
                         }
