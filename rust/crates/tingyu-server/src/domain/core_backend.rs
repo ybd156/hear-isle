@@ -1725,6 +1725,41 @@ pub(crate) async fn backfill_after_download(
     hit
 }
 
+/// 启动时补齐：已经下载落地的本地曲目没有封面时，按「标题 + 歌手」匹配曲库里
+/// 同名的在线虚拟曲目，把它的 `online_cover` 补到本地曲目上（老版本下载的文件
+/// 没走 `attach_online_cover_after_download`，靠这一步一次性补回来）。
+/// 已有 `cover_key`（文件内嵌图 / 刮削图）的本地曲目不覆盖。
+pub(crate) fn backfill_local_online_covers(db: &Db) -> usize {
+    fn key(s: &str) -> String {
+        s.trim().to_lowercase()
+    }
+    let tracks = db.tracks();
+    let mut virt: std::collections::HashMap<(String, String), String> = std::collections::HashMap::new();
+    for t in &tracks {
+        if t.path.is_empty() && !t.online_cover.trim().is_empty() {
+            virt.entry((key(&t.title), key(&t.artist)))
+                .or_insert_with(|| t.online_cover.clone());
+        }
+    }
+    if virt.is_empty() {
+        return 0;
+    }
+    let mut n = 0usize;
+    for t in tracks.iter().filter(|t| {
+        !t.path.is_empty() && t.cover_key.is_empty() && t.online_cover.trim().is_empty()
+    }) {
+        if let Some(c) = virt.get(&(key(&t.title), key(&t.artist))) {
+            let mut nt = t.clone();
+            nt.online_cover = c.clone();
+            db.upsert_track(nt);
+            n += 1;
+        }
+    }
+    if n > 0 {
+        db.save();
+    }
+    n
+}
 /// 下载落地并被扫进曲库后，把在线曲目带的封面补到本地曲目上（只补 `online_cover`，
 /// `online_source` 保持为空 —— `local_track_for_online` 靠这个判定「这是本地文件」）。
 ///
@@ -6181,5 +6216,48 @@ mod download_cover_tests {
         // 对不上 id 的调用不覆盖已有封面
         attach_online_cover_after_download(&db, "wy", "999", &pstr);
         assert_eq!(db.track("local-1").unwrap().online_cover, "https://p1.music.126.net/a.jpg");
+    }
+
+    #[test]
+    fn boot_backfill_matches_local_track_by_title_and_artist() {
+        let dir = std::env::temp_dir().join(format!("tingyu-dlcover2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir).unwrap();
+        db.upsert_track(Track {
+            id: "on-virtual".into(),
+            title: "剑魂 (DJ版)".into(),
+            artist: "鱼多余".into(),
+            online_source: "wy".into(),
+            online_id: "1930863429".into(),
+            online_cover: "https://p1.music.126.net/jh.jpg".into(),
+            ..Default::default()
+        });
+        let path = dir.join("鱼多余 - 剑魂 (DJ版).flac");
+        std::fs::write(&path, b"fake").unwrap();
+        db.upsert_track(Track {
+            id: "local-a".into(),
+            path: path.to_string_lossy().to_string(),
+            title: " 剑魂 (DJ版) ".into(),
+            artist: "鱼多余".into(),
+            ..Default::default()
+        });
+        // 已有刮削封面的本地曲目不动
+        let path2 = dir.join("鱼多余 - 剑魂2.flac");
+        std::fs::write(&path2, b"fake").unwrap();
+        db.upsert_track(Track {
+            id: "local-b".into(),
+            path: path2.to_string_lossy().to_string(),
+            title: "剑魂 (DJ版)".into(),
+            artist: "鱼多余".into(),
+            cover_key: "scraped-key".into(),
+            ..Default::default()
+        });
+
+        assert_eq!(backfill_local_online_covers(&db), 1);
+        assert_eq!(db.track("local-a").unwrap().online_cover, "https://p1.music.126.net/jh.jpg");
+        assert!(db.track("local-b").unwrap().online_cover.is_empty());
+        // 再跑一遍幂等
+        assert_eq!(backfill_local_online_covers(&db), 0);
     }
 }

@@ -232,6 +232,10 @@ impl AppState {
                     Err(e) => tracing::warn!("[boot] 下载目录未能纳入曲库根：{e}"),
                 }
             }
+        }        // 老版本下载的本地曲目没有补过在线封面：启动时按「标题 + 歌手」匹配在线曲目一次性补回。
+        let filled = crate::domain::core_backend::backfill_local_online_covers(st.db.as_ref());
+        if filled > 0 {
+            tracing::info!("[boot] 已为 {filled} 首已下载曲目补上在线封面");
         }        if seeded {
             st.db.save();
             st.ops.start_scan(false);
