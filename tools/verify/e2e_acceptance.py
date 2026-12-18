@@ -798,6 +798,158 @@ def check_single_instance(ctx):
     rep.add(tag, name, PASS if (code == 2 and hit) else FAIL, "-", detail)
 
 
+def check_setup(ctx):
+    """初次运行引导（setup.json）：全新库首启待引导 → 弱口令拒绝 → 设置管理员 → 关死入口。
+
+    被测实例本身是本次 e2e 新建的数据目录，所以只读一下 `/api/setup/state` 应为待引导；
+    真正要写状态的 init 流程另起一个全新临时实例（单独数据目录 + 端口）跑完即 kill，
+    不改被测实例的任何状态。
+    """
+    import shutil
+    import socket
+    import tempfile
+
+    rep = ctx["rep"]
+    tag = "setup"
+
+    # ① 被测新库：GET /api/setup/state 必须是待引导且带入口地址
+    http0 = ctx["http"]
+    r = http0.get("/api/setup/state")
+    d = (r.json() or {}).get("data") or {}
+    urls = d.get("urls") or []
+    pending_ok = (
+        r.status == 200
+        and d.get("pending") is True
+        and d.get("adminName") == "admin"
+        and bool(urls)
+        and all(str(u.get("url", "")).startswith("http://") for u in urls)
+    )
+    rep.add(
+        tag,
+        "GET /api/setup/state（全新库待引导，返回入口地址）",
+        PASS if pending_ok else FAIL,
+        r.status,
+        "pending=%r adminName=%r urls=%r"
+        % (d.get("pending"), d.get("adminName"), [u.get("url") for u in urls][:4]),
+    )
+
+    exe = ctx.get("exe_path") or ""
+    if not exe:
+        rep.add(tag, "全新实例 init 全流程", SKIP, "-", "缺 --exe，无法另起全新实例")
+        return
+
+    tmp = tempfile.mkdtemp(prefix="tingyu-setup-e2e-")
+    ddir = os.path.join(tmp, "data")
+    os.makedirs(ddir, exist_ok=True)
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    env = dict(os.environ)
+    env.pop("SY_ADMIN_USER", None)
+    env.pop("SY_ADMIN_PASS", None)
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            [exe, "-data", ddir, "-addr", "127.0.0.1:%d" % port],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+        )
+        h = Http("http://127.0.0.1:%d" % port, timeout=10.0)
+        deadline = time.time() + 45
+        ready = False
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            if h.get("/healthz", timeout=2).status == 200:
+                ready = True
+                break
+            time.sleep(0.3)
+        if not ready:
+            rep.add(tag, "全新实例就绪 /healthz", FAIL, 0, "45s 内未就绪（exit=%r）" % proc.poll())
+            return
+
+        # ② 弱口令被拒（400 + 中文原因），且引导仍待完成
+        r = h.post("/api/setup/init", body={"username": "boss", "pw": "12345678"})
+        msg = (r.json() or {}).get("message") or ""
+        weak_ok = r.status == 400 and "密码太弱" in msg
+        rep.add(
+            tag,
+            "POST /api/setup/init 弱口令 12345678 被拒（400 + 中文原因）",
+            PASS if weak_ok else FAIL,
+            r.status,
+            "message=%r" % brief(msg, 100),
+        )
+
+        # ③ 正常提交：改名 boss + 设强口令，响应 admin=boss
+        r = h.post("/api/setup/init", body={"username": "boss", "pw": "TingYu-2026!"})
+        d = (r.json() or {}).get("data") or {}
+        init_ok = r.status == 200 and d.get("ok") is True and d.get("admin") == "boss"
+        rep.add(
+            tag,
+            "POST /api/setup/init 设置管理员 boss（200 ok + admin=boss）",
+            PASS if init_ok else FAIL,
+            r.status,
+            "data=%r" % brief(json.dumps(d, ensure_ascii=False), 120),
+        )
+
+        # ④ 引导关闭：state 只回 pending=false，不再暴露入口地址
+        r = h.get("/api/setup/state")
+        d = (r.json() or {}).get("data") or {}
+        closed_ok = r.status == 200 and d.get("pending") is False and "urls" not in d
+        rep.add(
+            tag,
+            "引导完成后 GET /api/setup/state 只回 pending=false",
+            PASS if closed_ok else FAIL,
+            r.status,
+            "data=%r" % brief(json.dumps(d, ensure_ascii=False), 120),
+        )
+
+        # ⑤ 再次 init 被拒（403）
+        r = h.post("/api/setup/init", body={"username": "boss", "pw": "TingYu-2026!"})
+        again_ok = r.status == 403
+        rep.add(
+            tag,
+            "引导完成后再次 POST /api/setup/init 被拒（403）",
+            PASS if again_ok else FAIL,
+            r.status,
+            "message=%r" % brief((r.json() or {}).get("message") or "", 100),
+        )
+
+        # ⑥ 新管理员可登录，旧默认 admin/admin 不再可用
+        r = h.post("/api/auth/login", body={"username": "boss", "pw": "TingYu-2026!"})
+        d = (r.json() or {}).get("data") or {}
+        login_ok = r.status == 200 and bool(d.get("token"))
+        rep.add(
+            tag,
+            "引导后新管理员 boss 可登录（POST /api/auth/login 200）",
+            PASS if login_ok else FAIL,
+            r.status,
+            "code=%r token_len=%d" % ((r.json() or {}).get("code"), len(d.get("token") or "")),
+        )
+        r = h.post("/api/auth/login", body={"username": "admin", "pw": "admin"})
+        old_ok = r.status != 200
+        rep.add(
+            tag,
+            "引导后旧默认 admin/admin 不再可登录",
+            PASS if old_ok else FAIL,
+            r.status,
+            "status=%s message=%r"
+            % (r.status, brief((r.json() or {}).get("message") or "", 100)),
+        )
+    except Exception as e:  # noqa: BLE001
+        rep.add(tag, "全新实例 init 全流程（脚本异常）", FAIL, "-", "%s: %s" % (type(e).__name__, e))
+    finally:
+        if proc and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=10)
+            except Exception:  # noqa: BLE001
+                pass
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # 原生 API
 # ---------------------------------------------------------------------------
@@ -3637,6 +3789,7 @@ def mode_run(args):
         check_preview_slow(ctx)
         check_subsonic(ctx)
         check_fnos(ctx)
+        check_setup(ctx)
         if getattr(args, "authz", False):
             check_authz(ctx)
         check_logs(ctx)

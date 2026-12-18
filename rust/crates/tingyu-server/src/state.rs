@@ -58,6 +58,8 @@ pub struct AppState {
     pub online: Online,
     pub logins: LoginGuard,
     weak_admin: AtomicBool,
+    /// 初次运行引导是否尚未完成（全新安装且未写 `setup.json` 标记）。
+    setup_pending: AtomicBool,
     restart: AtomicBool,
     /// 飞牛（fnOS）兼容层当前是否生效：`cfg.fnos_compat && settings.fnos_compat`。
     /// 进程配置 `-no-compat` / `SY_FNOS_COMPAT=0` 优先级最高，设置页只能在其为真时开关。
@@ -69,6 +71,9 @@ impl AppState {
     pub async fn boot(cfg: Config) -> io::Result<Self> {
         std::fs::create_dir_all(&cfg.data_dir)?;
         let db = Arc::new(Db::open(&cfg.data_dir)?);
+        // 库里原本没有任何用户 = 全新安装。要在 `ensure_admin` 补建管理员之前判断，
+        // 否则看 `db.users().is_empty()` 永远为假。
+        let fresh_install = db.users().is_empty();
         let scanner = Arc::new(Scanner::new(db.clone(), cfg.lyrics_dir()));
 
         let playback_cfg = PlaybackConfig {
@@ -190,6 +195,7 @@ impl AppState {
             online,
             logins: LoginGuard::new(),
             weak_admin: AtomicBool::new(false),
+            setup_pending: AtomicBool::new(false),
             restart: AtomicBool::new(false),
             fnos_compat: AtomicBool::new(fnos_compat),
             started_at: crate::util::now_unix(),
@@ -241,6 +247,22 @@ impl AppState {
             st.ops.start_scan(false);
         }
         st.ensure_admin()?;
+        // 初次运行引导：全新安装 → 待引导（前端展示设置向导）；老库升级直接补写标记不打扰。
+        {
+            let marker = st.cfg.data_dir.join("setup.json");
+            if marker.is_file() {
+                st.setup_pending.store(false, Ordering::Relaxed);
+            } else if fresh_install {
+                st.setup_pending.store(true, Ordering::Relaxed);
+                tracing::info!("[boot] 首次运行：等待引导页完成管理员设置");
+            } else {
+                let admin = st.cfg.admin_name.trim();
+                let admin = if admin.is_empty() { "admin" } else { admin };
+                if let Err(e) = write_setup_marker(&marker, admin) {
+                    tracing::warn!("[boot] 写入初始化标记失败：{e}");
+                }
+            }
+        }
         // `SY_SCAN_INTERVAL` / `-scan-interval`：Go 用它播种设置里的 scanInterval
         // （`main.go:307-310`），之后以库里为准、设置页可改。这里同样只生效一次。
         if let Some(seed) = st.cfg.scan_interval_seed.clone() {
@@ -615,6 +637,31 @@ impl AppState {
     pub fn data_dir(&self) -> &Path {
         &self.cfg.data_dir
     }
+
+    /// 初次运行引导是否待完成。
+    pub fn setup_pending(&self) -> bool {
+        self.setup_pending.load(Ordering::Relaxed)
+    }
+
+    /// 引导完成：写 `setup.json` 标记并关闭待引导状态。
+    pub fn finish_setup(&self, admin: &str) -> io::Result<()> {
+        write_setup_marker(&self.cfg.data_dir.join("setup.json"), admin)?;
+        self.setup_pending.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// 写初始化标记 `setup.json`（先写临时文件再改名，避免半截文件）。
+fn write_setup_marker(path: &Path, admin: &str) -> io::Result<()> {
+    let body = serde_json::json!({
+        "done": true,
+        "admin": admin,
+        "doneAt": crate::util::now_unix(),
+    })
+    .to_string();
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, path)
 }
 
 /// 找 ffmpeg：环境变量 → PATH 上的 `ffmpeg` → 常见安装位置。
@@ -838,5 +885,45 @@ mod tests {
         assert!(st.covers().read(&key).is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 全新安装应进入初次运行引导；`finish_setup` 写标记后重启不再待引导；
+    /// 已有用户的老库升级不应被引导拦住。
+    #[tokio::test]
+    async fn fresh_install_pending_setup_cleared_by_finish_and_marker() {
+        let cfg = tmp_cfg("setup-fresh");
+        let dir = cfg.data_dir.clone();
+        let st = AppState::boot(cfg.clone()).await.expect("boot 应成功");
+        assert!(st.setup_pending(), "全新安装应处于待引导状态");
+        assert!(!dir.join("setup.json").is_file(), "标记还没写");
+        st.finish_setup("admin").expect("finish_setup 应成功");
+        assert!(!st.setup_pending(), "finish_setup 后不再待引导");
+        assert!(dir.join("setup.json").is_file(), "标记文件应已写出");
+        drop(st);
+
+        // 带着标记重启：即使库里已有用户也不等待引导。
+        let st2 = AppState::boot(cfg).await.expect("二次 boot 应成功");
+        assert!(!st2.setup_pending(), "已有 setup.json 时不应再引导");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 老库升级：没有标记、但库里已经有用户 → boot 直接补写标记，不进入引导。
+        let cfg3 = tmp_cfg("setup-legacy");
+        let dir3 = cfg3.data_dir.clone();
+        let db = Db::open(&dir3).expect("open db");
+        db.put_user(User {
+            name: "admin".to_string(),
+            salt: String::new(),
+            hash: "pbkdf2$1000$00$00".to_string(),
+            enc: String::new(),
+            weak_password: false,
+            admin: true,
+            created_at: 1,
+        });
+        db.save();
+        drop(db);
+        let st3 = AppState::boot(cfg3).await.expect("老库 boot 应成功");
+        assert!(!st3.setup_pending(), "已有用户的老库不应进入引导");
+        assert!(dir3.join("setup.json").is_file(), "老库应被补写标记");
+        let _ = std::fs::remove_dir_all(&dir3);
     }
 }

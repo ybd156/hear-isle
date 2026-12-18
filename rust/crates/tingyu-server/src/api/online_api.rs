@@ -296,12 +296,20 @@ pub async fn lyric(
         return Err(ApiError::bad_request("缺少 name"));
     }
     let singer = crate::util::q_trim(&q, "singer").to_string();
+    // 所播曲目的源内 id（可选）：有就按 id 精确取词，时间轴与这一版音频一致；
+    // 老客户端不带 id 时仍按 歌名 + 歌手 搜索。
+    let song_id = crate::util::q_first(&q, &["id", "songId", "songmid"]);
     let budget = tingyu_core::online::Budget::new(std::time::Duration::from_secs(30));
-    let text = core
-        .resolver
-        .lyric(&source, &name, &singer, &budget)
-        .await
-        .map_err(|e| map_err(e.to_string()))?;
+    let text = if song_id.is_empty() {
+        core.resolver
+            .lyric(&source, &name, &singer, &budget)
+            .await
+    } else {
+        core.resolver
+            .lyric_by_id(&source, &song_id, &name, &singer, &budget)
+            .await
+    }
+    .map_err(|e| map_err(e.to_string()))?;
     Ok(ok(json!({
         "lyric": text,
         // 源层歌词接口目前只给原文；译文由前端按需再查，这里留空占位。

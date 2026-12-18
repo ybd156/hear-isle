@@ -24,7 +24,7 @@ use crate::util::{human_bytes, now_unix, q_trim};
 // ── 网络信息 ──────────────────────────────────────────────────────────────
 
 /// 取本机对外 IPv4：连一个外部地址但不发数据，只为让内核选出出口网卡。
-fn local_ipv4() -> Vec<String> {
+pub(crate) fn local_ipv4() -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for probe in ["8.8.8.8:80", "114.114.114.114:80", "223.5.5.5:80"] {
         let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
@@ -47,7 +47,7 @@ fn local_ipv4() -> Vec<String> {
     out
 }
 
-fn port_of(addr: &str, def: &str) -> String {
+pub(crate) fn port_of(addr: &str, def: &str) -> String {
     match addr.rsplit_once(':') {
         Some((_, p)) if !p.is_empty() => p.to_string(),
         _ => def.to_string(),

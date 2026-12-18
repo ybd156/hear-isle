@@ -786,6 +786,12 @@ pub trait Source: Send + Sync {
         })
     }
 
+    /// 按源内歌曲 id 取歌词（时间轴与**所播的这一版**一致，避免按歌名搜到别的版本）。
+    /// 默认返回空串，表示该源没有按 id 取词的能力，由调用方回退到 `lyric(name, singer)`。
+    fn lyric_by_id<'a>(&'a self, _ctx: &'a Ctx, _id: &'a str) -> BoxFut<'a, Result<String>> {
+        Box::pin(async move { Ok(String::new()) })
+    }
+
     fn cover<'a>(
         &'a self,
         _ctx: &'a Ctx,

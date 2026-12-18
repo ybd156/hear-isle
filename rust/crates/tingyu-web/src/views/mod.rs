@@ -13,6 +13,7 @@ pub mod playlists;
 pub mod playlist;
 pub mod scrape;
 pub mod search;
+pub mod setup;
 pub mod settings;
 
 use leptos::prelude::*;

@@ -257,6 +257,107 @@
     color: var(--content-secondary);
 }
 
+/* 初次运行引导（设置向导）：复用登录卡，只补入口地址列表与次要按钮 */
+
+.wb-setup .ty-login-card.wb-setup-card {
+    width: min(440px, 100%);
+}
+
+.wb-setup-lead {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.55;
+    color: var(--content-secondary);
+}
+
+.wb-setup-block {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm);
+    background: var(--surface);
+}
+
+.wb-setup-block-title {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--content-secondary);
+}
+
+.wb-setup-urls {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.wb-setup-url-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.wb-setup-url-label {
+    flex: none;
+    font-size: 11px;
+    line-height: 1.4;
+    color: var(--content-secondary);
+    white-space: nowrap;
+}
+
+.wb-setup-url {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--content);
+    overflow-wrap: anywhere;
+    user-select: all;
+}
+
+.wb-setup .wb-setup-copy {
+    flex: none;
+    width: auto;
+    height: 26px;
+    min-height: 26px;
+    padding: 0 8px;
+    font-size: 12px;
+    background: var(--surface-sunken);
+    border-color: var(--line);
+    color: var(--content);
+}
+
+.wb-setup .wb-setup-skip,
+.wb-setup .wb-setup-back {
+    width: 100%;
+    background: transparent;
+    border-color: var(--line);
+    color: var(--content-secondary);
+}
+
+.wb-setup .wb-setup-skip:hover,
+.wb-setup .wb-setup-back:hover {
+    background: var(--row-hover);
+    color: var(--content);
+}
+
+.wb-setup-meta {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.5;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+}
+
 /* ==========================================================================
    2. Now 播放页：左封面 + 信息 + 控制 / 右歌词滚动
    ========================================================================== */

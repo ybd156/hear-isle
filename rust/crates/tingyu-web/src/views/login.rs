@@ -1,9 +1,9 @@
 //! 登录页。
 //!
-//! Workbench 风格：一张干净居中的卡片（品牌标 + 标题 + 用户名/密码 + 登录按钮 + 错误行），
-//! 去掉海报式左右分栏。样式见 `assets/css/wb-misc.css` 的 `.wb-m-login*`。
-//! - 错误**必须**在表单内可见（`role="alert"`），不依赖被壳层挡住的 toast；
-//! - 独立壳层（`.ty-login-page`）与主壳层内（`.ty-shell`）都居中显示。
+//! 版式（见 `assets/css/ios.css` 的「t150 登录页两栏」段）：
+//! - ≥900px：左右两栏，左 44% 品牌区（纯 CSS 冷色光斑 + 卖点，`aria-hidden`），右 56% 表单区；
+//! - <900px：左栏 `display:none`，只留单列表单（卡片内补一个品牌小标题）；
+//! - 错误**必须**在表单内可见（`role="alert"`），不依赖被壳层挡住的 toast。
 
 use leptos::prelude::*;
 
@@ -44,93 +44,114 @@ pub fn Login() -> impl IntoView {
     };
 
     view! {
-        <div class="wb-m-login">
-            <div class="wb-m-login-card">
-                <div class="wb-m-login-brand">
-                    <span class="wb-m-login-mark" aria-hidden="true">
+        <div class="ty-login">
+            <aside class="ty-login-art" aria-hidden="true">
+                <div class="ty-login-art-glow"></div>
+                <div class="ty-login-art-body">
+                    <div class="ty-login-art-mark">
                         <BrandDot />
-                    </span>
-                    <div class="wb-m-login-bt">
-                        <h1>"听屿"</h1>
-                        <p>"私人音乐库"</p>
                     </div>
-                    <button
-                        class="icon-btn"
-                        type="button"
-                        title=move || format!("{}（点击切换）", theme_label.get())
-                        aria-label=move || theme_label.get()
-                        on:click=move |_| {
-                            theme_label.set(theme::cycle());
+                    <h1 class="ty-login-art-title">"听屿"</h1>
+                    <p class="ty-login-art-sub">"私人音乐库"</p>
+                    <ul class="ty-login-points">
+                        <li>
+                            <span class="ty-login-dot"></span>
+                            "自建曲库：本地目录、扫描与刮削都在自己手里"
+                        </li>
+                        <li>
+                            <span class="ty-login-dot"></span>
+                            "在线源：多个平台搜索、试听与下载"
+                        </li>
+                        <li>
+                            <span class="ty-login-dot"></span>
+                            "多端播放：桌面与手机同一份队列"
+                        </li>
+                    </ul>
+                </div>
+            </aside>
+
+            <div class="ty-login-side">
+                <div class="ty-login-card">
+                    <div class="ty-login-brand">
+                        <BrandDot />
+                        <div>
+                            <h1>"听屿"</h1>
+                            <p class="dim">"私人音乐库"</p>
+                        </div>
+                        <button
+                            class="icon-btn"
+                            type="button"
+                            title=move || format!("{}（点击切换）", theme_label.get())
+                            aria-label=move || theme_label.get()
+                            on:click=move |_| {
+                                theme_label.set(theme::cycle());
+                            }
+                        >
+                            <Icon name="i-theme-auto" />
+                        </button>
+                    </div>
+
+                    <form
+                        class="ty-login-form"
+                        on:submit=move |ev| {
+                            ev.prevent_default();
+                            submit();
                         }
                     >
-                        <Icon name="i-theme-auto" />
-                    </button>
+                        <h2 class="ty-login-heading">"登录到你的音乐库"</h2>
+                        <div class="ty-login-field">
+                            <label for="login-user">"用户名"</label>
+                            <input
+                                id="login-user"
+                                type="text"
+                                autocomplete="username"
+                                autocapitalize="none"
+                                spellcheck="false"
+                                placeholder="用户名"
+                                aria-invalid=move || s.login_err.get().is_some().to_string()
+                                prop:value=move || user.get()
+                                on:input=move |ev| {
+                                    user.set(event_target_value(&ev));
+                                    if s.login_err.get().is_some() {
+                                        s.login_err.set(None);
+                                    }
+                                }
+                            />
+                        </div>
+                        <div class="ty-login-field">
+                            <label for="login-pw">"密码"</label>
+                            <input
+                                id="login-pw"
+                                type="password"
+                                autocomplete="current-password"
+                                placeholder="密码"
+                                aria-invalid=move || s.login_err.get().is_some().to_string()
+                                prop:value=move || pw.get()
+                                on:input=move |ev| {
+                                    pw.set(event_target_value(&ev));
+                                    if s.login_err.get().is_some() {
+                                        s.login_err.set(None);
+                                    }
+                                }
+                            />
+                        </div>
+                        <p
+                            class="ty-err ty-login-err"
+                            role="alert"
+                            aria-live="assertive"
+                            class:hidden=move || s.login_err.get().is_none()
+                        >
+                            {move || s.login_err.get().unwrap_or_default()}
+                        </p>
+                        <button class="ty-btn block" type="submit" disabled=move || busy.get()>
+                            <Icon name="i-arrow-right" />
+                            {move || if busy.get() { "登录中…" } else { "登录" }}
+                        </button>
+                        <p class="ty-login-hint dim">
+                            "忘了密码：让管理员在「设置 → 用户与分享」里重置。"
+                        </p>
+                    </form>
                 </div>
-
-                <form
-                    class="wb-m-login-form"
-                    on:submit=move |ev| {
-                        ev.prevent_default();
-                        submit();
-                    }
-                >
-                    <h2 class="wb-m-login-heading">"登录到你的音乐库"</h2>
-                    <div class="wb-m-login-field">
-                        <label for="login-user">"用户名"</label>
-                        <input
-                            id="login-user"
-                            type="text"
-                            autocomplete="username"
-                            autocapitalize="none"
-                            spellcheck="false"
-                            placeholder="用户名"
-                            aria-invalid=move || s.login_err.get().is_some().to_string()
-                            prop:value=move || user.get()
-                            on:input=move |ev| {
-                                user.set(event_target_value(&ev));
-                                if s.login_err.get().is_some() {
-                                    s.login_err.set(None);
-                                }
-                            }
-                        />
-                    </div>
-                    <div class="wb-m-login-field">
-                        <label for="login-pw">"密码"</label>
-                        <input
-                            id="login-pw"
-                            type="password"
-                            autocomplete="current-password"
-                            placeholder="密码"
-                            aria-invalid=move || s.login_err.get().is_some().to_string()
-                            prop:value=move || pw.get()
-                            on:input=move |ev| {
-                                pw.set(event_target_value(&ev));
-                                if s.login_err.get().is_some() {
-                                    s.login_err.set(None);
-                                }
-                            }
-                        />
-                    </div>
-                    <p
-                        class="ty-err ty-login-err wb-m-login-err"
-                        role="alert"
-                        aria-live="assertive"
-                        class:hidden=move || s.login_err.get().is_none()
-                    >
-                        {move || s.login_err.get().unwrap_or_default()}
-                    </p>
-                    <button
-                        class="ty-btn primary wb-m-login-submit"
-                        type="submit"
-                        disabled=move || busy.get()
-                    >
-                        <Icon name="i-arrow-right" />
-                        {move || if busy.get() { "登录中…" } else { "登录" }}
-                    </button>
-                    <p class="wb-m-login-hint">
-                        "忘了密码：让管理员在「设置 → 用户与分享」里重置。"
-                    </p>
-                </form>
             </div>
         </div>
     }

@@ -130,18 +130,25 @@ pub(crate) fn pick_online_lyric(v: &serde_json::Value) -> String {
 }
 
 /// 在线曲目歌词地址（纯函数便于单测）：有 token 就带上，Cookie 丢了也能取。
+/// `id` 是曲目在源内的歌曲 id：带上它服务端就能按 id 精确取这一版的歌词
+/// （例如「燕无歇 (DJ版)」不会拿到原版歌词导致时间轴对不上）。
 pub(crate) fn online_lyric_path(
     source: &str,
+    id: &str,
     name: &str,
     singer: &str,
     token: Option<&str>,
 ) -> String {
-    let base = format!(
+    let mut base = format!(
         "/api/online/lyric?source={}&name={}&singer={}",
         crate::util::enc(source.trim()),
         crate::util::enc(name.trim()),
         crate::util::enc(singer.trim())
     );
+    let id = id.trim();
+    if !id.is_empty() {
+        base.push_str(&format!("&id={}", crate::util::enc(id)));
+    }
     match token.map(str::trim).filter(|t| !t.is_empty()) {
         Some(t) => format!("{base}&token={}", crate::util::enc(t)),
         None => base,
@@ -156,13 +163,14 @@ pub fn load(s: Store, track: &crate::api::Track) {
     let id = track.id.clone();
     let online = crate::util::is_online_track(track);
     let src = track.online_source.trim().to_string();
+    let oid = track.online_id.trim().to_string();
     let name = track.title.trim().to_string();
     let singer = track.artist.trim().to_string();
     leptos::task::spawn_local(async move {
         let mut raw = String::new();
         if online {
             let token = api::token();
-            let path = online_lyric_path(&src, &name, &singer, token.as_deref());
+            let path = online_lyric_path(&src, &oid, &name, &singer, token.as_deref());
             if let Ok(v) = api::get::<serde_json::Value>(&path).await {
                 raw = pick_online_lyric(&v);
             }
@@ -254,13 +262,16 @@ mod tests {
 
     #[test]
     fn online_lyric_path_encodes_and_adds_token() {
-        let p = online_lyric_path("kuwo", "晴天 A&B", "周杰伦", None);
+        let p = online_lyric_path("kuwo", "", "晴天 A&B", "周杰伦", None);
         assert_eq!(
             p,
             "/api/online/lyric?source=kuwo&name=%E6%99%B4%E5%A4%A9%20A%26B&singer=%E5%91%A8%E6%9D%B0%E4%BC%A6"
         );
-        let t = online_lyric_path("kuwo", "晴天", "周杰伦", Some("tok"));
+        let p = online_lyric_path("wy", "2068153216", "燕无歇 (DJ版)", "蒋雪儿Snow.J", None);
+        assert!(p.contains("&id=2068153216"));
+        assert!(p.find("&id=").unwrap() < p.find("&token=").unwrap_or(usize::MAX));
+        let t = online_lyric_path("kuwo", "", "晴天", "周杰伦", Some("tok"));
         assert!(t.ends_with("&token=tok"));
-        assert!(!online_lyric_path("kuwo", "x", "y", Some("  ")).contains("token="));
+        assert!(!online_lyric_path("kuwo", "", "x", "y", Some("  ")).contains("token="));
     }
 }

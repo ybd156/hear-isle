@@ -480,6 +480,36 @@ impl Netease {
             .unwrap_or_default())
     }
 
+    /// 按网易云歌曲 id 直接取 LRC（`/api/song/lyric`）。
+    /// 按 id 取到的歌词时间轴对应的是**这一版**歌曲，不会像按歌名搜索那样
+    /// 把原版/DJ 版/翻唱版的歌词张冠李戴。
+    pub async fn lyric_by_sid(&self, sid: &str) -> Result<String> {
+        let sid = sid.trim();
+        if sid.is_empty() {
+            return Ok(String::new());
+        }
+        let resp = self
+            .client
+            .get(LYRIC_API)
+            .query(&[
+                ("id", sid.to_string()),
+                ("lv", "-1".to_string()),
+                ("kv", "-1".to_string()),
+                ("tv", "-1".to_string()),
+            ])
+            .headers(base_headers(""))
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await?;
+        let data: Value = resp.json().await.unwrap_or(Value::Null);
+        Ok(data
+            .get("lrc")
+            .and_then(|l| l.get("lyric"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string())
+    }
+
 /// 按 id 批量补曲目详情（`_netease_songs_by_ids`），单批失败跳过。
 pub async fn songs_by_ids(
         &self,
@@ -653,30 +683,12 @@ impl Source for Netease {
     ) -> crate::BoxFut<'a, Result<String>> {
         Box::pin(async move {
             let sid = self.song_id(ctx, name, singer).await?;
-            if sid.is_empty() {
-                return Ok(String::new());
-            }
-            let resp = self
-                .client
-                .get(LYRIC_API)
-                .query(&[
-                    ("id", sid),
-                    ("lv", "-1".to_string()),
-                    ("kv", "-1".to_string()),
-                    ("tv", "-1".to_string()),
-                ])
-                .headers(base_headers(""))
-                .timeout(Duration::from_secs(8))
-                .send()
-                .await?;
-            let data: Value = resp.json().await.unwrap_or(Value::Null);
-            Ok(data
-                .get("lrc")
-                .and_then(|l| l.get("lyric"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string())
+            self.lyric_by_sid(&sid).await
         })
+    }
+
+    fn lyric_by_id<'a>(&'a self, _ctx: &'a Ctx, id: &'a str) -> crate::BoxFut<'a, Result<String>> {
+        Box::pin(async move { self.lyric_by_sid(id).await })
     }
 
     fn cover<'a>(

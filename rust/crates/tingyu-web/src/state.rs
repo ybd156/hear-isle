@@ -199,6 +199,8 @@ pub struct Store {
     pub sleep_open: RwSignal<bool>,
     /// 当前曲目的在线播放信息（本地曲目为 None）
     pub now_info: RwSignal<Option<NowInfo>>,
+    /// 初次运行引导状态（`GET /api/setup/state`）。`None` = 还没拉到。
+    pub setup: RwSignal<Option<api::SetupState>>,
 }
 
 impl Store {
@@ -243,6 +245,7 @@ impl Store {
             sleep: RwSignal::new(crate::sleep::Kind::Off),
             sleep_open: RwSignal::new(false),
             now_info: RwSignal::new(None),
+            setup: RwSignal::new(None),
         }
     }
 
@@ -483,23 +486,33 @@ pub fn init() -> Store {
 pub fn bootstrap(s: Store) {
     api::set_token(&ls_get(TOKEN_KEY).unwrap_or_default());
     let has_token = api::token().map(|t| !t.is_empty()).unwrap_or(false);
-    if !has_token {
-        // 没有 token：判定完成（init 已置 LoggedOut，这里兜一次防止 token 为空串）。
-        s.auth.set(Auth::LoggedOut);
-    }
+    // 初次运行引导状态（公开接口，不需要登录）：先拿到它再判定未登录，
+    // 否则全新安装首次打开会先闪一下登录页（登录页没有 token 时还会触发 401）。
+    leptos::task::spawn_local(async move {
+        let st = api::setup_state().await.unwrap_or_default();
+        s.setup.set(Some(st));
+        if !has_token && s.auth.get_untracked() == Auth::Unknown {
+            // 没有 token：判定完成（init 已置 LoggedOut，这里兜一次防止 token 为空串）。
+            s.auth.set(Auth::LoggedOut);
+        }
+    });
     // me / settings / favorites 互不依赖：并发发出，避免启动时串行等三次往返。
-    leptos::task::spawn_local(async move {
-        if let Ok(r) = api::get_json::<api::SettingsResp>("/api/settings").await {
-            s.autosave.set(r.settings.autosave_preview);
-            s.settings.set(r.settings);
-        }
-    });
-    leptos::task::spawn_local(async move {
-        if let Ok(f) = api::get_json::<api::FavoritesResp>("/api/favorites").await {
-            let set: HashSet<String> = f.list().into_iter().map(|t| t.id).collect();
-            s.favs.set(set);
-        }
-    });
+    // 没有 token 时不拉这两个需要登录的接口：否则 401 会触发 force_logout，
+    // 把还没拉到的引导状态搅成「跳到登录页」。
+    if has_token {
+        leptos::task::spawn_local(async move {
+            if let Ok(r) = api::get_json::<api::SettingsResp>("/api/settings").await {
+                s.autosave.set(r.settings.autosave_preview);
+                s.settings.set(r.settings);
+            }
+        });
+        leptos::task::spawn_local(async move {
+            if let Ok(f) = api::get_json::<api::FavoritesResp>("/api/favorites").await {
+                let set: HashSet<String> = f.list().into_iter().map(|t| t.id).collect();
+                s.favs.set(set);
+            }
+        });
+    }
     leptos::task::spawn_local(async move {
         if has_token {
             match api::get_json::<api::Me>("/api/auth/me").await {

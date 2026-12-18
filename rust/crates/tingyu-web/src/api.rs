@@ -400,6 +400,27 @@ pub struct Me {
     pub admin: bool,
 }
 
+/// 初次运行引导状态（`GET /api/setup/state`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SetupState {
+    pub pending: bool,
+    pub admin_name: String,
+    pub urls: Vec<SetupUrl>,
+    pub port: String,
+    pub version: String,
+    pub data_dir: String,
+}
+
+/// 引导页展示的一条入口地址。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SetupUrl {
+    pub label: String,
+    pub url: String,
+    pub ip: String,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct ScanState {
@@ -1164,6 +1185,18 @@ impl ScrapeItem {
 }
 
 // ---------------------------------------------------------------- 便捷封装
+
+/// 公开接口：是否需要走初次运行引导（不会因 401 踢登录态）。
+pub async fn setup_state() -> Result<SetupState, String> {
+    get_any("/api/setup/state").await
+}
+
+/// 公开接口：完成（或跳过）初次运行引导。仅在待引导状态可用。
+pub async fn setup_init(username: &str, pw: &str, skip: bool) -> Result<Value, String> {
+    let body = json!({ "username": username, "pw": pw, "skip": skip }).to_string();
+    let req = json_req(with_auth(Request::post("/api/setup/init")), &body)?;
+    finish(exec(req, false).await?).await
+}
 
 pub async fn me() -> Result<Me, String> {
     get("/api/auth/me").await

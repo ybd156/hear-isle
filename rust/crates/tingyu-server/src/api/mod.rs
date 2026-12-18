@@ -11,6 +11,7 @@ pub mod library_io;
 pub mod media_api;
 pub mod online_api;
 pub mod security_headers;
+pub mod setup_api;
 pub mod share;
 pub mod stats_api;
 pub mod system_api;
@@ -35,6 +36,9 @@ pub type St = Arc<AppState>;
 pub fn router() -> Router<St> {
     let r = Router::new()
         // ── 认证 ───────────────────────────────────────────────────────────
+        // 初次运行引导：无需登录，只在全新安装的待引导状态可用。
+        .route("/api/setup/state", get(setup_api::state))
+        .route("/api/setup/init", post(setup_api::init))
         .route("/api/auth/login", post(auth_api::login))
         .route("/api/auth/logout", post(auth_api::logout))
         .route("/api/auth/me", get(auth_api::me))

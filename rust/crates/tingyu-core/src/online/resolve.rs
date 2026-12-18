@@ -619,6 +619,31 @@ impl Resolver {
         })
     }
 
+    /// 取歌词：已知所播曲目的源内 id 时，先按 id 精确取（得到与这一版音频对齐的时间轴）；
+    /// 源没有按 id 取词能力或取不到时，再按歌名 + 歌手搜索兜底。
+    pub async fn lyric_by_id(
+        &self,
+        source: &str,
+        id: &str,
+        name: &str,
+        singer: &str,
+        budget: &Budget,
+    ) -> OnlineResult<String> {
+        let id = id.trim();
+        if !id.is_empty() {
+            if let Some(src) = self.registry.get(source) {
+                let label = format!("lyric:{source}:id");
+                if let Ok(text) = within_budget(budget, &label, src.lyric_by_id(&self.ctx, id)).await
+                {
+                    if !text.trim().is_empty() {
+                        return Ok(text);
+                    }
+                }
+            }
+        }
+        self.lyric(source, name, singer, budget).await
+    }
+
     /// 取歌词：按源走，失败由调用方决定要不要换源。
     pub async fn lyric(
         &self,

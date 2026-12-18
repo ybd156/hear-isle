@@ -14,7 +14,6 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Request, State};
-use axum::http::StatusCode;
 use axum::http::{header, HeaderMap, HeaderValue};
 use axum::middleware::Next;
 use axum::response::Response;
@@ -216,16 +215,13 @@ pub fn user_guid(name: &str) -> String {
 /// `POST /music/api/v1/user/password-login`。
 ///
 /// body: `{username, password: sha256hex | 明文, deviceId}`。
-/// 口令错（或用户不存在）回 **真 HTTP 401** + `{code:401,msg:"用户名或密码错误"}`，
-/// 逐字照抄 Go `compat.go:638`；这里**不用** 120001 —— 120001 是飞牛
-/// `check-password` 的业务码（本地 `user/check-password` 用），登录失败在 Go 里
-/// 是 401。
+/// 口令错（或用户不存在）回 **HTTP 200 + `code:120001`**（`账号或密码错误`）——
+/// 这是飞牛音乐 App 能翻译成「用户名或密码错误，请重试！」的专用业务码
+/// （`docs/fnos.md` §1.4；客户端 `api_client.dart` 里 `parsed.code == 120001`
+/// 才给中文提示）。早先这里照 Go 版回真 HTTP 401 + `code:401`，App 的登录页
+/// 把它当成了网络异常，错误口令只显示「网络问题」。
 fn bad_credentials() -> Response {
-    envelope::fail_status(
-        StatusCode::UNAUTHORIZED,
-        envelope::CODE_UNAUTHORIZED,
-        "用户名或密码错误",
-    )
+    envelope::fail(envelope::CODE_BAD_CREDENTIAL, "invalid username or password")
 }
 
 pub async fn password_login(

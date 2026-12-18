@@ -65,6 +65,8 @@ pub fn App() -> impl IntoView {
     // 不再从 `user` 是否有值推断——那会让「还没判定完」被当成「未登录」，
     // 刷新时先画登录页再切主界面（闪一下）。
     let logged = move || s.auth.get() == Auth::LoggedIn;
+    // 初次运行引导：全新安装第一次打开时，登录页的位置先展示设置向导。
+    let need_setup = move || s.setup.get().map(|x| x.pending).unwrap_or(false);
 
     // 侧栏计数：登录后拉一次 /api/stats，s.reload 变化（入库 / 删除 / 刮削等）后刷新。
     // 失败静默——计数只是辅助信息，不弹 toast、不写任何错误态。
@@ -117,8 +119,18 @@ pub fn App() -> impl IntoView {
         // 未登录：整页只有登录卡（侧栏/顶栏/播放条一律不渲染）。
         <Show
             when=logged
-            fallback=|| {
-                view! { <div class="ty-login-page"><views::login::Login /></div> }
+            fallback=move || {
+                view! {
+                    <div class="ty-login-page">
+                        {move || {
+                            if need_setup() {
+                                view! { <views::setup::SetupWizard /> }.into_any()
+                            } else {
+                                view! { <views::login::Login /> }.into_any()
+                            }
+                        }}
+                    </div>
+                }
             }
         >
         <div
