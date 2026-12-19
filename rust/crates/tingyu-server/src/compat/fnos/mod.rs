@@ -884,6 +884,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn playlist_detail_includes_tracks() {
+        // 真实 fnOS 的 playlist/detail 返回的歌单对象带 `tracks`；飞牛音乐
+        // 1.1.3 客户端直接用它渲染歌单曲目（docs/fnos.md:657）。
+        let h = harness("pldetail").await;
+        let created = h
+            .post("/music/api/v1/playlist/create", r#"{"name":"在线歌单"}"#)
+            .await;
+        assert_eq!(code(&created), envelope::CODE_OK, "{created}");
+        let guid = data(&created)["guid"].as_str().expect("guid").to_string();
+        let added = h
+            .post(
+                "/music/api/v1/playlist/add-track",
+                &format!(
+                    r#"{{"guid":"{guid}","tracks":[{{"source":"netease","id":"12345","name":"在线曲","singer":"歌手","durationS":200}}]}}"#
+                ),
+            )
+            .await;
+        assert_eq!(code(&added), envelope::CODE_OK, "{added}");
+        let v = h
+            .get(&format!("/music/api/v1/playlist/detail?guid={guid}"))
+            .await;
+        assert_eq!(code(&v), envelope::CODE_OK, "{v}");
+        let d = data(&v);
+        assert_eq!(d["guid"], guid);
+        assert_eq!(d["trackCount"], 1);
+        let tracks = d
+            .get("tracks")
+            .and_then(|t| t.as_array())
+            .expect("detail 必须带 tracks");
+        assert_eq!(tracks.len(), 1, "{v}");
+        assert_eq!(tracks[0]["title"], "在线曲");
+        assert_eq!(tracks[0]["accessStatus"], 0);
+        assert_eq!(tracks[0]["artists"][0]["name"], "歌手");
+    }
+
+    #[tokio::test]
     async fn search_suggest_has_singular_keys() {
         let h = harness("suggest").await;
         let v = h.get("/music/api/v1/search/suggest?q=love").await;

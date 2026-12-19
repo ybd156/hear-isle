@@ -2279,9 +2279,11 @@ def check_fnos(ctx):
     if playlist_guids:
         pg = playlist_guids[0]
         fnos_get(
-            "GET /music/api/v1/playlist/detail (data=歌单对象)",
+            "GET /music/api/v1/playlist/detail (data=歌单对象，含 tracks)",
             "/music/api/v1/playlist/detail?guid=" + urllib.parse.quote(pg),
-            check=lambda ds: isinstance(ds, dict) and ds.get("guid") == pg,
+            check=lambda ds: isinstance(ds, dict)
+            and ds.get("guid") == pg
+            and isinstance(ds.get("tracks"), list),
         )
         fnos_get(
             "GET /music/api/v1/playlist/batch-detail (只回 list，无 total)",

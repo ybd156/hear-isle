@@ -440,7 +440,18 @@ pub async fn playlist_detail(
         return envelope::bad_param("guid required");
     }
     match st.coll.detail(id, &who.user, who.admin) {
-        Ok(d) => envelope::ok(playlist_json(&st, &d.playlist)),
+        Ok(d) => {
+            // 真实 fnOS 的 `playlist/detail` 返回的歌单对象带 `tracks`（docs/fnos.md:657）。
+            // 飞牛音乐 1.1.3 的客户端直接从详情里的 `tracks` 渲染歌单曲目，
+            // 只回元数据会让歌单页显示为空。
+            let v = View::new(&st, &who.user);
+            let tracks: Vec<Value> = d.tracks.iter().map(|t| v.track(t)).collect();
+            let mut obj = playlist_json(&st, &d.playlist);
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("tracks".to_string(), Value::Array(tracks));
+            }
+            envelope::ok(obj)
+        }
         Err(crate::domain::collections::ViewError::NotFound) => {
             envelope::fail(envelope::CODE_NOT_FOUND, "歌单不存在")
         }
