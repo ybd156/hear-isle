@@ -327,7 +327,8 @@ pub async fn stream(
     // 在线曲目（无本地文件）：交给在线层取链，302 过去。
     if st.play.local_path(&track).is_none() && !track.online_id.trim().is_empty() {
         let quality = crate::util::q_first(&q, &["quality", "level"]);
-        match st.online.url(&track.online_id, quality.trim()).await {
+        let reference = online_reference(&track.online_source, &track.online_id);
+        match st.online.url(&reference, quality.trim()).await {
             Ok(v) => {
                 if let Some(url) = v.get("url").and_then(|x| x.as_str()) {
                     if !url.trim().is_empty() {
@@ -361,6 +362,18 @@ pub async fn stream(
         // 浏览器/壳子会把「被声明成音频的文件」按内容再嗅一遍（t98）。
         Ok(resp) => envelope::no_sniff(resp),
         Err(e) => stream_error(e),
+    }
+}
+
+/// 在线层要 `源:id` 才会按「该源」解析并应用 LX 策略（`lxOnly` / `lxFirst`）；
+/// 只给裸 id 会走 `url_by_id`（逐原生源试，完全绕开 LX 脚本）。
+pub(super) fn online_reference(source: &str, id: &str) -> String {
+    let source = source.trim();
+    let id = id.trim();
+    if source.is_empty() || id.contains(':') {
+        id.to_string()
+    } else {
+        format!("{source}:{id}")
     }
 }
 
@@ -734,5 +747,14 @@ mod tests {
         for f in ["mp3", "aac", "m4a", "ogg", "opus", ""] {
             assert!(!is_lossless_format(f), "{f} 不应判无损");
         }
+    }
+
+    #[test]
+    fn online_reference_prefixes_source_for_lx_routing() {
+        // 虚拟曲目的 online_source + online_id 拼成 `源:id`，取链才会走
+        // `play_from`（尊重 lxOnly / lxFirst），而不是只试原生源的裸 id 路径。
+        assert_eq!(online_reference("netease", "12345"), "netease:12345");
+        assert_eq!(online_reference("", "12345"), "12345");
+        assert_eq!(online_reference("netease", "wy:12345"), "wy:12345");
     }
 }
