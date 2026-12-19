@@ -431,7 +431,7 @@ Rust 每首成本是常数，说明瓶颈在序列化而不在「找」）。
   这与旧文档「热路径两版持平」不同：本轮 node 确实更快一点。
   取舍变成：**首播/冷启动省 200 ms（14×）** vs **每次调用多 0.2 ms** —— 对「一次启动、多次播放」的桌面端，
   rquickjs 仍然更划算；对高频脚本搜索要按调用量算。
-* 注 1：`lx.search` 两版都返回 `items=0`，因为夹具脚本（`tools/verify/fixtures/lx_perfstub.js`）的 `search`
+* 注 1：`lx.search` 两版都返回 `items=0`，因为当轮夹具脚本（已从仓库移除）的 `search`
   返回形状未被引擎当曲目列表识别。**不影响计时**（脚本已装载、宿主已调用），但别拿它判断「搜索功能正常」。
 * 注 2：不进 `SY_ONLINE_DIRECT_ANY=1` 时 resolve/play 会 400（直链校验生效），不是 bug。
 * 注 3：rquickjs 把所有 LX 调用塞进**一条专用线程**（`REPLY_TIMEOUT=60 s`），
@@ -724,7 +724,6 @@ PERF|case=<名称>|p50=…|p95=…|p99=…|max=…|stdev=…|rss=…MB|cpu=…%|
 | `%TEMP%\tingyu-perf-t141-rust\perf-release.json` | **t141** 同夹具读路径闭环（Rust，1000 专辑 / 5 首 / n=30） |
 | `%TEMP%\tingyu-perf-t141-go\perf-go-t141.json` | **t141** 同夹具读路径闭环（Go，同一份夹具） |
 | `tools/verify/perf_probe.py` | 探针本体（纯标准库，`--help` 看全部开关） |
-| `tools/verify/fixtures/lx_perfstub.js` | LX 夹具脚本（musicUrl/lyric/search，含 deadlink 档） |
 
 > ⚠ **探针只在传了 `--json` 时落盘**（默认只打 stdout）。t141 的 boot/scan/ladder/online 四轮
 > 与 rquickjs 那轮是 stdout 采集，没有对应的 JSON —— 所以 §9 的每条命令现在都显式带 `--json`，

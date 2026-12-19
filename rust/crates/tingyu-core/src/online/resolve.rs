@@ -404,27 +404,58 @@ impl Resolver {
         if budget.remaining() <= MIN_WAVE_BUDGET {
             return Err(OnlineError::budget("预算用完，无法跨源兜底"));
         }
-        // 只按歌名搜：带上歌手会把「别的歌手唱的原曲」筛掉（原唱往往不是点歌的
-        // 这位），候选交给 cross_match_score 按标题/歌手/版本综合排。
-        let keyword = name.to_string();
-        let sreq = SearchRequest::new(&keyword)
-            .with_limit(24)
-            .with_quality(&req.quality);
+        // 同时用「歌名 歌手」和「歌名」各搜一轮再合并：
+        //  * 带歌手的查询把原唱顶到前面 —— 只搜「晴天」前 24 条全是翻唱/DJ 版，
+        //    「晴天 周杰伦」才搜得到周杰伦原版；
+        //  * 只搜歌名兜住原唱不在该源、或歌手字段写法不一致的情况。
+        let singer = req.singer.trim();
+        let mut keywords: Vec<String> = Vec::new();
+        if !singer.is_empty() {
+            keywords.push(format!("{name} {singer}"));
+        }
+        keywords.push(name.to_string());
         let cap = budget.remaining().min(CROSS_SEARCH_BUDGET);
-        let outcome = match tokio::time::timeout(
-            cap,
-            search::collect(&self.ctx, &self.registry, &sreq),
-        )
-        .await
-        {
-            Ok(Ok(o)) => o,
-            Ok(Err(e)) => return Err(e),
+        let sreqs: Vec<SearchRequest> = keywords
+            .iter()
+            .map(|kw| {
+                SearchRequest::new(kw)
+                    .with_limit(24)
+                    .with_quality(&req.quality)
+            })
+            .collect();
+        let futs = sreqs.iter().map(|sreq| {
+            search::collect(&self.ctx, &self.registry, sreq)
+        });
+        let results = match tokio::time::timeout(cap, futures::future::join_all(futs)).await {
+            Ok(list) => list,
             Err(_) => return Err(OnlineError::budget("跨源搜索超时")),
         };
+        let mut merged: Vec<Item> = Vec::new();
+        let mut seen: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        let mut last_search_err: Option<OnlineError> = None;
+        for res in results {
+            match res {
+                Ok(o) => {
+                    for item in o.items {
+                        if seen.insert((source_key(&item.source), item.id.clone())) {
+                            merged.push(item);
+                        }
+                    }
+                }
+                Err(e) => last_search_err = Some(e),
+            }
+        }
+        if merged.is_empty() {
+            if let Some(e) = last_search_err {
+                return Err(e);
+            }
+        }
 
         let orig_key = source_key(&req.source);
-        let mut ranked: Vec<(f64, Item)> = outcome
-            .items
+        // 原唱优先：同歌手且不是版本变体（DJ/伴奏/Live…）的候选严格排在最前，
+        // 只有这些全取不到链才轮到别的歌手的翻唱版本。
+        let mut ranked: Vec<(u8, f64, Item)> = merged
             .into_iter()
             .filter_map(|item| {
                 let key = source_key(&item.source);
@@ -433,13 +464,21 @@ impl Resolver {
                     return None;
                 }
                 let score = cross_match_score(&item, name, &req.singer)?;
-                Some((score, item))
+                let tier = match match_singer(&item.singer, singer) {
+                    Some(true) if !is_variant_name(&item.name) => 2,
+                    Some(true) => 1,
+                    _ => 0,
+                };
+                Some((tier, score, item))
             })
             .collect();
-        ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        ranked.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+        });
 
         let mut last_err: Option<OnlineError> = None;
-        for (_, item) in ranked.into_iter().take(CROSS_TRY_LIMIT) {
+        for (_, _, item) in ranked.into_iter().take(CROSS_TRY_LIMIT) {
             let remain = budget.remaining();
             if remain <= MIN_WAVE_BUDGET {
                 break;
@@ -460,24 +499,16 @@ impl Resolver {
             match self.play_uncached(&alt, &sub).await {
                 Ok(mut p) => {
                     p.fallback = true;
-                    p.note = if key == orig_key {
-                        format!(
-                            "{}原曲未取到，已换用同平台另一版本",
-                            source_label(&orig_key)
-                        )
-                    } else {
-                        format!(
-                            "{}未取到，已从{}换源",
-                            source_label(&orig_key),
-                            source_label(&key)
-                        )
-                    };
+                    let same_singer = match_singer(&item.singer, singer).unwrap_or(false);
+                    p.note = cross_note(&orig_key, &key, &item.singer, same_singer);
                     return Ok(p);
                 }
                 Err(e) => last_err = Some(e),
             }
         }
-        Err(last_err.unwrap_or_else(|| OnlineError::not_found("跨源没有匹配到同一首歌")))
+        Err(last_err
+            .or(last_search_err)
+            .unwrap_or_else(|| OnlineError::not_found("跨源没有匹配到同一首歌")))
     }
 
     /// `play` 的骨架：记忆 → 单飞 → 取链 → 回写记忆。
@@ -838,14 +869,7 @@ fn cross_match_score(item: &Item, name: &str, singer: &str) -> Option<f64> {
     if nt == nq {
         score += 0.15;
     }
-    let ns = matching::norm_match(singer);
-    if !ns.is_empty() {
-        let cs = matching::norm_match(&item.singer);
-        let same_singer = !cs.is_empty()
-            && (cs.contains(&ns)
-                || ns.contains(&cs)
-                || matching::char_coverage(&ns, &cs) >= 0.6
-                || matching::char_coverage(&cs, &ns) >= 0.6);
+    if let Some(same_singer) = match_singer(&item.singer, singer) {
         if same_singer {
             score += 0.1;
         } else {
@@ -861,6 +885,66 @@ fn cross_match_score(item: &Item, name: &str, singer: &str) -> Option<f64> {
         return None;
     }
     Some(score)
+}
+
+/// 候选歌手是否就是请求里的那位歌手。
+///
+/// 请求没写歌手时返回 `None`（无从比较）；否则返回 `Some(是否同一人)`。
+/// 多歌手字段（「周杰伦、方文山」）按包含 / 覆盖率判定。
+fn match_singer(cand: &str, want: &str) -> Option<bool> {
+    let ns = matching::norm_match(want);
+    if ns.is_empty() {
+        return None;
+    }
+    let cs = matching::norm_match(cand);
+    let same = !cs.is_empty()
+        && (cs.contains(&ns)
+            || ns.contains(&cs)
+            || matching::char_coverage(&ns, &cs) >= 0.6
+            || matching::char_coverage(&cs, &ns) >= 0.6);
+    Some(same)
+}
+
+/// 跨源兜底的提示文案：区分「取到原唱版本」与「只取到别歌手的版本」。
+fn cross_note(orig_key: &str, key: &str, singer: &str, same_singer: bool) -> String {
+    let who = singer.trim();
+    if same_singer {
+        if key == orig_key {
+            format!(
+                "{}原曲未取到，已换用同平台另一版本",
+                source_label(orig_key)
+            )
+        } else {
+            format!(
+                "{}未取到，已从{}换源（原唱版本）",
+                source_label(orig_key),
+                source_label(key)
+            )
+        }
+    } else if key == orig_key {
+        let who = if who.is_empty() {
+            "其他歌手".to_string()
+        } else {
+            format!("{} 的", who)
+        };
+        format!(
+            "{}原曲未取到，已换用同平台{}版本",
+            source_label(orig_key),
+            who
+        )
+    } else {
+        let who = if who.is_empty() {
+            String::new()
+        } else {
+            format!("（{}）", who)
+        };
+        format!(
+            "{}未取到，已从{}换源{}",
+            source_label(orig_key),
+            source_label(key),
+            who
+        )
+    }
 }
 
 /// 歌名里带「版本修饰」：DJ / remix / 伴奏 / 现场 / 翻唱 / 加速降调…
@@ -1248,5 +1332,123 @@ mod tests {
         let again = r.play(&req, &b).await.expect("第二次应命中记忆");
         assert_eq!(again.url, "https://example.invalid/a.mp3");
         assert!(again.fallback);
+    }
+
+    /// 假源：按搜索关键词返回不同命中，取链按 id 找对应歌曲。
+    struct KeywordFakeSource {
+        key: &'static str,
+        by_kw: Vec<(&'static str, Vec<tingyu_sources::Song>)>,
+    }
+
+    impl tingyu_sources::Source for KeywordFakeSource {
+        fn key(&self) -> &'static str {
+            self.key
+        }
+        fn label(&self) -> &'static str {
+            self.key
+        }
+        fn search<'a>(
+            &'a self,
+            _ctx: &'a Ctx,
+            keyword: &'a str,
+            _limit: usize,
+        ) -> tingyu_sources::BoxFut<
+            'a,
+            std::result::Result<Vec<tingyu_sources::Song>, tingyu_sources::SourceError>,
+        > {
+            let hit = self
+                .by_kw
+                .iter()
+                .find(|(k, _)| *k == keyword)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            Box::pin(async move { Ok(hit) })
+        }
+        fn resolve<'a>(
+            &'a self,
+            _ctx: &'a Ctx,
+            req: ResolveRequest<'a>,
+        ) -> tingyu_sources::BoxFut<
+            'a,
+            std::result::Result<tingyu_sources::Song, tingyu_sources::SourceError>,
+        > {
+            let id = req.id.to_string();
+            let song = self
+                .by_kw
+                .iter()
+                .flat_map(|(_, v)| v.iter())
+                .find(|s| s.id == id)
+                .cloned();
+            Box::pin(async move {
+                let mut s = song
+                    .ok_or_else(|| tingyu_sources::SourceError::not_found("没有这首歌"))?;
+                s.download_url = format!("https://example.invalid/{}.mp3", s.id);
+                Ok(s)
+            })
+        }
+    }
+
+    fn song(id: &str, name: &str, singer: &str) -> tingyu_sources::Song {
+        tingyu_sources::Song {
+            source: "kg".to_string(),
+            id: id.to_string(),
+            name: name.to_string(),
+            singer: singer.to_string(),
+            ext: "mp3".to_string(),
+            bitrate: 320_000,
+            duration_s: Some(269),
+            ..Default::default()
+        }
+    }
+
+    /// 跨源兜底同时搜「歌名 歌手」与「歌名」：原唱版本优先于翻唱版本。
+    #[tokio::test]
+    async fn cross_source_prefers_original_artist_over_cover() {
+        let c = ctx();
+        let wy: Arc<dyn tingyu_sources::Source> = Arc::new(FakeSource {
+            key: "wy",
+            fail_resolve: true,
+            hits: vec![],
+        });
+        let kg: Arc<dyn tingyu_sources::Source> = Arc::new(KeywordFakeSource {
+            key: "kg",
+            by_kw: vec![
+                ("晴天 周杰伦", vec![song("orig", "晴天", "周杰伦")]),
+                ("晴天", vec![song("cover", "晴天", "杨乐")]),
+            ],
+        });
+        let reg = Arc::new(Registry::with_sources(vec![wy, kg]));
+        let r = Resolver::new(c, reg);
+        let mut req = PlayRequest::new("wy", "186016", "晴天");
+        req.singer = "周杰伦".to_string();
+        let b = Budget::new(Duration::from_secs(10));
+        let p = r.play(&req, &b).await.expect("应跨源兜底成功");
+        assert_eq!(p.id, "orig", "应优先取原唱歌手版本：{p:?}");
+        assert_eq!(p.singer, "周杰伦");
+        assert!(p.note.contains("原唱版本"), "{}", p.note);
+    }
+
+    /// 只有别的歌手版本时仍可兜底，但提示里写明歌手，不冒充原唱。
+    #[tokio::test]
+    async fn cross_source_cover_note_names_artist() {
+        let c = ctx();
+        let wy: Arc<dyn tingyu_sources::Source> = Arc::new(FakeSource {
+            key: "wy",
+            fail_resolve: true,
+            hits: vec![],
+        });
+        let kg: Arc<dyn tingyu_sources::Source> = Arc::new(KeywordFakeSource {
+            key: "kg",
+            by_kw: vec![("晴天", vec![song("cover", "晴天", "杨乐")])],
+        });
+        let reg = Arc::new(Registry::with_sources(vec![wy, kg]));
+        let r = Resolver::new(c, reg);
+        let mut req = PlayRequest::new("wy", "186016", "晴天");
+        req.singer = "周杰伦".to_string();
+        let b = Budget::new(Duration::from_secs(10));
+        let p = r.play(&req, &b).await.expect("应跨源兜底成功");
+        assert_eq!(p.id, "cover");
+        assert!(p.note.contains("杨乐"), "{}", p.note);
+        assert!(!p.note.contains("原唱版本"), "{}", p.note);
     }
 }

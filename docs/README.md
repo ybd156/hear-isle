@@ -24,7 +24,6 @@
 | `reference/go-era/` | Go 时代：`code-map.md`、`DESIGN.md`、`musicdl-sources.md`、`ONLINE-DIRECT-*` 三篇、`rust-parity-matrix.md`（Go↔Rust 逐项对照）、`go-tree-removal.md`（删树核验与留证）、`api-surface-decisions.md` |
 | `reference/api-routes.csv` | Go 路由 × handler × 响应体快照（122 条，由 `tingyu/api.go` 机械提取） |
 | `reference/fnos-app/` | 飞牛官方客户端（`kuilei0926/FeiNiuMusic`，Dart）源码副本，`fnos.md` 的规格来源 |
-| `samples/lx/` | LX 脚本样例：`sample.js`（假源，不联网）、`sample-http.js`（`lx.request` 链路探针） |
 
 ## Go 树快照怎么取
 

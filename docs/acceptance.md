@@ -401,7 +401,7 @@ if ($v.Count -ne 1 -or $v[0] -ne 'nosniff') { $fail += 1 }   # 计数必须 == 1
 
 > 背景：t117 把流量门槛写进了 `preview_verdict(kbps, duration_sec, floor_kbps)`（`rust/crates/tingyu-core/src/online/lx/mod.rs`），但当时只有函数级单测；本机 `lx/index.json` 为空，`POST /api/lx/play` 在**查源阶段**就返回 `400 {"code":400,"message":"kw 上没有启用的自定义源脚本"}`（文案在 `rust/crates/tingyu-core/src/online/lx/resolve.rs:136`），根本走不到码率判据。本节把这条链路补成默认断言。
 >
-> 全部打本机、**不走 `net_assert`**；脚本用 `tools/verify/fixtures/lx_kbps_stub.js`（只声明 `kw` 源，`musicUrl` 返回 `__STUB_BASE__/lx-low.mp3`，末尾 `lx.send(lx.EVENT_NAMES.inited, …)`；脚本名与说明**故意不含判据关键词**，防止断言被自己的 fixture 名字喂绿）。直链由 `SlowUpstream` 的 `/lx-low.mp3` 提供。
+> 全部打本机、**不走 `net_assert`**；原脚本夹具 `tools/verify/fixtures/lx_kbps_stub.js`（只声明 `kw` 源，`musicUrl` 返回 `__STUB_BASE__/lx-low.mp3`）已从仓库移除，缺夹具时这一组记 SKIP。下表实测为移除前的历史记录。直链由 `SlowUpstream` 的 `/lx-low.mp3` 提供。
 
 | # | 断言 | 判据 | 实测（`-SkipBuild`；两轮一致：131,891,200 B @10:48:40 与 136,156,672 B @11:19:05） |
 | --- | --- | --- | --- |

@@ -319,25 +319,20 @@ node host.mjs <script? 可省> --serve --port <port> --host 127.0.0.1
 
 ## 11. 自测样例
 
-| 文件 | 用途 |
-|---|---|
-| `docs/samples/lx/sample.js` | 假源 `tx`，不联网，只验证协议往返（固定 LRC + `https://example.com/test.mp3`） |
-| `docs/samples/lx/sample-http.js` | 源 `kw`，用 `lx.request` 真打 `httpbin.org`（失败退 `music.163.com/api/search/get`），验证回调、超时与"全失败"的错误路径 |
+仓库不再附带 LX 脚本样例 / 夹具脚本（`docs/samples/lx/` 已移除）。自备一个按 LX 协议实现 `musicUrl` / `lyric` / `pic` 的脚本即可做协议往返：
 
 跑法（任选）：
 
 ```bash
 # CLI：只列声明
-node host.mjs --script ../../docs/samples/lx/sample.js --list
+node host.mjs --script <SCRIPT.js> --list
 # CLI：取直链
-node host.mjs --script ../../docs/samples/lx/sample.js --source tx --action musicUrl --quality 128k
+node host.mjs --script <SCRIPT.js> --source tx --action musicUrl --quality 128k
 # --serve：起服务后 curl
 node host.mjs --serve --port 0 --host 127.0.0.1
 curl -s -X POST http://127.0.0.1:<port>/invoke -H 'content-type: application/json' \
-  -d '{"script":"<abs>/docs/samples/lx/sample.js","source":"tx","action":"musicUrl","quality":"128k","info":{}}'
+  -d '{"script":"<abs>/<SCRIPT.js>","source":"tx","action":"musicUrl","quality":"128k","info":{}}'
 ```
-
-这两个文件是**样例/夹具**，不是可用音源：`sample.js` 只回固定字符串，`sample-http.js` 只是链路探针。
 
 ---
 

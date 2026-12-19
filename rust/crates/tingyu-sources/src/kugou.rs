@@ -21,6 +21,9 @@ use crate::{
 };
 
 pub const SEARCH_API: &str = "https://songsearch.kugou.com/song_search_v2";
+/// 移动端搜索（v3）：`songsearch v2` 已对多数关键词返回空列表（`total:0, lists:[]`），
+/// 搜索先走这个端点，返回字段在 `data.info[]`。
+pub const SEARCH_MOBILE_API: &str = "http://mobilecdn.kugou.com/api/v3/search/song";
 pub const LYRIC_SEARCH_API: &str = "https://krcs.kugou.com/search";
 pub const LYRIC_DOWNLOAD_API: &str = "https://lyrics.kugou.com/download";
 pub const TRACKER_API: &str = "http://trackercdn.kugou.com/i/v2/";
@@ -215,6 +218,59 @@ pub fn search_rows(data: &Value) -> Vec<KugouRow> {
                 },
                 240,
             ),
+        });
+    }
+    out
+}
+
+/// 解析移动端 v3 搜索响应（`data.info[]`）。
+///
+/// 行字段：`hash`（128k 音频 hash）、`songname`、`singername`、`album_name`、
+/// `duration`（秒）、`extname`、`filename`（「歌手 - 歌名」）、
+/// `trans_param.union_cover`（`http://imge.kugou.com/stdmusic/{size}/...jpg`）。
+pub fn search_rows_mobile(data: &Value) -> Vec<KugouRow> {
+    let infos = data
+        .get("data")
+        .and_then(|d| d.get("info"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for row in infos {
+        let hash = str_of(row.get("hash"));
+        if hash.is_empty() {
+            continue;
+        }
+        let filename = str_of(row.get("filename"));
+        let mut ext = str_of(row.get("extname"))
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        if ext.is_empty() {
+            ext = ext_of_filename(&filename);
+        }
+        if ext.is_empty() {
+            ext = "mp3".to_string();
+        }
+        let name = {
+            let n = str_of(row.get("songname"));
+            if n.is_empty() {
+                split_filename(&filename).0
+            } else {
+                n
+            }
+        };
+        let cover = cover_sized(
+            &str_of(row.get("trans_param").and_then(|t| t.get("union_cover"))),
+            240,
+        );
+        out.push(KugouRow {
+            hash,
+            name,
+            singer: str_of(row.get("singername")),
+            album: str_of(row.get("album_name")),
+            duration_s: int_of(row.get("duration")) as u32,
+            ext,
+            cover,
         });
     }
     out
@@ -432,6 +488,29 @@ impl Source for Kugou {
                 return Ok(Vec::new());
             }
             let want = limit.clamp(1, 50);
+            // ① 移动端 v3 搜索：结果更全（含版权下架后的原版曲目），先走它。
+            let mobile = self
+                .client
+                .get(SEARCH_MOBILE_API)
+                .query(&[
+                    ("format", "json".to_string()),
+                    ("keyword", kw.to_string()),
+                    ("page", "1".to_string()),
+                    ("pagesize", want.to_string()),
+                    ("showtype", "1".to_string()),
+                ])
+                .headers(self.headers())
+                .timeout(Duration::from_secs(8))
+                .send()
+                .await;
+            if let Ok(resp) = mobile {
+                let data: Value = resp.json().await.unwrap_or(Value::Null);
+                let rows = search_rows_mobile(&data);
+                if !rows.is_empty() {
+                    return Ok(rows.iter().take(want).map(song_from_row).collect());
+                }
+            }
+            // ② 旧版 songsearch v2 兜底。
             let resp = self
                 .client
                 .get(SEARCH_API)
@@ -927,6 +1006,29 @@ mod tests {
     fn search_rows_handles_missing_data() {
         assert!(search_rows(&serde_json::json!({})).is_empty());
         assert!(search_rows(&serde_json::json!({"data": {}})).is_empty());
+    }
+
+    #[test]
+    fn search_rows_mobile_maps_fields() {
+        let data = serde_json::json!({"data": {"info": [{
+            "hash": "b3a52a7a958bf0aed0ebfba2e9a818b7",
+            "songname": "晴天",
+            "singername": "周杰伦",
+            "album_name": "叶惠美",
+            "duration": 269,
+            "extname": "mp3",
+            "filename": "周杰伦 - 晴天",
+            "trans_param": {"union_cover": "http://imge.kugou.com/stdmusic/{size}/x.jpg"}
+        }, {"songname": "无 hash"}]}});
+        let rows = search_rows_mobile(&data);
+        assert_eq!(rows.len(), 1, "无 hash 的行要跳过");
+        assert_eq!(rows[0].hash, "b3a52a7a958bf0aed0ebfba2e9a818b7");
+        assert_eq!(rows[0].name, "晴天");
+        assert_eq!(rows[0].singer, "周杰伦");
+        assert_eq!(rows[0].album, "叶惠美");
+        assert_eq!(rows[0].duration_s, 269);
+        assert_eq!(rows[0].ext, "mp3");
+        assert_eq!(rows[0].cover, "http://imge.kugou.com/stdmusic/240/x.jpg");
     }
 
     #[test]
