@@ -1128,3 +1128,140 @@
   justify-content: center;
   margin-top: 12px;
 }
+
+/* ---- t13：歌单卡片（整卡跳详情 + 收藏/保存）、用户空间头部 ---- */
+.oas .oas-card.oas-plcard {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  padding: 0;
+}
+
+.oas .oas-card-link {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 8px;
+  color: inherit;
+  text-decoration: none;
+}
+
+.oas .oas-card-link:hover {
+  text-decoration: none;
+}
+
+.oas .oas-card-link:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: -2px;
+  border-radius: var(--r-md);
+}
+
+.oas .oas-plcard-acts {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 8px 8px;
+}
+
+.oas .oas-mini-act {
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--content-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.oas .oas-mini-act:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.oas .oas-mini-act:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.oas .oas-user-space {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.oas .oas-user-space .oas-user-head {
+  flex-wrap: nowrap;
+  align-items: center;
+  margin-bottom: 0;
+}
+
+.oas .oas-user-avatar {
+  flex: 0 0 48px;
+  width: 48px;
+  height: 48px;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--surface-sunken);
+  overflow: hidden;
+}
+
+.oas .oas-user-avatar img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.oas .oas-user-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.oas .oas-user-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.oas .oas-user-name {
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--content);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.oas .oas-user-sign {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--content-secondary);
+  overflow-wrap: anywhere;
+}
+
+.oas .oas-user-meta {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--content-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.oas .oas-user-pager {
+  padding-top: 2px;
+}

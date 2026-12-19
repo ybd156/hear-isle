@@ -28,6 +28,12 @@ use crate::{
 };
 use crate::{SearchResult, SUPPORTED_KEYS};
 
+/// 单个在线源一次搜索的硬超时（秒）。
+///
+/// 不管 `search_budget` 配成多少（默认 20s），每个源从开始执行到返回最多 8s；
+/// 到点按 `Budget` 错误记账（不计入源冷却），其余源照常返回。
+pub const SOURCE_SEARCH_TIMEOUT_SECS: f64 = 8.0;
+
 /// 一次搜索的入参。
 #[derive(Debug, Clone, Default)]
 pub struct SearchOptions {
@@ -263,8 +269,14 @@ async fn run_one(
     }
 
     let timer = metrics::Timer::start();
-    let outcome =
-        crate::budget::within(budget, key, source.search_page(ctx, keyword, limit, offset)).await;
+    // 单源硬超时 8s：与总预算取更紧的那个；某一家卡住不再拖住整次搜索。
+    let outcome = crate::budget::within_cap(
+        budget,
+        Duration::from_secs_f64(SOURCE_SEARCH_TIMEOUT_SECS),
+        key,
+        source.search_page(ctx, keyword, limit, offset),
+    )
+    .await;
     timer.observe_search_source(key);
 
     match outcome {
@@ -326,6 +338,7 @@ pub async fn search_multi(
         });
     }
 
+    let request_started = Instant::now();
     let timer = metrics::Timer::start();
     let budget = Arc::new(Budget::new(Duration::from_secs_f64(
         ctx.cfg.search_budget.max(1.0),
@@ -369,7 +382,35 @@ pub async fn search_multi(
 
     let mut events: Vec<SearchEvent> = Vec::new();
     let mut songs_all: Vec<Song> = Vec::new();
-    while let Some(joined) = set.join_next().await {
+    // 总预算硬截止：到点取消整棵预算树并中止仍在跑的任务，不让单源超时叠加。
+    let deadline = request_started + Duration::from_secs_f64(ctx.cfg.search_budget.max(1.0));
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            budget.cancel();
+            errors.push(SourceErrorInfo {
+                source: "budget".to_string(),
+                error: format!("搜索总预算耗尽（{}s），已取消未完成的源", ctx.cfg.search_budget),
+                kind: Some(ErrorKind::Budget.as_str().to_string()),
+            });
+            break;
+        }
+        let joined = match tokio::time::timeout(left, set.join_next()).await {
+            Ok(Some(joined)) => joined,
+            Ok(None) => break,
+            Err(_) => {
+                budget.cancel();
+                errors.push(SourceErrorInfo {
+                    source: "budget".to_string(),
+                    error: format!(
+                        "搜索总预算耗尽（{}s），已取消未完成的源",
+                        ctx.cfg.search_budget
+                    ),
+                    kind: Some(ErrorKind::Budget.as_str().to_string()),
+                });
+                break;
+            }
+        };
         match joined {
             Ok((key, songs, items, err, ms)) => {
                 songs_all.extend(songs);
@@ -398,6 +439,8 @@ pub async fn search_multi(
             }
         }
     }
+    set.abort_all();
+    while set.join_next().await.is_some() {}
 
     let elapsed = timer.observe_search_total();
     events.push(SearchEvent::Done {

@@ -87,6 +87,146 @@ pub fn ls_del(k: &str) {
     }
 }
 
+// ------------------------------------------------------------ 用户相关缓存清理
+
+/// 用户相关的 localStorage 键标记（t16）：换账号 / 退出登录时必须清掉，
+/// 否则同一浏览器换个人登录会看到上一个人的队列、历史与搜索记录。
+///
+/// 用「包含」而不是仅精确匹配：在线页搜索历史由 t13 改为按用户加前缀
+/// （如 `alice:ty_online_hist` / `u_alice_ty_online_hist` 等），这里一并兜住；
+/// 设备级偏好（主题/字号/音量/歌词偏移等）不在此列，保持不动。
+pub const USER_SCOPED_LS_MARKERS: &[&str] = &[
+    "ty_player_state", // 播放队列 / 当前曲 / 进度 / 模式持久化（persist.rs）
+    "ty_search_hist",  // 曲库搜索历史（search_hist.rs）
+    "ty_online_hist",  // 在线曲目搜索历史（views/online.rs，含按用户前缀的变体）
+    "ty_online_pl_hist", // 在线歌单搜索历史
+];
+
+/// sessionStorage 里带用户上下文的一次性键：登录/退出时一并清掉。
+pub const USER_SCOPED_SS_KEYS: &[&str] = &[
+    "ty_online_q", // 在线搜索关键词
+    "ty_now_from", // 「正在播放」来源页
+];
+
+/// 判断一个 localStorage 键是否属于「用户相关、换账号必须清理」的一类。
+/// 纯函数，宿主单测可直接验证。
+pub fn is_user_scoped_ls_key(k: &str) -> bool {
+    USER_SCOPED_LS_MARKERS.iter().any(|m| k.contains(m))
+        || k.starts_with("ty_user_")
+        || k.starts_with("ty_user:")
+}
+
+/// 从给定键列表里挑出需要清理的用户相关键（纯函数，便于单测）。
+pub fn pick_user_scoped_ls_keys(keys: &[String]) -> Vec<String> {
+    keys.iter().filter(|k| is_user_scoped_ls_key(k)).cloned().collect()
+}
+
+/// 清理所有用户相关的本地存储（localStorage 用户键 + 用户上下文 sessionStorage）。
+///
+/// 注意：**不动 `ty_token`**（登录成功时 token 已先写入）与 `ty_login_target`
+/// （登录成功路径会先 `take_login_target()` 取走再跳转）。
+/// 模块级 `thread_local!` 缓存由调用方随后整页重载归零。
+pub fn clear_user_storage() {
+    if let Some(s) = store() {
+        let n = s.length().unwrap_or(0);
+        let mut keys: Vec<String> = Vec::new();
+        for i in 0..n {
+            if let Ok(Some(k)) = s.key(i) {
+                keys.push(k);
+            }
+        }
+        for k in pick_user_scoped_ls_keys(&keys) {
+            let _ = s.remove_item(&k);
+        }
+    }
+    for k in USER_SCOPED_SS_KEYS {
+        ss_del(k);
+    }
+}
+
+/// 整页重载到指定 hash 路由（t16）：先改 hash 再 reload，
+/// 让所有模块级 `thread_local!` 缓存（歌单详情 / 榜单 / 在线搜索 / 播放器预取等）
+/// 随页面上下文彻底归零，避免跨账号残留。
+///
+/// 用 `history.replaceState` 改 hash（不触发 hashchange 与额外历史记录），
+/// 再 `location.reload()`；调用前必须先把 token 写入（或删除）完毕。
+pub fn reload_to(hash: &str) {
+    let w = win();
+    let h = hash.trim_start_matches('#');
+    if let Ok(history) = w.history() {
+        let _ = history.replace_state_with_url(
+            &wasm_bindgen::JsValue::NULL,
+            "",
+            Some(&format!("#{h}")),
+        );
+    }
+    let _ = w.location().reload();
+}
+
+#[cfg(test)]
+mod user_storage_tests {
+    use super::*;
+
+    #[test]
+    fn user_scoped_keys_are_selected() {
+        assert!(is_user_scoped_ls_key("ty_player_state_v1"));
+        assert!(is_user_scoped_ls_key("ty_search_hist"));
+        assert!(is_user_scoped_ls_key("ty_online_hist"));
+        assert!(is_user_scoped_ls_key("ty_online_pl_hist"));
+        // t13 按用户加前缀后的变体也应命中
+        assert!(is_user_scoped_ls_key("alice:ty_online_hist"));
+        assert!(is_user_scoped_ls_key("ty_online_hist:alice"));
+        assert!(is_user_scoped_ls_key("ty_user_alice"));
+        assert!(is_user_scoped_ls_key("ty_user:alice:recent"));
+    }
+
+    #[test]
+    fn device_and_auth_keys_are_kept() {
+        for k in [
+            "ty_token",
+            "ty_volume",
+            "ty_theme",
+            "ty_fontsize",
+            "ty_accent",
+            "ty_density",
+            "ty_lyric_offset",
+            "ty_mode",
+            "ty_rate",
+            "ty_sleep",
+            "ty_ly_font",
+            "ty_page_size2",
+            "ty_motion",
+            "ty_login_target",
+        ] {
+            assert!(!is_user_scoped_ls_key(k), "{k} 不应被清理");
+        }
+    }
+
+    #[test]
+    fn pick_filters_mixed_key_list() {
+        let keys: Vec<String> = [
+            "ty_token",
+            "ty_player_state_v1",
+            "ty_theme",
+            "bob:ty_online_hist",
+            "ty_volume",
+            "ty_online_pl_hist",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let picked = pick_user_scoped_ls_keys(&keys);
+        assert_eq!(
+            picked,
+            vec![
+                "ty_player_state_v1".to_string(),
+                "bob:ty_online_hist".to_string(),
+                "ty_online_pl_hist".to_string(),
+            ]
+        );
+    }
+}
+
 // ------------------------------------------------------------ sessionStorage
 
 fn sstore() -> Option<web_sys::Storage> {

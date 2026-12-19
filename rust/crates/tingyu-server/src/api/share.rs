@@ -530,6 +530,7 @@ mod tests {
         h.st.db.upsert_track(t);
 
         let s = h.st.shares.create(
+            "tester".to_string(),
             vec!["trk-1".to_string()],
             String::new(),
             "我的分享 <b>".to_string(),
@@ -571,7 +572,13 @@ mod tests {
         let s = h
             .st
             .shares
-            .create(vec!["missing-track-id".to_string()], String::new(), String::new(), 7);
+            .create(
+                "tester".to_string(),
+                vec!["missing-track-id".to_string()],
+                String::new(),
+                String::new(),
+                7,
+            );
         let (status, html) = h.get(&format!("/s/{}", s.token)).await;
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains("分享的内容已从曲库移除"));

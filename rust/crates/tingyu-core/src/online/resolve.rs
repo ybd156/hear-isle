@@ -30,6 +30,11 @@ use crate::online::LruTtl;
 pub const DEFAULT_COOLDOWN: Duration = Duration::from_secs(300);
 /// 整首 `Playable` 的记忆容量（15 分钟 TTL，见 [`LINK_MEMO_TTL`]）。
 pub const PLAY_MEMO_CAP: usize = 1024;
+/// 单次取链（`Resolver::play`，含主源 + 跨源兜底）的硬上限。
+///
+/// 调用方给的 `Budget` 可能更大（例如旧的 60s），子阶段也可能各自把预算用满；
+/// 这里兜一层墙钟超时，保证失败/慢源最多等这么久就带明确文案返回。
+pub const RESOLVE_HARD_LIMIT: Duration = Duration::from_secs(45);
 /// 廉价阶段（前 `cheap_top` 个脚本）的预算上限：快速出结果，失败再由全量补位。
 ///
 /// 需不小于单脚本超时（8s），否则廉价阶段超时的脚本会带着冷却进入全量阶段、
@@ -43,6 +48,10 @@ const CROSS_SEARCH_BUDGET: Duration = Duration::from_secs(8);
 const CROSS_TRY_LIMIT: usize = 3;
 /// 跨源兜底：单条候选的取链预算上限。
 const CROSS_TRY_BUDGET: Duration = Duration::from_secs(12);
+/// 取词：按 id 精确取词的阶段上限。整条取词链仍受调用方 `Budget` 约束，
+/// 这里只是把「按 id」阶段截短，给按歌名 + 歌手兜底留出剩余预算（两段
+/// 共用同一个预算，不会叠加超时）。
+const LYRIC_ID_PHASE_CAP: Duration = Duration::from_secs(6);
 
 /// 取链请求。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -487,6 +496,34 @@ impl Resolver {
         if req.is_empty() {
             return Err(OnlineError::validation("在线曲目缺少 source 或 id"));
         }
+        self.play_with_limit(req, budget, RESOLVE_HARD_LIMIT).await
+    }
+
+    /// [`Self::play`] 的硬上限实现；`hard_limit` 单独传参便于单测缩短等待。
+    async fn play_with_limit(
+        &self,
+        req: &PlayRequest,
+        budget: &Budget,
+        hard_limit: Duration,
+    ) -> OnlineResult<Playable> {
+        if req.is_empty() {
+            return Err(OnlineError::validation("在线曲目缺少 source 或 id"));
+        }
+        // 整次取链硬上限：主源与跨源兜底共用同一份墙钟预算，到点即停，
+        // 不再让「cheap 10s + 全量 20s + 跨源每候选 12s」叠成用户干等一两分钟。
+        let cap = budget.remaining().min(hard_limit);
+        match tokio::time::timeout(cap, self.play_inner(req, budget)).await {
+            Ok(result) => result,
+            Err(_) => Err(OnlineError::budget(format!(
+                "取链超时（已等 {}s，达到单次取链总时长上限 {}s），已停止继续尝试",
+                cap.as_secs(),
+                hard_limit.as_secs()
+            ))),
+        }
+    }
+
+    /// [`Self::play`] 的实际取链流程；墙钟硬上限由外层 `play` 负责。
+    async fn play_inner(&self, req: &PlayRequest, budget: &Budget) -> OnlineResult<Playable> {
         let warm_key = self.warm_key_of(&req.source, &req.id);
         let prewarmed = self
             .warmed
@@ -1045,7 +1082,11 @@ impl Resolver {
         if !id.is_empty() {
             if let Some(src) = self.registry.get(source) {
                 let label = format!("lyric:{source}:id");
-                if let Ok(text) = within_budget(budget, &label, src.lyric_by_id(&self.ctx, id)).await
+                // 子预算与父预算共享 deadline / 取消旗标，最多再花 `LYRIC_ID_PHASE_CAP`：
+                // 按 id 查词慢或挂起时，剩余时间仍够按歌名兜底一次。
+                let id_budget = budget.shrink(LYRIC_ID_PHASE_CAP);
+                if let Ok(text) =
+                    within_budget(&id_budget, &label, src.lyric_by_id(&self.ctx, id)).await
                 {
                     if !text.trim().is_empty() {
                         return Ok(text);
@@ -1071,7 +1112,7 @@ impl Resolver {
         let label = format!("lyric:{source}");
         let text = within_budget(budget, &label, src.lyric(&self.ctx, name, singer)).await?;
         if text.trim().is_empty() {
-            return Err(OnlineError::not_found("歌词为空"));
+            return Err(OnlineError::not_found("该版本没有歌词"));
         }
         Ok(text)
     }
@@ -1921,5 +1962,77 @@ mod tests {
             .expect("预热 2");
         assert_eq!(r.warm_plan(&queue, 0), vec![WarmKey::new("wy", "3")]);
         assert_eq!(r.warm_stats().planned, 3);
+    }
+
+    struct SlowSource {
+        delay: Duration,
+    }
+
+    impl tingyu_sources::Source for SlowSource {
+        fn key(&self) -> &'static str {
+            "wy"
+        }
+        fn label(&self) -> &'static str {
+            "wy"
+        }
+        fn search<'a>(
+            &'a self,
+            _ctx: &'a Ctx,
+            _keyword: &'a str,
+            _limit: usize,
+        ) -> tingyu_sources::BoxFut<
+            'a,
+            std::result::Result<Vec<tingyu_sources::Song>, tingyu_sources::SourceError>,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn resolve<'a>(
+            &'a self,
+            _ctx: &'a Ctx,
+            req: ResolveRequest<'a>,
+        ) -> tingyu_sources::BoxFut<
+            'a,
+            std::result::Result<tingyu_sources::Song, tingyu_sources::SourceError>,
+        > {
+            let delay = self.delay;
+            let id = req.id.to_string();
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok(tingyu_sources::Song {
+                    source: "wy".to_string(),
+                    id,
+                    name: "慢歌".to_string(),
+                    singer: "某人".to_string(),
+                    download_url: "https://example.invalid/slow.mp3".to_string(),
+                    ext: "mp3".to_string(),
+                    bitrate: 320_000,
+                    ..Default::default()
+                })
+            })
+        }
+    }
+
+    /// 整次取链的墙钟硬上限：慢源超过上限立即停下并返回明确的超时文案，
+    /// 不跟着调用方给的更长预算（或子阶段叠加预算）一直等。
+    #[tokio::test]
+    async fn play_hard_limit_stops_slow_source_with_budget_error() {
+        let wy: Arc<dyn tingyu_sources::Source> = Arc::new(SlowSource {
+            delay: Duration::from_millis(600),
+        });
+        let r = Resolver::new(ctx(), Arc::new(Registry::with_sources(vec![wy])));
+        let req = PlayRequest::new("wy", "1", "慢歌");
+        let b = Budget::new(Duration::from_secs(10));
+        let started = std::time::Instant::now();
+        let err = r
+            .play_with_limit(&req, &b, Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrKind::Budget, "{err}");
+        assert!(err.message().contains("取链超时"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "硬上限到点应立即返回：{:?}",
+            started.elapsed()
+        );
     }
 }

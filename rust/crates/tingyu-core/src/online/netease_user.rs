@@ -4,12 +4,53 @@
 //! 可用：网易云走源层的 `playlist_tracks_page`（按 `trackIds` 切片后分批
 //! `song/detail` 补详情，不再被 1000 首截断），其余源回退为整单取回后本地切片。
 
+use std::time::Duration;
+
 use tingyu_sources::{
-    Playlist, PlaylistTrack, PlaylistTracksPage, UserPlaylistPage, UserSearchPage, KEY_WY,
+    ErrorKind, Playlist, PlaylistTrack, PlaylistTracksPage, UserPlaylistPage, UserSearchPage,
+    KEY_WY,
 };
 
 use crate::online::error::{OnlineError, OnlineResult};
 use crate::online::Online;
+
+/// 用户搜索 / 用户歌单的硬超时：源层请求卡住时，接口最多等这么久就返回兜底空页。
+pub const USER_API_TIMEOUT: Duration = Duration::from_secs(10);
+/// 歌单曲目分页的硬超时（一页最多 500 首，需要多批 song/detail 补齐）。
+pub const PLAYLIST_PAGE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 上游超时/网络/5xx/解析类失败可以降级为空页；参数错、未知源等照常抛出。
+fn degradable(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::Network
+            | ErrorKind::Upstream(_)
+            | ErrorKind::Parse
+            | ErrorKind::Budget
+            | ErrorKind::Io
+    )
+}
+
+/// 兜底空用户搜索页（正确回显 limit/offset，total=0、has_more=false）。
+pub fn empty_user_search_page(limit: usize, offset: usize) -> UserSearchPage {
+    UserSearchPage {
+        items: Vec::new(),
+        total: 0,
+        limit,
+        offset,
+        has_more: false,
+    }
+}
+
+/// 兜底空用户歌单页。
+pub fn empty_user_playlist_page(limit: usize, offset: usize) -> UserPlaylistPage {
+    UserPlaylistPage {
+        items: Vec::new(),
+        more: false,
+        limit,
+        offset,
+    }
+}
 
 /// 用户搜索默认/最大单页条数。
 pub const USER_SEARCH_DEFAULT_LIMIT: usize = 20;
@@ -45,10 +86,17 @@ pub async fn search_users(
         .registry
         .get(KEY_WY)
         .ok_or_else(|| OnlineError::not_found("未知在线音源：wy"))?;
-    let page = src
-        .search_users(&online.ctx, kw, limit, offset)
-        .await
-        .map_err(OnlineError::from)?;
+    let page = match tokio::time::timeout(
+        USER_API_TIMEOUT,
+        src.search_users(&online.ctx, kw, limit, offset),
+    )
+    .await
+    {
+        Ok(Ok(page)) => page,
+        Ok(Err(e)) if degradable(e.kind()) => empty_user_search_page(limit, offset),
+        Ok(Err(e)) => return Err(OnlineError::from(e)),
+        Err(_) => empty_user_search_page(limit, offset),
+    };
     Ok(page)
 }
 
@@ -68,10 +116,17 @@ pub async fn user_playlists(
         .registry
         .get(KEY_WY)
         .ok_or_else(|| OnlineError::not_found("未知在线音源：wy"))?;
-    let page = src
-        .user_playlists(&online.ctx, uid, limit, offset)
-        .await
-        .map_err(OnlineError::from)?;
+    let page = match tokio::time::timeout(
+        USER_API_TIMEOUT,
+        src.user_playlists(&online.ctx, uid, limit, offset),
+    )
+    .await
+    {
+        Ok(Ok(page)) => page,
+        Ok(Err(e)) if degradable(e.kind()) => empty_user_playlist_page(limit, offset),
+        Ok(Err(e)) => return Err(OnlineError::from(e)),
+        Err(_) => empty_user_playlist_page(limit, offset),
+    };
     Ok(page)
 }
 
@@ -121,19 +176,28 @@ pub async fn playlist_tracks_page(
         .registry
         .get(source)
         .ok_or_else(|| OnlineError::not_found(format!("未知在线音源：{source}")))?;
-    match src
-        .playlist_tracks_page(&online.ctx, id, limit, offset)
-        .await
-    {
-        Ok(mut page) => {
-            page.source = source.to_string();
-            Ok(page)
+    let fut = async {
+        match src
+            .playlist_tracks_page(&online.ctx, id, limit, offset)
+            .await
+        {
+            Ok(mut page) => {
+                page.source = source.to_string();
+                Ok(page)
+            }
+            Err(e) if e.kind() == tingyu_sources::ErrorKind::Unsupported => {
+                let pl = src.playlist(&online.ctx, id).await.map_err(OnlineError::from)?;
+                Ok(slice_playlist(source, id, pl, limit, offset))
+            }
+            Err(e) => Err(OnlineError::from(e)),
         }
-        Err(e) if e.kind() == tingyu_sources::ErrorKind::Unsupported => {
-            let pl = src.playlist(&online.ctx, id).await.map_err(OnlineError::from)?;
-            Ok(slice_playlist(source, id, pl, limit, offset))
-        }
-        Err(e) => Err(OnlineError::from(e)),
+    };
+    match tokio::time::timeout(PLAYLIST_PAGE_TIMEOUT, fut).await {
+        Ok(result) => result,
+        Err(_) => Err(OnlineError::budget(format!(
+            "歌单曲目加载超时（{}s），请稍后重试",
+            PLAYLIST_PAGE_TIMEOUT.as_secs()
+        ))),
     }
 }
 
@@ -189,5 +253,37 @@ mod tests {
         let p = slice_playlist("kw", "9", pl, 10, 99);
         assert!(p.items.is_empty());
         assert!(!p.has_more);
+    }
+
+    #[test]
+    fn empty_pages_echo_limit_and_offset() {
+        let s = empty_user_search_page(20, 40);
+        assert!(s.items.is_empty());
+        assert_eq!(s.total, 0);
+        assert!(!s.has_more);
+        assert_eq!((s.limit, s.offset), (20, 40));
+        let p = empty_user_playlist_page(30, 60);
+        assert!(p.items.is_empty());
+        assert!(!p.more);
+        assert_eq!((p.limit, p.offset), (30, 60));
+    }
+
+    #[test]
+    fn degradable_covers_upstream_timeouts_but_not_validation() {
+        assert!(degradable(ErrorKind::Network));
+        assert!(degradable(ErrorKind::Upstream(503)));
+        assert!(degradable(ErrorKind::Upstream(429)));
+        assert!(degradable(ErrorKind::Parse));
+        assert!(degradable(ErrorKind::Budget));
+        assert!(degradable(ErrorKind::Io));
+        assert!(!degradable(ErrorKind::Validation));
+        assert!(!degradable(ErrorKind::Unsupported));
+        assert!(!degradable(ErrorKind::NotFound));
+    }
+
+    #[test]
+    fn timeout_constants_are_short_and_ordered() {
+        assert_eq!(USER_API_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(PLAYLIST_PAGE_TIMEOUT, Duration::from_secs(15));
     }
 }

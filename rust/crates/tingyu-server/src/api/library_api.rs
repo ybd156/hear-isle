@@ -87,7 +87,8 @@ pub async fn delete_album(
     Query(q): Query<HashMap<String, String>>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
+    // 曲库是所有人共享的：删专辑/删文件是管理员级操作。
+    admin(&st, &headers, &method, &q)?;
     let id = id.trim().to_string();
     if st.lib.album(&id).is_none() {
         return Err(ApiError::not_found("专辑不存在"));
@@ -134,7 +135,7 @@ pub async fn delete_artist(
     Query(q): Query<HashMap<String, String>>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
+    admin(&st, &headers, &method, &q)?;
     let id = id.trim().to_string();
     if st.lib.artist(&id).is_none() {
         return Err(ApiError::not_found("艺术家不存在"));
@@ -245,7 +246,7 @@ pub async fn artist_renormalize(
     method: Method,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
+    admin(&st, &headers, &method, &q)?;
     st.db.reindex_and_save();
     Ok(ok(json!({"ok": true})))
 }
@@ -776,7 +777,7 @@ pub async fn delete_track(
     Query(q): Query<HashMap<String, String>>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
+    admin(&st, &headers, &method, &q)?;
     let id = id.trim().to_string();
     if st.db.track(&id).is_none() {
         return Err(ApiError::not_found("曲目不存在"));
@@ -797,7 +798,7 @@ pub async fn batch_delete(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
+    admin(&st, &headers, &method, &q)?;
     let b: BatchBody = json_body(&body, 1 << 20, "参数错误")?;
     if b.track_ids.is_empty() {
         return Err(ApiError::bad_request("没有要删除的曲目"));

@@ -228,6 +228,12 @@ pub async fn link_for(
     // 找达标的直链；全都没达标时再拿它兜底，避免「宁缺毋滥」变成「干脆播不了」。
     let mut best_degraded: Option<Link> = None;
     let mut idx = 0usize;
+    // 整个 link 阶段的墙钟截止：内嵌引擎首次装载脚本需要宽限期（host 外层
+    // `timeout + 9s`），只靠 `attempt_timeout` 会让 20s 的 link_budget 实际拖到
+    // 30s 左右，外层再叠跨源/多端点就变成用户干等一两分钟。这里用预算截止时间
+    // 与各波结果做 select，到点即收口并如实报告未返回/未尝试的脚本数。
+    let deadline = tokio::time::Instant::now() + budget.remaining();
+    let mut budget_hit = false;
     while idx < pool.len() {
         if budget.expired() {
             errors.push(format!(
@@ -262,7 +268,34 @@ pub async fn link_for(
         let mut best: Option<(usize, Link)> = None;
         let mut resolved = vec![false; wave.len()];
         let mut lowest_pending = 0usize;
-        while let Some((offset, script, got)) = futs.next().await {
+        let mut cut_by_budget = false;
+        loop {
+            let next = tokio::select! {
+                biased;
+                got = futs.next() => got,
+                _ = tokio::time::sleep_until(deadline) => {
+                    cut_by_budget = true;
+                    None
+                }
+            };
+            let Some((offset, script, got)) = next else {
+                if cut_by_budget {
+                    let pending = resolved.iter().filter(|done| !**done).count();
+                    if pending > 0 {
+                        errors.push(format!(
+                            "{ERR_NO_BUDGET}，预算耗尽：当前波 {pending} 个脚本未返回"
+                        ));
+                    }
+                    if end < pool.len() {
+                        errors.push(format!(
+                            "{ERR_NO_BUDGET}，预算耗尽未尝试 {} 个脚本",
+                            pool.len() - end
+                        ));
+                    }
+                    budget_hit = true;
+                }
+                break;
+            };
             resolved[offset] = true;
             while lowest_pending < resolved.len() && resolved[lowest_pending] {
                 lowest_pending += 1;
@@ -297,6 +330,9 @@ pub async fn link_for(
         }
         if let Some((_, link)) = best {
             return Ok(link);
+        }
+        if budget_hit {
+            break;
         }
         idx = end;
     }
@@ -1192,5 +1228,35 @@ mod tests {
             host.records()
         );
         assert!(host.invokes().iter().all(|i| !i.starts_with("s1:")));
+    }
+
+    /// link 阶段的墙钟预算必须真正约束整条链：宿主挂到单脚本超时（1.5s）时，
+    /// 800ms 的 link_budget 到点就收口，不能多等内嵌装载宽限期（+9s）。
+    #[tokio::test]
+    async fn link_for_enforces_wall_budget_when_hosts_hang() {
+        let host = FakeHost::new(vec![
+            script("s1", "甲", "/a.js"),
+            script("s2", "乙", "/b.js"),
+            script("s3", "丙", "/c.js"),
+        ])
+        .hang();
+        let cfg = LxConfig {
+            attempt_timeout: Duration::from_millis(1500),
+            ..LxConfig::default()
+        };
+        let budget = Budget::new(Duration::from_millis(800));
+        let started = std::time::Instant::now();
+        let err = link_for(&host, &cfg, &q(), &budget).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(host.invokes().len(), 3, "波内 3 个脚本都已发起 invoke");
+        assert!(host.records().is_empty(), "预算超时不记失败统计");
+        assert!(host.cooling.lock().unwrap().is_empty(), "预算超时不进冷却");
+        let msg = err.message();
+        assert!(msg.contains("预算耗尽"), "{msg}");
+        assert!(msg.contains("当前波 3 个脚本未返回"), "{msg}");
+        assert!(
+            elapsed >= Duration::from_millis(700) && elapsed < Duration::from_millis(1300),
+            "应在 800ms 预算附近收口，而不是等满单脚本超时：{elapsed:?}"
+        );
     }
 }

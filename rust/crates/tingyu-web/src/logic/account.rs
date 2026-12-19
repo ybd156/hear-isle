@@ -2,7 +2,7 @@ use leptos::prelude::*;
 
 use crate::api::{self, Me};
 use crate::state::{Auth, Store, TOKEN_KEY};
-use crate::util::{ls_del, ls_set, navigate};
+use crate::util::{clear_user_storage, ls_del, ls_set, reload_to, ss_del, LOGIN_TARGET_KEY};
 
 #[derive(serde::Deserialize, Default)]
 #[serde(default)]
@@ -29,6 +29,21 @@ pub fn login(s: Store, user: String, pw: String) {
             Ok(r) => {
                 api::set_token(&r.token);
                 ls_set(TOKEN_KEY, &r.token);
+                // 深链回跳：先取走登录前记住的原始路由（取出即删），再清用户缓存。
+                let back = crate::util::take_login_target();
+                // 换账号登录：清掉上一个人留下的队列/历史/搜索词等用户级缓存。
+                clear_user_storage();
+                // 同时清空内存里的播放上下文：页面重载触发 visibilitychange 时
+                // persist::save 看到空队列只会删键，不会把旧账号的队列写回去。
+                crate::persist::clear();
+                s.queue.set(Vec::new());
+                s.qindex.set(-1);
+                s.playing.set(false);
+                s.loading.set(false);
+                crate::player::discard_prefetch();
+                if let Some(a) = crate::player::audio() {
+                    a.pause().ok();
+                }
                 s.user.set(Some(if r.user.is_empty() {
                     user.clone()
                 } else {
@@ -41,12 +56,9 @@ pub fn login(s: Store, user: String, pw: String) {
                 } else {
                     "欢迎回来"
                 });
-                // 深链回跳：登录前记住的原始路由优先；没有才落首页。
-                let back = crate::util::take_login_target();
-                navigate(back.as_deref().unwrap_or("#/home"));
-                if let Ok(f) = crate::logic::library::favorites().await {
-                    s.favs.set(f.into_iter().map(|t| t.id).collect());
-                }
+                // 整页重载：所有模块级 thread_local 缓存（歌单详情/榜单/在线搜索/
+                // 播放器预取等）随页面上下文一起归零，避免跨账号残留。
+                reload_to(back.as_deref().unwrap_or("#/home"));
             }
             Err(e) => {
                 s.login_err.set(Some(e.clone()));
@@ -61,10 +73,22 @@ pub fn logout(s: Store) {
         let _ = api::logout().await;
         api::clear_token();
         ls_del(TOKEN_KEY);
+        // 清掉本账号相关的本地缓存与一次性会话键，再整页重载回登录页。
+        clear_user_storage();
+        ss_del(LOGIN_TARGET_KEY);
+        crate::persist::clear();
         s.user.set(None);
         s.admin.set(false);
         s.auth.set(Auth::LoggedOut);
-        navigate("#/login");
+        s.queue.set(Vec::new());
+        s.qindex.set(-1);
+        s.playing.set(false);
+        s.loading.set(false);
+        crate::player::discard_prefetch();
+        if let Some(a) = crate::player::audio() {
+            a.pause().ok();
+        }
+        reload_to("#/login");
     });
 }
 

@@ -810,6 +810,22 @@ impl Ctx {
     }
 }
 
+/// 在线源单次上游请求的硬超时上限（秒）。
+///
+/// 搜索、用户搜索、用户歌单、歌单曲目、歌单等交互链路，不管 `http_timeout`
+/// 配得多大，单次请求最多等 8 秒——避免某个上游卡住把整个 HTTP 接口拖到
+/// 几十秒甚至分钟级。`http_timeout` 更小时以它为准（下限 1 秒）。
+pub const SOURCE_HTTP_TIMEOUT_CAP_SECS: f64 = 8.0;
+
+/// 计算在线源单次请求的超时：`clamp(http_timeout, 1s, 8s)`。
+pub fn source_timeout(ctx: &Ctx) -> Duration {
+    Duration::from_secs_f64(
+        ctx.cfg
+            .http_timeout
+            .clamp(1.0, SOURCE_HTTP_TIMEOUT_CAP_SECS),
+    )
+}
+
 // --------------------------------------------------------------------------
 // Source trait
 // --------------------------------------------------------------------------

@@ -859,3 +859,23 @@ by-design 记录（不改）：
 - `DIRECT_ANY` 下 preview 打自身 200、以及 302 被跟随（`online_api.rs:1229` 未设 redirect 策略）：
   该开关本身是「内网直链」模式的人为放开，**默认配置下不可达**；若要更稳，给 preview 的 client 加
   `redirect::Policy::custom` 且每跳都重跑 `guard_direct_url`（与 image 代理的 `Policy::none()` 对齐）。
+
+## 10. 用户数据隔离修复（t17）
+
+按「管理员看全部；普通用户只看/管自己；旧数据 owner/user 为空只归管理员」的口径补齐了跨用户串数据面：
+
+| 面 | 修复前 | 修复后 |
+| --- | --- | --- |
+| 分享 `shares.json` | 全局列表，任何登录用户可见/可删他人分享 token | `Share.owner` 落盘（旧数据为空）；`list_shares` 调 `ShareStore::list_for(user, admin)`；`delete_share` 先 `can_manage` 再删，否则 `403 无权删除该分享`；`create_share` 传歌单时先 `can_view`（越权 `403 无权分享该歌单`） |
+| 下载记录 `data.downloads` | 全局列表/统计，任何登录用户可删他人记录 | `Download.user`（旧记录为空）；`list_downloads`/`stats_for` 按用户过滤；`delete_download`、`batch_delete_downloads` 仅本人或管理员；`share.rs` 公开分享页不受影响 |
+| 下载队列任务 | `TaskSnapshot` 无归属，任何登录用户可看/取消他人任务 | `DownloadRequest.user` 由 HTTP 层从登录身份注入 → `TaskSnapshot.user`；`list_downloads.tasks` 非管理员只显示自己的任务与计数；`cancel_download_task` 仅本人或管理员；`pause_downloads`/`resume_downloads` 是全局开关，改为 `admin` |
+| 在线歌单导入作业 | `playlist.import.get` 只认 `id`，他人可查导入状态 | `online_op!` 增加 `id, user` 形态把登录 `user`/`admin` 注入请求；`core_backend::playlist_import_get` 对带 `user` 的非管理员校验歌单归属，失败 `没有权限查看该导入作业`；导入触发的下载任务带 `owner` → `user` |
+| 用户事件上报 | `events.jsonl` 不记上报人 | `report_events` 用 `Ops::record_events_for(user, …)`，每行新增 `"user"` 字段；原 `record_events` 保留兼容 |
+| 曲库破坏性端点 | `delete_album` / `delete_artist` / `artist_renormalize` / `delete_track` / `batch_delete` 仅要求登录 | 改为 `admin`（共享曲库的管理员级操作） |
+
+保留的 by-design：`track_favorite`/`history`/歌单归属沿用 Go 的 `can_view/can_edit`（管理员或 owner 为空或本人）；
+公开分享页 `/s/{token}` 以 token 为能力凭据、只渲染全局曲库曲目；`lx_scripts` 读取为共享只读配置（写入仍为 admin）。
+
+验证（2026-12-20，`CARGO_TARGET_DIR=D:\cargo-target`，离线）：
+- `cargo test -p tingyu-server --offline --features lx-rquickjs` → **429 passed；0 failed；4 ignored**（含新增 `shares_are_scoped_to_owner`、`downloads_are_scoped_to_user`、`playlist_import_get` 归属断言、导入下载任务 `user` 断言）。
+- `cargo test -p tingyu-core --offline --lib -- task_snapshot_carries_request_user` → **1 passed**。

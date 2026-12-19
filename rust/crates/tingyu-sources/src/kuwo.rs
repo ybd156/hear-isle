@@ -1043,7 +1043,7 @@ impl Source for Kuwo {
                     ("encoding", "utf8".to_string()),
                 ])
                 .header(reqwest::header::USER_AGENT, PREVIEW_UA)
-                .timeout(Duration::from_secs_f64(ctx.cfg.http_timeout.max(20.0)))
+                .timeout(crate::source_timeout(ctx))
                 .send()
                 .await
                 .map_err(|e| SourceError::api(502, format!("kuwo playlist search failed: {e}")))?;
@@ -1116,7 +1116,12 @@ impl Source for Kuwo {
             let mut pl_cover = String::new();
             let mut total = 0u64;
 
+            let deadline = Instant::now() + crate::source_timeout(ctx).saturating_mul(2);
             for pn in 0..20 {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left < Duration::from_millis(50) {
+                    break;
+                }
                 let resp = self
                     .client
                     .get(PLAYLIST_DETAIL)
@@ -1132,7 +1137,7 @@ impl Source for Kuwo {
                         ("rn", page_size.to_string()),
                     ])
                     .header(reqwest::header::USER_AGENT, PREVIEW_UA)
-                    .timeout(Duration::from_secs_f64(ctx.cfg.http_timeout.max(20.0)))
+                    .timeout(left)
                     .send()
                     .await;
                 let data: Value = match resp {

@@ -32,6 +32,9 @@ pub const DEFAULT_PORT: u16 = 53110;
 const READY_TIMEOUT: Duration = Duration::from_secs(12);
 /// 单次调用默认超时。
 const INVOKE_TIMEOUT: Duration = Duration::from_secs(20);
+/// 显式 `/health` 探测的超时。只用于 `health()`，不参与 `ensure()` 的快速路径。
+/// 放宽到 6s：node 事件循环被同步脚本占住时，2s 会误判宿主已死。
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(6);
 /// 留多少行宿主日志。
 const LOG_TAIL: usize = 40;
 
@@ -170,6 +173,36 @@ fn b64_encode(input: &str) -> String {
     out
 }
 
+/// 宿主进程槽位。测试里用 `TestAlive` 注入「已就绪的宿主」，
+/// 从而在不启动 node 的情况下验证 `ensure()` 的快速路径。
+enum HostChild {
+    Real(Child),
+    #[cfg(test)]
+    TestAlive,
+}
+
+impl HostChild {
+    /// 进程是否仍存活：只做本地 `try_wait`，不发任何网络请求。
+    fn is_alive(&mut self) -> bool {
+        match self {
+            HostChild::Real(child) => matches!(child.try_wait(), Ok(None)),
+            #[cfg(test)]
+            HostChild::TestAlive => true,
+        }
+    }
+
+    async fn kill_and_wait(self) {
+        match self {
+            HostChild::Real(mut child) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+            }
+            #[cfg(test)]
+            HostChild::TestAlive => {}
+        }
+    }
+}
+
 /// node 后端。
 pub struct NodeBackend {
     http: Client,
@@ -180,11 +213,9 @@ pub struct NodeBackend {
     /// 除 host.mjs 所在目录外，脚本还要读哪些目录（`--allow-fs-read`）。
     /// `<data>/lx` 下有 `scripts/` 与 `tmp/`：脚本原文和校验临时文件都在那儿。
     read_dirs: Vec<String>,
-    child: AsyncMutex<Option<Child>>,
-    /// 启动/停止串行化：`ensure()` 是「查缓存 → 探活 → 起进程」，不串行时
-    /// 并发调用（例如 `/api/lx/scripts` 一次列两个脚本）会各自起一个 node，
-    /// 后完成的那次会把先前的 child 收尸，但 `base` 可能仍指向已死的端口
-    /// —— 表现就是 `调用 LX 宿主失败：error sending request …/invoke`。
+    child: Mutex<Option<HostChild>>,
+    /// 启动/停止串行化。只在慢路径（真正需要 stop/spawn）时持有；
+    /// 宿主存活时的快速路径完全不碰这把锁。
     start_lock: AsyncMutex<()>,
     base: Mutex<Option<String>>,
     log_tail: Arc<Mutex<VecDeque<String>>>,
@@ -202,7 +233,7 @@ impl NodeBackend {
             port,
             extra_args: Vec::new(),
             read_dirs: Vec::new(),
-            child: AsyncMutex::new(None),
+            child: Mutex::new(None),
             start_lock: AsyncMutex::new(()),
             base: Mutex::new(None),
             log_tail: Arc::new(Mutex::new(VecDeque::new())),
@@ -255,7 +286,7 @@ impl NodeBackend {
     /// 宿主当前基址。没起过、或已经停掉时是 `None` —— 页面据此显示
     /// 「未启动」而不是「不可用」，宿主的懒启动语义才不会被误读成故障。
     pub fn base_url(&self) -> Option<String> {
-        self.base.lock().ok().and_then(|b| b.clone())
+        self.live_base()
     }
 
     /// 宿主是否已经起来过一次（基址在册）。
@@ -281,28 +312,80 @@ impl NodeBackend {
         }
     }
 
+    /// 测试注入口：直接摆放「基址 + 子进程存活状态」。
+    #[cfg(test)]
+    fn install_test_state(&self, base: Option<&str>, alive: bool) {
+        if let Ok(mut slot) = self.child.lock() {
+            *slot = alive.then_some(HostChild::TestAlive);
+        }
+        if let Ok(mut b) = self.base.lock() {
+            *b = base.map(str::to_string);
+        }
+    }
+
     /// 确保宿主在跑，返回 base URL。
+    ///
+    /// 快速路径：base 在册且子进程仍存活 → 立刻返回，**不拿 `start_lock`、
+    /// 不发 HTTP 健康检查**。旧版每次 `/invoke` 都排队拿锁并 `GET /health`
+    /// （2s 超时）：56 个脚本并发时 node 事件循环被同步脚本占住，健康检查
+    /// 超时 → 误判宿主已死 → kill 掉正在服务全部在途请求的宿主并换端口，
+    /// 于是同一请求里端口从 36907→38801→36787 乱跳、满屏 connection error。
     pub async fn ensure(&self) -> OnlineResult<String> {
+        if let Some(base) = self.live_base() {
+            return Ok(base);
+        }
+        self.recover(None).await
+    }
+
+    /// 慢路径：仅在「没有存活宿主」或「调用方拿着旧 base 连接失败」时进入。
+    ///
+    /// 串行化在 `start_lock` 上：等锁期间若别人已经把新宿主拉起来（且不是
+    /// 调用方刚失败的那个 base），直接复用新 base，避免重复 spawn / 连环重启。
+    async fn recover(&self, failed_base: Option<&str>) -> OnlineResult<String> {
         let _serial = self.start_lock.lock().await;
-        if let Some(base) = self.base.lock().ok().and_then(|b| b.clone()) {
-            if self.health_at(&base).await {
+        if let Some(base) = self.live_base() {
+            if failed_base != Some(base.as_str()) {
                 return Ok(base);
             }
-            // 端口上的东西不是我们的宿主（或已死）：清掉重来
-            self.stop().await;
         }
-        self.spawn().await
+        self.stop_locked().await;
+        self.spawn_locked().await
     }
 
-    async fn health_at(&self, base: &str) -> bool {
-        let url = format!("{base}/health");
-        match tokio::time::timeout(Duration::from_secs(2), self.http.get(&url).send()).await {
-            Ok(Ok(resp)) => resp.status().is_success(),
-            _ => false,
-        }
+    /// 无锁读取存活宿主基址：子进程活着才算数。
+    fn live_base(&self) -> Option<String> {
+        let base = self.base.lock().ok().and_then(|b| b.clone())?;
+        let mut slot = self.child.lock().ok()?;
+        let alive = slot.as_mut().map(HostChild::is_alive).unwrap_or(false);
+        alive.then_some(base)
     }
 
-    async fn spawn(&self) -> OnlineResult<String> {
+    /// 显式健康检查（只由 `health()` 调用；`ensure()` 绝不发 HTTP）。
+    async fn health_at(&self, base: &str) -> OnlineResult<Value> {
+        let resp = tokio::time::timeout(
+            HEALTH_TIMEOUT,
+            self.http.get(format!("{base}/health")).send(),
+        )
+        .await
+        .map_err(|_| OnlineError::budget("宿主 /health 超时"))?
+        .map_err(|e| OnlineError::network(format!("宿主 /health 失败：{e}")))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| OnlineError::network(format!("宿主 /health 失败：{e}")))?;
+        if !status.is_success() {
+            return Err(OnlineError::http_status(
+                status.as_u16(),
+                format!("宿主 /health 返回 {}：{}", status.as_u16(), snippet(&text)),
+            ));
+        }
+        serde_json::from_str::<Value>(&text)
+            .map_err(|e| OnlineError::new(ErrKind::Parse, format!("宿主 /health 解析失败：{e}")))
+    }
+
+    /// 拉起宿主（调用方须持 `start_lock`）。
+    async fn spawn_locked(&self) -> OnlineResult<String> {
         let mut cmd = Command::new(&self.node);
         // 权限开关是 node 自己的选项，必须排在脚本路径**之前**，否则会被当成
         // 脚本参数透传给宿主（= 等于没加沙箱）。
@@ -408,12 +491,15 @@ impl NodeBackend {
             }
         };
 
-        {
-            // 旧进程先收尸，避免句柄泄漏
-            let mut slot = self.child.lock().await;
-            let _ = slot.take();
+        // 旧进程先收尸，避免句柄泄漏
+        let old = self
+            .child
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.replace(HostChild::Real(child)));
+        if let Some(old) = old {
+            old.kill_and_wait().await;
         }
-        *self.child.lock().await = Some(child);
         if let Ok(mut base) = self.base.lock() {
             *base = Some(listen.clone());
         }
@@ -430,16 +516,22 @@ impl NodeBackend {
         }
     }
 
-    /// 停止宿主。
-    pub async fn stop(&self) {
+    /// 无锁停止（调用方须持 `start_lock`）：先清 base 再收尸，
+    /// 让并发的 `ensure()` 看到「未启动」而不是旧端口。
+    async fn stop_locked(&self) {
         if let Ok(mut base) = self.base.lock() {
             *base = None;
         }
-        let mut guard = self.child.lock().await;
-        if let Some(mut child) = guard.take() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        let old = self.child.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(child) = old {
+            child.kill_and_wait().await;
         }
+    }
+
+    /// 停止宿主。
+    pub async fn stop(&self) {
+        let _serial = self.start_lock.lock().await;
+        self.stop_locked().await;
     }
 
     /// 探测脚本声明（`/list`）。
@@ -449,6 +541,22 @@ impl NodeBackend {
         code: Option<&str>,
     ) -> OnlineResult<ListResponse> {
         let base = self.ensure().await?;
+        attempt_with_retry(
+            base,
+            |base| {
+                async move { self.list_at(&base, script, code).await }
+            },
+            |failed| async move { self.recover(failed.as_deref()).await },
+        )
+        .await
+    }
+
+    async fn list_at(
+        &self,
+        base: &str,
+        script: Option<&str>,
+        code: Option<&str>,
+    ) -> OnlineResult<ListResponse> {
         let mut url = format!("{base}/list");
         let mut sep = '?';
         if let Some(s) = script {
@@ -469,7 +577,10 @@ impl NodeBackend {
             .map_err(|_| OnlineError::budget("探测 LX 脚本超时"))?
             .map_err(|e| OnlineError::network(format!("探测 LX 脚本失败：{e}")))?;
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| OnlineError::network(format!("探测 LX 脚本失败：{e}")))?;
         if !status.is_success() {
             return Err(OnlineError::http_status(
                 status.as_u16(),
@@ -486,8 +597,6 @@ impl NodeBackend {
 
     /// 调用脚本（`/invoke`）。
     pub async fn invoke(&self, req: &HostRequest) -> OnlineResult<HostResponse> {
-        let base = self.ensure().await?;
-        let url = format!("{base}/invoke");
         // 与 /list 同一约定：code 必须是 base64，否则宿主编译源码失败。
         let mut payload = req.clone();
         if let Some(code) = payload.code.take() {
@@ -499,12 +608,31 @@ impl NodeBackend {
             .timeout
             .map(|ms| Duration::from_millis(ms.clamp(500, 60_000)))
             .unwrap_or(INVOKE_TIMEOUT);
+        let base = self.ensure().await?;
+        attempt_with_retry(
+            base,
+            |base| {
+                let body = body.clone();
+                async move { self.invoke_at(&base, &body, timeout).await }
+            },
+            |failed| async move { self.recover(failed.as_deref()).await },
+        )
+        .await
+    }
+
+    async fn invoke_at(
+        &self,
+        base: &str,
+        body: &[u8],
+        timeout: Duration,
+    ) -> OnlineResult<HostResponse> {
+        let url = format!("{base}/invoke");
         let resp = tokio::time::timeout(
             timeout + Duration::from_secs(1),
             self.http
                 .post(&url)
                 .header("content-type", "application/json")
-                .body(body)
+                .body(body.to_vec())
                 .send(),
         )
         .await
@@ -512,7 +640,12 @@ impl NodeBackend {
         .map_err(|e| OnlineError::network(format!("调用 LX 宿主失败：{e}")))?;
 
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        // 响应体读到一半连接被断（例如宿主正好被重启）也算连接层失败，
+        // 交给 invoke() 的「重建并重试一次」兜底。
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| OnlineError::network(format!("读取 LX 宿主响应失败：{e}")))?;
         if !status.is_success() {
             // 宿主用 400 表示参数问题，此时 body 里仍有结构化错误
             if let Ok(parsed) = serde_json::from_str::<HostResponse>(&text) {
@@ -536,16 +669,32 @@ impl NodeBackend {
     /// 宿主版本与缓存情况（诊断）。
     pub async fn health(&self) -> OnlineResult<Value> {
         let base = self.ensure().await?;
-        let resp = tokio::time::timeout(
-            Duration::from_secs(3),
-            self.http.get(format!("{base}/health")).send(),
-        )
-        .await
-        .map_err(|_| OnlineError::budget("宿主 /health 超时"))?
-        .map_err(|e| OnlineError::network(format!("宿主 /health 失败：{e}")))?;
-        let text = resp.text().await.unwrap_or_default();
-        serde_json::from_str::<Value>(&text)
-            .map_err(|e| OnlineError::new(ErrKind::Parse, format!("宿主 /health 解析失败：{e}")))
+        self.health_at(&base).await
+    }
+}
+
+/// 调用宿主并带一次「连接失败 → 重建 → 重试」。
+///
+/// 只有连接层失败（`ErrKind::Network`：请求发不出去、或响应体读到一半
+/// 连接被断）才触发 `recover`；超时/HTTP 状态/解析错误原样返回，不重试。
+/// 重试仍失败才把第二次的错误交给调用方（最多尝试两次）。
+async fn attempt_with_retry<T, F, Fut, R, RFut>(
+    base: String,
+    mut attempt: F,
+    mut recover: R,
+) -> OnlineResult<T>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = OnlineResult<T>>,
+    R: FnMut(Option<String>) -> RFut,
+    RFut: std::future::Future<Output = OnlineResult<String>>,
+{
+    match attempt(base.clone()).await {
+        Err(err) if err.kind() == ErrKind::Network => {
+            let next = recover(Some(base)).await?;
+            attempt(next).await
+        }
+        other => other,
     }
 }
 
@@ -677,5 +826,200 @@ mod tests {
         let decl = backend.list(Some("/tmp/none.js"), None).await;
         assert!(decl.is_ok(), "宿主应能应答 /list：{:?}", decl.err());
         backend.stop().await;
+    }
+
+    #[tokio::test]
+    async fn attempt_with_retry_rebuilds_once_and_retries_on_network_error() {
+        use std::sync::{Arc, Mutex};
+
+        let attempted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recovered = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let seen = attempted.clone();
+        let rec = recovered.clone();
+        let out: OnlineResult<&'static str> = attempt_with_retry(
+            "http://127.0.0.1:1111".to_string(),
+            move |base: String| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap().push(base.clone());
+                    if base == "http://127.0.0.1:1111" {
+                        Err(OnlineError::network(
+                            "error sending request for url (http://127.0.0.1:1111/invoke)",
+                        ))
+                    } else {
+                        Ok("ok")
+                    }
+                }
+            },
+            move |failed: Option<String>| {
+                let rec = rec.clone();
+                async move {
+                    rec.lock().unwrap().push(failed);
+                    Ok("http://127.0.0.1:2222".to_string())
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(out.unwrap(), "ok");
+        assert_eq!(
+            *attempted.lock().unwrap(),
+            vec!["http://127.0.0.1:1111", "http://127.0.0.1:2222"],
+            "连接失败后必须换新 base 再试一次"
+        );
+        assert_eq!(
+            *recovered.lock().unwrap(),
+            vec![Some("http://127.0.0.1:1111".to_string())],
+            "失败的那个 base 要交给 recover"
+        );
+    }
+
+    #[tokio::test]
+    async fn attempt_with_retry_does_not_retry_budget_or_parse_errors() {
+        for err in [
+            OnlineError::budget("调用 LX 脚本超时（5998ms）"),
+            OnlineError::new(ErrKind::Parse, "宿主 /invoke 返回无法解析"),
+            OnlineError::http_status(502, "宿主 /invoke 返回 502"),
+        ] {
+            let recovered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let rec = recovered.clone();
+            let kinds = std::sync::Arc::new(std::sync::Mutex::new(Vec::<ErrKind>::new()));
+            let seen = kinds.clone();
+            let out: OnlineResult<()> = attempt_with_retry(
+                "http://127.0.0.1:1111".to_string(),
+                move |_base: String| {
+                    let seen = seen.clone();
+                    let kind = err.kind();
+                    async move {
+                        seen.lock().unwrap().push(kind);
+                        Err(OnlineError::new(kind, "same"))
+                    }
+                },
+                move |_failed: Option<String>| {
+                    let rec = rec.clone();
+                    async move {
+                        rec.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok("http://127.0.0.1:2222".to_string())
+                    }
+                },
+            )
+            .await;
+            assert!(out.is_err());
+            assert_eq!(
+                recovered.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "超时/解析/HTTP 状态错误不该触发重建"
+            );
+            assert_eq!(kinds.lock().unwrap().len(), 1, "非连接错误只尝试一次");
+        }
+    }
+
+    #[tokio::test]
+    async fn attempt_with_retry_tries_at_most_twice() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let recovers = Arc::new(AtomicUsize::new(0));
+        let a = attempts.clone();
+        let r = recovers.clone();
+        let out: OnlineResult<()> = attempt_with_retry(
+            "http://127.0.0.1:1".to_string(),
+            move |_base: String| {
+                let a = a.clone();
+                async move {
+                    a.fetch_add(1, Ordering::SeqCst);
+                    Err(OnlineError::network("connection refused"))
+                }
+            },
+            move |_failed: Option<String>| {
+                let r = r.clone();
+                async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    Ok("http://127.0.0.1:2".to_string())
+                }
+            },
+        )
+        .await;
+        assert_eq!(out.unwrap_err().kind(), ErrKind::Network);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2, "失败后最多再试一次");
+        assert_eq!(recovers.load(Ordering::SeqCst), 1);
+    }
+
+    /// 快速路径：宿主子进程存活时 `ensure()` 直接返回 base，既不发 `/health`
+    /// 请求也不触发重启。
+    #[tokio::test]
+    async fn fast_path_ensure_with_live_child_makes_no_http_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((mut sock, _)) => {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        let mut buf = [0u8; 512];
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(200),
+                            sock.read(&mut buf),
+                        )
+                        .await;
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                            .await;
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let backend = Arc::new(NodeBackend::new(
+            "node-should-not-be-spawned",
+            "host.mjs",
+            0,
+        ));
+        backend.install_test_state(Some(&base), true);
+
+        // 并发调用 56 次也必须全部走快速路径、0 次 HTTP、同一个 base
+        let mut tasks = Vec::new();
+        for _ in 0..56 {
+            let backend = backend.clone();
+            tasks.push(tokio::spawn(async move { backend.ensure().await }));
+        }
+        let mut got = Vec::new();
+        for t in tasks {
+            got.push(t.await.unwrap().unwrap());
+        }
+        assert!(got.iter().all(|b| b == &base));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "ensure 快速路径不该向宿主发任何 HTTP 请求"
+        );
+        assert_eq!(backend.base_url().as_deref(), Some(base.as_str()));
+        server.abort();
+    }
+
+    /// 子进程已死时不能复用旧 base：快速路径失效，进入慢路径尝试重建
+    /// （这里 node 路径不存在，于是启动失败，而不是把死端口当活的返回）。
+    #[tokio::test]
+    async fn dead_child_invalidates_base_and_falls_into_slow_path() {
+        let backend = NodeBackend::new(
+            "tingyu-node-binary-that-does-not-exist-for-tests",
+            "host.mjs",
+            0,
+        );
+        backend.install_test_state(Some("http://127.0.0.1:1"), false);
+        assert!(backend.base_url().is_none(), "死掉的子进程不算在跑");
+        let err = backend.ensure().await.unwrap_err();
+        assert_eq!(err.kind(), ErrKind::Unsupported);
+        assert!(backend.base_url().is_none(), "重建失败后不该留下旧 base");
     }
 }

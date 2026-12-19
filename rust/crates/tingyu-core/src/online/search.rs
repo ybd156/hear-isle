@@ -142,7 +142,29 @@ pub async fn collect(
     let mut opts = SearchOptions::new(keyword, &req.sources, req.limit).with_offset(req.offset);
     opts.quality = quality;
 
-    let result = search::search_multi(ctx, registry, &opts).await?;
+    // 兜底硬超时：源层内部有总预算 + 单源 8s 硬超时；这里再包一层，保证 HTTP
+    // 接口不会因为任何遗漏一直挂着（超时返回空结果 + budget 错误条目）。
+    let started = std::time::Instant::now();
+    let budget = std::time::Duration::from_secs_f64(ctx.cfg.search_budget.max(1.0))
+        + std::time::Duration::from_secs(2);
+    let result = match tokio::time::timeout(budget, search::search_multi(ctx, registry, &opts)).await
+    {
+        Ok(result) => result?,
+        Err(_) => {
+            return Ok(SearchOutcome {
+                items: Vec::new(),
+                errors: vec![SourceErrorInfo {
+                    source: "budget".to_string(),
+                    error: format!("搜索超时（>{}s），请稍后重试", budget.as_secs()),
+                    kind: Some("budget".to_string()),
+                }],
+                cached: false,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                raw_count: 0,
+                deduped: 0,
+            });
+        }
+    };
     let raw_count = result.items.len();
     let (items, deduped) = post_process(result.items, req);
     Ok(SearchOutcome {

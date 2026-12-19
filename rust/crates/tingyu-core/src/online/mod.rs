@@ -74,7 +74,7 @@ pub use netease_user::{
     USER_SEARCH_DEFAULT_LIMIT, USER_SEARCH_MAX_LIMIT,
 };
 pub use pending::{PendingRequest, Target};
-pub use resolve::{LxPolicy, PlayRequest, Playable, Resolver};
+pub use resolve::{LxPolicy, PlayRequest, Playable, Resolver, RESOLVE_HARD_LIMIT};
 pub use tingyu_sources::search::SearchOptions;
 pub use stream::{LinkMeta, StreamClient};
 pub use warm::{WarmKey, WarmPolicy, Warmed};

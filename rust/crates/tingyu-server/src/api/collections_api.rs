@@ -374,8 +374,8 @@ pub async fn list_shares(
     method: Method,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
-    let items = st.shares.list();
+    let ctx = auth(&st, &headers, &method, &q)?;
+    let items = st.shares.list_for(&ctx.user, ctx.admin);
     Ok(ok(json!({"total": items.len(), "items": items})))
 }
 
@@ -386,7 +386,7 @@ pub async fn create_share(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
+    let ctx = auth(&st, &headers, &method, &q)?;
     let b: ShareBody = json_body(&body, 1 << 20, "参数错误")?;
     let mut ids = b.track_ids.clone();
     let mut playlist_id = b.playlist_id.clone().unwrap_or_default();
@@ -420,9 +420,14 @@ pub async fn create_share(
             }
         }
     }
-    if ids.is_empty() {
-        if !playlist_id.is_empty() {
-            if let Some(p) = st.db.playlist(playlist_id.trim()) {
+    if !playlist_id.is_empty() {
+        let pid = playlist_id.trim().to_string();
+        if let Some(p) = st.db.playlist(&pid) {
+            // 歌单归属：不能借分享把别人的私有歌单（及其曲目）暴露出去。
+            if !st.coll.can_view(&p, &ctx.user, ctx.admin) {
+                return Err(ApiError::forbidden("无权分享该歌单"));
+            }
+            if ids.is_empty() {
                 ids = p.track_ids.clone();
             }
         }
@@ -438,6 +443,7 @@ pub async fn create_share(
         _ => 0,
     };
     let s = st.shares.create(
+        ctx.user.clone(),
         ids,
         playlist_id,
         b.title.clone().unwrap_or_default(),
@@ -488,7 +494,13 @@ pub async fn delete_share(
     Query(q): Query<HashMap<String, String>>,
     Path(token): Path<String>,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
+    let ctx = auth(&st, &headers, &method, &q)?;
+    let Some(s) = st.shares.get(token.trim()) else {
+        return Err(ApiError::not_found("分享不存在或已过期"));
+    };
+    if !s.can_manage(&ctx.user, ctx.admin) {
+        return Err(ApiError::forbidden("无权删除该分享"));
+    }
     let removed = st.shares.delete(token.trim());
     if !removed {
         return Err(ApiError::not_found("分享不存在或已过期"));
@@ -687,27 +699,42 @@ pub async fn list_downloads(
     method: Method,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
+    let ctx = auth(&st, &headers, &method, &q)?;
     let (limit, offset) = crate::util::page_params(&q, 200);
-    let page = st.downloads.list(limit, offset);
-    let c = st.downloads.stats();
+    let page = st.downloads.list_for(&ctx.user, ctx.admin, limit, offset);
+    let c = st.downloads.stats_for(&ctx.user, ctx.admin);
     // Go 的 total 是「本页条数」而不是全库记录数，全库数在 counts.records。
     // counts 供下载页顶部那排数字用：pending/running 来自实时队列，done/failed
     // 来自持久记录 —— Go 版同样是「队列实时态 + 记录终态」两套数并排放。
     let records = c.get("total").copied().unwrap_or(0);
     let done = c.get("ok").copied().unwrap_or(0);
     let failed = c.get("failed").copied().unwrap_or(0);
-    let qs = st.dl_queue.stats();
-    // 字段名对齐飞牛 App 的 download_tasks.dart（title/artist/status/sizeText…），
-    // 内部 TaskSnapshot 是 name/singer/state，这里做一次改名。
-    let tasks: Vec<serde_json::Value> = st
+    // 队列任务同样按用户过滤：管理员看全部，普通用户只看自己发起的任务。
+    let tasks_src: Vec<_> = st
         .dl_queue
         .tasks()
+        .into_iter()
+        .filter(|t| ctx.admin || (!ctx.user.is_empty() && t.user == ctx.user))
+        .collect();
+    let (qs_queued, qs_paused, qs_running) = if ctx.admin {
+        let s = st.dl_queue.stats();
+        (s.queued, s.paused, s.running)
+    } else {
+        (
+            tasks_src.iter().filter(|t| t.state_str() == "queued").count() as i32,
+            tasks_src.iter().filter(|t| t.state_str() == "paused").count() as i32,
+            tasks_src.iter().filter(|t| t.state_str() == "running").count() as i32,
+        )
+    };
+    // 字段名对齐飞牛 App 的 download_tasks.dart（title/artist/status/sizeText…），
+    // 内部 TaskSnapshot 是 name/singer/state，这里做一次改名。
+    let tasks: Vec<serde_json::Value> = tasks_src
         .into_iter()
         .map(|t| {
             let size = t.bytes_total as i64;
             json!({
                 "id": t.id,
+                "user": t.user,
                 "title": t.name,
                 "artist": t.singer,
                 "album": t.album,
@@ -740,13 +767,13 @@ pub async fn list_downloads(
         "total": page.items.len(),
         "items": page.items,
         "counts": {
-            "pending": qs.queued,
-            "paused": qs.paused,
-            "running": qs.running,
+            "pending": qs_queued,
+            "paused": qs_paused,
+            "running": qs_running,
             "done": done,
             "failed": failed,
             "records": records,
-            "tasks": (qs.queued + qs.paused + qs.running) as i64 + records,
+            "tasks": (qs_queued + qs_paused + qs_running) as i64 + records,
         },
         "paused": st.dl_queue.is_paused(),
         "tasks": tasks,
@@ -762,7 +789,7 @@ pub async fn report_events(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
+    let ctx = auth(&st, &headers, &method, &q)?;
     #[derive(Deserialize)]
     struct B {
         #[serde(default)]
@@ -773,7 +800,7 @@ pub async fn report_events(
     } else {
         json_body(&body, 4 << 20, "参数错误")?
     };
-    let n = st.ops.record_events(&b.events);
+    let n = st.ops.record_events_for(&ctx.user, &b.events);
     Ok(ok(json!({"ok": true, "accepted": n})))
 }
 
@@ -863,7 +890,13 @@ pub async fn delete_download(
     Query(q): Query<HashMap<String, String>>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
+    let ctx = auth(&st, &headers, &method, &q)?;
+    let Some(rec) = st.downloads.get(id.trim()) else {
+        return Err(ApiError::not_found("下载记录不存在"));
+    };
+    if !ctx.admin && rec.user != ctx.user {
+        return Err(ApiError::forbidden("无权删除他人的下载记录"));
+    }
     let Some(rec) = st.downloads.delete(id.trim()) else {
         return Err(ApiError::not_found("下载记录不存在"));
     };
@@ -889,7 +922,12 @@ pub async fn cancel_download_task(
     Query(q): Query<HashMap<String, String>>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
+    let ctx = auth(&st, &headers, &method, &q)?;
+    if let Some(t) = st.dl_queue.task(&id) {
+        if !ctx.admin && t.user != ctx.user {
+            return Err(ApiError::forbidden("无权取消他人的下载任务"));
+        }
+    }
     if st.dl_queue.cancel(&id) {
         Ok(ok(json!({ "ok": true, "id": id })))
     } else {
@@ -897,7 +935,8 @@ pub async fn cancel_download_task(
     }
 }
 
-/// 全局暂停下载。登录即可：这是用户自己的下载，不该再要一次 admin。
+/// 全局暂停下载。修用户隔离后队列是共享的：暂停/恢复会影响所有用户的任务，
+/// 因此只允许管理员操作；普通用户取消自己的任务走 `DELETE /api/downloads/task/:id`。
 ///
 /// 语义是「真的停」：在跑的 HTTP 流会被打断，已收字节留在 `.part`，恢复后
 /// 靠 `Range` 续传；排队的任务直接转 `paused`，不占连接也不占并发额度。
@@ -907,7 +946,7 @@ pub async fn pause_downloads(
     method: Method,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
+    admin(&st, &headers, &method, &q)?;
     let changed = st.dl_queue.pause();
     let s = st.dl_queue.stats();
     Ok(ok(json!({
@@ -927,7 +966,7 @@ pub async fn resume_downloads(
     method: Method,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
+    admin(&st, &headers, &method, &q)?;
     let changed = st.dl_queue.resume();
     let s = st.dl_queue.stats();
     Ok(ok(json!({
@@ -947,7 +986,7 @@ pub async fn batch_delete_downloads(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
+    let ctx = auth(&st, &headers, &method, &q)?;
     #[derive(Deserialize)]
     struct B {
         #[serde(default)]
@@ -961,6 +1000,13 @@ pub async fn batch_delete_downloads(
     let mut paths: Vec<String> = Vec::new();
     let mut deleted = 0usize;
     for id in b.ids.iter() {
+        // 只删自己的记录（管理员可删全部）；别人的 id 与不存在的 id 一样跳过。
+        let Some(existing) = st.downloads.get(id.trim()) else {
+            continue;
+        };
+        if !ctx.admin && existing.user != ctx.user {
+            continue;
+        }
         let Some(rec) = st.downloads.delete(id.trim()) else {
             continue;
         };

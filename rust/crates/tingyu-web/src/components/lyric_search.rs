@@ -12,8 +12,18 @@ use crate::api::{self, OnlineItem};
 use crate::components::icons::Icon;
 use crate::lyrics;
 use crate::state::{store, Store};
+use gloo_timers::future::TimeoutFuture;
 
 const PREVIEW_LINES: usize = 6;
+/// 预览请求的前端兜底超时：比服务端取词总预算（12s）略长一点，正常情况下
+/// 服务端的明确错误（超时 / 该版本没有歌词）会先到；这里只兜住「请求挂住
+/// 不返回 / 网络半开」的情况，到点必须复位 `preview_busy`，不能一直停在
+/// 「正在取歌词…」。
+const PREVIEW_TIMEOUT_MS: u32 = 13_000;
+/// 前端兜底超时提示。
+const PREVIEW_TIMEOUT_MSG: &str = "取歌词超时，换一条试试";
+/// 接口返回空歌词时的提示。
+const PREVIEW_EMPTY_MSG: &str = "该版本没有歌词，换一条候选试试";
 
 /// 歌词预览文本：有 `[mm:ss]` 时间轴按解析结果取前 6 行；纯文本按原始非空行取前 6 行。
 fn preview_lines(raw: &str) -> Vec<String> {
@@ -69,10 +79,14 @@ pub fn LyricSearchButton(#[prop(into)] track_id: Signal<String>) -> impl IntoVie
     let pv_msg = RwSignal::new(String::new());
     let preview = RwSignal::new(Vec::<String>::new());
     let preview_raw = RwSignal::new(String::new());
+    // 预览请求代号：每次发起 / 超时 / 换歌 / 重新搜索都 +1；晚到的响应发现
+    // 代号变了就直接丢弃，避免把已经复位/切走的预览又写回界面。
+    let preview_gen = RwSignal::new(0u32);
 
     // 换歌：收起面板并清空旧结果/预览，避免把上一首的候选套到新歌上。
     Effect::new(move |_| {
         let _ = track_id.get();
+        preview_gen.update(|g| *g = g.wrapping_add(1));
         open.set(false);
         items.set(Vec::new());
         msg.set(String::new());
@@ -100,6 +114,7 @@ pub fn LyricSearchButton(#[prop(into)] track_id: Signal<String>) -> impl IntoVie
         msg.set("搜索中…".to_string());
         msg_err.set(false);
         items.set(Vec::new());
+        preview_gen.update(|g| *g = g.wrapping_add(1));
         preview_key.set(String::new());
         preview_for.set(String::new());
         pv_msg.set(String::new());
@@ -141,6 +156,7 @@ pub fn LyricSearchButton(#[prop(into)] track_id: Signal<String>) -> impl IntoVie
         msg.set(String::new());
         msg_err.set(false);
         items.set(Vec::new());
+        preview_gen.update(|g| *g = g.wrapping_add(1));
         preview_key.set(String::new());
         preview_for.set(String::new());
         pv_msg.set(String::new());
@@ -258,6 +274,10 @@ pub fn LyricSearchButton(#[prop(into)] track_id: Signal<String>) -> impl IntoVie
                                                             return;
                                                         }
                                                         let tid = track_id.get_untracked();
+                                                        let my = preview_gen
+                                                            .get_untracked()
+                                                            .wrapping_add(1);
+                                                        preview_gen.set(my);
                                                         preview_key.set(key.clone());
                                                         preview_for.set(format!(
                                                             "{} - {}",
@@ -267,6 +287,8 @@ pub fn LyricSearchButton(#[prop(into)] track_id: Signal<String>) -> impl IntoVie
                                                         pv_msg.set("正在取歌词…".to_string());
                                                         preview.set(Vec::new());
                                                         preview_raw.set(String::new());
+                                                        let key_req = key.clone();
+                                                        let tid_req = tid.clone();
                                                         spawn_local(async move {
                                                             let res = api::online_lyric(
                                                                     &it.source,
@@ -275,11 +297,18 @@ pub fn LyricSearchButton(#[prop(into)] track_id: Signal<String>) -> impl IntoVie
                                                                     &it.singer,
                                                                 )
                                                                 .await;
-                                                            if preview_key.get_untracked() != key
-                                                                || track_id.get_untracked() != tid
+                                                            if preview_gen.get_untracked() != my
+                                                                || preview_key.get_untracked()
+                                                                    != key_req
+                                                                || track_id.get_untracked() != tid_req
                                                             {
                                                                 return;
                                                             }
+                                                            // 本次预览已结束：代号 +1，使超时兜底任务作废。
+                                                            preview_gen
+                                                                .update(|g| {
+                                                                    *g = g.wrapping_add(1)
+                                                                });
                                                             preview_busy.set(false);
                                                             match res {
                                                                 Ok(raw) if !raw.trim().is_empty() => {
@@ -299,7 +328,7 @@ pub fn LyricSearchButton(#[prop(into)] track_id: Signal<String>) -> impl IntoVie
                                                                 Ok(_) => {
                                                                     pv_msg
                                                                         .set(
-                                                                            "这个版本没取到歌词，换一条候选试试"
+                                                                            PREVIEW_EMPTY_MSG
                                                                                 .to_string(),
                                                                         );
                                                                 }
@@ -308,6 +337,31 @@ pub fn LyricSearchButton(#[prop(into)] track_id: Signal<String>) -> impl IntoVie
                                                                         .set(format!("取歌词失败：{e}"));
                                                                 }
                                                             }
+                                                        });
+                                                        // 前端超时兜底：到点仍未返回就作废这次请求并复位状态。
+                                                        spawn_local(async move {
+                                                            TimeoutFuture::new(PREVIEW_TIMEOUT_MS)
+                                                                .await;
+                                                            if preview_gen.get_untracked() != my
+                                                                || !preview_busy.get_untracked()
+                                                                || track_id.get_untracked() != tid
+                                                                || preview_key.get_untracked()
+                                                                    != key
+                                                            {
+                                                                return;
+                                                            }
+                                                            preview_gen
+                                                                .update(|g| {
+                                                                    *g = g.wrapping_add(1)
+                                                                });
+                                                            preview_busy.set(false);
+                                                            preview.set(Vec::new());
+                                                            preview_raw.set(String::new());
+                                                            pv_msg
+                                                                .set(
+                                                                    PREVIEW_TIMEOUT_MSG
+                                                                        .to_string(),
+                                                                );
                                                         });
                                                     }
                                                 >

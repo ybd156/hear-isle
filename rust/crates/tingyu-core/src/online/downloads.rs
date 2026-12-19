@@ -86,6 +86,8 @@ impl TaskState {
 /// 一次下载请求。
 #[derive(Debug, Clone, Default)]
 pub struct DownloadRequest {
+    /// 发起下载的登录用户（HTTP 层注入）；空 = 旧调用方/未归属。
+    pub user: String,
     /// 源 key（`wy`/`kw`/… 或 `lx:脚本id`）。
     pub source: String,
     /// 源站曲目 id。
@@ -125,6 +127,9 @@ impl DownloadRequest {
 #[serde(rename_all = "camelCase")]
 pub struct TaskSnapshot {
     pub id: String,
+    /// 发起下载的登录用户；旧任务/内部调用为空，只对管理员可见。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user: String,
     pub source: String,
     pub track_id: String,
     pub name: String,
@@ -599,6 +604,7 @@ impl Queue {
 
         let snap = TaskSnapshot {
             id: id.clone(),
+            user: req.user.clone(),
             source: req.source.clone(),
             track_id: req.track_id.clone(),
             name: req.name.clone(),
@@ -1413,6 +1419,31 @@ mod tests {
             assert!(q.task(&id).is_none());
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// t17：队列任务快照要带发起人（HTTP 层据此做按用户过滤），
+    /// 未归属的旧任务序列化时不写 `user` 字段。
+    #[tokio::test]
+    async fn task_snapshot_carries_request_user() {
+        let dir = temp_dir("user");
+        let q = Queue::new(
+            QueueConfig::default().with_dir(&dir),
+            FakeDownloader::new(vec![true]),
+            ok_verify(),
+        );
+        let mut r = req();
+        r.user = "alice".into();
+        let id = q.enqueue(r).expect("enqueue");
+        let snap = q.task(&id).expect("task");
+        assert_eq!(snap.user, "alice");
+        let v = serde_json::to_value(&snap).unwrap();
+        assert_eq!(v["user"], serde_json::json!("alice"));
+        assert!(q.wait_idle(Duration::from_secs(5)).await);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let legacy = TaskSnapshot::default();
+        let v = serde_json::to_value(&legacy).unwrap();
+        assert!(v.get("user").is_none(), "空归属不落字段，旧前端无感");
     }
 
     /// 边写边等的假下载器：用来观察「同时在跑几个」和「暂停有没有真的断流」。

@@ -401,6 +401,8 @@ impl Store {
     pub fn logout(&self, expired: bool) {
         api::set_token("");
         ls_del(TOKEN_KEY);
+        crate::util::clear_user_storage();
+        crate::util::ss_del(crate::util::LOGIN_TARGET_KEY);
         self.user.set(None);
         self.admin.set(false);
         self.auth.set(Auth::LoggedOut);
@@ -410,11 +412,13 @@ impl Store {
         self.qindex.set(-1);
         self.playing.set(false);
         self.loading.set(false);
+        crate::player::discard_prefetch();
         if let Some(a) = crate::player::audio() {
             a.pause().ok();
         }
         self.toast(if expired { "登录已过期，请重新登录" } else { "已退出登录" });
-        crate::util::navigate("#/login");
+        // 整页重载：清掉模块级 thread_local 缓存（歌单详情/榜单/在线搜索等）。
+        crate::util::reload_to("#/login");
     }
 
     pub fn confirm(
@@ -486,13 +490,29 @@ pub fn toast_err(e: &str) {
 pub fn force_logout() {
     api::set_token("");
     ls_del(TOKEN_KEY);
+    // 已在登录页（例如输错密码触发 401）：只清登录态，不重载页面，
+    // 保住输入框里的用户名与错误提示，也不动深链回跳目标。
+    let on_login = crate::util::current_hash().starts_with("#/login");
+    // 先清用户级本地缓存（队列/历史/搜索词），再清内存里的播放上下文，
+    // 防止页面隐藏/重载时 persist::save 把上一个人的队列又写回 localStorage。
+    crate::util::clear_user_storage();
+    crate::persist::clear();
     if let Some(s) = try_store() {
         s.user.set(None);
         s.admin.set(false);
         s.auth.set(Auth::LoggedOut);
+        s.queue.set(Vec::new());
+        s.qindex.set(-1);
+        s.playing.set(false);
+        s.loading.set(false);
+        crate::player::discard_prefetch();
+        if let Some(a) = crate::player::audio() {
+            a.pause().ok();
+        }
     }
-    if !crate::util::current_hash().starts_with("#/login") {
-        crate::util::navigate("#/login");
+    if !on_login {
+        crate::util::ss_del(crate::util::LOGIN_TARGET_KEY);
+        crate::util::reload_to("#/login");
     }
 }
 

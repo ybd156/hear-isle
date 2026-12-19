@@ -9,7 +9,7 @@
 //! Go 侧 kgcloudv2 用的是同一个算法，所以歌单/搜索里的 `id` 直接给 hash。
 
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde_json::Value;
@@ -388,7 +388,8 @@ impl Kugou {
     }
 
     fn timeout(&self, ctx: &Ctx) -> Duration {
-        Duration::from_secs_f64(ctx.cfg.http_timeout.max(8.0))
+        // 单次上游请求硬上限 8s。
+        crate::source_timeout(ctx)
     }
 
     /// 换链（trackercdn）。全部档位都失败返回 `Ok(None)`。
@@ -719,7 +720,7 @@ impl Source for Kugou {
                     ("pagesize", want.to_string()),
                 ])
                 .headers(self.pl_headers())
-                .timeout(self.timeout(ctx).max(Duration::from_secs(20)))
+                .timeout(self.timeout(ctx))
                 .send()
                 .await
                 .map_err(|e| SourceError::api(502, format!("kugou playlist search failed: {e}")))?;
@@ -781,7 +782,12 @@ impl Source for Kugou {
             let mut tracks: Vec<PlaylistTrack> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
             let mut total: u64 = 0;
+            let deadline = Instant::now() + self.timeout(ctx).saturating_mul(2);
             for page in 1..=PLAYLIST_MAX_PAGES {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left < Duration::from_millis(50) {
+                    break;
+                }
                 let resp = self
                     .client
                     .get(PLAYLIST_DETAIL_API)
@@ -795,7 +801,7 @@ impl Source for Kugou {
                         ("plat", "0".to_string()),
                     ])
                     .headers(self.pl_headers())
-                    .timeout(self.timeout(ctx).max(Duration::from_secs(20)))
+                    .timeout(left)
                     .send()
                     .await;
                 let data: Value = match resp {

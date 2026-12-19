@@ -545,6 +545,11 @@ impl Ops {
 
     /// 追加一行 JSONL。事件只是审计用途，失败不影响调用方。
     pub fn record_events(&self, events: &[EventIn]) -> usize {
+        self.record_events_for("", events)
+    }
+
+    /// 同 [`Ops::record_events`]，但把上报者写进每行（按用户归属，便于审计/隔离）。
+    pub fn record_events_for(&self, user: &str, events: &[EventIn]) -> usize {
         if events.is_empty() {
             return 0;
         }
@@ -559,6 +564,7 @@ impl Ops {
                 "occurredAt": if e.occurred_at > 0 { e.occurred_at } else { crate::util::now_unix() },
                 "payload": e.payload,
                 "at": crate::util::now_unix(),
+                "user": user,
             });
             if let Ok(line) = serde_json::to_string(&row) {
                 buf.push_str(&line);

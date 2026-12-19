@@ -98,7 +98,7 @@ pub async fn status(
     method: Method,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
+    let ctx = auth(&st, &headers, &method, &q)?;
     let mut v = st.online.status();
     // `lxEnabled` 也别再写死 false：与 `/api/lx/status` 用同一份判据
     // （有启用脚本 = 可用），否则同一个页面两个接口互相打脸。
@@ -114,7 +114,7 @@ pub async fn status(
         m.insert("lxEnabled".into(), json!(lx_enabled));
         m.insert(
             "downloads".into(),
-            serde_json::to_value(st.downloads.stats()).unwrap_or(json!({})),
+            serde_json::to_value(st.downloads.stats_for(&ctx.user, ctx.admin)).unwrap_or(json!({})),
         );
         // 直链白名单生效值：让「为什么 `?url=` 播不了」一眼能看见，而不是摸黑。
         let policy = st.cfg.direct_policy();
@@ -247,7 +247,7 @@ pub async fn url(
         lx_only: lx_only_setting(&st),
         lx_policy: lx_policy_setting(&st),
     };
-    let budget = tingyu_core::online::Budget::new(std::time::Duration::from_secs(45));
+    let budget = tingyu_core::online::Budget::new(tingyu_core::online::RESOLVE_HARD_LIMIT);
     let played = core
         .play(&req, &budget)
         .await
@@ -315,7 +315,9 @@ pub async fn lyric(
     // 所播曲目的源内 id（可选）：有就按 id 精确取词，时间轴与这一版音频一致；
     // 老客户端不带 id 时仍按 歌名 + 歌手 搜索。
     let song_id = crate::util::q_first(&q, &["id", "songId", "songmid"]);
-    let budget = tingyu_core::online::Budget::new(std::time::Duration::from_secs(30));
+    // 取词总预算：按 id 精确取词与按歌名兜底共用这一份额度（`lyric_by_id`
+    // 内部在剩余预算内回退），避免上游慢时把前端拖到几十秒。
+    let budget = tingyu_core::online::Budget::new(std::time::Duration::from_secs(12));
     let text = if song_id.is_empty() {
         core.resolver
             .lyric(&source, &name, &singer, &budget)
@@ -325,14 +327,36 @@ pub async fn lyric(
             .lyric_by_id(&source, &song_id, &name, &singer, &budget)
             .await
     }
-    .map_err(|e| map_err(e.to_string()))?;
+    .map_err(lyric_err)?;
+    if text.trim().is_empty() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "该版本没有歌词".to_string(),
+        ));
+    }
     Ok(ok(json!({
         "lyric": text,
         // 源层歌词接口目前只给原文；译文由前端按需再查，这里留空占位。
         "trans": "",
         "source": source,
-        "has_lyric": !text.trim().is_empty(),
+        "has_lyric": true,
     })))
+}
+
+/// 取词错误映射：超时用 504 + 可操作文案；「源没有歌词能力 / 查不到词」
+/// 统一成 404「该版本没有歌词」；其它错误保留原状态码与详情。
+fn lyric_err(e: tingyu_core::online::OnlineError) -> ApiError {
+    use tingyu_core::online::ErrKind;
+    match e.kind() {
+        ErrKind::Budget => ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "取歌词超时，换一条试试".to_string(),
+        ),
+        ErrKind::NotFound | ErrKind::Unsupported => {
+            ApiError::new(StatusCode::NOT_FOUND, "该版本没有歌词".to_string())
+        }
+        _ => map_err(e.to_string()),
+    }
 }
 
 pub async fn charts(
@@ -355,7 +379,7 @@ pub async fn download(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
+    let ctx = auth(&st, &headers, &method, &q)?;
     let Some(core) = st.core_online.clone() else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -431,6 +455,7 @@ pub async fn download(
     };
     dreq.headers = played.headers.clone();
     dreq.dest_dir = st.cfg.data_dir.join("downloads");
+    dreq.user = ctx.user.clone();
     let task = st.dl_queue.enqueue(dreq).map_err(|e| map_err(e.to_string()))?;
     Ok(ok(json!({ "ok": true, "task": task })))
 }
@@ -768,6 +793,25 @@ macro_rules! online_op {
         ) -> Result<Response, ApiError> {
             let ctx = $guard(&st, &headers, &method, &q)?;
             let mut req = merge_req(&q, &body);
+            inject_identity(&mut req, &ctx);
+            st.online.call($op, &req).await.map(ok).map_err(map_err)
+        }
+    };
+    // 路径参数 + 登录身份：`playlist.import.get` 之类既要 `id` 又要做归属校验的端点。
+    ($name:ident, $op:literal, $guard:ident, id, user) => {
+        pub async fn $name(
+            State(st): State<St>,
+            headers: HeaderMap,
+            method: Method,
+            Query(q): Query<HashMap<String, String>>,
+            axum::extract::Path(id): axum::extract::Path<String>,
+            body: Bytes,
+        ) -> Result<Response, ApiError> {
+            let ctx = $guard(&st, &headers, &method, &q)?;
+            let mut req = merge_req(&q, &body);
+            if let Some(obj) = req.as_object_mut() {
+                obj.insert("id".to_string(), json!(id));
+            }
             inject_identity(&mut req, &ctx);
             st.online.call($op, &req).await.map(ok).map_err(map_err)
         }
@@ -1346,7 +1390,7 @@ online_op!(online_playlist_tracks, "playlist.tracks", auth);
 online_op!(online_user_search, "user.search", auth);
 online_op!(online_user_playlists, "user.playlists", auth);
 online_op!(online_playlist_import, "playlist.import", auth, user);
-online_op!(online_playlist_import_get, "playlist.import.get", auth, id);
+online_op!(online_playlist_import_get, "playlist.import.get", auth, id, user);
 online_op!(online_playlist_favorite, "playlist.favorite", auth, user);
 online_op!(online_enrich, "enrich", auth);
 /// `GET /api/online/resolve`：按源取一条可播放直链。
@@ -1359,7 +1403,7 @@ pub async fn online_resolve(
     method: Method,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
+    let ctx = auth(&st, &headers, &method, &q)?;
     let Some(core) = st.core_online.clone() else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1384,14 +1428,15 @@ pub async fn online_resolve(
         lx_only: lx_only_setting(&st),
         lx_policy: lx_policy_setting(&st),
     };
-    let budget = tingyu_core::online::Budget::new(std::time::Duration::from_secs(60));
+    // 与 core 的整次取链硬上限对齐：主源 + 跨源兜底都算在这 45s 里。
+    let budget = tingyu_core::online::Budget::new(tingyu_core::online::RESOLVE_HARD_LIMIT);
     let played = core
         .play(&req, &budget)
         .await
         .map_err(|e| map_err(e.to_string()))?;
     // 「边听边存」的触发点之一，对齐 Go `online.go:2065/2086/2141/2215`。
     // 试听响应**不等**入库：Go 也是起 goroutine，任何失败只记日志。
-    maybe_autosave(&st, &played);
+    maybe_autosave(&st, &ctx.user, &played);
     Ok(ok(json!({ "item": played })))
 }
 /// `GET /api/online/warm`：预热一首在线曲目（把直链写进 play_memo，切歌时秒开）。
@@ -1448,7 +1493,7 @@ pub async fn online_download_batch(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
+    let ctx = auth(&st, &headers, &method, &q)?;
     let Some(core) = st.core_online.clone() else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1536,6 +1581,7 @@ pub async fn online_download_batch(
         dreq.ext = played.ext.clone();
         dreq.headers = played.headers.clone();
         dreq.dest_dir = st.cfg.data_dir.join("downloads");
+        dreq.user = ctx.user.clone();
         match st.dl_queue.enqueue(dreq) {
             Ok(id) => tasks.push(id),
             Err(e) => failed.push(json!({"id": it.id, "name": it.name, "error": e.to_string()})),
@@ -1656,7 +1702,7 @@ pub async fn online_stream(
     method: Method,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    auth(&st, &headers, &method, &q)?;
+    let ctx = auth(&st, &headers, &method, &q)?;
     let Some(core) = st.core_online.clone() else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1681,7 +1727,7 @@ pub async fn online_stream(
         lx_only: lx_only_setting(&st),
         lx_policy: lx_policy_setting(&st),
     };
-    let budget = tingyu_core::online::Budget::new(Duration::from_secs(60));
+    let budget = tingyu_core::online::Budget::new(tingyu_core::online::RESOLVE_HARD_LIMIT);
     let played = core
         .play(&req, &budget)
         .await
@@ -1690,7 +1736,7 @@ pub async fn online_stream(
         return Err(ApiError::bad_request("没有解析到可播地址"));
     }
     // 自动入库（边听边存）与「本条请求是否落盘」是两件事，这里只做后者。
-    maybe_autosave(&st, &played);
+    maybe_autosave(&st, &ctx.user, &played);
 
     let client_range = headers
         .get(header::RANGE)
@@ -2125,7 +2171,11 @@ fn clip_url(url: &str) -> String {
 ///   所以这里用 [`tingyu_core::online::resolve::Playable::is_empty`] 判。
 /// - Go 是「起 goroutine 调 downloadOnline」；Rust 的下载链路已收敛成进程内
 ///   `dl_queue`，入队即返回，进度在前端 `/api/downloads` 可见。
-fn maybe_autosave(st: &crate::state::AppState, played: &tingyu_core::online::resolve::Playable) {
+fn maybe_autosave(
+    st: &crate::state::AppState,
+    user: &str,
+    played: &tingyu_core::online::resolve::Playable,
+) {
     use std::sync::Mutex;
     use std::time::Instant;
 
@@ -2167,6 +2217,7 @@ fn maybe_autosave(st: &crate::state::AppState, played: &tingyu_core::online::res
     dreq.ext = played.ext.clone();
     dreq.headers = played.headers.clone();
     dreq.dest_dir = st.cfg.data_dir.join("downloads");
+    dreq.user = user.to_string();
     match st.dl_queue.enqueue(dreq) {
         Ok(id) => tracing::info!(
             target: "tingyu::tee",
@@ -2768,6 +2819,27 @@ mod tests {
         assert_eq!(status("缺少 source 或 id"), StatusCode::BAD_REQUEST);
         // 前缀里不是数字（别人家的日志串）也不能把 400 兜底弄丢。
         assert_eq!(status("[abc] 怪串"), StatusCode::BAD_REQUEST);
+    }
+
+    /// 取词错误映射：预算用尽给 504 + 可操作文案；没歌词 / 源不支持给 404
+    /// 「该版本没有歌词」；其它错误保留原状态码。
+    #[test]
+    fn lyric_err_maps_timeout_and_empty_lyric() {
+        use tingyu_core::online::OnlineError;
+        let e = lyric_err(OnlineError::budget("lyric:wy: 总预算已用完"));
+        assert_eq!(e.status, StatusCode::GATEWAY_TIMEOUT);
+        assert!(e.message.contains("超时"), "{}", e.message);
+
+        let e = lyric_err(OnlineError::not_found("该版本没有歌词"));
+        assert_eq!(e.status, StatusCode::NOT_FOUND);
+        assert!(e.message.contains("没有歌词"), "{}", e.message);
+
+        let e = lyric_err(OnlineError::unsupported("kuwo: no lyric api"));
+        assert_eq!(e.status, StatusCode::NOT_FOUND);
+        assert!(e.message.contains("没有歌词"), "{}", e.message);
+
+        let e = lyric_err(OnlineError::network("连接失败"));
+        assert_eq!(e.status, StatusCode::BAD_REQUEST);
     }
 
     /// 5xx 仍按网关故障处理（语义不变，别把 502 也改成透传）。

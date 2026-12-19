@@ -3,7 +3,7 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
-use crate::api::{self, OnlineItem, OnlinePlaylist};
+use crate::api::{self, OnlineItem};
 use crate::components::icons::Icon;
 use crate::logic::online;
 use crate::state::store;
@@ -31,6 +31,12 @@ const PL_PAGE_SIZE: usize = 100;
 const USER_PAGE_SIZE: usize = 20;
 /// 用户歌单列表每页条数（服务端默认 30，上限 100）。
 const USER_PL_PAGE_SIZE: usize = 30;
+/// 用户搜索前端超时兜底（毫秒）：超时后作废本次请求并复位 busy，允许重试。
+const USER_SEARCH_TIMEOUT_MS: u32 = 20_000;
+/// 歌单搜索前端超时兜底（毫秒）。
+const PL_SEARCH_TIMEOUT_MS: u32 = 20_000;
+/// 流式曲目搜索超时兜底（毫秒）：发起搜索后最长 25s 强制结束 loading。
+const SEARCH_STREAM_TIMEOUT_MS: u32 = 25_000;
 
 thread_local! {
     /// 当前在线页的「执行搜索」动作。`do_search` 是 `Rc<dyn Fn()>`（带取消句柄的流状态），
@@ -182,6 +188,92 @@ async fn fetch_all_tracks(source: &str, id: &str) -> Result<Vec<OnlineItem>, Str
     Ok(out)
 }
 
+/// 歌单卡片「收藏 / 保存为歌单」取整单曲目：循环调用分页接口
+/// `online_playlist_tracks(source, id, 500, offset)` 直到 `has_more=false` 或达到总数；
+/// 分页接口不可用（源不支持 / 旧服务端）时回退整单接口。
+async fn fetch_playlist_all(source: &str, id: &str) -> Result<Vec<OnlineItem>, String> {
+    const CARD_FETCH_LIMIT: usize = 500;
+    // 安全上限：防止源站 has_more 恒为 true 时无限翻页
+    const CARD_FETCH_MAX: usize = 20_000;
+    let mut out: Vec<OnlineItem> = Vec::new();
+    let mut offset = 0usize;
+    let mut first_err: Option<String> = None;
+    loop {
+        match api::online_playlist_tracks(source, id, CARD_FETCH_LIMIT, offset).await {
+            Ok(p) => {
+                let n = p.items.len();
+                let total = p.total;
+                out.extend(p.items);
+                offset += n;
+                if !p.has_more
+                    || n == 0
+                    || (total > 0 && (offset as i64) >= total)
+                    || offset >= CARD_FETCH_MAX
+                {
+                    break;
+                }
+            }
+            Err(e) => {
+                if offset == 0 {
+                    first_err = Some(e);
+                }
+                break;
+            }
+        }
+    }
+    if !out.is_empty() {
+        return Ok(out);
+    }
+    // 分页接口不可用：回退整单接口
+    if let Ok(pl) = api::online_playlist(source, id).await {
+        let list = pl.track_list().clone();
+        if !list.is_empty() {
+            return Ok(list);
+        }
+    }
+    if let Ok(c) = online::chart(source, id).await {
+        if !c.items.is_empty() {
+            return Ok(c.items);
+        }
+    }
+    Err(first_err.unwrap_or_else(|| "歌单里没有曲目".to_string()))
+}
+
+/// 把链接解析出的站点名归一成内部源 key（`netease`→`wy`、`qq`→`tx`…），
+/// 让详情页 URL 与其它页面一致；未知值原样保留。
+fn canonical_link_source(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "netease" | "wy" | "163" => "wy".to_string(),
+        "kugou" | "kg" => "kg".to_string(),
+        "kuwo" | "kw" => "kw".to_string(),
+        "qq" | "tx" | "tencent" => "tx".to_string(),
+        "migu" | "mg" => "mg".to_string(),
+        "bilibili" | "bili" => "bili".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// 歌单链接/裸 ID → `(source, id)`，纯前端解析、不拉整单曲目：
+/// 解析成功后直接跳服务端分页的详情页 `#/online/pl/{id}?source={source}`。
+fn parse_playlist_link_target(
+    input: &str,
+    fallback_source: &str,
+) -> Result<(String, String), String> {
+    let raw = input.trim();
+    if raw.is_empty() {
+        return Err("请输入歌单链接或 ID".to_string());
+    }
+    if let Some((source, id)) = online::parse_playlist_link(raw) {
+        return Ok((canonical_link_source(&source), id));
+    }
+    let fb = fallback_source.trim();
+    if !fb.is_empty() && raw.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Ok((canonical_link_source(fb), raw.to_string()));
+    }
+    Err("认不出这个歌单链接：请粘贴完整链接，或先在上方「来源」里只勾选一个源再填歌单 ID"
+        .to_string())
+}
+
 /// 把按源分组的搜索结果按全局序号切出当前页，保留源分组；
 /// 返回 `(本块第一条的全局下标, 切片后的块)`。
 fn page_of_blocks(
@@ -296,6 +388,19 @@ fn Pager(
     }
 }
 
+/// 按当前登录用户隔离搜索历史 key（localStorage）：同一浏览器换账号不再串历史。
+/// `store().user` 是登录用户名；未登录用 `guest` 段。
+fn history_key(base: &str) -> String {
+    let s = store();
+    let who = s
+        .user
+        .get_untracked()
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| "guest".to_string());
+    format!("{base}:{who}")
+}
+
 fn hist_load_key(key: &str) -> Vec<String> {
     crate::util::ls_get(key)
         .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
@@ -313,11 +418,11 @@ fn hist_record_key(key: &str, term: &str) {
 }
 
 fn hist_load() -> Vec<String> {
-    hist_load_key(SEARCH_HIST_KEY)
+    hist_load_key(&history_key(SEARCH_HIST_KEY))
 }
 
 fn hist_record(term: &str) {
-    hist_record_key(SEARCH_HIST_KEY, term);
+    hist_record_key(&history_key(SEARCH_HIST_KEY), term);
 }
 
 /// 在线曲目试听：构造成虚拟 Track 交给播放队列，让播放条与队列状态一起刷新。
@@ -373,6 +478,159 @@ fn quality_label(it: &OnlineItem) -> String {
                 format!("{ext} · {q}")
             }
         }
+    }
+}
+
+/// 歌单卡片：整卡可点进详情页，卡片底部带「收藏 / 保存为歌单」快捷操作。
+/// 收藏/保存需要整单曲目：循环调用分页接口 `online_playlist_tracks(source, id, 500, offset)` 拉齐。
+#[component]
+fn OnlinePlCard(
+    href: String,
+    cover: String,
+    name: String,
+    meta: String,
+    #[prop(default = 0)] no: usize,
+    #[prop(default = String::new())] description: String,
+    source: String,
+    id: String,
+) -> impl IntoView {
+    let s = store();
+    let fav_busy = RwSignal::new(false);
+    let save_busy = RwSignal::new(false);
+    let tip = {
+        let d = description.trim();
+        if d.is_empty() {
+            meta.clone()
+        } else {
+            d.to_string()
+        }
+    };
+    let cover_view = cover.clone();
+    let name_view = name.clone();
+    let meta_view = meta.clone();
+    let cover_fav = cover.clone();
+    let name_fav = name.clone();
+    let src_fav = source.clone();
+    let id_fav = id.clone();
+    let cover_save = cover.clone();
+    let name_save = name.clone();
+    let src_save = source;
+    let id_save = id;
+
+    view! {
+        <div class="oas-card oas-plcard" title=tip>
+            <a class="oas-card-link" href=href>
+                <div class="oas-card-cover">
+                    <img src=img_src(&cover_view) alt="" loading="lazy" />
+                    <Show when=move || no != 0 fallback=|| ()>
+                        <span class="oas-card-no">{format!("{:02}", no)}</span>
+                    </Show>
+                </div>
+                <div class="oas-card-body">
+                    <span class="oas-card-name">{name_view}</span>
+                    <span class="oas-card-meta">{meta_view}</span>
+                </div>
+            </a>
+            <div class="oas-plcard-acts">
+                <button
+                    type="button"
+                    class="oas-mini-act"
+                    disabled=move || fav_busy.get()
+                    title="收藏这张歌单的全部曲目"
+                    on:click=move |ev| {
+                        ev.prevent_default();
+                        ev.stop_propagation();
+                        if fav_busy.get_untracked() {
+                            return;
+                        }
+                        let src = src_fav.clone();
+                        let id = id_fav.clone();
+                        let nm = name_fav.clone();
+                        let cv = cover_fav.clone();
+                        fav_busy.set(true);
+                        crate::state::toast(&format!("正在收藏《{nm}》…"));
+                        spawn_local(async move {
+                            match fetch_playlist_all(&src, &id).await {
+                                Ok(list) => {
+                                    match api::online_playlist_favorite(&nm, &cv, &src, &list)
+                                        .await
+                                    {
+                                        Ok(v) => {
+                                            let added = v
+                                                .get("added")
+                                                .and_then(|x| x.as_i64())
+                                                .unwrap_or(0);
+                                            if added > 0 {
+                                                crate::state::toast(&format!(
+                                                    "已收藏《{nm}》（{added} 首）"
+                                                ));
+                                            } else {
+                                                crate::state::toast(&format!(
+                                                    "《{nm}》已在收藏里"
+                                                ));
+                                            }
+                                        }
+                                        Err(e) => {
+                                            crate::state::toast_err(&format!("收藏失败：{e}"))
+                                        }
+                                    }
+                                }
+                                Err(e) => crate::state::toast_err(&format!(
+                                    "获取歌单曲目失败：{e}"
+                                )),
+                            }
+                            fav_busy.set(false);
+                        });
+                    }
+                >
+                    {move || if fav_busy.get() { "收藏中…" } else { "收藏" }}
+                </button>
+                <button
+                    type="button"
+                    class="oas-mini-act"
+                    disabled=move || save_busy.get()
+                    title="把这张歌单保存为本地歌单"
+                    on:click=move |ev| {
+                        ev.prevent_default();
+                        ev.stop_propagation();
+                        if save_busy.get_untracked() {
+                            return;
+                        }
+                        let src = src_save.clone();
+                        let id = id_save.clone();
+                        let nm = name_save.clone();
+                        let cv = cover_save.clone();
+                        save_busy.set(true);
+                        crate::state::toast(&format!("正在保存歌单《{nm}》…"));
+                        spawn_local(async move {
+                            match fetch_playlist_all(&src, &id).await {
+                                Ok(list) => {
+                                    let n = list.len();
+                                    match api::online_add_to_playlist("", &nm, &cv, &list).await {
+                                        Ok(_) => {
+                                            crate::state::toast(&format!(
+                                                "已保存歌单《{nm}》（{n} 首）"
+                                            ));
+                                            s.reload
+                                                .update(|x| *x = x.wrapping_add(1));
+                                        }
+                                        Err(e) => crate::state::toast_err(&format!(
+                                            "保存歌单失败：{e}"
+                                        )),
+                                    }
+                                }
+                                Err(e) => crate::state::toast_err(&format!(
+                                    "获取歌单曲目失败：{e}"
+                                )),
+                            }
+                            save_busy.set(false);
+                        });
+                    }
+                >
+                    {move || if save_busy.get() { "保存中…" } else { "保存为歌单" }}
+                </button>
+            </div>
+        </div>
     }
 }
 
@@ -546,7 +804,6 @@ pub fn Online() -> impl IntoView {
     let items = RwSignal::new(Vec::<OnlineItem>::new());
     let errors = RwSignal::new(Vec::<String>::new());
     let pl_url = RwSignal::new(String::new());
-    let pl = RwSignal::new(Option::<OnlinePlaylist>::None);
     // t167：在线「歌单搜索」——之前只有「粘贴链接解析」，没有按关键词搜歌单的入口，
     // 用户报「无法搜索歌单」。服务端 `/api/online/playlist/search` 早就有了。
     // 输入框与曲目搜索共用 `kw`：切换 tab 时不清空输入，也避免出现「搜完曲目切到
@@ -555,7 +812,7 @@ pub fn Online() -> impl IntoView {
     let pl_busy = RwSignal::new(false);
     let pl_searched = RwSignal::new(false);
     let pl_err = RwSignal::new(String::new());
-    let pl_hist = RwSignal::new(hist_load_key(PL_HIST_KEY));
+    let pl_hist = RwSignal::new(hist_load_key(&history_key(PL_HIST_KEY)));
     // 在线「搜用户」：搜网易云用户 → 点进用户看他的歌单 → 点歌单进详情页。
     let user_hits = RwSignal::new(Vec::<api::OnlineUserProfile>::new());
     let user_total = RwSignal::new(0i64);
@@ -569,7 +826,7 @@ pub fn Online() -> impl IntoView {
     let user_pls = RwSignal::new(Vec::<api::OnlineUserPlaylist>::new());
     let user_pl_busy = RwSignal::new(false);
     let user_pl_more = RwSignal::new(false);
-    let user_pl_off = RwSignal::new(0usize);
+    let user_pl_page = RwSignal::new(1usize);
     let user_pl_err = RwSignal::new(String::new());
     let err = RwSignal::new(String::new());
     let loading = RwSignal::new(false);
@@ -588,6 +845,10 @@ pub fn Online() -> impl IntoView {
     let pending = RwSignal::new(0usize);
     let live = RwSignal::new(false);
     let generation = RwSignal::new(0u32);
+    // 歌单搜索 / 用户搜索 / 用户歌单加载的请求代号：切 tab、超时兜底时 +1，迟到响应一律丢弃
+    let pl_gen = RwSignal::new(0u32);
+    let user_gen = RwSignal::new(0u32);
+    let user_pl_gen = RwSignal::new(0u32);
     // 只重试失败源：`retry_mode` 让 do_search 保留已成功源的块（不清空整页），
     // `retrying` 是「正在重试的源」，用于在原位显示「重试中…」。
     let retry_mode = RwSignal::new(false);
@@ -659,6 +920,10 @@ pub fn Online() -> impl IntoView {
                 if generation.get_untracked() != my {
                     return;
                 }
+                // 已经收尾（Done 或超时兜底）后，迟到事件一律丢弃
+                if done.get_untracked().is_some() {
+                    return;
+                }
                 match ev {
                     api::SearchEvent::Source(b) => {
                         pending.update(|n| *n = n.saturating_sub(1));
@@ -718,6 +983,9 @@ pub fn Online() -> impl IntoView {
                                     if generation.get_untracked() != my {
                                         return;
                                     }
+                                    if !err.get_untracked().is_empty() {
+                                        err.set(String::new());
+                                    }
                                     errors.set(
                                         v.errors
                                             .iter()
@@ -731,6 +999,7 @@ pub fn Online() -> impl IntoView {
                                             .collect(),
                                     );
                                     items.set(v.items);
+                                    done.set(Some((items.get_untracked().len(), 0, false)));
                                     LAST_SEARCH.with(|c| {
                                         let its = items.get_untracked();
                                         *c.borrow_mut() = Some(SearchCache {
@@ -758,6 +1027,31 @@ pub fn Online() -> impl IntoView {
             };
             let handle = api::search_stream(&term, &src, SEARCH_LIMIT, on_event);
             *slot.borrow_mut() = Some(handle);
+            // 超时兜底：流式接口卡住时（服务端不回 Done / 网络半开），最长
+            // `SEARCH_STREAM_TIMEOUT_MS` 后强制结束 loading/live、abort 流并允许重试。
+            let wd_slot = stream.clone();
+            spawn_local(async move {
+                gloo_timers::future::TimeoutFuture::new(SEARCH_STREAM_TIMEOUT_MS).await;
+                if generation.get_untracked() != my {
+                    return;
+                }
+                if loading.get_untracked() || live.get_untracked() || pending.get_untracked() > 0 {
+                    if let Some(h) = wd_slot.borrow_mut().take() {
+                        h.abort();
+                    }
+                    loading.set(false);
+                    live.set(false);
+                    pending.set(0);
+                    retrying.set(Vec::new());
+                    let n = items.get_untracked().len();
+                    if done.get_untracked().is_none() {
+                        done.set(Some((n, SEARCH_STREAM_TIMEOUT_MS as i64, true)));
+                    }
+                    if n == 0 && err.get_untracked().is_empty() {
+                        err.set("搜索超时：来源响应过慢，已结束等待，可重试".to_string());
+                    }
+                }
+            });
         })
     };
     // 离开页面无需手动清理：视图卸载 → 事件处理闭包（持有 Rc）释放 →
@@ -949,21 +1243,39 @@ pub fn Online() -> impl IntoView {
         if term.is_empty() {
             return;
         }
-        hist_record_key(PL_HIST_KEY, &term);
-        pl_hist.set(hist_load_key(PL_HIST_KEY));
+        let hkey = history_key(PL_HIST_KEY);
+        hist_record_key(&hkey, &term);
+        pl_hist.set(hist_load_key(&hkey));
         let mut srcs: Vec<String> = picked.get_untracked().into_iter().collect();
         if srcs.is_empty() {
             srcs = sources.get_untracked();
         }
         srcs.sort();
+        let my = pl_gen.get_untracked().wrapping_add(1);
+        pl_gen.set(my);
         pl_busy.set(true);
         pl_err.set(String::new());
         pl_searched.set(false);
         pl_hits.set(Vec::new());
+        // 前端超时兜底：20s 未返回就作废本次请求并复位 busy，允许重试
+        spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(PL_SEARCH_TIMEOUT_MS).await;
+            if pl_gen.get_untracked() != my || !pl_busy.get_untracked() {
+                return;
+            }
+            pl_gen.set(my.wrapping_add(1));
+            pl_busy.set(false);
+            pl_err.set("搜索歌单超时，请检查网络后重试".to_string());
+            pl_searched.set(true);
+        });
         spawn_local(async move {
             let mut out: Vec<(String, api::OnlineItem)> = Vec::new();
             let mut errs: Vec<String> = Vec::new();
             for s in srcs {
+                // 已切走 tab / 超时 / 有新搜索：停止后续源请求，迟到结果丢弃
+                if pl_gen.get_untracked() != my {
+                    return;
+                }
                 match api::online_playlist_search(&term, &s).await {
                     Ok(r) => {
                         for it in r.playlists {
@@ -982,6 +1294,9 @@ pub fn Online() -> impl IntoView {
                         }
                     }
                 }
+            }
+            if pl_gen.get_untracked() != my {
+                return;
             }
             pl_hits.set(out);
             if !errs.is_empty() {
@@ -1015,36 +1330,26 @@ pub fn Online() -> impl IntoView {
                 } else {
                     format!("{} 首 · {} · {}", tc, creator, crate::source::label(&src))
                 };
+                let desc = it
+                    .rest
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 view! {
-                    <a class="oas-card" href=href>
-                        <div class="oas-card-cover">
-                            <img src=img_src(&it.cover) alt="" loading="lazy" />
-                            <span class="oas-card-no">{format!("{:02}", i + 1)}</span>
-                        </div>
-                        <div class="oas-card-body">
-                            <span class="oas-card-name">{it.name}</span>
-                            <span class="oas-card-meta">{meta}</span>
-                        </div>
-                    </a>
+                    <OnlinePlCard
+                        href=href
+                        cover=it.cover.clone()
+                        name=it.name.clone()
+                        meta=meta
+                        no=i + 1
+                        description=desc
+                        source=src.clone()
+                        id=it.id.clone()
+                    />
                 }
             })
             .collect_view()
-    };
-
-    let pl_items = move || {
-        let f = format.get();
-        let q = quality.get();
-        pl.get()
-            .map(|p| {
-                p.items
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, it)| {
-                        view! { <OnlineRow item=it idx=i + 1 format=f.clone() quality=q.clone() /> }
-                    })
-                    .collect_view()
-            })
-            .unwrap_or_default()
     };
 
     // t10：在线搜用户（服务端目前只有网易云支持）。`append=false` 重新搜，`append=true` 加载更多。
@@ -1057,6 +1362,8 @@ pub fn Online() -> impl IntoView {
             return;
         }
         let off = if append { user_off.get_untracked() } else { 0 };
+        let my = user_gen.get_untracked().wrapping_add(1);
+        user_gen.set(my);
         user_busy.set(true);
         user_err.set(String::new());
         if !append {
@@ -1069,11 +1376,36 @@ pub fn Online() -> impl IntoView {
             user_picked.set(None);
             user_pls.set(Vec::new());
             user_pl_more.set(false);
-            user_pl_off.set(0);
+            user_pl_page.set(1);
             user_pl_err.set(String::new());
+            user_pl_gen.update(|n| *n = n.wrapping_add(1));
+            user_pl_busy.set(false);
         }
+        // 前端超时兜底：20s 未返回就作废本次请求并复位 busy，允许重试
         spawn_local(async move {
-            match api::online_user_search(&term, USER_PAGE_SIZE, off).await {
+            gloo_timers::future::TimeoutFuture::new(USER_SEARCH_TIMEOUT_MS).await;
+            if user_gen.get_untracked() != my || !user_busy.get_untracked() {
+                return;
+            }
+            user_gen.set(my.wrapping_add(1));
+            user_busy.set(false);
+            user_err.set(
+                if append {
+                    "加载更多用户超时，请重试"
+                } else {
+                    "搜索用户超时，请检查网络后重试"
+                }
+                .to_string(),
+            );
+            user_searched.set(true);
+        });
+        spawn_local(async move {
+            let res = api::online_user_search(&term, USER_PAGE_SIZE, off).await;
+            // 已切走 tab / 超时 / 有新搜索：迟到结果丢弃，不碰 busy
+            if user_gen.get_untracked() != my {
+                return;
+            }
+            match res {
                 Ok(r) => {
                     user_total.set(r.total);
                     user_more.set(r.has_more);
@@ -1097,50 +1429,61 @@ pub fn Online() -> impl IntoView {
         });
     };
 
-    // 点用户：加载他空间里的歌单（第一页）
+    // 点用户 / 翻页：加载他空间里的歌单（每页 USER_PL_PAGE_SIZE=30 条）。
+    // 用 StoredValue<Rc<dyn Fn(usize)>> 存一份可复用 loader（Copy，多处按钮可调）。
+    let load_pl_page_fn: std::rc::Rc<dyn Fn(usize)> = std::rc::Rc::new(move |page: usize| {
+            let Some(u) = user_picked.get_untracked() else {
+                return;
+            };
+            let uid = u.uid.clone();
+            let page = page.max(1);
+            let off = (page - 1) * USER_PL_PAGE_SIZE;
+            let my = user_pl_gen.get_untracked().wrapping_add(1);
+            user_pl_gen.set(my);
+            user_pl_page.set(page);
+            user_pl_busy.set(true);
+            user_pl_err.set(String::new());
+            // 前端超时兜底
+            spawn_local(async move {
+                gloo_timers::future::TimeoutFuture::new(USER_SEARCH_TIMEOUT_MS).await;
+                if user_pl_gen.get_untracked() != my || !user_pl_busy.get_untracked() {
+                    return;
+                }
+                user_pl_gen.set(my.wrapping_add(1));
+                user_pl_busy.set(false);
+                user_pl_err.set("加载用户歌单超时，请重试".to_string());
+            });
+            spawn_local(async move {
+                let res = api::online_user_playlists(&uid, USER_PL_PAGE_SIZE, off).await;
+                if user_pl_gen.get_untracked() != my {
+                    return;
+                }
+                match res {
+                    Ok(r) => {
+                        user_pl_more.set(r.more);
+                        user_pls.set(r.items);
+                    }
+                    Err(e) => {
+                        user_pl_err.set(e);
+                        user_pls.set(Vec::new());
+                        user_pl_more.set(false);
+                    }
+                }
+                user_pl_busy.set(false);
+            });
+    });
+    let load_pl_page = StoredValue::new_local(load_pl_page_fn);
+
+    // 点用户：重置到第 1 页并加载他空间里的歌单
     let pick_user = move |u: api::OnlineUserProfile| {
-        let uid = u.uid.clone();
         user_picked.set(Some(u));
         user_pls.set(Vec::new());
         user_pl_more.set(false);
-        user_pl_off.set(0);
+        user_pl_page.set(1);
         user_pl_err.set(String::new());
-        user_pl_busy.set(true);
-        spawn_local(async move {
-            match api::online_user_playlists(&uid, USER_PL_PAGE_SIZE, 0).await {
-                Ok(r) => {
-                    user_pl_more.set(r.more);
-                    user_pl_off.set(r.items.len());
-                    user_pls.set(r.items);
-                }
-                Err(e) => user_pl_err.set(e),
-            }
-            user_pl_busy.set(false);
-        });
-    };
-
-    // 用户空间「加载更多歌单」（服务端只给 more，没有总数）
-    let more_user_pls = move || {
-        if user_pl_busy.get_untracked() {
-            return;
-        }
-        let Some(u) = user_picked.get_untracked() else {
-            return;
-        };
-        let off = user_pl_off.get_untracked();
-        user_pl_busy.set(true);
-        user_pl_err.set(String::new());
-        spawn_local(async move {
-            match api::online_user_playlists(&u.uid, USER_PL_PAGE_SIZE, off).await {
-                Ok(r) => {
-                    user_pl_more.set(r.more);
-                    user_pl_off.set(off + r.items.len());
-                    user_pls.update(|v| v.extend(r.items));
-                }
-                Err(e) => user_pl_err.set(e),
-            }
-            user_pl_busy.set(false);
-        });
+        user_pl_gen.update(|n| *n = n.wrapping_add(1));
+        let load = load_pl_page.get_value();
+        load(1);
     };
 
     let user_cards = move || {
@@ -1188,31 +1531,30 @@ pub fn Online() -> impl IntoView {
             .map(|u| u.source)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "wy".to_string());
+        let page_no = user_pl_page.get().max(1).saturating_sub(1) * USER_PL_PAGE_SIZE;
         user_pls
             .get()
             .into_iter()
             .enumerate()
             .map(|(i, p)| {
                 let href = format!("#/online/pl/{}?source={}", enc(&p.id), enc(&src));
-                let cover = p.cover.clone();
                 let creator = p.creator.clone();
                 let meta = if creator.trim().is_empty() {
                     format!("{} 首", p.track_count)
                 } else {
                     format!("{} 首 · {}", p.track_count, creator)
                 };
-                let desc = p.description.clone();
                 view! {
-                    <a class="oas-card" href=href title=desc>
-                        <div class="oas-card-cover">
-                            <img src=img_src(&cover) alt="" loading="lazy" />
-                            <span class="oas-card-no">{format!("{:02}", i + 1)}</span>
-                        </div>
-                        <div class="oas-card-body">
-                            <span class="oas-card-name">{p.name}</span>
-                            <span class="oas-card-meta">{meta}</span>
-                        </div>
-                    </a>
+                    <OnlinePlCard
+                        href=href
+                        cover=p.cover.clone()
+                        name=p.name.clone()
+                        meta=meta
+                        no=page_no + i + 1
+                        description=p.description.clone()
+                        source=src.clone()
+                        id=p.id.clone()
+                    />
                 }
             })
             .collect_view()
@@ -1328,33 +1670,100 @@ pub fn Online() -> impl IntoView {
     };
 
     let live_text = move || {
-        if loading.get() || live.get() {
-            let n = pending.get();
-            if n > 0 {
-                format!("{n} 个源搜索中")
-            } else {
-                "搜索中…".to_string()
+        // 状态读数严格按当前 tab 计算：搜用户/搜歌单时，曲目搜索的 loading/live 不能串台。
+        match tab.get() {
+            "pls" => {
+                if pl_busy.get() {
+                    "搜索歌单中…".to_string()
+                } else if pl_searched.get() {
+                    format!("{} 个歌单", pl_hits.get().len())
+                } else {
+                    "多源待命".to_string()
+                }
             }
-        } else if tab.get() == "pls" {
-            if pl_busy.get() {
-                "搜索歌单中…".to_string()
-            } else if pl_searched.get() {
-                format!("{} 个歌单", pl_hits.get().len())
-            } else {
-                "多源待命".to_string()
+            "user" => {
+                if user_busy.get() {
+                    "搜索用户中…".to_string()
+                } else if user_pl_busy.get() {
+                    "加载用户歌单中…".to_string()
+                } else if let Some(u) = user_picked.get() {
+                    let pg = user_pl_page.get();
+                    if pg > 1 {
+                        format!("{} 的歌单 · 第 {} 页", u.nickname, pg)
+                    } else {
+                        format!("{} 的歌单", u.nickname)
+                    }
+                } else if user_searched.get() {
+                    let n = user_hits.get().len();
+                    let total = user_total.get();
+                    if total > n as i64 {
+                        format!("{n} / {total} 个用户")
+                    } else {
+                        format!("{n} 个用户")
+                    }
+                } else {
+                    "用户搜索（网易云）".to_string()
+                }
             }
-        } else if tab.get() == "user" {
-            if user_busy.get() {
-                "搜索用户中…".to_string()
-            } else if let Some(u) = user_picked.get() {
-                format!("{} 的歌单", u.nickname)
-            } else if user_searched.get() {
-                format!("{} 个用户", user_hits.get().len())
-            } else {
-                "用户搜索（网易云）".to_string()
+            "link" => "粘贴歌单链接直达详情".to_string(),
+            _ => {
+                if loading.get() || live.get() {
+                    let n = pending.get();
+                    if n > 0 {
+                        format!("{n} 个源搜索中")
+                    } else {
+                        "搜索中…".to_string()
+                    }
+                } else {
+                    "多源待命".to_string()
+                }
             }
+        }
+    };
+    // 切换 tab：离开「搜歌单 / 搜用户」时作废各自在途请求并复位 busy 与提示态，
+    // 防止在别的 tab 里继续显示「搜索中…」或卡死的 loading。
+    let switch_tab = move |next: &'static str| {
+        let cur = tab.get_untracked();
+        if cur == next {
+            return;
+        }
+        tab.set(next);
+        if cur == "pls" {
+            pl_gen.update(|n| *n = n.wrapping_add(1));
+            pl_busy.set(false);
+            pl_err.set(String::new());
+            pl_searched.set(false);
+        }
+        if cur == "user" {
+            user_gen.update(|n| *n = n.wrapping_add(1));
+            user_busy.set(false);
+            user_err.set(String::new());
+            user_searched.set(false);
+            // 收起用户空间并作废在途歌单加载，回到用户 tab 时从列表重新点
+            user_picked.set(None);
+            user_pls.set(Vec::new());
+            user_pl_more.set(false);
+            user_pl_page.set(1);
+            user_pl_gen.update(|n| *n = n.wrapping_add(1));
+            user_pl_busy.set(false);
+            user_pl_err.set(String::new());
+        }
+    };
+    // 歌单链接：纯前端解析出 (source, id) 后直接跳服务端分页的详情页，不在这里拉整单曲目。
+    let go_link = move || {
+        let input = pl_url.get_untracked();
+        let pick: Vec<String> = picked.get_untracked().into_iter().collect();
+        let fallback = if pick.len() == 1 {
+            pick[0].clone()
         } else {
-            "多源待命".to_string()
+            String::new()
+        };
+        match parse_playlist_link_target(&input, &fallback) {
+            Ok((src, id)) => {
+                err.set(String::new());
+                crate::util::navigate(&format!("#/online/pl/{}?source={}", enc(&id), enc(&src)));
+            }
+            Err(e) => err.set(e),
         }
     };
     // 待机态：还没有任何搜索动作、也没有结果/错误 —— 此时展示「试搜」面板而非空态文字。
@@ -1437,7 +1846,15 @@ pub fn Online() -> impl IntoView {
                         _ => "开搜".to_string(),
                     }}
                 </button>
-                <span class="oas-live" class:oas-live--on=move || loading.get() || live.get()>
+                <span
+                    class="oas-live"
+                    class:oas-live--on=move || match tab.get() {
+                        "pls" => pl_busy.get(),
+                        "user" => user_busy.get() || user_pl_busy.get(),
+                        "link" => false,
+                        _ => loading.get() || live.get(),
+                    }
+                >
                     <span class="oas-live-dot"></span>
                     {live_text}
                 </span>
@@ -1452,7 +1869,7 @@ pub fn Online() -> impl IntoView {
                         class="ty-tab"
                         class:active=move || tab.get() == "search"
                         aria-selected=move || if tab.get() == "search" { "true" } else { "false" }
-                        on:click=move |_| tab.set("search")
+                        on:click=move |_| switch_tab("search")
                     >
                         "搜索"
                     </button>
@@ -1462,7 +1879,7 @@ pub fn Online() -> impl IntoView {
                         class="ty-tab"
                         class:active=move || tab.get() == "pls"
                         aria-selected=move || if tab.get() == "pls" { "true" } else { "false" }
-                        on:click=move |_| tab.set("pls")
+                        on:click=move |_| switch_tab("pls")
                     >
                         "搜歌单"
                     </button>
@@ -1472,7 +1889,7 @@ pub fn Online() -> impl IntoView {
                         class="ty-tab"
                         class:active=move || tab.get() == "user"
                         aria-selected=move || if tab.get() == "user" { "true" } else { "false" }
-                        on:click=move |_| tab.set("user")
+                        on:click=move |_| switch_tab("user")
                     >
                         "搜用户"
                     </button>
@@ -1482,7 +1899,7 @@ pub fn Online() -> impl IntoView {
                         class="ty-tab"
                         class:active=move || tab.get() == "link"
                         aria-selected=move || if tab.get() == "link" { "true" } else { "false" }
-                        on:click=move |_| tab.set("link")
+                        on:click=move |_| switch_tab("link")
                     >
                         "歌单链接"
                     </button>
@@ -1578,7 +1995,7 @@ pub fn Online() -> impl IntoView {
                                                         } else if tab.get_untracked() == "user" {
                                                             do_user_search(false);
                                                         } else {
-                                                            tab.set("search");
+                                                            switch_tab("search");
                                                             run_search();
                                                         }
                                                     }
@@ -1593,8 +2010,8 @@ pub fn Online() -> impl IntoView {
                                     type="button"
                                     class="ty-link-btn oas-clear"
                                     on:click=move |_| {
-                                        crate::util::ls_del(SEARCH_HIST_KEY);
-                                        crate::util::ls_del(PL_HIST_KEY);
+                                        crate::util::ls_del(&history_key(SEARCH_HIST_KEY));
+                                        crate::util::ls_del(&history_key(PL_HIST_KEY));
                                         hist.set(Vec::new());
                                         pl_hist.set(Vec::new());
                                     }
@@ -1662,7 +2079,7 @@ pub fn Online() -> impl IntoView {
                                                 class="ty-chip oas-hot"
                                                 on:click=move |_| {
                                                     kw.set(term.clone());
-                                                    tab.set("search");
+                                                    switch_tab("search");
                                                     run_search();
                                                 }
                                             >
@@ -1813,9 +2230,9 @@ pub fn Online() -> impl IntoView {
                         when=move || !pl_hits.get().is_empty()
                         fallback=move || view! {
                             <Show
-                                when=move || pl_searched.get() && !pl_busy.get()
+                                when=move || pl_searched.get() && !pl_busy.get() && pl_err.get().is_empty()
                                 fallback=move || view! {
-                                    <Show when=move || !pl_busy.get() fallback=|| ()>
+                                    <Show when=move || !pl_busy.get() && pl_err.get().is_empty() fallback=|| ()>
                                         <div class="oas-idle">
                                             <p class="oas-idle-tt">
                                                 "还没搜歌单？在上面的搜索框输入关键词回车，或点一个词马上搜"
@@ -1832,7 +2249,7 @@ pub fn Online() -> impl IntoView {
                                                                 class="ty-chip oas-hot"
                                                 on:click=move |_| {
                                                                     kw.set(term.clone());
-                                                                    tab.set("pls");
+                                                                    switch_tab("pls");
                                                                     do_pl_search();
                                                                 }
                                                             >
@@ -1865,58 +2282,146 @@ pub fn Online() -> impl IntoView {
                         if let Some(u) = user_picked.get() {
                             let nick = u.nickname.clone();
                             let src_label = crate::source::label(&u.source);
+                            let avatar = u.avatar.clone();
+                            let sig = u.signature.trim().to_string();
+                            let sig_show = sig.clone();
+                            let show_pager = move || {
+                                !user_pls.get().is_empty() || user_pl_page.get() > 1
+                            };
                             view! {
-                                <div class="oas-user-head">
-                                    <button
-                                        type="button"
-                                        class="ty-btn small"
-                                        on:click=move |_| {
-                                            user_picked.set(None);
-                                            user_pls.set(Vec::new());
-                                            user_pl_err.set(String::new());
-                                        }
-                                    >
-                                        <Icon name="i-arrow-left" />
-                                        "返回用户列表"
-                                    </button>
-                                    <span class="oas-user-title">
-                                        {format!("{nick} · {src_label}")}
-                                    </span>
-                                </div>
-                                <ErrLine err=user_pl_err />
-                                <Show
-                                    when=move || user_pls.get().is_empty() && !user_pl_busy.get()
-                                    fallback=|| ()
-                                >
-                                    <Empty text="这个用户没有公开歌单" />
-                                </Show>
-                                <Show when=move || !user_pls.get().is_empty() fallback=|| ()>
-                                    <div class="oas-cards">{user_pl_cards}</div>
-                                </Show>
-                                <Show when=move || user_pl_more.get() fallback=|| ()>
-                                    <div class="oas-more">
+                                <div class="oas-user-space">
+                                    <div class="oas-user-head">
                                         <button
                                             type="button"
-                                            class="ty-btn"
-                                            disabled=move || user_pl_busy.get()
-                                            on:click=move |_| more_user_pls()
+                                            class="ty-btn small"
+                                            on:click=move |_| {
+                                                user_picked.set(None);
+                                                user_pls.set(Vec::new());
+                                                user_pl_more.set(false);
+                                                user_pl_page.set(1);
+                                                user_pl_gen.update(|n| *n = n.wrapping_add(1));
+                                                user_pl_busy.set(false);
+                                                user_pl_err.set(String::new());
+                                            }
                                         >
-                                            {move || if user_pl_busy.get() { "加载中…" } else { "加载更多歌单" }}
+                                            <Icon name="i-arrow-left" />
+                                            "返回用户列表"
                                         </button>
+                                        <div class="oas-user-avatar">
+                                            <img src=img_src(&avatar) alt="" loading="lazy" />
+                                        </div>
+                                        <div class="oas-user-info">
+                                            <div class="oas-user-name-row">
+                                                <span class="oas-user-name">{nick}</span>
+                                                <span class="oas-src-tag">{src_label}</span>
+                                            </div>
+                                            <Show when=move || !sig_show.is_empty() fallback=|| ()>
+                                                <p class="oas-user-sign">{sig.clone()}</p>
+                                            </Show>
+                                            <p class="oas-user-meta">
+                                                {move || {
+                                                    let cnt =
+                                                        user_picked.get().map(|x| x.playlist_count).unwrap_or(0);
+                                                    if cnt > 0 {
+                                                        format!("{cnt} 个歌单")
+                                                    } else {
+                                                        format!("{} 个歌单", user_pls.get().len())
+                                                    }
+                                                }}
+                                            </p>
+                                        </div>
                                     </div>
-                                </Show>
+                                    <ErrLine err=user_pl_err />
+                                    <Show when=move || user_pl_busy.get() fallback=|| ()>
+                                        <Spinner />
+                                    </Show>
+                                    <Show when=move || !user_pls.get().is_empty() fallback=|| ()>
+                                        <div class="oas-cards">{user_pl_cards}</div>
+                                    </Show>
+                                    <Show
+                                        when=move || user_pls.get().is_empty()
+                                            && !user_pl_busy.get()
+                                            && user_pl_err.get().is_empty()
+                                        fallback=|| ()
+                                    >
+                                        <Empty text="这个用户没有公开歌单" />
+                                    </Show>
+                                    <Show when=show_pager fallback=|| ()>
+                                        <div class="oas-pager oas-user-pager">
+                                            <span class="oas-pager-total">
+                                                {move || {
+                                                    let cnt =
+                                                        user_picked.get().map(|x| x.playlist_count).unwrap_or(0);
+                                                    if cnt > 0 {
+                                                        format!("共 {} 个歌单", cnt)
+                                                    } else {
+                                                        String::new()
+                                                    }
+                                                }}
+                                            </span>
+                                            <div class="oas-pager-btns">
+                                                <button
+                                                    type="button"
+                                                    class="oas-pg-btn oas-pg-nav"
+                                                    disabled=move || {
+                                                        user_pl_busy.get()
+                                                            || user_pl_page.get() <= 1
+                                                    }
+                                                    on:click=move |_| {
+                                                        let f = load_pl_page.get_value();
+                                                        f(
+                                                            user_pl_page
+                                                                .get_untracked()
+                                                                .saturating_sub(1)
+                                                                .max(1),
+                                                        );
+                                                    }
+                                                >
+                                                    "上一页"
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="oas-pg-btn oas-pg-nav"
+                                                    disabled=move || {
+                                                        user_pl_busy.get() || !user_pl_more.get()
+                                                    }
+                                                    on:click=move |_| {
+                                                        let f = load_pl_page.get_value();
+                                                        f(user_pl_page.get_untracked() + 1);
+                                                    }
+                                                >
+                                                    "下一页"
+                                                </button>
+                                            </div>
+                                            <span class="oas-pager-pos">
+                                                {move || format!("第 {} 页", user_pl_page.get())}
+                                            </span>
+                                        </div>
+                                    </Show>
+                                </div>
                             }
                                 .into_any()
                         } else if user_hits.get().is_empty() {
                             view! {
                                 <Show
-                                    when=move || user_searched.get() && !user_busy.get()
+                                    when=move || {
+                                        user_searched.get()
+                                            && !user_busy.get()
+                                            && user_err.get().is_empty()
+                                    }
                                     fallback=move || view! {
-                                        <div class="oas-idle">
-                                            <p class="oas-idle-tt">
-                                                "在上面的搜索框输入昵称，找用户并浏览 TA 的歌单"
-                                            </p>
-                                        </div>
+                                        <Show
+                                            when=move || {
+                                                !user_busy.get() && user_err.get().is_empty()
+                                            }
+                                            fallback=|| ()
+                                        >
+                                            <div class="oas-idle">
+                                                <p class="oas-idle-tt">
+                                                    "在上面的搜索框输入昵称，找用户并浏览 TA 的歌单"
+                                                </p>
+                                            </div>
+                                        </Show>
                                     }
                                 >
                                     <Empty text="没有搜到用户（换个昵称或勾选更多源试试）" />
@@ -1957,74 +2462,26 @@ pub fn Online() -> impl IntoView {
                                     placeholder="粘贴歌单链接或 ID…"
                                     prop:value=move || pl_url.get()
                                     on:input=move |ev| pl_url.set(event_target_value(&ev))
+                                    on:keydown=move |ev| {
+                                        if ev.key() == "Enter" {
+                                            go_link();
+                                        }
+                                    }
                                 />
                             </div>
                             <button
                                 type="button"
                                 class="ty-btn primary oas-btn"
-                                on:click=move |_| {
-                                    let v = pl_url.get().trim().to_string();
-                                    if v.is_empty() {
-                                        return;
-                                    }
-                                    loading.set(true);
-                                    // 只选了一个源时，裸 ID 就用它兜底；粘贴链接则按站点自动认源。
-                                    let pick: Vec<String> = picked.get().into_iter().collect();
-                                    let fallback = if pick.len() == 1 {
-                                        pick[0].clone()
-                                    } else {
-                                        String::new()
-                                    };
-                                    spawn_local(async move {
-                                        match online::playlist_link(&v, &fallback).await {
-                                            Ok(p) => pl.set(Some(p)),
-                                            Err(e) => err.set(e),
-                                        }
-                                        loading.set(false);
-                                    });
-                                }
+                                on:click=move |_| go_link()
                             >
                                 <Icon name="i-search" />
                                 "解析"
                             </button>
                         </div>
                         <p class="oas-linkhint">
-                            "支持粘贴网易云 / QQ 音乐 / 酷狗 / 酷我 / 咪咕歌单链接，或直接输入歌单 ID（只勾选了一个源时用该源兜底）。"
+                            "支持粘贴网易云 / QQ 音乐 / 酷狗 / 酷我 / 咪咕歌单链接，或直接输入歌单 ID（只勾选了一个源时用该源兜底）；解析后直接打开带分页的歌单详情页。"
                         </p>
                     </div>
-                    <Show when=move || pl.get().is_some() fallback=|| ()>
-                        <div class="oas-rhead">
-                            <h2 class="oas-plname">{move || pl.get().map(|p| p.name).unwrap_or_default()}</h2>
-                            <div class="oas-rhead-r">
-                                <button
-                                    type="button"
-                                    class="ty-btn oas-btn"
-                                    on:click=move |_| {
-                                        let f = format.get();
-                                        let q = quality.get();
-                                        if let Some(p) = pl.get() {
-                                            online::download_batch(s, p.items, &f, &q);
-                                        }
-                                    }
-                                >
-                                    <Icon name="i-download" />
-                                    "下载全部"
-                                </button>
-                            </div>
-                        </div>
-                        <div class="oas-table">
-                            <div class="oas-thead" role="row">
-                                <span class="oas-th-no">"#"</span>
-                                <span class="oas-th-cover"></span>
-                                <span>"曲目"</span>
-                                <span>"专辑"</span>
-                                <span class="oas-th-dur">"时长"</span>
-                                <span>"来源"</span>
-                                <span class="oas-th-acts">"操作"</span>
-                            </div>
-                            <div class="oas-list" role="rowgroup">{pl_items}</div>
-                        </div>
-                    </Show>
                 </div>
             </Show>
         </div>
@@ -2595,5 +3052,34 @@ mod tests {
         assert_eq!(p2[0].0, 30);
         assert_eq!(p2[0].1.source, "tx");
         assert_eq!(p2[0].1.items.len(), 20);
+    }
+
+    #[test]
+    fn playlist_link_target_parses_and_canonicalizes() {
+        assert!(parse_playlist_link_target("   ", "netease").is_err());
+        assert_eq!(
+            parse_playlist_link_target("https://music.163.com/playlist?id=123456", "").unwrap(),
+            ("wy".to_string(), "123456".to_string())
+        );
+        assert_eq!(
+            parse_playlist_link_target("https://y.qq.com/n/ryqq/playlist/987654", "").unwrap(),
+            ("tx".to_string(), "987654".to_string())
+        );
+        assert_eq!(
+            parse_playlist_link_target(
+                "https://www.kugou.com/yy/special/single/123456.html",
+                "qq"
+            )
+            .unwrap()
+            .0,
+            "kg"
+        );
+        // 裸 ID：只勾了一个源时用该源兜底，否则报错
+        assert_eq!(
+            parse_playlist_link_target("123456", "netease").unwrap(),
+            ("wy".to_string(), "123456".to_string())
+        );
+        assert!(parse_playlist_link_target("123456", "").is_err());
+        assert!(parse_playlist_link_target("https://example.com/abc", "netease").is_err());
     }
 }

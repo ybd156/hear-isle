@@ -321,6 +321,7 @@ impl AppState {
                     let Some(t) = q.task(&ev.id) else { continue };
                     dl.record(Download {
                         id: t.track_id.clone(),
+                        user: t.user.clone(),
                         name: t.name,
                         singer: t.singer,
                         album: t.album,

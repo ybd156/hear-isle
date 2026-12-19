@@ -251,6 +251,13 @@ pub struct Download {
         deserialize_with = "de_default"
     )]
     pub error: String,
+    /// 归属用户：下载队列按登录身份写入；旧数据为空，只对管理员可见。
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "de_default"
+    )]
+    pub user: String,
 }
 
 /// 可在网页里改的服务端设置。字段名与 Go 版逐字对齐（注意 `autosave_preview`

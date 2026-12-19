@@ -239,7 +239,8 @@ impl Migu {
     }
 
     fn timeout(&self, ctx: &Ctx) -> Duration {
-        Duration::from_secs_f64(ctx.cfg.http_timeout.max(8.0))
+        // 单次上游请求硬上限 8s。
+        crate::source_timeout(ctx)
     }
 
     /// 换链（tone 降级）。全部失败返回 `Ok(None)`。

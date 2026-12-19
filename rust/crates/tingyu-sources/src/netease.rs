@@ -18,7 +18,7 @@
 //!   `/api/search/get` 对歌单会回风控页。
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -389,8 +389,7 @@ pub fn user_search_total(data: &Value) -> u64 {
 }
 
 /// 把从 0 取回的整段用户歌单按 `limit/offset` 切片（源站 offset 有 off-by-one）。
-pub fn slice_user_playlists(
-    all: Vec<UserPlaylistItem>,
+pub fn slice_user_playlists(    all: Vec<UserPlaylistItem>,
     api_more: bool,
     limit: usize,
     offset: usize,
@@ -406,6 +405,47 @@ pub fn slice_user_playlists(
         limit,
         offset,
     }
+}
+
+/// 空用户搜索页：上游超时/异常结构时的兜底结果（正确回显 limit/offset）。
+pub fn empty_user_search_page(limit: usize, offset: usize) -> UserSearchPage {
+    UserSearchPage {
+        items: Vec::new(),
+        total: 0,
+        limit,
+        offset,
+        has_more: false,
+    }
+}
+
+/// 空用户歌单页：上游超时/异常结构时的兜底结果。
+pub fn empty_user_playlist_page(limit: usize, offset: usize) -> UserPlaylistPage {
+    UserPlaylistPage {
+        items: Vec::new(),
+        more: false,
+        limit,
+        offset,
+    }
+}
+
+/// 把 `/api/user/playlist` 响应解析成分页对象。
+///
+/// 非 JSON 对象、错误码且缺 `playlist`、`playlist` 不是数组/为空时一律回空页，
+/// 保证接口不会因为上游改版/风控（如 `code:-460`）向调用方抛 502。
+pub fn parse_user_playlist_page(data: &Value, limit: usize, offset: usize) -> UserPlaylistPage {
+    if !data.is_object() {
+        return empty_user_playlist_page(limit, offset);
+    }
+    let code = data.get("code").and_then(Value::as_u64);
+    if data.get("playlist").is_none() && code != Some(200) {
+        return empty_user_playlist_page(limit, offset);
+    }
+    let all = user_playlist_items(data);
+    if all.is_empty() {
+        return empty_user_playlist_page(limit, offset);
+    }
+    let api_more = data.get("more").and_then(Value::as_bool).unwrap_or(false);
+    slice_user_playlists(all, api_more, limit, offset)
 }
 
 /// 解析用户歌单响应：`playlist[]`（id/name/coverImgUrl/trackCount/playCount/
@@ -576,7 +616,8 @@ impl Netease {
     }
 
     fn timeout(&self, ctx: &Ctx) -> Duration {
-        Duration::from_secs_f64(ctx.cfg.http_timeout.max(8.0))
+        // 单次上游请求硬上限 8s（不受 http_timeout=30s 影响）。
+        crate::source_timeout(ctx)
     }
 
     /// 单曲直链（`_netease_direct`）。拿不到直链返回 `Ok(None)`（VIP/下架）。
@@ -715,20 +756,39 @@ impl Netease {
     }
 
 /// 按 id 批量补曲目详情（`_netease_songs_by_ids`），单批失败跳过。
-pub async fn songs_by_ids(
+    pub async fn songs_by_ids(
         &self,
         ctx: &Ctx,
         ids: &[String],
         pl_cover: &str,
     ) -> Vec<PlaylistTrack> {
+        let deadline = Instant::now() + self.timeout(ctx);
+        self.songs_by_ids_until(ctx, ids, pl_cover, deadline).await
+    }
+
+    /// 按 id 批量补曲目详情，所有批次共享一个 `deadline`。
+    ///
+    /// 单批最多等 `min(8s, 剩余预算)`；预算用完直接跳过剩余批次并返回已取到的
+    /// 部分结果，避免大歌单（1000 首 = 10 批）在上游变慢时拖到几十秒。
+    pub async fn songs_by_ids_until(
+        &self,
+        ctx: &Ctx,
+        ids: &[String],
+        pl_cover: &str,
+        deadline: Instant,
+    ) -> Vec<PlaylistTrack> {
         let mut out = Vec::new();
         for chunk in chunk_ids(ids, SONG_DETAIL_BATCH) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left < Duration::from_millis(50) {
+                break;
+            }
             let api = format!("{SONG_DETAIL_API}?ids={}", ids_json(&chunk));
             let resp = self
                 .client
                 .get(&api)
                 .headers(base_headers(&ctx.cfg.netease_cookie))
-                .timeout(self.timeout(ctx))
+                .timeout(left)
                 .send()
                 .await;
             let Ok(resp) = resp else { continue };
@@ -1052,6 +1112,8 @@ impl Source for Netease {
             if pid.is_empty() {
                 return Err(SourceError::api(400, "url or id is required"));
             }
+            // 详情 + trackIds 分批补齐共享一个总预算（每批仍受单请求 8s 限制）。
+            let deadline = Instant::now() + self.timeout(ctx).saturating_mul(2);
             let api = format!("{PLAYLIST_DETAIL_API}?id={pid}&n=1000&s=0");
             let resp = self
                 .client
@@ -1115,7 +1177,9 @@ impl Source for Netease {
                     .take(cap.saturating_sub(tracks.len()))
                     .cloned()
                     .collect();
-                let extra = self.songs_by_ids(ctx, &missing, &pl_cover).await;
+                let extra = self
+                    .songs_by_ids_until(ctx, &missing, &pl_cover, deadline)
+                    .await;
                 if !extra.is_empty() {
                     let pos: HashMap<String, usize> = ids
                         .iter()
@@ -1171,42 +1235,54 @@ impl Source for Netease {
                 reqwest::header::CONTENT_TYPE,
                 reqwest::header::HeaderValue::from_static("application/x-www-form-urlencoded"),
             );
-            let resp = self
+            // 主接口与兜底接口共享一个总预算（≤8s）：主接口最多用 5s，剩下的留给
+            // `/api/search/get` 回退；两者都超时/失败就回空页，不把错误抛给前端。
+            let deadline = Instant::now() + self.timeout(ctx);
+            let primary_budget = self
+                .timeout(ctx)
+                .min(Duration::from_millis(5000))
+                .max(Duration::from_millis(200));
+            let mut items = Vec::new();
+            let mut total = 0u64;
+            let primary = self
                 .client
                 .post(CLOUDSEARCH_API)
                 .form(&form)
                 .headers(headers)
-                .timeout(self.timeout(ctx))
+                .timeout(primary_budget)
                 .send()
-                .await
-                .map_err(|e| SourceError::api(502, format!("user search failed: {e}")))?;
-            let mut data: Value = resp.json().await.unwrap_or(Value::Null);
-            let mut items = user_profiles(&data);
-            let mut total = user_search_total(&data);
-            // 限流/改版时退回 GET /api/search/get?type=1002（返回同样的 result 形状）。
+                .await;
+            if let Ok(resp) = primary {
+                let data: Value = resp.json().await.unwrap_or(Value::Null);
+                items = user_profiles(&data);
+                total = user_search_total(&data);
+            }
+            // 限流/改版/超时：在剩余预算内退回 GET /api/search/get?type=1002。
             if items.is_empty() {
-                let limit_s = limit.to_string();
-                let offset_s = offset.to_string();
-                let fallback = self
-                    .client
-                    .get(SEARCH_API)
-                    .query(&[
-                        ("s", kw.as_str()),
-                        ("type", "1002"),
-                        ("limit", limit_s.as_str()),
-                        ("offset", offset_s.as_str()),
-                    ])
-                    .headers(base_headers(&ctx.cfg.netease_cookie))
-                    .timeout(self.timeout(ctx))
-                    .send()
-                    .await;
-                if let Ok(resp) = fallback {
-                    let fb: Value = resp.json().await.unwrap_or(Value::Null);
-                    let fb_items = user_profiles(&fb);
-                    if !fb_items.is_empty() || total == 0 {
-                        data = fb;
-                        items = fb_items;
-                        total = user_search_total(&data);
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left >= Duration::from_millis(200) {
+                    let limit_s = limit.to_string();
+                    let offset_s = offset.to_string();
+                    let fallback = self
+                        .client
+                        .get(SEARCH_API)
+                        .query(&[
+                            ("s", kw.as_str()),
+                            ("type", "1002"),
+                            ("limit", limit_s.as_str()),
+                            ("offset", offset_s.as_str()),
+                        ])
+                        .headers(base_headers(&ctx.cfg.netease_cookie))
+                        .timeout(left)
+                        .send()
+                        .await;
+                    if let Ok(resp) = fallback {
+                        let fb: Value = resp.json().await.unwrap_or(Value::Null);
+                        let fb_items = user_profiles(&fb);
+                        if !fb_items.is_empty() || total == 0 {
+                            items = fb_items;
+                            total = user_search_total(&fb);
+                        }
                     }
                 }
             }
@@ -1254,28 +1330,14 @@ impl Source for Netease {
                 .headers(base_headers(&ctx.cfg.netease_cookie))
                 .timeout(self.timeout(ctx))
                 .send()
-                .await
-                .map_err(|e| SourceError::api(502, format!("user playlists failed: {e}")))?;
-            let data: Value = resp
-                .json()
-                .await
-                .map_err(|e| SourceError::api(502, format!("user playlists failed: {e}")))?;
-            if !data.is_object() {
-                return Err(SourceError::api(
-                    502,
-                    "user playlists failed: 源站返回的不是 JSON 对象",
-                ));
-            }
-            let code = data.get("code").and_then(Value::as_u64);
-            if data.get("playlist").is_none() && code != Some(200) {
-                return Err(SourceError::api(
-                    502,
-                    format!("user playlists failed: code {}", code.unwrap_or(0)),
-                ));
-            }
-            let all = user_playlist_items(&data);
-            let api_more = data.get("more").and_then(Value::as_bool).unwrap_or(false);
-            Ok(slice_user_playlists(all, api_more, limit, offset))
+                .await;
+            let Ok(resp) = resp else {
+                return Ok(empty_user_playlist_page(limit, offset));
+            };
+            let Ok(data) = resp.json::<Value>().await else {
+                return Ok(empty_user_playlist_page(limit, offset));
+            };
+            Ok(parse_user_playlist_page(&data, limit, offset))
         })
     }
 
@@ -1291,6 +1353,8 @@ impl Source for Netease {
             if pid.is_empty() {
                 return Err(SourceError::api(400, "url or id is required"));
             }
+            // 单页最多 500 首（5 批 song/detail），共享一个总预算；每批请求硬上限 8s。
+            let deadline = Instant::now() + self.timeout(ctx).saturating_mul(2);
             let api = format!("{PLAYLIST_DETAIL_API}?id={pid}&n=1000&s=0");
             let resp = self
                 .client
@@ -1330,7 +1394,7 @@ impl Source for Netease {
                     .cloned()
                     .collect();
                 if !missing.is_empty() {
-                    for t in self.songs_by_ids(ctx, &missing, &cover).await {
+                    for t in self.songs_by_ids_until(ctx, &missing, &cover, deadline).await {
                         have.entry(t.id.clone()).or_insert(t);
                     }
                 }
@@ -1662,5 +1726,75 @@ mod tests {
         let (page, _, _, more) = page_slice(&ids[..10], 100, 10, 0);
         assert_eq!(page.len(), 10);
         assert!(more);
+    }
+
+    #[test]
+    fn parse_user_playlist_page_degrades_on_abnormal_structures() {
+        // 非对象 / 风控错误码 / playlist 类型不对 → 空页，回显 limit/offset，more=false
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!({"code": -460, "msg": "Cheating"}),
+            serde_json::json!({"code": 200, "playlist": "oops"}),
+            serde_json::json!({"playlist": {"id": 1}}),
+        ] {
+            let page = parse_user_playlist_page(&bad, 30, 60);
+            assert!(page.items.is_empty(), "bad={bad}");
+            assert!(!page.more, "bad={bad}");
+            assert_eq!((page.limit, page.offset), (30, 60), "bad={bad}");
+        }
+        // 正常响应：按 offset 本地切片（源站 offset 有 off-by-one）
+        let ok = serde_json::json!({
+            "code": 200,
+            "more": false,
+            "playlist": [
+                {"id": 11, "name": "A", "coverImgUrl": "http://p/a.jpg", "trackCount": 3,
+                 "creator": {"userId": 7, "nickname": "u"}},
+                {"id": "12", "name": "B", "trackCount": 5, "creator": {"nickname": "v"}}
+            ]
+        });
+        let page = parse_user_playlist_page(&ok, 1, 1);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, "12");
+        assert_eq!(page.items[0].name, "B");
+        assert!(!page.more);
+        assert_eq!((page.limit, page.offset), (1, 1));
+    }
+
+    #[test]
+    fn empty_pages_echo_limit_and_offset() {
+        let s = empty_user_search_page(20, 40);
+        assert!(s.items.is_empty());
+        assert_eq!(s.total, 0);
+        assert!(!s.has_more);
+        assert_eq!((s.limit, s.offset), (20, 40));
+        let p = empty_user_playlist_page(30, 60);
+        assert!(p.items.is_empty());
+        assert!(!p.more);
+        assert_eq!((p.limit, p.offset), (30, 60));
+    }
+
+    #[test]
+    fn source_timeout_is_hard_capped_at_8s() {
+        let mk = |http_timeout: f64| {
+            let cfg = crate::Config {
+                http_timeout,
+                ..Default::default()
+            };
+            crate::Ctx::new(cfg).expect("ctx")
+        };
+        // 默认 http_timeout=30s，单次请求仍被压到 8s
+        assert_eq!(
+            crate::source_timeout(&mk(30.0)),
+            Duration::from_secs(8),
+            "http_timeout=30 必须被封顶到 8s"
+        );
+        assert_eq!(crate::source_timeout(&mk(3.0)), Duration::from_secs(3));
+        assert_eq!(
+            crate::source_timeout(&mk(0.2)),
+            Duration::from_secs(1),
+            "低于 1s 的配置抬到 1s"
+        );
     }
 }

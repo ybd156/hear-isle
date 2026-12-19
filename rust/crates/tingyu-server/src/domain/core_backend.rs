@@ -1630,7 +1630,7 @@ impl CoreBackend {
             // 曲目已经在歌单里了（虚拟或既有本地曲目），下载只是把它升级成文件。
             p.local_track_id = local.clone();
             if download_all || !url_hint.trim().is_empty() {
-                match self.enqueue_import_download(v, url_hint).await {
+                match self.enqueue_import_download(v, url_hint, &owner).await {
                     Ok(task_id) => {
                         // 队列接住了才算「在跑」：task id 存 token，回填靠它反查。
                         p.token = task_id;
@@ -1710,6 +1710,17 @@ impl CoreBackend {
             .deps
             .as_ref()
             .ok_or_else(|| IMPORT_NO_DEPS.to_string())?;
+        // 归属校验：HTTP 层注入了登录身份时，只有歌单可见的用户（管理员/歌单主/
+        // 公共歌单）能看该歌单的导入进度；req 没有 user 是内部直调/旧测试，放行。
+        let user = v_str(req, "user");
+        let admin = req.get("admin").and_then(Value::as_bool).unwrap_or(false);
+        if !user.is_empty() && !admin {
+            let coll = Collections::new(deps.db.clone());
+            match deps.db.playlist(&pid) {
+                Some(p) if coll.can_view(&p, &user, admin) => {}
+                _ => return Err("没有权限查看该导入作业".to_string()),
+            }
+        }
         let list = { deps.db.read().data.pending.clone() };
         let job = import_job_value(&pid, &list);
         if job.get("total").and_then(Value::as_i64).unwrap_or(0) == 0 {
@@ -1726,6 +1737,7 @@ impl CoreBackend {
         &self,
         v: &VirtualTrack,
         url_hint: &str,
+        owner: &str,
     ) -> Result<String, String> {
         let mut url = url_hint.trim().to_string();
         if url.is_empty() {
@@ -1747,6 +1759,7 @@ impl CoreBackend {
             return Err("取链失败：没有拿到直链".to_string());
         }
         let mut dreq = DownloadRequest::new(&v.source, &v.id, &v.name, &v.singer, &url);
+        dreq.user = owner.to_string();
         dreq.album = v.album.clone();
         dreq.dest_dir = self.core.queue.config().dir.clone();
         self.core
@@ -4091,6 +4104,7 @@ impl OnlineBackend for CoreBackend {
                 quality_label = quality_label_for_ext(&ext_hint);
             }
             let mut dreq = DownloadRequest::new(&source, &id, &name, &v_str(req, "singer"), &url);
+            dreq.user = v_str(req, "user");
             dreq.album = v_str(req, "album");
             dreq.headers = headers_from(req);
             dreq.ext = ext_hint;
@@ -4921,6 +4935,19 @@ lx.send(lx.EVENT_NAMES.inited, { status: true, sources });
         assert_eq!(v["state"], "done");
         assert_eq!(v["added"], 2);
 
+        // t17：导入作业按歌单归属校验，别人拿着 id 也查不到。
+        let e = b
+            .playlist_import_get(&json!({ "id": pid, "user": "u2", "admin": false }))
+            .await
+            .expect_err("非本人不该看到导入作业");
+        assert!(e.contains("没有权限"), "{e}");
+        b.playlist_import_get(&json!({ "id": pid, "user": "u1", "admin": false }))
+            .await
+            .expect("本人可查");
+        b.playlist_import_get(&json!({ "id": pid, "user": "admin", "admin": true }))
+            .await
+            .expect("管理员可查");
+
         // 同一首再导一次：复用已有曲目，不重复登记（online_source+online_id 去重）
         let again = b
             .playlist_import(&json!({
@@ -4978,6 +5005,11 @@ lx.send(lx.EVENT_NAMES.inited, { status: true, sources });
         // pending.token 存的是队列 task id（回填靠它反查）
         let task_id = db.read().data.pending[0].token.clone();
         assert!(!task_id.is_empty(), "pending 要记队列 task id");
+        assert_eq!(
+            b.core.queue.task(&task_id).map(|t| t.user),
+            Some("u1".to_string()),
+            "导入触发的下载任务要带发起人，供队列按用户过滤"
+        );
         let mut terminal = false;
         for _ in 0..100 {
             if let Some(t) = b.core.queue.task(&task_id) {

@@ -318,6 +318,9 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
 #[serde(rename_all = "camelCase")]
 pub struct Share {
     pub token: String,
+    /// 归属用户：创建该分享的登录用户。旧数据为空，只对管理员可见/可删。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner: String,
     #[serde(default)]
     pub track_ids: Vec<String>,
     #[serde(default)]
@@ -329,6 +332,14 @@ pub struct Share {
     /// 0 = 永久
     #[serde(default)]
     pub expires_at: i64,
+}
+
+impl Share {
+    /// 管理员可管理全部；普通用户只能管理自己创建的分享（旧数据 owner 为空
+    /// 的同理只归管理员），避免一个用户删掉/看到别人的分享 token。
+    pub fn can_manage(&self, user: &str, admin: bool) -> bool {
+        admin || (!user.is_empty() && self.owner == user)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -385,15 +396,31 @@ impl ShareStore {
         v
     }
 
+    /// 按用户过滤分享列表：管理员看全部，普通用户只看自己的。
+    pub fn list_for(&self, user: &str, admin: bool) -> Vec<Share> {
+        self.list()
+            .into_iter()
+            .filter(|s| s.can_manage(user, admin))
+            .collect()
+    }
+
     pub fn get(&self, token: &str) -> Option<Share> {
         let v = self.items.lock().unwrap_or_else(|e| e.into_inner());
         v.iter().find(|s| s.token == token).cloned()
     }
 
-    pub fn create(&self, track_ids: Vec<String>, playlist_id: String, title: String, ttl_days: i64) -> Share {
+    pub fn create(
+        &self,
+        owner: String,
+        track_ids: Vec<String>,
+        playlist_id: String,
+        title: String,
+        ttl_days: i64,
+    ) -> Share {
         let now = crate::util::now_unix();
         let s = Share {
             token: crate::util::random_hex(12),
+            owner,
             track_ids,
             playlist_id,
             title,
@@ -937,8 +964,22 @@ impl Downloads {
         }
     }
 
+    #[allow(dead_code)]
     pub fn list(&self, limit: usize, offset: usize) -> super::Page<DownloadItem> {
+        self.list_for("", true, limit, offset)
+    }
+
+    /// 按用户过滤下载记录：管理员看全部，普通用户只看自己的记录
+    /// （`user` 为空的旧记录只对管理员可见，避免跨用户串数据）。
+    pub fn list_for(
+        &self,
+        user: &str,
+        admin: bool,
+        limit: usize,
+        offset: usize,
+    ) -> super::Page<DownloadItem> {
         let mut items: Vec<Download> = self.db.read().data.downloads.clone();
+        items.retain(|d| admin || (!user.is_empty() && d.user == user));
         items.sort_by(|a, b| b.at.cmp(&a.at));
         let total = items.len();
         let page = super::paginate(&items, limit, offset);
@@ -968,8 +1009,17 @@ impl Downloads {
         super::Page::new(total, out)
     }
 
+    #[allow(dead_code)]
     pub fn stats(&self) -> HashMap<String, i64> {
+        self.stats_for("", true)
+    }
+
+    pub fn stats_for(&self, user: &str, admin: bool) -> HashMap<String, i64> {
         let items = self.db.read().data.downloads.clone();
+        let items: Vec<Download> = items
+            .into_iter()
+            .filter(|d| admin || (!user.is_empty() && d.user == user))
+            .collect();
         let mut map = HashMap::new();
         map.insert("total".to_string(), items.len() as i64);
         map.insert(
@@ -1009,6 +1059,12 @@ impl Downloads {
             self.db.save();
         }
         removed
+    }
+
+    /// 按 id 查记录（归属校验用，不动数据）。
+    pub fn get(&self, id: &str) -> Option<Download> {
+        let g = self.db.read();
+        g.data.downloads.iter().find(|d| d.id == id).cloned()
     }
 
     /// 全部记录的原样快照（`?file=1` 清空前要先收集落盘路径）。
@@ -1130,5 +1186,114 @@ mod tests {
         assert!(Backup::new(root.clone()).list_all().is_empty());
         let _ = std::fs::remove_dir_all(&root);
         assert!(Backup::new(root.join("不存在")).list_all().is_empty());
+    }
+
+    /// t17：分享按 owner 隔离——普通用户只看到/管理自己的，旧数据（owner 空）
+    /// 只归管理员；owner 字段要能落盘并读回。
+    #[test]
+    fn shares_are_scoped_to_owner() {
+        let root = tmpdir("share-owner");
+        let path = root.join("shares.json");
+        let store = ShareStore::open(path.clone());
+        let a = store.create(
+            "alice".into(),
+            vec!["t1".into()],
+            String::new(),
+            "A 的分享".into(),
+            0,
+        );
+        let b = store.create(
+            "bob".into(),
+            vec!["t2".into()],
+            String::new(),
+            "B 的分享".into(),
+            0,
+        );
+        let legacy = store.create(
+            String::new(),
+            vec!["t3".into()],
+            String::new(),
+            "旧分享".into(),
+            0,
+        );
+
+        let alice: Vec<String> = store
+            .list_for("alice", false)
+            .into_iter()
+            .map(|s| s.token)
+            .collect();
+        assert_eq!(alice, vec![a.token.clone()]);
+        let bob: Vec<String> = store
+            .list_for("bob", false)
+            .into_iter()
+            .map(|s| s.token)
+            .collect();
+        assert_eq!(bob, vec![b.token.clone()]);
+        assert!(store.list_for("", false).is_empty(), "空身份看不到旧数据");
+        assert_eq!(store.list_for("alice", true).len(), 3, "管理员看全部");
+        assert_eq!(store.list().len(), 3, "底层 list 保持全量");
+
+        assert!(a.can_manage("alice", false));
+        assert!(!a.can_manage("bob", false));
+        assert!(!a.can_manage("", false));
+        assert!(a.can_manage("bob", true));
+        assert!(!legacy.can_manage("alice", false));
+        assert!(legacy.can_manage("admin", true));
+
+        // 落盘后 owner 读回不丢。
+        let reopened = ShareStore::open(path);
+        assert_eq!(reopened.get(&a.token).unwrap().owner, "alice");
+        assert_eq!(reopened.get(&legacy.token).unwrap().owner, "");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// t17：下载记录按 user 隔离；旧数据（user 空）只有管理员能看到/统计。
+    #[test]
+    fn downloads_are_scoped_to_user() {
+        let root = tmpdir("downloads-owner");
+        let db = std::sync::Arc::new(tingyu_core::Db::open(&root).unwrap());
+        let dl = Downloads::new(db);
+        let mk = |id: &str, user: &str, at: i64| Download {
+            id: id.into(),
+            name: format!("歌-{id}"),
+            user: user.into(),
+            ok: true,
+            at,
+            ..Default::default()
+        };
+        dl.record(mk("a1", "alice", 100));
+        dl.record(mk("a2", "alice", 200));
+        dl.record(mk("b1", "bob", 300));
+        dl.record(mk("old", "", 400));
+
+        let ids = |user: &str, admin: bool| -> Vec<String> {
+            dl.list_for(user, admin, 50, 0)
+                .items
+                .into_iter()
+                .map(|d| d.record.id)
+                .collect()
+        };
+        assert_eq!(ids("alice", false), vec!["a2", "a1"]);
+        assert_eq!(ids("bob", false), vec!["b1"]);
+        assert!(ids("", false).is_empty());
+        assert_eq!(ids("alice", true).len(), 4);
+        assert_eq!(dl.list(50, 0).items.len(), 4, "管理员包装仍看全量");
+
+        let stats = dl.stats_for("alice", false);
+        assert_eq!(stats.get("total").copied().unwrap_or(0), 2);
+        assert_eq!(stats.get("ok").copied().unwrap_or(0), 2);
+        assert_eq!(dl.stats_for("bob", false).get("total").copied().unwrap_or(0), 1);
+        assert_eq!(dl.stats_for("admin", true).get("total").copied().unwrap_or(0), 4);
+        assert_eq!(dl.stats().get("total").copied().unwrap_or(0), 4);
+
+        // 分页按过滤后的集合计算。
+        let page = dl.list_for("alice", false, 1, 1);
+        assert_eq!(page.total, 2);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].record.id, "a1");
+
+        assert_eq!(dl.get("b1").map(|d| d.user), Some("bob".to_string()));
+        assert!(dl.get("missing").is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
