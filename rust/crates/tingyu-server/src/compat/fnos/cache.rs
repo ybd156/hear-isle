@@ -373,8 +373,9 @@ pub(super) fn spawn_cache(st: &Arc<AppState>, track: &Track, url: String) {
     let track = track.clone();
     handle.spawn(async move {
         let res = download_and_store(&st2, &track, &url).await;
-        if let Err(e) = res {
-            tracing::debug!("[fnos:cache] 缓存 {} 失败：{e}", track.id);
+        match res {
+            Ok(()) => tracing::info!("[fnos:cache] 已缓存 {}（{}）", track.id, track.title),
+            Err(e) => tracing::warn!("[fnos:cache] 缓存 {} 失败：{e}", track.id),
         }
         DOWNLOADING.lock().unwrap().remove(&track.id);
     });

@@ -462,11 +462,18 @@ impl Resolver {
             match self.play_uncached(&alt, &sub).await {
                 Ok(mut p) => {
                     p.fallback = true;
-                    p.note = format!(
-                        "{}未取到，已从{}换源",
-                        source_label(&orig_key),
-                        source_label(&key)
-                    );
+                    p.note = if key == orig_key {
+                        format!(
+                            "{}原曲未取到，已换用同平台另一版本",
+                            source_label(&orig_key)
+                        )
+                    } else {
+                        format!(
+                            "{}未取到，已从{}换源",
+                            source_label(&orig_key),
+                            source_label(&key)
+                        )
+                    };
                     return Ok(p);
                 }
                 Err(e) => last_err = Some(e),
@@ -843,10 +850,25 @@ fn cross_match_score(item: &Item, name: &str, singer: &str) -> Option<f64> {
             score -= 0.5;
         }
     }
+    // 同名的 DJ 版 / 伴奏 / 现场 / 翻唱 / 加速降调之类是另一个版本：
+    // 换源时优先拿原曲，这些排到后面（歌手也不对时基本被筛掉）。
+    if is_variant_name(&item.name) || is_variant_name(&item.singer) {
+        score -= 0.35;
+    }
     if score < 0.25 {
         return None;
     }
     Some(score)
+}
+
+/// 歌名里带「版本修饰」：DJ / remix / 伴奏 / 现场 / 翻唱 / 加速降调…
+fn is_variant_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    const WORDS: [&str; 14] = [
+        "dj", "remix", "伴奏", "纯音乐", "现场", "live", "翻唱", "cover", "加速", "降速",
+        "降调", "升调", "慢摇", "铃声",
+    ];
+    WORDS.iter().any(|w| n.contains(w))
 }
 
 #[cfg(test)]
@@ -1111,6 +1133,11 @@ mod tests {
         assert!(same > other_singer, "{same} 应大于 {other_singer}");
         assert!(cross_match_score(&item("完全不同的歌", "吉泽树", "qq"), "探故知", "吉泽树").is_none());
         assert!(cross_match_score(&item("探故知 (Live版)", "吉泽树", "qq"), "探故知", "吉泽树").is_some());
+        // 同名不同人 + DJ/伴奏版：换源时不该拿它冒充原曲
+        assert!(cross_match_score(&item("探故知 (DJ版)", "别人", "kugou"), "探故知", "吉泽树").is_none());
+        let dj_same = cross_match_score(&item("探故知 (DJ版)", "吉泽树", "kugou"), "探故知", "吉泽树")
+            .expect("同歌手的版本仍可候选");
+        assert!(same > dj_same, "{same} 应大于 {dj_same}");
     }
 
     /// 「只走自定义源」且没装自定义源：直接返回原错误，不发起跨源搜索。
