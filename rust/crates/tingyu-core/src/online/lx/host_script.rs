@@ -124,9 +124,19 @@ pub fn resolve_host_script(
     }
 
     // 2) 数据目录里的副本（可写、持久、用户可覆盖）。
+    //    旧版内嵌资产落盘的副本带 `@tingyu-lxhost-version` 标记：版本落后时
+    //    会被内嵌新版替换（旧文件先备份成 `host.mjs.bak`），否则升级后被
+    //    旧宿主脚本绑住，取链会一直踩老 bug。没有标记的文件视为用户自制，
+    //    保持原样。
     if let Some(dir) = data_dir {
         let candidate = dir.join(HOST_DIR).join(HOST_FILE);
         if candidate.is_file() {
+            if let Some(refresh_note) = refresh_stale_host_copy(&candidate) {
+                note = Some(match note {
+                    Some(prev) => format!("{prev}；{refresh_note}"),
+                    None => refresh_note,
+                });
+            }
             return HostScript {
                 path: candidate,
                 source: HostSource::Data,
@@ -193,6 +203,37 @@ pub fn resolve_host_script(
         source: HostSource::Embedded,
         note,
     }
+}
+
+/// 宿主脚本版本标记前缀。内嵌脚本开头带 `// @tingyu-lxhost-version N`。
+pub const HOST_VERSION_MARKER: &str = "// @tingyu-lxhost-version ";
+
+/// 从脚本文本前几行里读版本号（只认文件首部的标记行）。
+fn shipped_version(text: &str) -> Option<String> {
+    text.lines()
+        .take(8)
+        .find_map(|l| l.trim().strip_prefix(HOST_VERSION_MARKER))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// 数据目录里的副本若是**旧版随包资产**（带版本标记但与内嵌版本不同），
+/// 备份旧文件为 `host.mjs.bak` 并用内嵌新版覆盖，返回说明文案；
+/// 不是旧版（同版本、无标记的自制文件、读失败）时返回 `None` 且不动文件。
+fn refresh_stale_host_copy(path: &Path) -> Option<String> {
+    let existing = std::fs::read_to_string(path).ok()?;
+    let shipped = shipped_version(EMBEDDED_HOST_SCRIPT)?;
+    let found = shipped_version(&existing)?;
+    if found == shipped {
+        return None;
+    }
+    let bak = path.with_file_name(format!("{HOST_FILE}.bak"));
+    let _ = std::fs::write(&bak, &existing);
+    std::fs::write(path, EMBEDDED_HOST_SCRIPT).ok()?;
+    Some(format!(
+        "数据目录里的宿主脚本是旧版（{found}，当前 {shipped}），已备份为 {} 并更新",
+        bak.display()
+    ))
 }
 
 /// 把内嵌正文写到 `path`（目录不存在就建）。已存在且字节一致则直接返回。
@@ -302,6 +343,43 @@ mod tests {
         // 已存在就不该被内嵌正文覆盖
         let text = std::fs::read_to_string(&got.path).unwrap();
         assert_eq!(text, "// data copy\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn embedded_asset_carries_shipped_version_marker() {
+        let v = shipped_version(EMBEDDED_HOST_SCRIPT).expect("内嵌宿主脚本应带版本标记行");
+        assert!(!v.is_empty());
+        assert_eq!(
+            shipped_version(&format!("{HOST_VERSION_MARKER}{v}\nrest")),
+            Some(v)
+        );
+        assert_eq!(shipped_version("// user copy without marker\n"), None);
+    }
+
+    #[test]
+    fn stale_shipped_data_copy_is_refreshed_with_backup() {
+        let root = tmp("stale-host");
+        let data = root.join("data");
+        let copy = data.join(HOST_DIR).join(HOST_FILE);
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&copy, "#!/usr/bin/env node\n// @tingyu-lxhost-version 1\n// old\n").unwrap();
+
+        let got = resolve_host_script(None, Some(&data), None);
+        assert_eq!(got.source, HostSource::Data, "刷新后仍走 data 副本");
+        assert_eq!(got.path, copy);
+        let note = got.note.expect("应说明刷新了旧版宿主脚本");
+        assert!(note.contains("旧版"), "note={note}");
+        let text = std::fs::read_to_string(&copy).unwrap();
+        assert!(text.contains("--serve"), "应换成内嵌新版正文");
+        assert_eq!(text, EMBEDDED_HOST_SCRIPT);
+        let bak = std::fs::read_to_string(copy.with_file_name(format!("{HOST_FILE}.bak"))).unwrap();
+        assert!(bak.contains("@tingyu-lxhost-version 1"), "旧文件应备份保留");
+
+        // 第二次解析同版本，不再刷新也不再提示
+        let again = resolve_host_script(None, Some(&data), None);
+        assert_eq!(again.source, HostSource::Data);
+        assert!(again.note.is_none(), "同版本不该再报刷新: {:?}", again.note);
         let _ = std::fs::remove_dir_all(&root);
     }
 

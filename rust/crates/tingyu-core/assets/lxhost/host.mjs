@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// @tingyu-lxhost-version 2
 /**
  * host.mjs — 洛雪音乐(LX Music) 自定义源 JS 宿主 PoC（单文件、零 npm 依赖、Node >= 20）
  *
