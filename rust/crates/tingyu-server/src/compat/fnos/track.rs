@@ -326,9 +326,16 @@ pub async fn stream(
 
     // 在线曲目（无本地文件）：交给在线层取链，302 过去。
     if st.play.local_path(&track).is_none() && !track.online_id.trim().is_empty() {
-        let quality = crate::util::q_first(&q, &["quality", "level"]);
+        // 飞牛客户端默认不带 quality（「原始音质」）：显式请求无损，源站没有无损时
+        // 在线层按 Lossless → 320k → 128k 逐档降级，始终拿到源站能给的最高音质。
+        let requested = crate::util::q_first(&q, &["quality", "level"]);
+        let quality = if requested.trim().is_empty() {
+            "lossless"
+        } else {
+            requested.trim()
+        };
         let reference = online_reference(&track.online_source, &track.online_id);
-        match st.online.url(&reference, quality.trim()).await {
+        match st.online.url(&reference, quality).await {
             Ok(v) => {
                 if let Some(url) = v.get("url").and_then(|x| x.as_str()) {
                     if !url.trim().is_empty() {

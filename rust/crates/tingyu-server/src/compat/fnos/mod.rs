@@ -940,8 +940,8 @@ mod tests {
         assert!(al.get("releaseDate").is_some(), "{al}");
         let spec = &t["audioSpec"];
         let path = spec["path"].as_str().unwrap_or("");
-        assert!(!path.is_empty() && !path.contains('/') && path.ends_with(".mp3"), "{spec}");
-        assert_eq!(spec["codec"], "mp3", "{spec}");
+        assert!(!path.is_empty() && !path.contains('/') && path.ends_with(".flac"), "{spec}");
+        assert_eq!(spec["codec"], "flac", "{spec}");
         // 时间戳是 Unix 秒（App 用 Instant.ofEpochSecond 渲染「添加日期」）；
         // 虚拟曲目的技术参数要有合理默认，信息页才不是一片「—」。
         assert!(
@@ -952,7 +952,11 @@ mod tests {
             (1..10_000_000_000).contains(&al["createdAt"].as_i64().unwrap_or(0)),
             "album.createdAt 应为秒级: {al}"
         );
-        assert_eq!(spec["bitrate"], 128_000, "{spec}");
+        // 在线曲目按最高音质登记：无损 FLAC 44.1kHz/16bit 999kbps（在线层取链优先无损）。
+        assert_eq!(spec["bitrate"], 999_000, "{spec}");
+        assert_eq!(spec["bitrateKbps"], 999, "{spec}");
+        assert_eq!(spec["lossless"], true, "{spec}");
+        assert_eq!(spec["isLossless"], true, "{spec}");
         assert_eq!(spec["sampleRate"], 44_100, "{spec}");
         assert_eq!(spec["channels"], 2, "{spec}");
         assert_eq!(spec["bitDepth"], 16, "{spec}");

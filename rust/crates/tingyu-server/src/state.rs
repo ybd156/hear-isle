@@ -244,7 +244,14 @@ impl AppState {
         let filled = crate::domain::core_backend::backfill_local_online_covers(st.db.as_ref());
         if filled > 0 {
             tracing::info!("[boot] 已为 {filled} 首已下载曲目补上在线封面");
-        }        if seeded {
+        }
+        // 老库里在线虚拟曲目按 MP3 128kbps 登记，飞牛 App 会显示成低音质；
+        // 启动时统一升级成 FLAC 无损口径（与在线层实际取流一致），幂等。
+        let upgraded = crate::domain::core_backend::upgrade_virtual_track_quality(st.db.as_ref());
+        if upgraded > 0 {
+            tracing::info!("[boot] 已把 {upgraded} 首在线虚拟曲目升级为无损音质元数据");
+        }
+        if seeded {
             st.db.save();
             st.ops.start_scan(false);
         }

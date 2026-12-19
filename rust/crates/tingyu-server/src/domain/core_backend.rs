@@ -1760,6 +1760,27 @@ pub(crate) fn backfill_local_online_covers(db: &Db) -> usize {
     }
     n
 }
+
+/// 启动时把老库里按「MP3 128kbps」登记的在线虚拟曲目升级成最高音质口径
+/// （FLAC 44.1kHz/16bit 999kbps）。在线层取链本来就优先无损，升级后飞牛 App
+/// 的歌曲信息/音质标签才会显示无损而不是 MP3 128kbps。幂等，返回改写条数。
+pub(crate) fn upgrade_virtual_track_quality(db: &Db) -> usize {
+    let mut n = 0usize;
+    for t in db.tracks() {
+        if t.path.is_empty() && !t.online_id.trim().is_empty() {
+            let mut nt = t.clone();
+            if super::collections::fill_virtual_quality_meta(&mut nt) {
+                db.upsert_track(nt);
+                n += 1;
+            }
+        }
+    }
+    if n > 0 {
+        db.save();
+    }
+    n
+}
+
 /// 下载落地并被扫进曲库后，把在线曲目带的封面补到本地曲目上（只补 `online_cover`，
 /// `online_source` 保持为空 —— `local_track_for_online` 靠这个判定「这是本地文件」）。
 ///
@@ -6259,5 +6280,50 @@ mod download_cover_tests {
         assert!(db.track("local-b").unwrap().online_cover.is_empty());
         // 再跑一遍幂等
         assert_eq!(backfill_local_online_covers(&db), 0);
+    }
+
+    #[test]
+    fn boot_upgrade_rewrites_old_virtual_tracks_to_lossless_meta() {
+        let dir = std::env::temp_dir().join(format!("tingyu-vq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir).unwrap();
+        db.upsert_track(Track {
+            id: "on-old".into(),
+            duration: 200,
+            format: "mp3".into(),
+            bitrate: 128,
+            sample_rate: 44100,
+            channels: 2,
+            bits_per_sample: 16,
+            size: 200 * 16000,
+            online_source: "wy".into(),
+            online_id: "12345".into(),
+            ..Default::default()
+        });
+        // 本地曲目不动
+        let path = dir.join("a.mp3");
+        std::fs::write(&path, b"x").unwrap();
+        db.upsert_track(Track {
+            id: "local-1".into(),
+            path: path.to_string_lossy().to_string(),
+            duration: 200,
+            format: "mp3".into(),
+            bitrate: 128,
+            size: 200 * 16000,
+            ..Default::default()
+        });
+        assert_eq!(upgrade_virtual_track_quality(&db), 1);
+        let t = db.track("on-old").unwrap();
+        assert_eq!(t.format, "flac");
+        assert_eq!(t.bitrate, 999);
+        assert_eq!(t.sample_rate, 44100);
+        assert_eq!(t.bits_per_sample, 16);
+        assert_eq!(t.size, 200 * 124_875);
+        let l = db.track("local-1").unwrap();
+        assert_eq!(l.format, "mp3");
+        assert_eq!(l.bitrate, 128);
+        // 再跑一遍幂等
+        assert_eq!(upgrade_virtual_track_quality(&db), 0);
     }
 }

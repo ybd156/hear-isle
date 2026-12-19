@@ -74,13 +74,13 @@ pub fn audio_spec(t: &Track) -> Value {
     let lossless = is_lossless_format(&t.format);
     let suffix = t.format.trim().trim_start_matches('.').to_ascii_lowercase();
     let is_virtual = !t.online_id.trim().is_empty();
-    // 在线虚拟曲目是 mp3 流（`size = duration * 16000`，即 128 kbps / 44.1 kHz 立体声），
-    // 库里这些技术参数是 0；直接给 0 客户端信息页会全是「—」。按同一口径兜底，
-    // 让码率/采样率/声道数与文件大小自洽。
+    // 在线虚拟曲目实际取流最高是无损 FLAC（44.1 kHz / 16 bit / 999 kbps，源站没有
+    // 无损时才降级），元数据按同一口径登记；老数据缺这些参数时也按该口径兜底，
+    // 客户端信息页才不是一片「—」，音质标签也不会显示成 MP3 128kbps。
     let bitrate_kbps = if t.bitrate > 0 {
         t.bitrate
     } else if is_virtual {
-        128
+        999
     } else {
         0
     };
@@ -118,10 +118,14 @@ pub fn audio_spec(t: &Track) -> Value {
     let path = if t.online_id.trim().is_empty() {
         t.rel_path.clone()
     } else {
-        let ext = if suffix.is_empty() { "mp3" } else { suffix.as_str() };
+        let ext = if suffix.is_empty() { "flac" } else { suffix.as_str() };
         format!("{}.{}", sha256_prefix(t.id.as_bytes(), 32), ext)
     };
-    let codec = if suffix.is_empty() { "mp3".to_string() } else { suffix.clone() };
+    let codec = if suffix.is_empty() {
+        "flac".to_string()
+    } else {
+        suffix.clone()
+    };
     json!({
         "format": t.format,
         "suffix": suffix,

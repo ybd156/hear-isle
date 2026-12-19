@@ -76,6 +76,35 @@ pub struct VirtualTrack {
     pub duration_s: i64,
 }
 
+/// 在线虚拟曲目登记的「最高音质」口径：源站有无损时在线层直接取 FLAC（44.1kHz/16bit，
+/// 999 kbps），没有无损才降级 320k/128k。虚拟曲目没有本地文件，元数据按这一档登记，
+/// 飞牛 App 的歌曲信息页/音质标签才不会把在线歌单里的歌标成 MP3 128kbps。
+pub(crate) const VIRTUAL_FORMAT: &str = "flac";
+pub(crate) const VIRTUAL_BITRATE: i32 = 999;
+/// 999 kbps = 999_000 bit/s ÷ 8 = 124_875 字节/秒。
+pub(crate) const VIRTUAL_BYTES_PER_SEC: i64 = 124_875;
+
+/// 把在线虚拟曲目的技术参数写成最高音质口径（FLAC 44.1kHz/16bit 999kbps），
+/// `size` 与码率自洽。返回是否发生了改动（供老库启动迁移幂等判断）。
+pub(crate) fn fill_virtual_quality_meta(t: &mut Track) -> bool {
+    let size = i64::from(t.duration.max(0)) * VIRTUAL_BYTES_PER_SEC;
+    let changed = t.format != VIRTUAL_FORMAT
+        || t.bitrate != VIRTUAL_BITRATE
+        || t.sample_rate != 44100
+        || t.channels != 2
+        || t.bits_per_sample != 16
+        || t.size != size;
+    if changed {
+        t.format = VIRTUAL_FORMAT.to_string();
+        t.bitrate = VIRTUAL_BITRATE;
+        t.sample_rate = 44100;
+        t.channels = 2;
+        t.bits_per_sample = 16;
+        t.size = size;
+    }
+    changed
+}
+
 #[derive(Clone)]
 pub struct Collections {
     db: Arc<Db>,
@@ -369,6 +398,9 @@ impl Collections {
     /// `path=""` 的虚拟 Track，才能被 `add_tracks` / `set_favorite` 收下。
     /// 下载/播放这条线不依赖它：那条线靠 `Db::set_online_ref` + `onlineRefs`
     /// 映射回落本地。
+    /// 在线虚拟曲目按源站「最高音质」登记：在线层取链默认走无损（FLAC，44.1kHz/16bit，
+    /// 999 kbps），源站没有无损时才降级到 320k/128k。虚拟曲目没有本地文件，技术参数
+    /// 按这一口径填，飞牛 App 的歌曲信息页/音质标签才不会把它标成 MP3 128kbps。
     pub fn register_virtual_track(&self, v: &VirtualTrack) -> Option<String> {
         let source = v.source.trim().to_lowercase();
         let oid = v.id.trim();
@@ -385,7 +417,7 @@ impl Collections {
         }
         let dur = v.duration_s.max(0) as i32;
         let now = crate::util::now_unix();
-        let t = Track {
+        let mut t = Track {
             id: id.clone(),
             path: String::new(),
             root: String::new(),
@@ -398,20 +430,13 @@ impl Collections {
             artist: v.singer.trim().to_string(),
             album: v.album.trim().to_string(),
             duration: dur,
-            format: "mp3".to_string(),
-            // 与 `size = duration * 16000`（128 kbps）自洽的默认技术参数，
-            // 飞牛 App 歌曲信息页需要码率/采样率/声道数非零。
-            bitrate: 128,
-            sample_rate: 44100,
-            channels: 2,
-            bits_per_sample: 16,
-            size: (v.duration_s.max(0) * 16000) as i64,
             added_at: now,
             online_source: source,
             online_id: oid.to_string(),
             online_cover: v.cover.trim().to_string(),
             ..Default::default()
         };
+        fill_virtual_quality_meta(&mut t);
         self.db.upsert_track(t);
         self.db.reindex_and_save();
         Some(id)
