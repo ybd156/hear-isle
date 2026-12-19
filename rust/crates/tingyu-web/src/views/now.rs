@@ -177,6 +177,85 @@ pub fn NowPage() -> impl IntoView {
         }
     };
 
+    // ---------------------------------------------------- 搜相似 / 换源替换当前曲目
+    // 判定匹配错了（版本不对、翻唱、音源太差、歌词对不上）：按当前歌名/歌手搜其他
+    // 平台与版本，挑一条替换队列里当前这首并立刻播放。
+    let sim_open = RwSignal::new(false);
+    let sim_q = RwSignal::new(String::new());
+    let sim_items = RwSignal::new(Vec::<OnlineItem>::new());
+    let sim_loading = RwSignal::new(false);
+    let sim_err = RwSignal::new(String::new());
+    let sim_done = RwSignal::new(false);
+
+    let toggle_sim = move |_| {
+        let opening = !sim_open.get_untracked();
+        sim_open.set(opening);
+        if opening && sim_q.get_untracked().trim().is_empty() {
+            if let Some(t) = cur() {
+                let q = format!("{} {}", t.title.trim(), t.artist.trim());
+                sim_q.set(q.trim().to_string());
+            }
+        }
+    };
+    let run_sim = move || {
+        let q = sim_q.get_untracked().trim().to_string();
+        if q.is_empty() {
+            sim_err.set("先输入歌名或歌手".to_string());
+            return;
+        }
+        sim_loading.set(true);
+        sim_err.set(String::new());
+        sim_done.set(false);
+        leptos::task::spawn_local(async move {
+            match crate::api::online_search(&q, "", 30).await {
+                Ok(res) => {
+                    sim_items.set(res.items);
+                    sim_loading.set(false);
+                    sim_done.set(true);
+                }
+                Err(e) => {
+                    sim_loading.set(false);
+                    sim_err.set(e);
+                }
+            }
+        });
+    };
+    let replace_with = move |it: OnlineItem| {
+        let source = it.source.trim().to_string();
+        let oid = it.id.trim().to_string();
+        if source.is_empty() || oid.is_empty() {
+            return;
+        }
+        let dur = if it.duration > 0 {
+            it.duration
+        } else {
+            it.duration_s.round() as i64
+        };
+        let t = Track {
+            id: format!("online:{source}:{oid}"),
+            path: String::new(),
+            title: it.name.clone(),
+            artist: it.singer.clone(),
+            album: it.album.clone(),
+            duration: dur,
+            format: it.ext.trim().trim_start_matches('.').to_string(),
+            online_source: source.clone(),
+            online_id: oid,
+            online_cover: it.cover.clone(),
+            ..Default::default()
+        };
+        if !s.replace_current(t.clone()) {
+            s.play_list(vec![t], 0);
+        }
+        sim_open.set(false);
+        s.toast(format!(
+            "已替换为 {} — {}（{}）",
+            it.name,
+            it.singer,
+            crate::source::label(&source)
+        ));
+    };
+
     let seek = move |ev: web_sys::Event| {
         let v = event_target_value(&ev).parse::<f64>().unwrap_or(0.0);
         let d = s.dur.get_untracked();
@@ -324,6 +403,83 @@ pub fn NowPage() -> impl IntoView {
                         />
                         // 在线播放信息：平台 / LX 脚本与版本 / 音质 / 大小 / 链接形态 / 可下载
                         <NowInfoView />
+                        <div class="wb-m-now-actions">
+                            <button
+                                class="btn ghost small"
+                                title="当前这首匹配不对？搜同名的其他版本或其他音源，点一下替换当前曲目"
+                                on:click=toggle_sim
+                            >
+                                <span class="ico"><Icon name="i-search" /></span>
+                                <span>"搜相似歌曲"</span>
+                            </button>
+                        </div>
+                        <Show when=move || sim_open.get()>
+                            <div class="wb-m-sim">
+                                <div class="wb-m-sim-bar">
+                                    <input
+                                        class="wb-m-sim-inp"
+                                        type="text"
+                                        placeholder="歌名 歌手"
+                                        prop:value=sim_q
+                                        on:input=move |ev| sim_q.set(event_target_value(&ev))
+                                        on:keydown=move |ev| {
+                                            if ev.key() == "Enter" {
+                                                run_sim();
+                                            }
+                                        }
+                                    />
+                                    <button
+                                        class="btn small"
+                                        disabled=move || sim_loading.get()
+                                        on:click=move |_| run_sim()
+                                    >
+                                        {move || if sim_loading.get() { "搜索中…" } else { "搜索" }}
+                                    </button>
+                                </div>
+                                <Show when=move || !sim_err.get().trim().is_empty()>
+                                    <p class="wb-m-sim-msg err">{move || sim_err.get()}</p>
+                                </Show>
+                                <Show when=move || sim_loading.get() && sim_items.get().is_empty()>
+                                    <p class="wb-m-sim-msg">"正在各平台搜索…"</p>
+                                </Show>
+                                <Show when=move || {
+                                    sim_done.get()
+                                        && sim_items.get().is_empty()
+                                        && sim_err.get().trim().is_empty()
+                                }>
+                                    <p class="wb-m-sim-msg">"没有搜到同名歌曲，换个关键词试试。"</p>
+                                </Show>
+                                <div class="wb-m-sim-list">
+                                    <For
+                                        each=move || sim_items.get()
+                                        key=|it: &OnlineItem| format!("{}:{}", it.source, it.id)
+                                        let:item
+                                    >
+                                        <div class="wb-m-sim-row">
+                                            <div class="wb-m-sim-main">
+                                                <span class="wb-m-sim-name">{item.name.clone()}</span>
+                                                <span class="wb-m-sim-sub">
+                                                    {format!("{} · {}", item.singer, item.album)}
+                                                </span>
+                                            </div>
+                                            <span class="wb-m-sim-src">
+                                                {crate::source::label(&item.source)}
+                                            </span>
+                                            <span class="wb-m-sim-q">{item.quality.clone()}</span>
+                                            <button
+                                                class="btn small"
+                                                on:click={
+                                                    let it = item.clone();
+                                                    move |_| replace_with(it.clone())
+                                                }
+                                            >
+                                                "替换"
+                                            </button>
+                                        </div>
+                                    </For>
+                                </div>
+                            </div>
+                        </Show>
                         <Show when=is_online fallback=|| ()>
                             <div class="wb-m-now-actions">
                                 <button

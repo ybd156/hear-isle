@@ -30,6 +30,11 @@ pub struct Link {
     pub script_id: String,
     /// 内容长度（探测拿到的，0 表示未知）。
     pub size: i64,
+    /// 探测到的真实容器扩展名（`flac` / `mp3` / `m4a`…；未知为空）。
+    /// 脚本声明的 quality 只是它「打算给」的档位，本字段才是下载到的实际格式。
+    pub ext: String,
+    /// 实测码率（kbps，按时长折算；0 表示无法判断）。
+    pub kbps: i64,
 }
 
 impl Link {

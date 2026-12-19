@@ -205,6 +205,46 @@ pub fn load(s: Store, track: &crate::api::Track) {
     });
 }
 
+/// 换源后按「实际解析到的源 + 源内 id + 歌名 + 歌手」重新取词。
+/// 只在该曲目仍是当前曲目时落地（`lyric_for` 校验）；取不到词则保留原歌词。
+pub fn reload_online(
+    s: Store,
+    track_id: &str,
+    source: &str,
+    id: &str,
+    name: &str,
+    singer: &str,
+) {
+    if s.lyric_for.get_untracked() != track_id {
+        return;
+    }
+    let tid = track_id.to_string();
+    let src = source.trim().to_string();
+    let oid = id.trim().to_string();
+    let nm = name.trim().to_string();
+    let sg = singer.trim().to_string();
+    leptos::task::spawn_local(async move {
+        let token = api::token();
+        let path = online_lyric_path(&src, &oid, &nm, &sg, token.as_deref());
+        let mut raw = String::new();
+        if let Ok(v) = api::get::<serde_json::Value>(&path).await {
+            raw = pick_online_lyric(&v);
+        }
+        if raw.trim().is_empty() || s.lyric_for.get_untracked() != tid {
+            return;
+        }
+        let lines = parse_lrc(&raw);
+        let plain = if lines.is_empty() {
+            raw.trim().to_string()
+        } else {
+            String::new()
+        };
+        s.lyric_plain.set(plain);
+        s.lyric_lines.set(lines);
+        s.lyric_idx.set(-1);
+    });
+}
+
 /// 每帧（timeupdate）调用：更新当前行并滚动居中。
 pub fn tick(s: Store) {
     let lines = s.lyric_lines.get_untracked();

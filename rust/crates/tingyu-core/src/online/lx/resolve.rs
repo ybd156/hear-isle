@@ -192,7 +192,11 @@ pub async fn link_for(
     };
     let pool = &scripts[..limit];
 
+    let want = wanted_tier(&q.quality);
     let mut errors: Vec<String> = Vec::new();
+    // 实测不达标（例如要无损却只拿到 128k mp3）的结果先记着：继续在剩余预算里
+    // 找达标的直链；全都没达标时再拿它兜底，避免「宁缺毋滥」变成「干脆播不了」。
+    let mut best_degraded: Option<Link> = None;
     let mut idx = 0usize;
     while idx < pool.len() {
         if budget.expired() {
@@ -230,8 +234,15 @@ pub async fn link_for(
             match got {
                 Ok(link) => {
                     host.record(&script.id, &q.source, true);
-                    if best.as_ref().map(|(o, _)| offset < *o).unwrap_or(true) {
-                        best = Some((offset, link));
+                    let meets = actual_tier(&link.ext, link.kbps as f64)
+                        .map(|t| t >= want)
+                        .unwrap_or(true);
+                    if meets {
+                        if best.as_ref().map(|(o, _)| offset < *o).unwrap_or(true) {
+                            best = Some((offset, link));
+                        }
+                    } else if better_link(&link, best_degraded.as_ref()) {
+                        best_degraded = Some(link);
                     }
                 }
                 Err((msg, count)) => {
@@ -253,6 +264,9 @@ pub async fn link_for(
         }
         idx = end;
     }
+    if let Some(link) = best_degraded {
+        return Ok(link);
+    }
 
     if errors.is_empty() {
         errors.push("所有自定义源脚本都没能给出直链".to_string());
@@ -262,6 +276,60 @@ pub async fn link_for(
         q.name,
         errors.join("；")
     )))
+}
+
+/// 探测到的长度按时长折算出的码率（kbps；无法判断为 0）。
+fn kbps_of(meta: &crate::online::stream::LinkMeta, dur: i64) -> i64 {
+    let v = meta.bitrate_kbps(dur);
+    if v.is_finite() && v > 0.0 {
+        v.round() as i64
+    } else {
+        0
+    }
+}
+
+/// 实测音质档位：3 无损 / 2 ≥256kbps / 1 ≥150kbps / 0 更低。
+/// 码率未知（时长未知）时返回 `None`：无法判断就不拦。
+pub fn actual_tier(ext: &str, kbps: f64) -> Option<u8> {
+    if !(kbps > 0.0) {
+        return None;
+    }
+    let e = ext.trim().to_ascii_lowercase();
+    if matches!(
+        e.as_str(),
+        "flac" | "wav" | "ape" | "alac" | "aiff" | "dsf"
+    ) || kbps >= 500.0
+    {
+        Some(3)
+    } else if kbps >= 256.0 {
+        Some(2)
+    } else if kbps >= 150.0 {
+        Some(1)
+    } else {
+        Some(0)
+    }
+}
+
+/// 请求音质对应的目标档位。
+/// `flac`/`lossless` 等要求无损；`320k` 要求 ≥256k；`auto` 取 2（先收下高码率有损，
+/// 能拿到无损再升级）——对应「音源要取最好的」这条通用规则。
+pub fn wanted_tier(quality: &str) -> u8 {
+    match quality.trim().to_ascii_lowercase().as_str() {
+        "flac" | "flac24bit" | "lossless" | "hires" | "hi-res" | "24bit" | "无损" => 3,
+        "320k" => 2,
+        "192k" => 1,
+        "128k" => 0,
+        _ => 2,
+    }
+}
+
+/// 两个「不达标」候选谁更好：先看实测档位，再看码率。
+fn better_link(cand: &Link, cur: Option<&Link>) -> bool {
+    let rank = |l: &Link| (actual_tier(&l.ext, l.kbps as f64).unwrap_or(0), l.kbps);
+    match cur {
+        None => true,
+        Some(c) => rank(cand) > rank(c),
+    }
 }
 
 /// 试一个脚本。`Err((原因, 是否计入失败统计))`。
@@ -384,6 +452,8 @@ async fn try_script(
                 script: script.name.clone(),
                 script_id: script.id.clone(),
                 size: meta.size,
+                ext: meta.ext.clone(),
+                kbps: kbps_of(&meta, q.duration),
             })
         }
         Err(first) => {
@@ -398,6 +468,8 @@ async fn try_script(
                         script: script.name.clone(),
                         script_id: script.id.clone(),
                         size: meta.size,
+                        ext: meta.ext.clone(),
+                        kbps: kbps_of(&meta, q.duration),
                     });
                 }
             }

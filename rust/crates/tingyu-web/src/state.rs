@@ -98,6 +98,11 @@ pub struct NowInfo {
     pub platform: String,
     /// 用户点的源 key（用于显示回退）
     pub source: String,
+    /// 实际解析到的源内 id / 歌名 / 歌手（跨源兜底后与原始条目不同，
+    /// 歌词等后续查询按这组值走）
+    pub play_id: String,
+    pub play_name: String,
+    pub play_singer: String,
     /// 命中的 LX 脚本名（空 = 原生源）
     pub script: String,
     /// LX 脚本版本（从脚本列表补齐；拿不到为空）
@@ -311,6 +316,20 @@ impl Store {
                 crate::player::load_current(*self);
             }
         }
+    }
+
+    /// 用另一首替换队列里当前这首（队列位置与其余曲目不变），并立即播放。
+    /// 队列里没有当前项时返回 false（调用方自行决定怎么播）。
+    pub fn replace_current(&self, t: Track) -> bool {
+        let i = self.qindex.get_untracked();
+        let mut q = self.queue.get_untracked();
+        if i < 0 || i as usize >= q.len() {
+            return false;
+        }
+        q[i as usize] = t;
+        self.queue.set(q);
+        crate::player::load_current(*self);
+        true
     }
 
     pub fn set_volume(&self, v: f64) {

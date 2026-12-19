@@ -226,6 +226,9 @@ pub struct Resolver {
     cooldown_ttl: Duration,
     /// 整首取链结果（原生 + 自定义源）的 15 分钟记忆：重复播放同一首秒回。
     play_memo: Mutex<LruTtl<String, Playable>>,
+    /// 每个 `source:id` 最近一次实际取到的播放结果（跨源兜底时与实际音频一致），
+    /// 供歌词等后续查询跟随实际播放的版本。
+    recent: Mutex<LruTtl<String, Playable>>,
     /// 同一 `source:id+音质` 的并发请求只解析一次（single-flight）。
     flights: Flight<Playable>,
 }
@@ -239,6 +242,7 @@ impl Resolver {
             cooldown: Mutex::new(BTreeMap::new()),
             cooldown_ttl: DEFAULT_COOLDOWN,
             play_memo: Mutex::new(LruTtl::new(PLAY_MEMO_CAP, LINK_MEMO_TTL)),
+            recent: Mutex::new(LruTtl::new(512, LINK_MEMO_TTL)),
             flights: Flight::new(),
         }
     }
@@ -365,7 +369,10 @@ impl Resolver {
             return Err(OnlineError::validation("在线曲目缺少 source 或 id"));
         }
         match self.play_via(req, || self.play_uncached(req, budget)).await {
-            Ok(p) => Ok(p),
+            Ok(p) => {
+                self.remember_play(req, &p);
+                Ok(p)
+            }
             // 没有自定义源却要求「只走自定义源」：跨源兜底同样无路可走，别白搜一轮。
             Err(primary) if req.lx_only && self.lx.is_none() => Err(primary),
             Err(primary) => {
@@ -376,6 +383,7 @@ impl Resolver {
                     Ok(alt) => {
                         let (msrc, mid, mq, mmode) = self.memo_key(req);
                         self.memo_put(&msrc, &mid, &mq, mmode, &alt);
+                        self.remember_play(req, &alt);
                         Ok(alt)
                     }
                     Err(alt_err) => Err(primary.context(format!(
@@ -385,6 +393,36 @@ impl Resolver {
                 }
             }
         }
+    }
+
+    /// 记住最近一次为 `req.source:id` 取到的实际播放结果（供歌词等后续查询跟随）。
+    fn remember_play(&self, req: &PlayRequest, p: &Playable) {
+        if p.is_empty() || req.id.trim().is_empty() {
+            return;
+        }
+        let source = tingyu_sources::normalize_source(&req.source)
+            .map(str::to_string)
+            .unwrap_or_else(|| req.source.trim().to_ascii_lowercase());
+        let key = format!("{source}\u{0}{}", req.id.trim());
+        self.recent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put(key, p.clone());
+    }
+
+    /// 最近一次为 `source:id` 取到的实际播放结果（未知返回 None）。
+    pub fn recent_play(&self, source: &str, id: &str) -> Option<Playable> {
+        if id.trim().is_empty() {
+            return None;
+        }
+        let source = tingyu_sources::normalize_source(source)
+            .map(str::to_string)
+            .unwrap_or_else(|| source.trim().to_ascii_lowercase());
+        let key = format!("{source}\u{0}{}", id.trim());
+        self.recent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
     }
 
     /// 跨源兜底：按 `name` + `singer` 在全部源里搜同曲，按匹配分挑候选逐条取链。
@@ -453,8 +491,11 @@ impl Resolver {
         }
 
         let orig_key = source_key(&req.source);
-        // 原唱优先：同歌手且不是版本变体（DJ/伴奏/Live…）的候选严格排在最前，
-        // 只有这些全取不到链才轮到别的歌手的翻唱版本。
+        let nq = matching::norm_match(name);
+        // 原唱优先：同歌手且不是版本变体（DJ/伴奏/Live…）的候选严格排在最前。
+        // 歌手对不上的同名曲默认直接丢掉 —— 同名翻唱/另一位歌手的作品不是这一首，
+        // 自动换过去会让用户听到「歌名对、内容不对」的音频（探故知 → 八七七）。
+        // 仅当歌名一字不差、不是版本变体、且时长对得上时，才当作别名条目保留。
         let mut ranked: Vec<(u8, f64, Item)> = merged
             .into_iter()
             .filter_map(|item| {
@@ -464,10 +505,22 @@ impl Resolver {
                     return None;
                 }
                 let score = cross_match_score(&item, name, &req.singer)?;
+                let variant = is_variant_name(&item.name) || is_variant_name(&item.singer);
+                let title_exact = matching::norm_match(&item.name) == nq && !nq.is_empty();
+                let dur_ok = duration_close(
+                    item.duration_s.map(|v| v as i64).unwrap_or(0),
+                    req.duration,
+                );
                 let tier = match match_singer(&item.singer, singer) {
-                    Some(true) if !is_variant_name(&item.name) => 2,
-                    Some(true) => 1,
-                    _ => 0,
+                    Some(false) => {
+                        if title_exact && !variant && dur_ok {
+                            0
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ if variant => 1,
+                    _ => 2,
                 };
                 Some((tier, score, item))
             })
@@ -737,7 +790,35 @@ impl Resolver {
                 .min(budget.remaining());
             let fast = lx.resolve_link(&q.clone().cheap(), &Budget::new(fast_cap)).await;
             match fast {
-                Ok(l) => l,
+                Ok(l)
+                    if super::lx::resolve::actual_tier(&l.ext, l.kbps as f64)
+                        .map(|t| t >= super::lx::resolve::wanted_tier(&q.quality))
+                        .unwrap_or(true) =>
+                {
+                    l
+                }
+                // 廉价阶段拿到的是降级音质（要无损却只给 128k）：记下它，
+                // 再用剩余预算跑全量脚本找更好的；全量也没更好的就回退到它。
+                Ok(l) => {
+                    let remain = budget.remaining().min(lx.cfg.link_budget);
+                    if remain <= MIN_WAVE_BUDGET {
+                        l
+                    } else {
+                        match lx.resolve_link(&q, &Budget::new(remain)).await {
+                            Ok(better)
+                                if super::lx::resolve::actual_tier(
+                                    &better.ext,
+                                    better.kbps as f64,
+                                )
+                                .map(|t| t >= super::lx::resolve::wanted_tier(&q.quality))
+                                .unwrap_or(true) =>
+                            {
+                                better
+                            }
+                            _ => l,
+                        }
+                    }
+                }
                 Err(first) => {
                     let remain = budget.remaining().min(lx.cfg.link_budget);
                     if remain <= MIN_WAVE_BUDGET {
@@ -766,6 +847,33 @@ impl Resolver {
         if link.url.trim().is_empty() {
             return Err(OnlineError::not_found("自定义源没有返回直链"));
         }
+        let ext = if link.ext.trim().is_empty() {
+            crate::online::download_meta::ext_of(&link.url)
+        } else {
+            link.ext.trim().to_ascii_lowercase()
+        };
+        // 脚本声明的音质只是「打算给」的档位；测到的容器/码率才是实际拿到的。
+        // 声明 flac 实为 mp3 时按实测码率标 128k/192k/320k，不再虚标无损。
+        let lossless = matches!(
+            ext.as_str(),
+            "flac" | "wav" | "ape" | "alac" | "aiff" | "dsf"
+        );
+        let quality = if lossless {
+            link.quality.clone()
+        } else if link.kbps > 0 {
+            let k = link.kbps;
+            if k >= 256 {
+                "320k".to_string()
+            } else if k >= 160 {
+                "192k".to_string()
+            } else if k >= 96 {
+                "128k".to_string()
+            } else {
+                format!("{k}k")
+            }
+        } else {
+            link.quality.clone()
+        };
         Ok(Playable {
             source: req.source.clone(),
             id: req.id.clone(),
@@ -773,8 +881,8 @@ impl Resolver {
             singer: req.singer.clone(),
             album: req.album.clone(),
             url: link.url.clone(),
-            quality: link.quality.clone(),
-            ext: crate::online::download_meta::ext_of(&link.url),
+            quality,
+            ext,
             size: link.size.max(0) as u64,
             script: link.script.clone(),
             direct: true,
@@ -945,6 +1053,11 @@ fn cross_note(orig_key: &str, key: &str, singer: &str, same_singer: bool) -> Str
             who
         )
     }
+}
+
+/// 两段时长是否视为同一段录音（允许 3 秒误差；任何一方未知都算对不上）。
+fn duration_close(a: i64, b: i64) -> bool {
+    a > 0 && b > 0 && (a - b).abs() <= 3
 }
 
 /// 歌名里带「版本修饰」：DJ / remix / 伴奏 / 现场 / 翻唱 / 加速降调…
@@ -1332,6 +1445,15 @@ mod tests {
         let again = r.play(&req, &b).await.expect("第二次应命中记忆");
         assert_eq!(again.url, "https://example.invalid/a.mp3");
         assert!(again.fallback);
+        // 实际取链结果按原始 `source:id` 记住：歌词等后续查询跟着换源后的那一版走。
+        let recent = r
+            .recent_play("wy", "2613724903")
+            .expect("跨源兜底后应记住实际播放版本");
+        assert_eq!(recent.source, "kw");
+        assert_eq!(recent.id, "777");
+        assert_eq!(recent.name, "探故知");
+        assert_eq!(recent.singer, "吉泽树");
+        assert!(r.recent_play("wy", "不存在").is_none());
     }
 
     /// 假源：按搜索关键词返回不同命中，取链按 id 找对应歌曲。
@@ -1428,9 +1550,9 @@ mod tests {
         assert!(p.note.contains("原唱版本"), "{}", p.note);
     }
 
-    /// 只有别的歌手版本时仍可兜底，但提示里写明歌手，不冒充原唱。
+    /// 只有别的歌手版本、且时长对不上时：丢掉候选，不拿别人的歌冒充原唱。
     #[tokio::test]
-    async fn cross_source_cover_note_names_artist() {
+    async fn cross_source_skips_other_artist_versions() {
         let c = ctx();
         let wy: Arc<dyn tingyu_sources::Source> = Arc::new(FakeSource {
             key: "wy",
@@ -1445,10 +1567,33 @@ mod tests {
         let r = Resolver::new(c, reg);
         let mut req = PlayRequest::new("wy", "186016", "晴天");
         req.singer = "周杰伦".to_string();
+        req.duration = 300;
         let b = Budget::new(Duration::from_secs(10));
-        let p = r.play(&req, &b).await.expect("应跨源兜底成功");
-        assert_eq!(p.id, "cover");
+        let err = r.play(&req, &b).await.expect_err("别的歌手的晴天不能自动顶上");
+        assert!(err.message().contains("跨源"), "{err}");
+    }
+
+    /// 歌手字段写法不同（别名条目）时：歌名一字不差 + 非版本变体 + 时长对得上，才允许兜底。
+    #[tokio::test]
+    async fn cross_source_accepts_alias_artist_when_title_and_duration_match() {
+        let c = ctx();
+        let wy: Arc<dyn tingyu_sources::Source> = Arc::new(FakeSource {
+            key: "wy",
+            fail_resolve: true,
+            hits: vec![],
+        });
+        let kg: Arc<dyn tingyu_sources::Source> = Arc::new(KeywordFakeSource {
+            key: "kg",
+            by_kw: vec![("晴天", vec![song("alias", "晴天", "杨乐")])],
+        });
+        let reg = Arc::new(Registry::with_sources(vec![wy, kg]));
+        let r = Resolver::new(c, reg);
+        let mut req = PlayRequest::new("wy", "186016", "晴天");
+        req.singer = "周杰伦".to_string();
+        req.duration = 269; // song() 默认时长
+        let b = Budget::new(Duration::from_secs(10));
+        let p = r.play(&req, &b).await.expect("时长与歌名都对得上应可兜底");
+        assert_eq!(p.id, "alias");
         assert!(p.note.contains("杨乐"), "{}", p.note);
-        assert!(!p.note.contains("原唱版本"), "{}", p.note);
     }
 }

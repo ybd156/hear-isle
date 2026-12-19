@@ -33,28 +33,43 @@ async fn online_lyric(st: &AppState, track: &tingyu_core::model::Track) -> Optio
         return None;
     }
     let core = st.core_online.as_ref()?;
-    let id = track.online_id.trim();
-    let name = track.title.trim();
-    let singer = track.artist.trim();
+    let mut source = source.to_string();
+    let mut id = track.online_id.trim().to_string();
+    let mut name = track.title.trim().to_string();
+    let mut singer = track.artist.trim().to_string();
+    // 取链走了跨源兜底时，实际响的是换源后的那一版：歌词跟着实际音频的
+    // 源/id/歌名/歌手走（原条目在源里缺这首歌或版本不同，按原条目取词会对不上）。
+    if let Some(p) = core.resolver.recent_play(&source, &id) {
+        if !p.source.trim().is_empty() && !p.id.trim().is_empty() {
+            source = p.source.trim().to_string();
+            id = p.id.trim().to_string();
+            if !p.name.trim().is_empty() {
+                name = p.name.trim().to_string();
+            }
+            if !p.singer.trim().is_empty() {
+                singer = p.singer.trim().to_string();
+            }
+        }
+    }
     if id.is_empty() && name.is_empty() {
         return None;
     }
     let budget = tingyu_core::online::Budget::new(ONLINE_LYRIC_BUDGET);
     let result = if id.is_empty() {
         // 没有源内 id：直接按歌名 + 歌手搜。
-        core.resolver.lyric(source, name, singer, &budget).await
+        core.resolver.lyric(&source, &name, &singer, &budget).await
     } else {
         // `Resolver::lyric_by_id` 内部已含兜底：按 id 取不到（报错或空串）会
         // 自己回退到 `lyric(source, name, singer, budget)`。
         core.resolver
-            .lyric_by_id(source, id, name, singer, &budget)
+            .lyric_by_id(&source, &id, &name, &singer, &budget)
             .await
     };
     match result {
         Ok(text) if !text.trim().is_empty() => Some(text),
         Ok(_) => None,
         Err(e) => {
-            tracing::debug!(source, id, error = %e, "飞牛歌词：在线取词失败，返回空歌词");
+            tracing::debug!(%source, %id, error = %e, "飞牛歌词：在线取词失败，返回空歌词");
             None
         }
     }

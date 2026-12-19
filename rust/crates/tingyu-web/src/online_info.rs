@@ -54,6 +54,19 @@ pub(crate) fn info_from_payload(track: &Track, v: &Value) -> NowInfo {
     };
     let url = pick("url");
     let has_url = !url.is_empty();
+    // 实际解析到的版本（跨源兜底时与所点条目不同）：歌词按这组值取。
+    let play_id = {
+        let s = pick("id");
+        if s.is_empty() { track.online_id.trim().to_string() } else { s }
+    };
+    let play_name = {
+        let s = pick("name");
+        if s.is_empty() { track.title.trim().to_string() } else { s }
+    };
+    let play_singer = {
+        let s = pick("singer");
+        if s.is_empty() { track.artist.trim().to_string() } else { s }
+    };
     let mut note = pick("note");
     let lx_error = pick("lx_error");
     let mut error = None;
@@ -73,6 +86,9 @@ pub(crate) fn info_from_payload(track: &Track, v: &Value) -> NowInfo {
         track_id: track.id.clone(),
         platform,
         source: req_src,
+        play_id,
+        play_name,
+        play_singer,
         script: pick("script"),
         script_version: String::new(),
         quality: pick("quality"),
@@ -155,7 +171,17 @@ pub fn load(s: Store, t: &Track) {
         if !still_current || !playing_same {
             return;
         }
+        let fallback =
+            crate::source::label(&info.platform) != crate::source::label(&info.source);
+        let src2 = info.platform.clone();
+        let id2 = info.play_id.clone();
+        let name2 = info.play_name.clone();
+        let singer2 = info.play_singer.clone();
         s.now_info.set(Some(info));
+        // 换源后实际响的是另一版：歌词换成实际播放那一版的歌词。
+        if fallback && !id2.trim().is_empty() {
+            crate::lyrics::reload_online(s, &track.id, &src2, &id2, &name2, &singer2);
+        }
     });
 }
 

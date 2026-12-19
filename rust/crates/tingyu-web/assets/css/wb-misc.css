@@ -803,6 +803,123 @@ html[data-theme="dark"] .ty-shell .wb-m-now-lyr {
     flex: none;
 }
 
+/* 搜相似 / 换源替换面板（正在播放页） */
+.ty-shell .wb-m-now .wb-m-sim {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--surface-raised) 60%, transparent);
+}
+
+.ty-shell .wb-m-now .wb-m-sim-bar {
+    display: flex;
+    gap: 8px;
+}
+
+.ty-shell .wb-m-now .wb-m-sim-inp {
+    flex: 1;
+    min-width: 0;
+    height: 32px;
+    padding: 0 12px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--content);
+    font-size: 12px;
+}
+
+.ty-shell .wb-m-now .wb-m-sim-inp:focus {
+    outline: none;
+    border-color: var(--accent);
+}
+
+.ty-shell .wb-m-now .wb-m-sim-bar .btn {
+    flex: none;
+    height: 32px;
+    min-height: 32px;
+    padding: 0 14px;
+    border-radius: 999px;
+    font-size: 12px;
+}
+
+.ty-shell .wb-m-now .wb-m-sim-msg {
+    margin: 0;
+    font-size: 12px;
+    color: var(--muted);
+}
+
+.ty-shell .wb-m-now .wb-m-sim-msg.err {
+    color: var(--danger, #c0392b);
+}
+
+.ty-shell .wb-m-now .wb-m-sim-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 220px;
+    overflow-y: auto;
+}
+
+.ty-shell .wb-m-now .wb-m-sim-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 6px;
+    border-radius: 8px;
+}
+
+.ty-shell .wb-m-now .wb-m-sim-row:hover {
+    background: var(--accent-wash);
+}
+
+.ty-shell .wb-m-now .wb-m-sim-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+}
+
+.ty-shell .wb-m-now .wb-m-sim-name {
+    font-size: 13px;
+    color: var(--content);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ty-shell .wb-m-now .wb-m-sim-sub,
+.ty-shell .wb-m-now .wb-m-sim-src,
+.ty-shell .wb-m-now .wb-m-sim-q {
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ty-shell .wb-m-now .wb-m-sim-sub {
+    flex: 1;
+    min-width: 0;
+}
+
+.ty-shell .wb-m-now .wb-m-sim-src,
+.ty-shell .wb-m-now .wb-m-sim-q {
+    flex: none;
+}
+
+.ty-shell .wb-m-now .wb-m-sim-row .btn {
+    flex: none;
+    height: 26px;
+    min-height: 26px;
+    padding: 0 10px;
+    border-radius: 999px;
+    font-size: 12px;
+}
+
 /* 进度条 */
 .ty-shell .wb-m-now-seek {
     display: grid;
