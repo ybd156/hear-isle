@@ -168,6 +168,10 @@ fn settings_whitelist(s: &Settings) -> Value {
         "scrapeFields": s.scrape_fields,
         "downloadConcurrency": s.download_concurrency,
         "downloadRateKbps": s.download_rate_kbps,
+        "fnosServerVersion": s.fnos_server_version,
+        "fnosMediaVersion": s.fnos_media_version,
+        "fnosSystemVersion": s.fnos_system_version,
+        "fnosVersionCode": s.fnos_version_code,
     })
 }
 
@@ -409,7 +413,7 @@ fn apply_settings(g: &mut tingyu_core::store::Inner, incoming: &Value) {
         Ok(Value::Object(m)) => m,
         _ => return,
     };
-    let allowed: [&str; 26] = [
+    let allowed: [&str; 30] = [
         "scanInterval",
         "dedupe",
         "transcodeBitrate",
@@ -436,6 +440,10 @@ fn apply_settings(g: &mut tingyu_core::store::Inner, incoming: &Value) {
         "scrapeFields",
         "downloadConcurrency",
         "downloadRateKbps",
+        "fnosServerVersion",
+        "fnosMediaVersion",
+        "fnosSystemVersion",
+        "fnosVersionCode",
     ];
     for k in allowed {
         if let Some(v) = obj.get(k) {

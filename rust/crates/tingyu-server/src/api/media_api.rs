@@ -5,6 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 // 注意：本文件上面 `axum::extract::Path` 是**提取器**，磁盘路径统一用 `FsPath` 别名，
 // 避免 `Path` 撞名（`stream(..., Path(id): Path<String>)` 用的是提取器）。
 use std::path::{Path as FsPath, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -14,6 +15,7 @@ use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
+use sha1::{Digest, Sha1};
 use tingyu_core::online::link::{host_matches, split_url, DirectPolicy};
 
 use super::{admin, auth, json_body, St};
@@ -506,6 +508,174 @@ fn all_ips_public(ips: &[IpAddr]) -> bool {
     !ips.is_empty() && ips.iter().all(|ip| !ip_is_blocked(*ip))
 }
 
+// ── 远程封面服务端缓存 ────────────────────────────────────────────────────
+//
+// fnOS `static/cover` 与 `/api/proxy/image` 都会代取外链封面。以前每次请求都
+// 回源（SSRF 校验 + DNS + 12s 超时），同一张歌单/在线曲目封面会被反复拉取。
+// 这里把**已通过校验的成功位图**落盘到 `<data>/remote-cache/`：按 URL 的
+// SHA-1 做键，文件头记录过期时间与 MIME；TTL 7 天，总容量 128 MiB，超出按
+// mtime 淘汰最旧条目。失败/非位图/SVG/超大响应都不写缓存。
+
+const REMOTE_CACHE_DIR: &str = "remote-cache";
+const REMOTE_CACHE_TTL_SECS: i64 = 7 * 24 * 3600;
+const REMOTE_CACHE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+const REMOTE_CACHE_MAX_IMAGE_BYTES: usize = 12 * 1024 * 1024;
+const REMOTE_CACHE_MAGIC: &[u8] = b"TYRC1\n";
+
+fn remote_cache_dir(data_dir: &FsPath) -> PathBuf {
+    data_dir.join(REMOTE_CACHE_DIR)
+}
+
+fn remote_cache_key(url: &str) -> String {
+    hex::encode(Sha1::digest(url.as_bytes()))
+}
+
+fn remote_cache_path(dir: &FsPath, url: &str) -> PathBuf {
+    dir.join(format!("{}.rc", remote_cache_key(url)))
+}
+
+fn encode_remote_cache_entry(expires_at: i64, mime: &str, bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(REMOTE_CACHE_MAGIC.len() + 80 + bytes.len());
+    out.extend_from_slice(REMOTE_CACHE_MAGIC);
+    out.extend_from_slice(expires_at.to_string().as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(mime.as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn decode_remote_cache_entry(data: &[u8]) -> Option<(i64, String, &[u8])> {
+    let rest = data.strip_prefix(REMOTE_CACHE_MAGIC)?;
+    let nl = rest.iter().position(|&b| b == b'\n')?;
+    let expires_at = std::str::from_utf8(&rest[..nl])
+        .ok()?
+        .trim()
+        .parse::<i64>()
+        .ok()?;
+    let rest = &rest[nl + 1..];
+    let nl = rest.iter().position(|&b| b == b'\n')?;
+    let mime = std::str::from_utf8(&rest[..nl])
+        .ok()?
+        .trim()
+        .to_ascii_lowercase();
+    Some((expires_at, mime, &rest[nl + 1..]))
+}
+
+fn remote_cache_get_in(
+    dir: &FsPath,
+    url: &str,
+    now: i64,
+) -> Option<(Vec<u8>, &'static str)> {
+    let path = remote_cache_path(dir, url);
+    let data = std::fs::read(&path).ok()?;
+    let Some((expires_at, mime, body)) = decode_remote_cache_entry(&data) else {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    };
+    let mime = bitmap_whitelisted(&mime);
+    let valid = expires_at > now
+        && mime.is_some()
+        && !body.is_empty()
+        && body.len() <= REMOTE_CACHE_MAX_IMAGE_BYTES
+        && !looks_like_svg(body);
+    if !valid {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some((body.to_vec(), mime?))
+}
+
+fn remote_cache_put_in(
+    dir: &FsPath,
+    url: &str,
+    mime: &str,
+    bytes: &[u8],
+    now: i64,
+    ttl_secs: i64,
+    max_bytes: u64,
+) {
+    if bytes.is_empty() || bytes.len() > REMOTE_CACHE_MAX_IMAGE_BYTES || looks_like_svg(bytes) {
+        return;
+    }
+    let Some(mime) = bitmap_whitelisted(mime) else {
+        return;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let key = remote_cache_key(url);
+    let final_path = dir.join(format!("{key}.rc"));
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp_path = dir.join(format!(
+        ".{key}.{}.{}.tmp",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let encoded = encode_remote_cache_entry(now.saturating_add(ttl_secs), mime, bytes);
+    if std::fs::write(&tmp_path, &encoded).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return;
+    }
+    if std::fs::rename(&tmp_path, &final_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return;
+    }
+    prune_remote_cache(dir, max_bytes, &final_path);
+}
+
+fn remote_cache_put(dir: &FsPath, url: &str, mime: &str, bytes: &[u8], now: i64) {
+    remote_cache_put_in(
+        dir,
+        url,
+        mime,
+        bytes,
+        now,
+        REMOTE_CACHE_TTL_SECS,
+        REMOTE_CACHE_MAX_BYTES,
+    );
+}
+
+/// 容量淘汰：只在写入新条目后调用，按 mtime 从旧到新删到总量不超上限
+/// （刚写入的条目始终保留，避免同一 URL 的并发重写互相删掉）。
+fn prune_remote_cache(dir: &FsPath, max_bytes: u64, keep: &FsPath) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total: u64 = 0;
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        if !name.ends_with(".rc") {
+            continue;
+        }
+        let Ok(meta) = ent.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        total = total.saturating_add(meta.len());
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        files.push((mtime, meta.len(), ent.path()));
+    }
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(mtime, _, _)| *mtime);
+    for (_, size, path) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if path == keep {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(size);
+        }
+    }
+}
+
 pub async fn proxy_image(
     State(st): State<St>,
     headers: HeaderMap,
@@ -540,8 +710,16 @@ pub async fn proxy_image(
         ));
     }
 
-    // ③ 钉住刚解析出的 IP：reqwest 会自己再解析一次，DNS 可以在两步之间换答案（rebinding）。
-    proxy_fetch_pinned(&url, Some((host, SocketAddr::new(ips[0], port)))).await
+    // ③ 缓存优先；未命中再钉住刚解析出的 IP 回源。
+    // reqwest 会自己再解析一次，DNS 可以在两步之间换答案（rebinding），所以必须 pin。
+    let cache_dir = remote_cache_dir(&st.cfg.data_dir);
+    let (status, mime, bytes) = proxy_fetch_cached(
+        &url,
+        Some((host, SocketAddr::new(ips[0], port))),
+        &cache_dir,
+    )
+    .await?;
+    Ok(proxy_response(status, &mime, bytes))
 }
 
 /// 给兼容层（飞牛封面接口）复用：按与 `/api/proxy/image` 相同的白名单 +
@@ -569,10 +747,37 @@ pub(crate) async fn fetch_remote_image(
             "目标地址指向内网/回环/链路本地地址，已按 SSRF 防护拒绝",
         ));
     }
+    let cache_dir = remote_cache_dir(&st.cfg.data_dir);
+    fetch_remote_image_cached(&cache_dir, url, &host, SocketAddr::new(ips[0], port)).await
+}
+
+/// 带服务端缓存的远程封面拉取：命中直接读盘，未命中回源，成功才落盘。
+async fn fetch_remote_image_cached(
+    cache_dir: &FsPath,
+    url: &str,
+    host: &str,
+    addr: SocketAddr,
+) -> Result<(Vec<u8>, String), ApiError> {
+    if let Some((bytes, mime)) = remote_cache_get_in(cache_dir, url, crate::util::now_unix()) {
+        return Ok((bytes, mime.to_string()));
+    }
+    let (bytes, mime) = fetch_remote_image_pinned(url, host, addr).await?;
+    if !bytes.is_empty() {
+        remote_cache_put(cache_dir, url, &mime, &bytes, crate::util::now_unix());
+    }
+    Ok((bytes, mime))
+}
+
+/// 真正回源拉取远程封面（已钉住解析后的公网 IP）。失败路径不写缓存。
+async fn fetch_remote_image_pinned(
+    url: &str,
+    host: &str,
+    addr: SocketAddr,
+) -> Result<(Vec<u8>, String), ApiError> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
         .redirect(reqwest::redirect::Policy::none())
-        .resolve(&host, SocketAddr::new(ips[0], port))
+        .resolve(host, addr)
         .build()
         .map_err(|_| ApiError::internal("网络组件初始化失败"))?;
     // 网易云图床对 Referer 敏感，不带会回一张占位图
@@ -626,10 +831,10 @@ fn proxy_status(upstream: reqwest::StatusCode) -> StatusCode {
 /// 拉取 + 转成响应（不含鉴权与主机策略，便于单测直接打；线上入口是 [`proxy_image`]，
 /// 它一定会先过白名单 + IP 黑名单再调这里）。
 /// 同上，可把「主机名 → 已判定为公网的 SocketAddr」钉死（防 DNS rebinding）。
-async fn proxy_fetch_pinned(
+async fn proxy_fetch_raw(
     url: &str,
     pin: Option<(String, SocketAddr)>,
-) -> Result<Response, ApiError> {
+) -> Result<(StatusCode, String, Bytes), ApiError> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
         // 不跟随重定向（SEC-1）：跟随的话第二跳完全绕过上面所有判定，
@@ -681,6 +886,11 @@ async fn proxy_fetch_pinned(
     } else {
         upstream_type
     };
+    Ok((proxy_status(status), mime, bytes))
+}
+
+/// 把一次代理结果装配成响应（状态码 + 类型 + 私有缓存头 + nosniff）。
+fn proxy_response(status: StatusCode, mime: &str, bytes: Bytes) -> Response {
     let mut out = Response::new(axum::body::Body::from(bytes));
     let h = out.headers_mut();
     if let Ok(v) = header::HeaderValue::from_str(&mime) {
@@ -698,8 +908,35 @@ async fn proxy_fetch_pinned(
         header::HeaderName::from_static("x-content-type-options"),
         header::HeaderValue::from_static("nosniff"),
     );
-    *out.status_mut() = proxy_status(status);
-    Ok(out)
+    *out.status_mut() = status;
+    out
+}
+
+/// 拉取 + 转成响应（不含鉴权与主机策略，便于单测直接打；线上入口是 [`proxy_image`]，
+/// 它一定会先过白名单 + IP 黑名单再调这里）。
+async fn proxy_fetch_pinned(
+    url: &str,
+    pin: Option<(String, SocketAddr)>,
+) -> Result<Response, ApiError> {
+    let (status, mime, bytes) = proxy_fetch_raw(url, pin).await?;
+    Ok(proxy_response(status, &mime, bytes))
+}
+
+/// `/api/proxy/image` 的带缓存拉取：命中直接返回缓存位图；未命中才回源，
+/// 且只缓存 200 + 位图结果（404/5xx/超时/非图片都不落盘）。
+async fn proxy_fetch_cached(
+    url: &str,
+    pin: Option<(String, SocketAddr)>,
+    cache_dir: &FsPath,
+) -> Result<(StatusCode, String, Bytes), ApiError> {
+    if let Some((bytes, mime)) = remote_cache_get_in(cache_dir, url, crate::util::now_unix()) {
+        return Ok((StatusCode::OK, mime.to_string(), Bytes::from(bytes)));
+    }
+    let (status, mime, bytes) = proxy_fetch_raw(url, pin).await?;
+    if status == StatusCode::OK && !bytes.is_empty() {
+        remote_cache_put(cache_dir, url, &mime, &bytes, crate::util::now_unix());
+    }
+    Ok((status, mime, bytes))
 }
 
 // ── 上传 ─────────────────────────────────────────────────────────────────
@@ -1799,6 +2036,216 @@ mod tests {
         for bad in ["../secret", "a/b", "a\\b", ".."] {
             assert!(!cover_key_ok(bad), "{bad} 必须先被 cover_key_ok 拦掉");
         }
+    }
+
+    // ── 远程封面服务端缓存（fnOS static/cover 与 /api/proxy/image）───────
+
+    fn remote_cache_tmp(tag: &str) -> PathBuf {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tingyu-remote-cache-{tag}-{}-{uniq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("建临时远程缓存目录");
+        dir
+    }
+
+    const REMOTE_PNG: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'r', b'e', b'm', b'o', b't',
+        b'e',
+    ];
+
+    /// 缓存往返：字节与 MIME 原样保留，其他 URL 不串键，过期条目不再返回并被清理。
+    #[test]
+    fn remote_cache_roundtrip_keeps_bytes_and_mime_until_ttl() {
+        let dir = remote_cache_tmp("roundtrip");
+        let url = "https://img.example/cover.png";
+        let now = 1_700_000_000i64;
+        remote_cache_put_in(&dir, url, "image/png", REMOTE_PNG, now, 60, 1 << 20);
+        let (bytes, mime) = remote_cache_get_in(&dir, url, now + 1).expect("未过期必须命中");
+        assert_eq!(bytes, REMOTE_PNG);
+        assert_eq!(mime, "image/png", "MIME 必须保留");
+        assert!(remote_cache_get_in(&dir, "https://img.example/other.png", now + 1).is_none());
+        assert!(
+            remote_cache_get_in(&dir, url, now + 61).is_none(),
+            "过期必须未命中"
+        );
+        assert!(
+            !remote_cache_path(&dir, url).exists(),
+            "过期条目应被清理"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 非位图 MIME、SVG 字节、空响应都不允许写入缓存。
+    #[test]
+    fn remote_cache_put_refuses_invalid_entries() {
+        let dir = remote_cache_tmp("reject");
+        let now = 1_700_000_000i64;
+        remote_cache_put_in(
+            &dir,
+            "https://x/a",
+            "text/html",
+            b"<html>nope</html>",
+            now,
+            60,
+            1 << 20,
+        );
+        remote_cache_put_in(
+            &dir,
+            "https://x/b",
+            "image/png",
+            b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+            now,
+            60,
+            1 << 20,
+        );
+        remote_cache_put_in(&dir, "https://x/c", "image/png", b"", now, 60, 1 << 20);
+        remote_cache_put_in(
+            &dir,
+            "https://x/d",
+            "image/svg+xml",
+            b"<svg/>",
+            now,
+            60,
+            1 << 20,
+        );
+        for url in ["https://x/a", "https://x/b", "https://x/c", "https://x/d"] {
+            assert!(
+                remote_cache_get_in(&dir, url, now + 1).is_none(),
+                "{url} 不该进缓存"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 容量上限：超过上限时按 mtime 淘汰最旧条目，最新条目保留。
+    #[test]
+    fn remote_cache_evicts_oldest_when_capacity_exceeded() {
+        let dir = remote_cache_tmp("evict");
+        let now = 1_700_000_000i64;
+        let body = vec![b'P'; 400];
+        let entry_len = encode_remote_cache_entry(now + 3600, "image/png", &body).len() as u64;
+        let max = entry_len * 2 + 16;
+        let urls = [
+            "https://x/old.png",
+            "https://x/mid.png",
+            "https://x/new.png",
+        ];
+        remote_cache_put_in(&dir, urls[0], "image/png", &body, now, 3600, max);
+        // 把第一条 mtime 拨到过去，确保淘汰顺序确定（Windows 时间粒度粗）。
+        let old_path = remote_cache_path(&dir, urls[0]);
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&old_path)
+            .unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        drop(f);
+        remote_cache_put_in(&dir, urls[1], "image/png", &body, now, 3600, max);
+        remote_cache_put_in(&dir, urls[2], "image/png", &body, now, 3600, max);
+        assert!(
+            remote_cache_get_in(&dir, urls[0], now).is_none(),
+            "最旧条目应被淘汰"
+        );
+        assert!(remote_cache_get_in(&dir, urls[1], now).is_some());
+        assert!(remote_cache_get_in(&dir, urls[2], now).is_some());
+        let total: u64 = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.metadata().ok())
+            .map(|m| m.len())
+            .sum();
+        assert!(
+            total <= max,
+            "淘汰后总量 {total} 应不超过上限 {max}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 第二次请求命中磁盘缓存，不再打上游（mock 只预置了一条响应）。
+    #[tokio::test]
+    async fn proxy_fetch_cached_serves_second_request_without_upstream() {
+        use tingyu_core::online::mock;
+        let dir = remote_cache_tmp("proxy-hit");
+        let srv = mock::MockServer::start(vec![raw_response(
+            "200 OK",
+            &[("Content-Type", "image/png")],
+            REMOTE_PNG,
+        )])
+        .await;
+        let url = format!("{}/cover.png", srv.base());
+        let (status, mime, body) = proxy_fetch_cached(&url, None, &dir)
+            .await
+            .expect("首次回源");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(mime, "image/png");
+        assert_eq!(&body[..], REMOTE_PNG);
+        let (status2, mime2, body2) = proxy_fetch_cached(&url, None, &dir)
+            .await
+            .expect("二次命中缓存");
+        assert_eq!(status2, StatusCode::OK);
+        assert_eq!(mime2, "image/png");
+        assert_eq!(body2, body);
+        assert_eq!(srv.request_count(), 1, "第二次请求不得再回源");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 失败响应（上游 404）不缓存：下一次同一 URL 仍会回源并拿到 200。
+    #[tokio::test]
+    async fn proxy_fetch_cached_does_not_cache_failures() {
+        use tingyu_core::online::mock;
+        let dir = remote_cache_tmp("proxy-fail");
+        let srv = mock::MockServer::start(vec![
+            raw_response("404 Not Found", &[("Content-Type", "text/html")], b"missing"),
+            raw_response("200 OK", &[("Content-Type", "image/png")], REMOTE_PNG),
+        ])
+        .await;
+        let url = format!("{}/retry.png", srv.base());
+        let (status, mime, body) = proxy_fetch_cached(&url, None, &dir)
+            .await
+            .expect("404 透传");
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(mime, "text/html");
+        assert_eq!(&body[..], b"missing");
+        let (status2, mime2, _) = proxy_fetch_cached(&url, None, &dir)
+            .await
+            .expect("失败不缓存，需再次回源");
+        assert_eq!(status2, StatusCode::OK);
+        assert_eq!(mime2, "image/png");
+        assert_eq!(srv.request_count(), 2, "404 不应被缓存");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// fnOS static/cover 复用的 fetch_remote_image 路径：二次调用读缓存（MIME 保留）。
+    #[tokio::test]
+    async fn fetch_remote_image_cached_serves_second_call_from_disk() {
+        use tingyu_core::online::mock;
+        let dir = remote_cache_tmp("fnos-hit");
+        let jpeg = [&[0xFF, 0xD8, 0xFF, 0xE0][..], b"remote-jpeg-body"].concat();
+        let srv = mock::MockServer::start(vec![raw_response(
+            "200 OK",
+            &[("Content-Type", "image/jpeg")],
+            &jpeg,
+        )])
+        .await;
+        let addr = srv.addr();
+        let url = format!("{}/cover.jpg", srv.base());
+        let (b1, m1) = fetch_remote_image_cached(&dir, &url, "127.0.0.1", addr)
+            .await
+            .expect("首次回源");
+        let (b2, m2) = fetch_remote_image_cached(&dir, &url, "127.0.0.1", addr)
+            .await
+            .expect("二次命中缓存");
+        assert_eq!(b1, jpeg);
+        assert_eq!(b2, jpeg);
+        assert_eq!(m1, "image/jpeg");
+        assert_eq!(m2, "image/jpeg", "缓存命中后 MIME 保持一致");
+        assert_eq!(srv.request_count(), 1, "fnOS 封面二次请求不得再回源");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 /// 测试用的薄包装：`proxy_fetch_pinned` 的「无 pin」形态。

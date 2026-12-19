@@ -324,6 +324,90 @@ pub fn General() -> impl IntoView {
                         "飞牛客户端连接时校验的访问码；留空表示不校验。保存后即时生效。"
                     </p>
                 </div>
+                <div class="ty-field">
+                    <label for="st-general-fnos-server-ver">"服务器版本（serverVersion）"</label>
+                    <input id="st-general-fnos-server-ver"
+                        type="text"
+                        autocomplete="off"
+                        placeholder="留空 = 默认 1.9.9"
+                        aria-invalid=move || if crate::views::settings::bad(s, "fnosServerVersion") { "true" } else { "false" }
+                        prop:value=move || s.settings.get().fnos_server_version
+                        on:change=move |ev| {
+                            let v = event_target_value(&ev).trim().to_string();
+                            settings_logic::save_keyed_msg(
+                                s,
+                                "fnosServerVersion",
+                                serde_json::json!({ "fnosServerVersion": v }),
+                                "已保存，即时生效",
+                            );
+                        }
+                    />
+                    <crate::views::settings::FieldErr key="fnosServerVersion" />
+                </div>
+                <div class="ty-field">
+                    <label for="st-general-fnos-media-ver">"媒体服务版本（mediasrvVersion）"</label>
+                    <input id="st-general-fnos-media-ver"
+                        type="text"
+                        autocomplete="off"
+                        placeholder="留空 = 默认 1.9.9"
+                        aria-invalid=move || if crate::views::settings::bad(s, "fnosMediaVersion") { "true" } else { "false" }
+                        prop:value=move || s.settings.get().fnos_media_version
+                        on:change=move |ev| {
+                            let v = event_target_value(&ev).trim().to_string();
+                            settings_logic::save_keyed_msg(
+                                s,
+                                "fnosMediaVersion",
+                                serde_json::json!({ "fnosMediaVersion": v }),
+                                "已保存，即时生效",
+                            );
+                        }
+                    />
+                    <crate::views::settings::FieldErr key="fnosMediaVersion" />
+                </div>
+                <div class="ty-field">
+                    <label for="st-general-fnos-sys-ver">"系统版本（systemVersion）"</label>
+                    <input id="st-general-fnos-sys-ver"
+                        type="text"
+                        autocomplete="off"
+                        placeholder="留空 = 默认 1.9.9"
+                        aria-invalid=move || if crate::views::settings::bad(s, "fnosSystemVersion") { "true" } else { "false" }
+                        prop:value=move || s.settings.get().fnos_system_version
+                        on:change=move |ev| {
+                            let v = event_target_value(&ev).trim().to_string();
+                            settings_logic::save_keyed_msg(
+                                s,
+                                "fnosSystemVersion",
+                                serde_json::json!({ "fnosSystemVersion": v }),
+                                "已保存，即时生效",
+                            );
+                        }
+                    />
+                    <crate::views::settings::FieldErr key="fnosSystemVersion" />
+                </div>
+                <div class="ty-field">
+                    <label for="st-general-fnos-ver-code">"版本码（versionCode）"</label>
+                    <input id="st-general-fnos-ver-code"
+                        type="text"
+                        inputmode="numeric"
+                        autocomplete="off"
+                        placeholder="留空 = 默认 999999999"
+                        aria-invalid=move || if crate::views::settings::bad(s, "fnosVersionCode") { "true" } else { "false" }
+                        prop:value=move || s.settings.get().fnos_version_code
+                        on:change=move |ev| {
+                            let v = event_target_value(&ev).trim().to_string();
+                            settings_logic::save_keyed_msg(
+                                s,
+                                "fnosVersionCode",
+                                serde_json::json!({ "fnosVersionCode": v }),
+                                "已保存，即时生效",
+                            );
+                        }
+                    />
+                    <crate::views::settings::FieldErr key="fnosVersionCode" />
+                </div>
+                <p class="hint">
+                    "以上版本号是飞牛兼容层向客户端上报的版本，改动即时生效、无需重启。三个版本号需为三段数字（如 1.9.9），版本码为整数；任一留空则该字段回退环境变量，未设环境变量时用默认值 1.9.9 / 999999999。"
+                </p>
                 <div class="ty-actions">
                     <button
                         class="ty-btn"

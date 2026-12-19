@@ -54,17 +54,11 @@ pub const VERSION_DEFAULT: &str = "1.9.9";
 /// 一个字面量，客户端拿它做展示/比较。要改就得同时改 Go 原文，否则两版行为不一致。
 pub const BUILD_ID: &str = "20261206";
 
-/// 默认值 + 环境变量覆盖，规则与 `compat/fnos/sys.rs:60`（`api_version()`）**完全一致**：
-/// `SY_COMPAT_VERSION` 优先，缺省 `1.9.9`。
-///
-/// 为什么不直接调 `compat::fnos::sys::api_version()`：`fnos/mod.rs:35` 是私有
-/// `mod sys;`，`crate::api` 取不到它（要暴露得改 fnos 的文件，不在本任务的
-/// 写入范围）。两份实现会漂移，所以这里用一条**运行时断言**兜住：
-/// `assets::tests::manifest_version_matches_the_fnos_version_header` 会把
-/// `/api/v1/check-update` 响应里的 `x-server-version` 与 manifest 的 `version`
-/// 对比，任何一侧改了默认值或环境变量名都会立刻红。
+/// 直接复用 `compat/fnos/sys.rs::api_version()`：网页设置里的版本覆盖 >
+/// `SY_COMPAT_VERSION` > 默认 `1.9.9`，与 `/api/v1/check-update` 的
+/// `x-server-version` / check-update 的 `data.version` 永远同源。
 pub fn api_version() -> String {
-    env_version("SY_COMPAT_VERSION")
+    crate::compat::fnos::sys::api_version()
 }
 
 // 这里**故意没有** `media_version()`：t40 为了本地复刻飞牛信封曾有一份，t51 把
@@ -73,18 +67,6 @@ pub fn api_version() -> String {
 // 两处各读一个环境变量迟早会漂，所以复刻件连同它的版本函数一起删了；
 // 版本头是否仍一致由 `api::router_tests::visit_info_uses_the_fnos_envelope`
 // 在运行时对照 check-update 的响应头来兜。
-
-/// `$NAME` 优先，缺省 `VERSION_DEFAULT`，空串当未设。
-///
-/// 与 `compat/fnos/sys.rs:60-70` 的 `env_or` 同规则；同样用运行时测试兜住漂移
-/// （`tests::manifest_version_matches_the_fnos_version_header` 对照 check-update 的响应头）。
-fn env_version(name: &str) -> String {
-    std::env::var(name)
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| VERSION_DEFAULT.to_string())
-}
 
 /// 清单 JSON（带尾部换行，字节稳定）。
 ///

@@ -389,6 +389,18 @@ pub struct Settings {
     /// 飞牛（fnOS）对接访问码（服务端 `fnosAccessCode`）：空串 = 不校验。
     #[serde(rename = "fnosAccessCode")]
     pub fnos_access_code: String,
+    /// 飞牛（fnOS）兼容层上报的 `serverVersion`：留空 = 环境变量 / 默认 1.9.9。
+    #[serde(rename = "fnosServerVersion")]
+    pub fnos_server_version: String,
+    /// 飞牛（fnOS）兼容层上报的 `mediasrvVersion`：留空 = 环境变量 / 默认 1.9.9。
+    #[serde(rename = "fnosMediaVersion")]
+    pub fnos_media_version: String,
+    /// 飞牛（fnOS）兼容层上报的 `systemVersion`：留空 = 环境变量 / 默认 1.9.9。
+    #[serde(rename = "fnosSystemVersion")]
+    pub fnos_system_version: String,
+    /// 飞牛（fnOS）兼容层上报的整型版本码：留空 = 环境变量 / 默认 999999999。
+    #[serde(rename = "fnosVersionCode")]
+    pub fnos_version_code: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

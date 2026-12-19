@@ -31,7 +31,7 @@
 //! Rust 照抄这条口径，同样支持 `SY_COMPAT_VERSION` / `SY_COMPAT_MEDIA_VERSION` /
 //! `SY_COMPAT_SYSTEM_VERSION` / `SY_COMPAT_VERSION_CODE` 环境变量覆盖。
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use axum::body::Bytes;
 use axum::extract::Query;
@@ -48,6 +48,92 @@ pub const SERVER_NAME: &str = "听屿";
 
 /// 三个版本号的统一默认值，对齐 `compat.go:48`。
 const VERSION_DEFAULT: &str = "1.9.9";
+/// 默认整型版本码（未设置环境变量 / 设置项时）。
+const VERSION_CODE_DEFAULT: i64 = 999_999_999;
+
+/// 网页设置里配置的版本号覆盖值（`Settings` 的 fnos*Version 字段）。
+/// 空串 = 该字段回退环境变量 / 默认值；进程启动与保存设置时由
+/// [`apply_settings`] 刷新，供本文件的自由函数与 `envelope` 响应头共用。
+#[derive(Debug, Clone, Default)]
+struct VersionOverride {
+    server: String,
+    media: String,
+    system: String,
+    code: String,
+}
+
+static VERSION_OVERRIDE: RwLock<VersionOverride> = RwLock::new(VersionOverride {
+    server: String::new(),
+    media: String::new(),
+    system: String::new(),
+    code: String::new(),
+});
+
+/// 测试里串行化会改写全局版本覆盖的用例（跨模块共享，避免互相踩值）。
+#[cfg(test)]
+pub(crate) static TEST_OVERRIDE_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 测试锁住版本覆盖期间置 true：并行测试里的 `AppState::boot` 会调用
+/// [`apply_settings`] 写入各自的空设置，若不在测试窗口内忽略这些写入，
+/// 覆盖值会被并发 boot 冲掉，导致用例偶发失败。仅测试构建存在。
+#[cfg(test)]
+static TEST_HOLD_OVERRIDE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 把设置里的 fnOS 兼容版本写入运行时覆盖值（空串 = 回退 env / 默认）。
+/// 在 `AppState::boot` 与设置保存后调用，立即作用于后续所有兼容层响应。
+pub fn apply_settings(s: &tingyu_core::model::Settings) {
+    #[cfg(test)]
+    if TEST_HOLD_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    apply_settings_inner(s);
+}
+
+fn apply_settings_inner(s: &tingyu_core::model::Settings) {
+    let mut g = VERSION_OVERRIDE
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    g.server = s.fnos_server_version.trim().to_string();
+    g.media = s.fnos_media_version.trim().to_string();
+    g.system = s.fnos_system_version.trim().to_string();
+    g.code = s.fnos_version_code.trim().to_string();
+}
+
+/// 测试专用：锁住全局覆盖，返回 RAII 守卫；出作用域自动清空覆盖并释放锁，
+/// 期间其他线程的 `apply_settings`（AppState::boot）不会冲掉测试设置。
+#[cfg(test)]
+pub(crate) struct TestOverrideGuard(Option<std::sync::MutexGuard<'static, ()>>);
+
+#[cfg(test)]
+impl TestOverrideGuard {
+    pub(crate) fn lock() -> Self {
+        let g = TEST_OVERRIDE_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        TEST_HOLD_OVERRIDE.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self(Some(g))
+    }
+
+    /// 只供测试调用：直接写入覆盖值，绕过 hold 拦截。
+    pub(crate) fn apply(&self, s: &tingyu_core::model::Settings) {
+        apply_settings_inner(s);
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestOverrideGuard {
+    fn drop(&mut self) {
+        apply_settings_inner(&tingyu_core::model::Settings::default());
+        TEST_HOLD_OVERRIDE.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.0.take();
+    }
+}
+
+fn configured_version(pick: impl Fn(&VersionOverride) -> &str) -> String {
+    let g = VERSION_OVERRIDE.read().unwrap_or_else(|e| e.into_inner());
+    pick(&g).trim().to_string()
+}
 
 fn env_or(key: &str, default: &str) -> String {
     match std::env::var(key) {
@@ -56,27 +142,61 @@ fn env_or(key: &str, default: &str) -> String {
     }
 }
 
+/// 配置值（非空）优先，否则环境变量，最后默认值。
+fn pick_version(configured: &str, env_key: &str, default: &str) -> String {
+    let v = configured.trim();
+    if !v.is_empty() {
+        return v.to_string();
+    }
+    env_or(env_key, default)
+}
+
 /// `serverVersion` —— App 判「服务端应用版本过低」读的就是它。
 pub fn api_version() -> String {
-    env_or("SY_COMPAT_VERSION", VERSION_DEFAULT)
+    pick_version(
+        &configured_version(|g| &g.server),
+        "SY_COMPAT_VERSION",
+        VERSION_DEFAULT,
+    )
 }
 
 /// `mediasrvVersion` —— 必须是三段号（`^v?\d+\.\d+\.\d+`），四段号客户端解析不出来。
 pub fn media_version() -> String {
-    env_or("SY_COMPAT_MEDIA_VERSION", VERSION_DEFAULT)
+    pick_version(
+        &configured_version(|g| &g.media),
+        "SY_COMPAT_MEDIA_VERSION",
+        VERSION_DEFAULT,
+    )
 }
 
 /// `systemVersion` —— NAS 系统版本，客户端也可能拿它做过低判断。
 pub fn system_version() -> String {
-    env_or("SY_COMPAT_SYSTEM_VERSION", VERSION_DEFAULT)
+    pick_version(
+        &configured_version(|g| &g.system),
+        "SY_COMPAT_SYSTEM_VERSION",
+        VERSION_DEFAULT,
+    )
 }
 
 /// 整型版本码：客户端的版本比较可能落在 build code 上，取 0 就等于「过低」。
 pub fn version_code() -> i64 {
-    std::env::var("SY_COMPAT_VERSION_CODE")
-        .ok()
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .unwrap_or(999_999_999)
+    let configured = configured_version(|g| &g.code);
+    if let Ok(v) = configured.parse::<i64>() {
+        return v;
+    }
+    pick_version_code(
+        &configured,
+        &std::env::var("SY_COMPAT_VERSION_CODE").unwrap_or_default(),
+    )
+}
+
+/// 纯函数版版本码解析：配置值优先（必须是整数），否则环境变量，最后默认值。
+fn pick_version_code(configured: &str, env_value: &str) -> i64 {
+    configured
+        .trim()
+        .parse::<i64>()
+        .or_else(|_| env_value.trim().parse::<i64>())
+        .unwrap_or(VERSION_CODE_DEFAULT)
 }
 
 /// 稳定的服务端 GUID。Go 用 `sha1hex("tingyu-server")`（`compat.go:373`）；
@@ -670,5 +790,66 @@ mod tests {
         assert_eq!(g.len(), 32);
         assert_eq!(g, server_guid());
         assert!(g.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    /// 网页设置里的版本覆盖：四个字段 + 版本块 + 系统块 + 响应头全部跟着变；
+    /// 清空后回退默认（测试里不依赖环境变量，未设时默认 1.9.9 / 999999999）。
+    #[test]
+    fn settings_version_override_applies_to_fields_blocks_and_headers() {
+        let guard = TestOverrideGuard::lock();
+        let s = tingyu_core::model::Settings {
+            fnos_server_version: " 9.8.7 ".to_string(),
+            fnos_media_version: "8.7.6".to_string(),
+            fnos_system_version: "7.6.5".to_string(),
+            fnos_version_code: "123456789".to_string(),
+            ..Default::default()
+        };
+        guard.apply(&s);
+        let api = api_version();
+        let media = media_version();
+        let system = system_version();
+        let code = version_code();
+        let block = version_block();
+        let sys = system_block();
+        let resp = crate::compat::fnos::envelope::json_response(json!({ "code": 0 }));
+        let header = |name: &str| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string()
+        };
+        let h_server = header("x-server-version");
+        let h_media = header("x-media-server-version");
+        // 立刻复位并解锁，避免影响并发跑的其他用例。
+        drop(guard);
+
+        assert_eq!(api, "9.8.7");
+        assert_eq!(media, "8.7.6");
+        assert_eq!(system, "7.6.5");
+        assert_eq!(code, 123_456_789);
+        assert_eq!(block.get("serverVersion"), Some(&json!("9.8.7")));
+        assert_eq!(block.get("server_version"), Some(&json!("9.8.7")));
+        assert_eq!(block.get("mediasrvVersion"), Some(&json!("8.7.6")));
+        assert_eq!(block.get("systemVersion"), Some(&json!("7.6.5")));
+        assert_eq!(block.get("versionCode"), Some(&json!(123_456_789)));
+        assert_eq!(sys.get("version"), Some(&json!("7.6.5")));
+        assert_eq!(h_server, "9.8.7");
+        assert_eq!(h_media, "8.7.6");
+
+        // 复位后：若不是测试环境设了对应环境变量，应回到默认值。
+        if std::env::var("SY_COMPAT_VERSION").map(|v| v.trim().is_empty()).unwrap_or(true) {
+            assert_eq!(api_version(), "1.9.9");
+        }
+        if std::env::var("SY_COMPAT_MEDIA_VERSION").map(|v| v.trim().is_empty()).unwrap_or(true) {
+            assert_eq!(media_version(), "1.9.9");
+        }
+        if std::env::var("SY_COMPAT_VERSION_CODE").map(|v| v.trim().is_empty()).unwrap_or(true) {
+            assert_eq!(version_code(), 999_999_999);
+        }
+        // 非法的版本码文本不会让覆盖生效，回退到环境变量/默认值。
+        assert_eq!(pick_version_code("abc", ""), 999_999_999);
+        assert_eq!(pick_version_code("", "42"), 42);
+        assert_eq!(pick_version_code("77", "42"), 77);
     }
 }

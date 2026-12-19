@@ -178,6 +178,8 @@ impl AppState {
             }
         };
         let fnos_compat = cfg.fnos_compat && db.settings().fnos_compat;
+        // 飞牛兼容层上报的版本号可在网页设置里改；启动时先把设置写进运行时覆盖值。
+        crate::compat::fnos::sys::apply_settings(&db.settings());
         let st = Self {
             proxy,
             lib: Library::new(db.clone()),
@@ -568,6 +570,7 @@ impl AppState {
     pub fn apply_settings(&self, s: &Settings) {
         self.fnos_compat
             .store(self.cfg.fnos_compat && s.fnos_compat, Ordering::Relaxed);
+        crate::compat::fnos::sys::apply_settings(s);
     }
 
     pub fn set_weak_admin(&self, weak: bool) {

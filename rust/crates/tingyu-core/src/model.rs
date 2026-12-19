@@ -335,6 +335,22 @@ pub struct Settings {
     /// 飞牛（fnOS）兼容层的访问码：非空时优先于环境变量 `SY_FNOS_ACCESS_CODE`。
     #[serde(rename = "fnosAccessCode", default)]
     pub fnos_access_code: String,
+    /// 飞牛（fnOS）兼容层上报的 `serverVersion`（`api_version`）。
+    /// 留空 = 回退环境变量 `SY_COMPAT_VERSION` / 默认 `1.9.9`。
+    #[serde(rename = "fnosServerVersion", default)]
+    pub fnos_server_version: String,
+    /// 飞牛（fnOS）兼容层上报的 `mediasrvVersion`（`media_version`）。
+    /// 留空 = 回退环境变量 `SY_COMPAT_MEDIA_VERSION` / 默认 `1.9.9`。
+    #[serde(rename = "fnosMediaVersion", default)]
+    pub fnos_media_version: String,
+    /// 飞牛（fnOS）兼容层上报的 `systemVersion`（`system_version`）。
+    /// 留空 = 回退环境变量 `SY_COMPAT_SYSTEM_VERSION` / 默认 `1.9.9`。
+    #[serde(rename = "fnosSystemVersion", default)]
+    pub fnos_system_version: String,
+    /// 飞牛（fnOS）兼容层上报的整型版本码（`versionCode` 等字段）。
+    /// 留空 = 回退环境变量 `SY_COMPAT_VERSION_CODE` / 默认 `999999999`。
+    #[serde(rename = "fnosVersionCode", default)]
+    pub fnos_version_code: String,
 }
 
 /// Go 侧 `applySettingsDefaults` 对缺失的 `preferFormat` 补的是 `"flac"`。
@@ -387,6 +403,10 @@ impl Default for Settings {
             download_rate_kbps: 0,
             fnos_compat: true,
             fnos_access_code: String::new(),
+            fnos_server_version: String::new(),
+            fnos_media_version: String::new(),
+            fnos_system_version: String::new(),
+            fnos_version_code: String::new(),
         }
     }
 }

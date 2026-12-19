@@ -36,7 +36,7 @@ mod event;
 mod folder;
 mod hls;
 mod media;
-mod sys;
+pub(crate) mod sys;
 mod task;
 mod track;
 mod view;
@@ -1201,6 +1201,88 @@ mod tests {
         h.st.apply_settings(&saved);
         assert!(h.st.fnos_compat());
         assert_eq!(code(&h.get("/music/api/v1/sys/config").await), 0, "重新开启后立即恢复");
+    }
+
+    /// 设置页保存四个 fnOS 兼容版本号 → 落库、apply_settings 即时生效 →
+    /// sys/config / check-update 返回新值；非法格式被拒且不会污染已存值。
+    #[tokio::test]
+    async fn fnos_version_settings_persist_apply_and_reject_invalid() {
+        let h = harness("version-settings").await;
+        let guard = super::sys::TestOverrideGuard::lock();
+        let mut body = serde_json::Map::new();
+        body.insert("fnosServerVersion".into(), serde_json::json!("2.1.0"));
+        body.insert("fnosMediaVersion".into(), serde_json::json!("2.1.1"));
+        body.insert("fnosSystemVersion".into(), serde_json::json!("2.1.2"));
+        body.insert("fnosVersionCode".into(), serde_json::json!("123456789"));
+        let saved = h
+            .st
+            .ops
+            .update_settings(&body)
+            .expect("保存 fnOS 版本设置应成功");
+        guard.apply(&saved);
+        let stored = h.st.settings();
+        assert_eq!(stored.fnos_server_version, "2.1.0");
+        assert_eq!(stored.fnos_media_version, "2.1.1");
+        assert_eq!(stored.fnos_system_version, "2.1.2");
+        assert_eq!(stored.fnos_version_code, "123456789");
+
+        let v = h.get("/music/api/v1/sys/config").await;
+        assert_eq!(code(&v), 0, "{v}");
+        assert_eq!(v["data"]["serverVersion"], "2.1.0", "{v}");
+        assert_eq!(v["data"]["server_version"], "2.1.0", "{v}");
+        assert_eq!(v["data"]["mediasrvVersion"], "2.1.1", "{v}");
+        assert_eq!(v["data"]["systemVersion"], "2.1.2", "{v}");
+        assert_eq!(v["data"]["versionCode"], 123456789, "{v}");
+        let cu = h.get("/api/v1/check-update").await;
+        assert_eq!(cu["data"]["serverVersion"], "2.1.0", "{cu}");
+        assert_eq!(cu["data"]["latest"], "2.1.1", "{cu}");
+
+        // 非法值：非三段号 / 非数字 / 负版本码全部被拒。
+        for (k, bad) in [
+            ("fnosServerVersion", serde_json::json!("1.9.9.1")),
+            ("fnosMediaVersion", serde_json::json!("abc")),
+            ("fnosSystemVersion", serde_json::json!("1.9")),
+            ("fnosVersionCode", serde_json::json!("12x")),
+            ("fnosVersionCode", serde_json::json!("-1")),
+        ] {
+            let mut b = serde_json::Map::new();
+            b.insert(k.to_string(), bad);
+            assert!(
+                h.st.ops.update_settings(&b).is_err(),
+                "{k} 的非法值应被拒绝"
+            );
+        }
+        // 被拒后库里的值保持原样。
+        assert_eq!(h.st.settings().fnos_server_version, "2.1.0");
+
+        // 数字形式的 versionCode 也接受；空串 = 清除覆盖、回退默认/环境变量。
+        let mut clear = serde_json::Map::new();
+        for k in [
+            "fnosServerVersion",
+            "fnosMediaVersion",
+            "fnosSystemVersion",
+        ] {
+            clear.insert(k.to_string(), serde_json::json!(""));
+        }
+        clear.insert("fnosVersionCode".into(), serde_json::json!(""));
+        let cleared = h
+            .st
+            .ops
+            .update_settings(&clear)
+            .expect("清空版本覆盖应成功");
+        guard.apply(&cleared);
+        assert!(cleared.fnos_server_version.is_empty());
+        assert!(cleared.fnos_version_code.is_empty());
+        let mut num = serde_json::Map::new();
+        num.insert("fnosVersionCode".into(), serde_json::json!(987654321));
+        let saved_num = h
+            .st
+            .ops
+            .update_settings(&num)
+            .expect("数字 versionCode 应被接受");
+        assert_eq!(saved_num.fnos_version_code, "987654321");
+        // 复位全局覆盖，避免影响并行用例。
+        h.st.apply_settings(&tingyu_core::model::Settings::default());
     }
 
     /// `-no-compat`（cfg.fnos_compat=false）是硬闸：即便库里 `fnosCompat=true`，

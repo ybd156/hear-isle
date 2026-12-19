@@ -391,6 +391,43 @@ impl Ops {
                     }
                     s.fnos_access_code = v.to_string();
                 }
+                // 飞牛（fnOS）兼容层上报的版本号：留空 = 回退环境变量 / 默认 1.9.9。
+                // 版本号必须是三段数字（客户端正则解析不了四段号，会判「过旧」）。
+                "fnosServerVersion" | "fnosMediaVersion" | "fnosSystemVersion" => {
+                    let v = match val {
+                        Value::Null => "",
+                        Value::String(s) => s.trim(),
+                        _ => return Err("版本号必须是文本".to_string()),
+                    };
+                    if !v.is_empty() && !valid_version_triplet(v) {
+                        return Err("版本号需为三段数字格式，例如 1.9.9".to_string());
+                    }
+                    match key.as_str() {
+                        "fnosServerVersion" => s.fnos_server_version = v.to_string(),
+                        "fnosMediaVersion" => s.fnos_media_version = v.to_string(),
+                        _ => s.fnos_system_version = v.to_string(),
+                    }
+                }
+                // 整型版本码：留空 = 回退环境变量 SY_COMPAT_VERSION_CODE / 默认。
+                "fnosVersionCode" => {
+                    let v = match val {
+                        Value::Null => String::new(),
+                        Value::String(s) => s.trim().to_string(),
+                        Value::Number(n) => n.to_string(),
+                        _ => return Err("版本码必须是整数".to_string()),
+                    };
+                    if v.is_empty() {
+                        s.fnos_version_code = String::new();
+                    } else {
+                        let n: i64 = v
+                            .parse()
+                            .map_err(|_| "版本码必须是整数".to_string())?;
+                        if !(0..=i32::MAX as i64).contains(&n) {
+                            return Err("版本码范围 0–2147483647".to_string());
+                        }
+                        s.fnos_version_code = n.to_string();
+                    }
+                }
                 "scrapeFields" => {
                     s.scrape_fields = val
                         .as_array()
@@ -535,6 +572,16 @@ impl Ops {
         }
         n
     }
+}
+
+/// 三段数字版本号（允许 `v` 前缀）：`1.9.9` / `v2.0.1`。
+fn valid_version_triplet(v: &str) -> bool {
+    let v = v.strip_prefix('v').unwrap_or(v);
+    let parts: Vec<&str> = v.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
 }
 
 fn truthy(v: &Value) -> bool {
