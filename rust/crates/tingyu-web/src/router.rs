@@ -19,6 +19,8 @@ pub enum Route {
     Folders { root: String, path: String },
     Scrape,
     Online,
+    /// 榜单独立页（`#/charts`，侧栏「在线 → 榜单」入口）
+    Charts,
     /// 在线歌单/榜单详情：`#/online/pl/<id>?source=<source>`
     OnlinePlaylist { source: String, id: String },
     Settings(String),
@@ -109,6 +111,10 @@ pub fn parse(hash: &str) -> Route {
     }
     if h.starts_with("/scrape") {
         return Route::Scrape;
+    }
+    // 榜单独立入口（先于 `/online` 的判断，避免被前缀吞掉）
+    if h == "/charts" || h.starts_with("/charts?") || h.starts_with("/charts/") {
+        return Route::Charts;
     }
     if let Some(rest) = rest_after(h, "/online/pl/") {
         let (idpart, q) = match rest.split_once('?') {
@@ -202,6 +208,7 @@ pub fn hash_of(r: &Route) -> String {
         }
         Route::Scrape => "#/scrape".into(),
         Route::Online => "#/online".into(),
+        Route::Charts => "#/charts".into(),
         Route::OnlinePlaylist { source, id } => {
             if source.is_empty() {
                 format!("#/online/pl/{}", crate::util::enc(id))
@@ -236,6 +243,7 @@ pub fn nav_key(r: &Route) -> &'static str {
         Route::Genres => "#/genres",
         Route::Tracks => "#/tracks",
         Route::Folders { .. } => "#/folders",
+        Route::Charts => "#/charts",
         Route::Online | Route::OnlinePlaylist { .. } => "#/online",
         Route::Downloads => "#/downloads",
         Route::Logs => "#/logs",

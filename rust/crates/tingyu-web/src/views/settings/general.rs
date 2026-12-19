@@ -36,8 +36,8 @@ const DELETE_MODES: &[(&str, &str)] = &[
 /// 文件名解析规则（t158）：服务端只收 `auto` / `split` / `title`。
 /// 原来是一个文本框（placeholder `{artist} - {title}`），填进去必 400。
 const FILENAME_RULES: &[(&str, &str)] = &[
-    ("auto", "自动（左侧像艺术家才拆成「艺术家 - 标题」）"),
-    ("split", "总是按「艺术家 - 标题」拆分"),
+    ("auto", "自动（左侧像歌手才拆成「歌手 - 标题」）"),
+    ("split", "总是按「歌手 - 标题」拆分"),
     ("title", "整个文件名当作标题，不拆"),
 ];
 

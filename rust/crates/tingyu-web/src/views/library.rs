@@ -105,7 +105,7 @@ pub fn Albums(#[prop(default = false)] recent: bool) -> impl IntoView {
                     <Icon name="i-search" />
                     <input
                         type="search"
-                        placeholder="搜索专辑 / 艺术家…"
+                        placeholder="搜索专辑 / 歌手…"
                         prop:value=move || q.get()
                         on:input=move |ev| q.set(event_target_value(&ev))
                     />
@@ -118,7 +118,7 @@ pub fn Albums(#[prop(default = false)] recent: bool) -> impl IntoView {
                         on:change=move |ev| sort.set(event_target_value(&ev))
                     >
                         <option value="name">"按名称"</option>
-                        <option value="artist">"按艺术家"</option>
+                        <option value="artist">"按歌手"</option>
                         <option value="recent">"最近添加"</option>
                     </select>
                 </Show>
@@ -180,7 +180,7 @@ pub fn Albums(#[prop(default = false)] recent: bool) -> impl IntoView {
                                 s.confirm(
                                     "批量删除专辑",
                                     &format!(
-                                        "将删除 {n} 张专辑下的 {tracks} 首曲目，文件按「设置 → 存储」里的删除策略处理。"
+                                        "将删除 {n} 张专辑下的 {tracks} 首歌曲，文件按「设置 → 存储」里的删除策略处理。"
                                     ),
                                     "删除",
                                     true,
@@ -227,7 +227,7 @@ pub fn Albums(#[prop(default = false)] recent: bool) -> impl IntoView {
                                             sel.set(Default::default());
                                             if first_err.is_empty() && failed == 0 {
                                                 s.toast(&format!(
-                                                    "已删除 {ok} 张专辑，移除 {removed} 首曲目"
+                                                    "已删除 {ok} 张专辑，移除 {removed} 首歌曲"
                                                 ));
                                             } else {
                                                 crate::state::toast_err(&format!(
@@ -306,7 +306,7 @@ pub fn Artists() -> impl IntoView {
 
     let count = Signal::derive(move || filtered().len());
     let retry = Callback::new(move |_| s.reload.update(|n| *n += 1));
-    let vs = state_view::derive_state(loading, err, count, "没有找到艺术家", retry);
+    let vs = state_view::derive_state(loading, err, count, "没有找到歌手", retry);
 
     let cards = move || {
         filtered()
@@ -317,26 +317,26 @@ pub fn Artists() -> impl IntoView {
 
     view! {
         <div class="ty-page">
-            <PageHead title="艺术家" />
+            <PageHead title="歌手" />
             <div class="ty-toolbar wb-l-toolbar">
                 <div class="ty-search inline wb-l-search">
                     <Icon name="i-search" />
                     <input
                         type="search"
-                        placeholder="搜索艺术家…"
+                        placeholder="搜索歌手…"
                         prop:value=move || q.get()
                         on:input=move |ev| q.set(event_target_value(&ev))
                     />
                 </div>
                 <select
                     class="wb-l-select"
-                    aria-label="艺术家排序"
+                    aria-label="歌手排序"
                     prop:value=move || sort.get()
                     on:change=move |ev| sort.set(event_target_value(&ev))
                 >
                     <option value="name">"按名称"</option>
                     <option value="albums">"按专辑数"</option>
-                    <option value="tracks">"按曲目数"</option>
+                    <option value="tracks">"按歌曲数"</option>
                 </select>
                 <span class="wb-l-count">
                     {move || {
@@ -483,7 +483,7 @@ pub fn Tracks() -> impl IntoView {
     let total = Signal::derive(move || tracks.get().len());
     // t109：加载/错误/离线/空 走互斥的 StateView，重试 = 重新触发本页 Effect
     let retry = Callback::new(move |_| s.reload.update(|n| *n += 1));
-    let vs = state_view::derive_state(loading, err, total, "没有曲目", retry);
+    let vs = state_view::derive_state(loading, err, total, "没有歌曲", retry);
 
     // t110：多选 → 刮削。选中结果通过 hash query（`#/scrape?ids=a,b,c`）交给刮削页，
     // 沿用那边自己的 POST /api/scrape；这里不另造请求，也不引全局共享状态。
@@ -494,13 +494,13 @@ pub fn Tracks() -> impl IntoView {
 
     view! {
         <div class="ty-page">
-            <PageHead title="曲目" />
+            <PageHead title="歌曲" />
             <div class="ty-toolbar wb-l-toolbar">
                 <div class="ty-search inline wb-l-search">
                     <Icon name="i-search" />
                     <input
                         type="search"
-                        placeholder="搜索曲目 / 艺术家 / 专辑…"
+                        placeholder="搜索歌曲 / 歌手 / 专辑…"
                         prop:value=move || q.get()
                         on:input=move |ev| {
                             page.set(1);
@@ -510,7 +510,7 @@ pub fn Tracks() -> impl IntoView {
                 </div>
                 <select
                     class="wb-l-select"
-                    aria-label="曲目排序"
+                    aria-label="歌曲排序"
                     prop:value=move || sort.get()
                     on:change=move |ev| {
                         page.set(1);
@@ -519,7 +519,7 @@ pub fn Tracks() -> impl IntoView {
                 >
                     <option value="default">"默认顺序"</option>
                     <option value="title">"按标题"</option>
-                    <option value="artist">"按艺术家"</option>
+                    <option value="artist">"按歌手"</option>
                     <option value="album">"按专辑"</option>
                     <option value="duration">"按时长"</option>
                     <option value="recent">"最近添加"</option>
@@ -594,9 +594,9 @@ pub fn Tracks() -> impl IntoView {
                                     return;
                                 }
                                 s.confirm(
-                                    "批量删除曲目",
+                                    "批量删除歌曲",
                                     &format!(
-                                        "将删除 {n} 首曲目，文件按「设置 → 存储」里的删除策略处理。"
+                                        "将删除 {n} 首歌曲，文件按「设置 → 存储」里的删除策略处理。"
                                     ),
                                     "删除",
                                     true,
@@ -680,7 +680,7 @@ pub fn Favorites() -> impl IntoView {
 
     let count = Signal::derive(move || tracks.get().len());
     let retry = Callback::new(move |_| s.reload.update(|n| *n += 1));
-    let vs = state_view::derive_state(loading, err, count, "还没有收藏的曲目", retry);
+    let vs = state_view::derive_state(loading, err, count, "还没有收藏的歌曲", retry);
 
     view! {
         <div class="ty-page">
@@ -868,7 +868,7 @@ pub fn Folders(
             .unwrap_or(0)
     });
     let retry = Callback::new(move |_| s.reload.update(|n| *n += 1));
-    let vs = state_view::derive_state(loading, err, count, "这个目录下没有曲目", retry);
+    let vs = state_view::derive_state(loading, err, count, "这个目录下没有歌曲", retry);
     let path_text = path.clone();
     let path_title = path.clone();
 

@@ -139,7 +139,7 @@ pub fn NowPage() -> impl IntoView {
 
     let title = move || {
         cur()
-            .map(|t| if t.title.is_empty() { "未命名曲目".to_string() } else { t.title })
+            .map(|t| if t.title.is_empty() { "未命名歌曲".to_string() } else { t.title })
             .unwrap_or_else(|| "未在播放".to_string())
     };
     let sub = move || {
@@ -148,7 +148,7 @@ pub fn NowPage() -> impl IntoView {
                 (false, false) => format!("{} · {}", t.artist, t.album),
                 (false, true) => t.artist,
                 (true, false) => t.album,
-                (true, true) => "未知艺术家".to_string(),
+                (true, true) => "未知歌手".to_string(),
             })
             .unwrap_or_default()
     };
@@ -272,7 +272,7 @@ pub fn NowPage() -> impl IntoView {
                 fallback=|| {
                     view! {
                         <div class="wb-m-now-empty">
-                            <div class="empty small">"还没有在播放的曲目"</div>
+                            <div class="empty small">"还没有在播放的歌曲"</div>
                             <p class="hint">"到曲库里挑一首，或在上面的搜索框里找点新东西。"</p>
                         </div>
                     }
@@ -327,7 +327,7 @@ pub fn NowPage() -> impl IntoView {
                                 </button>
                                 <button
                                     class="btn ghost small"
-                                    title=move || if dl_blocked() { "解析中或该曲目不可下载" } else { "加入下载队列" }
+                                    title=move || if dl_blocked() { "解析中或该歌曲不可下载" } else { "加入下载队列" }
                                     disabled=move || dl_blocked()
                                     on:click=move |_| {
                                         if let Some(t) = s.current() {

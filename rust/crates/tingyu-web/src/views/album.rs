@@ -57,7 +57,7 @@ pub fn AlbumPage(#[prop(into)] id: String) -> impl IntoView {
             let a = d.album;
             let mut parts: Vec<AnyView> = Vec::new();
             if a.artist.is_empty() {
-                parts.push(view! { <span>"未知艺术家"</span> }.into_any());
+                parts.push(view! { <span>"未知歌手"</span> }.into_any());
             } else {
                 let artist_tip = a.artist.clone();
                 let artist_show = a.artist.clone();
@@ -169,7 +169,7 @@ pub fn AlbumPage(#[prop(into)] id: String) -> impl IntoView {
                                         let nm = album_name();
                                         s.confirm(
                                             "删除专辑",
-                                            &format!("确定删除专辑《{nm}》？其中的曲目和文件按「设置 → 存储」里的删除策略处理。"),
+                                            &format!("确定删除专辑《{nm}》？其中的歌曲和文件按「设置 → 存储」里的删除策略处理。"),
                                             "删除",
                                             true,
                                             move || {
@@ -219,7 +219,7 @@ pub fn AlbumPage(#[prop(into)] id: String) -> impl IntoView {
                 </header>
                 <Show
                     when=move || !tracks.get().is_empty()
-                    fallback=|| view! { <Empty text="这张专辑没有曲目" /> }
+                    fallback=|| view! { <Empty text="这张专辑没有歌曲" /> }
                 >
                     <TrackTable tracks=tracks show_album=false />
                 </Show>

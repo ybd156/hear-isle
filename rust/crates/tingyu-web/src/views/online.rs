@@ -303,7 +303,8 @@ pub fn Online() -> impl IntoView {
     let pl = RwSignal::new(Option::<OnlinePlaylist>::None);
     // t167：在线「歌单搜索」——之前只有「粘贴链接解析」，没有按关键词搜歌单的入口，
     // 用户报「无法搜索歌单」。服务端 `/api/online/playlist/search` 早就有了。
-    let pl_kw = RwSignal::new(String::new());
+    // 输入框与曲目搜索共用 `kw`：切换 tab 时不清空输入，也避免出现「搜完曲目切到
+    // 搜歌单，输入框看着被清空」的错觉。
     let pl_hits = RwSignal::new(Vec::<(String, api::OnlineItem)>::new());
     let pl_busy = RwSignal::new(false);
     let pl_searched = RwSignal::new(false);
@@ -702,7 +703,7 @@ pub fn Online() -> impl IntoView {
         if pl_busy.get_untracked() {
             return;
         }
-        let term = pl_kw.get_untracked().trim().to_string();
+        let term = kw.get_untracked().trim().to_string();
         if term.is_empty() {
             return;
         }
@@ -959,10 +960,10 @@ pub fn Online() -> impl IntoView {
                         type="search"
                         aria-label=move || if tab.get() == "pls" { "搜索在线歌单" } else { "搜索在线曲目" }
                         placeholder=move || if tab.get() == "pls" { "搜索在线歌单（如：周杰伦、摇滚）…" } else { "曲目 / 艺术家 / 专辑…" }
-                        prop:value=move || if tab.get() == "pls" { pl_kw.get() } else { kw.get() }
+                        prop:value=move || kw.get()
                         on:input=move |ev| {
                             let v = event_target_value(&ev);
-                            if tab.get_untracked() == "pls" { pl_kw.set(v); } else { kw.set(v); }
+                            kw.set(v);
                         }
                         on:keydown=move |ev| {
                             if ev.key() == "Enter" {
@@ -1093,23 +1094,28 @@ pub fn Online() -> impl IntoView {
                 </div>
             </Show>
 
-            // 搜索历史：曲目搜索与歌单搜索各记一份，各自 tab 下显示；点一条直接重搜。
+            // 搜索历史：曲目与歌单各记一份存储，但统一合并展示（切换 tab 依然在，
+            // 不再出现「切到榜单/歌单就看不到最近搜索」）；点一条按当前 tab 直接重搜。
             {move || {
-                let in_song = tab.get() == "search";
                 let in_pls = tab.get() == "pls";
-                if !in_song && !in_pls {
-                    return ().into_any();
-                }
                 if !loading.get() && !(in_pls && pl_busy.get()) {
-                    let list = if in_pls {
-                        pl_hist.get()
+                    let mut list: Vec<String> = Vec::new();
+                    let (first, second) = if in_pls {
+                        (pl_hist.get(), hist.get())
                     } else {
-                        hist.get()
+                        (hist.get(), pl_hist.get())
                     };
+                    for h in first.into_iter().chain(second.into_iter()) {
+                        if !h.trim().is_empty() && !list.contains(&h) {
+                            list.push(h);
+                        }
+                    }
+                    list.truncate(SEARCH_HIST_MAX);
                     if !list.is_empty() {
                         return view! {
                             <div class="oas-strip">
-                                <span class="oas-strip-label">"最近搜索"</span>
+                                <span class="oas-strip-label">
+                                    "最近搜索"</span>
                                 <div class="ty-chips oas-hchips">
                                     {list
                                         .into_iter()
@@ -1122,11 +1128,11 @@ pub fn Online() -> impl IntoView {
                                                     class="ty-chip oas-hchip"
                                                     title=hint
                                                     on:click=move |_| {
-                                                        if in_pls {
-                                                            pl_kw.set(term.clone());
+                                                        kw.set(term.clone());
+                                                        if tab.get_untracked() == "pls" {
                                                             do_pl_search();
                                                         } else {
-                                                            kw.set(term.clone());
+                                                            tab.set("search");
                                                             run_search();
                                                         }
                                                     }
@@ -1141,13 +1147,10 @@ pub fn Online() -> impl IntoView {
                                     type="button"
                                     class="ty-link-btn oas-clear"
                                     on:click=move |_| {
-                                        if in_pls {
-                                            crate::util::ls_del(PL_HIST_KEY);
-                                            pl_hist.set(Vec::new());
-                                        } else {
-                                            crate::util::ls_del(SEARCH_HIST_KEY);
-                                            hist.set(Vec::new());
-                                        }
+                                        crate::util::ls_del(SEARCH_HIST_KEY);
+                                        crate::util::ls_del(PL_HIST_KEY);
+                                        hist.set(Vec::new());
+                                        pl_hist.set(Vec::new());
                                     }
                                 >
                                     "清空"
@@ -1164,6 +1167,16 @@ pub fn Online() -> impl IntoView {
             <div class="oas-strip">
                 <span class="oas-strip-label">"来源"</span>
                 <div class="ty-chips oas-srcs">{source_chips}</div>
+                <span class="oas-strip-hint">
+                    {move || {
+                        let n = picked.get().len();
+                        if n == 0 {
+                            "不选＝搜索全部来源；点选后只搜所选来源（可多选）".to_string()
+                        } else {
+                            format!("已选 {n} 个：只搜索所选来源；不选＝全部")
+                        }
+                    }}
+                </span>
             </div>
 
             <Show when=move || tab.get() != "search" fallback=|| ()>
@@ -1172,6 +1185,22 @@ pub fn Online() -> impl IntoView {
 
             <Show when=move || tab.get() == "search" fallback=|| ()>
                 <div class="oas-stage">
+                    // 切 tab 不丢结果：歌单结果仍在内存里，给一条可见提示，避免以为被清空。
+                    <Show
+                        when=move || items.get().is_empty()
+                            && !loading.get()
+                            && !pl_hits.get().is_empty()
+                        fallback=|| ()
+                    >
+                        <p class="oas-kept">
+                            {move || {
+                                format!(
+                                    "「搜歌单」里还保留着 {} 个上次的歌单结果，切到「搜歌单」即可查看。",
+                                    pl_hits.get().len()
+                                )
+                            }}
+                        </p>
+                    </Show>
                     <Show when=move || idle() fallback=move || view! { <StateView state=search_vs rows=6 /> }>
                         <div class="oas-idle">
                             <p class="oas-idle-tt">"还没想好搜什么？点一个词，马上开搜"</p>
@@ -1322,6 +1351,21 @@ pub fn Online() -> impl IntoView {
                 <div class="oas-stage">
                     // 不再单独放第二个搜索框：统一用页面顶部的搜索框（按当前 tab 分发到 do_pl_search）。
                     <ErrLine err=pl_err />
+                    <Show
+                        when=move || pl_hits.get().is_empty()
+                            && !pl_busy.get()
+                            && !items.get().is_empty()
+                        fallback=|| ()
+                    >
+                        <p class="oas-kept">
+                            {move || {
+                                format!(
+                                    "曲目搜索里还保留着 {} 条上次的结果，切回「搜索」即可查看。",
+                                    items.get().len()
+                                )
+                            }}
+                        </p>
+                    </Show>
                     <Show when=move || pl_busy.get() fallback=|| ()>
                         <Spinner />
                     </Show>
@@ -1346,8 +1390,8 @@ pub fn Online() -> impl IntoView {
                                                             <button
                                                                 type="button"
                                                                 class="ty-chip oas-hot"
-                                                                on:click=move |_| {
-                                                                    pl_kw.set(term.clone());
+                                                on:click=move |_| {
+                                                                    kw.set(term.clone());
                                                                     tab.set("pls");
                                                                     do_pl_search();
                                                                 }

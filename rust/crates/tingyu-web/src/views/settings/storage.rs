@@ -302,7 +302,7 @@ pub fn Storage() -> impl IntoView {
                             s.confirm(
                                 "强制重扫全部根目录",
                                 "会丢弃现有扫描结果，把每个根目录从头再读一遍（按文件重新入库）。\
-                                 音频文件不会被删除；收藏/歌单按曲目 ID 关联，重扫后仍指向原曲目。\
+                                 音频文件不会被删除；收藏/歌单按歌曲 ID 关联，重扫后仍指向原歌曲。\
                                  曲库大时可能要几分钟，期间播放不受影响。",
                                 "开始重扫",
                                 true,
@@ -467,7 +467,7 @@ pub fn Storage() -> impl IntoView {
             <section class="ty-card">
                 <h2>"数据"</h2>
                 <p class="hint">
-                    "导出为 JSON（曲目元数据与歌单，不含账号和口令），可用于迁移或备份。\
+                    "导出为 JSON（歌曲元数据与歌单，不含账号和口令），可用于迁移或备份。\
                      导入支持 merge（按内容指纹去重合并）与 replace（整库覆盖，服务端会先自动备份）。"
                 </p>
                 <div class="ty-actions">
@@ -515,7 +515,7 @@ pub fn Storage() -> impl IntoView {
                             prop:checked=move || io_ack.get()
                             on:change=move |ev| io_ack.set(event_target_checked(&ev))
                         />
-                        "我明白 replace 会先清空现有曲目元数据（磁盘音频文件不受影响）"
+                        "我明白 replace 会先清空现有歌曲元数据（磁盘音频文件不受影响）"
                     </label>
                 </Show>
                 <div class="ty-actions">

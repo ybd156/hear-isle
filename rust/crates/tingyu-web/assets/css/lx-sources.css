@@ -312,6 +312,9 @@
 }
 
 .lxs .lxs-policy-now {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
     margin: 0;
     padding: 7px 10px;
     border: 1px solid var(--line);
@@ -321,6 +324,24 @@
     font-size: 12.5px;
     line-height: 1.5;
     color: var(--content);
+}
+
+.lxs .lxs-policy-now-k {
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--accent);
+}
+
+.lxs .lxs-policy-now-text {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.lxs .lxs-policy-now-note {
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--content-secondary);
 }
 
 /* ---- 02 取链跑道：平台分组 + 表格感行 ---- */
@@ -440,6 +461,11 @@
 
 .lxs .lxs-runner--muted {
     opacity: 0.55;
+}
+
+/* 折叠：默认只显示前 3 个启用脚本，其余行隐藏；点「展开其余 N 个」显示。 */
+.lxs .lxs-runner--folded {
+    display: none;
 }
 
 .lxs .lxs-runner-body {
@@ -586,6 +612,52 @@
     border-color: var(--signal);
     background: var(--signal-wash);
     color: var(--signal);
+}
+
+/* 跑道底部：折叠 / 展开按钮 */
+.lxs .lxs-fold {
+    display: flex;
+    align-items: center;
+    padding: 4px 10px 5px;
+    background: var(--surface-sunken);
+    min-width: 0;
+}
+
+.lxs .lxs-fold-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    width: 100%;
+    min-width: 0;
+    padding: 3px 0;
+    border: 0;
+    border-radius: var(--r-xs);
+    background: transparent;
+    color: var(--accent);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.4;
+    text-align: left;
+    cursor: pointer;
+}
+
+.lxs .lxs-fold-btn:hover {
+    text-decoration: underline;
+}
+
+.lxs .lxs-fold-btn:focus-visible {
+    outline: 2px solid var(--accent-ring);
+    outline-offset: 1px;
+}
+
+.lxs .lxs-fold-caret {
+    flex: 0 0 auto;
+    width: 10px;
+    font-family: var(--font-num);
+    font-size: 11px;
+    line-height: 1;
+    text-align: center;
 }
 
 .lxs .lxs-idle {

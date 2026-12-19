@@ -106,7 +106,7 @@ pub fn About() -> impl IntoView {
                         <span class="num">
                             {move || resp.get().map(|r| r.stats.tracks).unwrap_or(0)}
                         </span>
-                        <span class="lbl">"曲目"</span>
+                        <span class="lbl">"歌曲"</span>
                     </div>
                     <div class="ty-stat">
                         <span class="num">
@@ -118,7 +118,7 @@ pub fn About() -> impl IntoView {
                         <span class="num">
                             {move || resp.get().map(|r| r.stats.artists).unwrap_or(0)}
                         </span>
-                        <span class="lbl">"艺术家"</span>
+                        <span class="lbl">"歌手"</span>
                     </div>
                     <div class="ty-stat">
                         <span class="num">
@@ -143,7 +143,7 @@ pub fn About() -> impl IntoView {
                                 s.confirm(
                                     "全量重扫",
                                     "会丢弃现有扫描结果，把每个根目录从头再读一遍（按文件重新入库）。\
-                                     音频文件不会被删除；收藏/歌单按曲目 ID 关联，重扫后仍指向原曲目。\
+                                     音频文件不会被删除；收藏/歌单按歌曲 ID 关联，重扫后仍指向原歌曲。\
                                      曲库大时可能要几分钟，期间播放不受影响。",
                                     "开始重扫",
                                     true,

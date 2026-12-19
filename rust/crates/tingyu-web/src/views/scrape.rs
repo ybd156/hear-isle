@@ -15,7 +15,7 @@ use crate::views::{Empty, ErrLine, PageHead, Spinner};
 const FIELDS: &[(&str, &str)] = &[
     ("cover", "封面"),
     ("album", "专辑"),
-    ("artist", "艺术家"),
+    ("artist", "歌手"),
     ("year", "年份"),
     ("genre", "曲风"),
     ("lyric", "歌词"),
@@ -123,12 +123,12 @@ fn row_note(it: &ScrapeItem) -> RowNote {
         "no-candidate" => RowNote {
             cls: "bad",
             label: "可换源",
-            text: with_detail("源里查不到这首歌：源搜索没有返回候选（可换源，或核对曲目名/艺术家）"),
+            text: with_detail("源里查不到这首歌：源搜索没有返回候选（可换源，或核对歌曲名/歌手）"),
         },
         "no-match" => RowNote {
             cls: "bad",
             label: "可改曲名",
-            text: with_detail("有候选但都不像这首歌（可换源，或核对曲目名/艺术家）"),
+            text: with_detail("有候选但都不像这首歌（可换源，或核对歌曲名/歌手）"),
         },
         "search-failed" => RowNote {
             cls: "",
@@ -164,9 +164,9 @@ enum Kind {
 impl Kind {
     fn label(self) -> &'static str {
         match self {
-            Kind::Tracks => "曲目",
+            Kind::Tracks => "歌曲",
             Kind::Albums => "专辑",
-            Kind::Artists => "艺术家",
+            Kind::Artists => "歌手",
         }
     }
 }
@@ -335,7 +335,7 @@ pub fn Scrape() -> impl IntoView {
             let mut seen = std::collections::HashSet::new();
             id_list.retain(|x| seen.insert(x.clone()));
             if id_list.is_empty() {
-                err.set("至少选中一首曲目（或在文本框里粘贴曲目 ID）".into());
+                err.set("至少选中一首歌曲（或在文本框里粘贴歌曲 ID）".into());
                 loading.set(false);
                 return;
             }
@@ -411,7 +411,7 @@ pub fn Scrape() -> impl IntoView {
                 .map(|a| {
                     let sub = format!(
                         "{} · {} 首",
-                        if a.artist.is_empty() { "未知艺术家" } else { &a.artist },
+                        if a.artist.is_empty() { "未知歌手" } else { &a.artist },
                         a.track_count
                     );
                     pick_row(a.id, a.name, sub, sel)
@@ -434,8 +434,8 @@ pub fn Scrape() -> impl IntoView {
         let n = sel_n.get();
         match tab.get() {
             Kind::Tracks => format!("已选 {n} 首"),
-            Kind::Albums => format!("已选 {n} 张专辑（开始时展开为其下曲目）"),
-            Kind::Artists => format!("已选 {n} 位艺术家（开始时展开为其下曲目）"),
+            Kind::Albums => format!("已选 {n} 张专辑（开始时展开为其下歌曲）"),
+            Kind::Artists => format!("已选 {n} 位歌手（开始时展开为其下歌曲）"),
         }
     };
 
@@ -524,7 +524,7 @@ pub fn Scrape() -> impl IntoView {
 
     view! {
         <div class="ty-page ty-scrape wb-m-scrape">
-            <PageHead title="刮削" sub="从在线源刮削曲目元数据" />
+            <PageHead title="刮削" sub="从在线源刮削歌曲元数据" />
 
             <div class="wb-m-scrape-cols">
             <div class="wb-m-scrape-col">
@@ -596,7 +596,7 @@ pub fn Scrape() -> impl IntoView {
 
             <section class="ty-sec">
                 <div class="ty-sec-head">
-                    <h2>"补充曲目 ID（可选）"</h2>
+                    <h2>"补充歌曲 ID（可选）"</h2>
                 </div>
                 <Show when=move || prefilled_n != 0 fallback=|| ()>
                     <p class="hint dim">
@@ -606,7 +606,7 @@ pub fn Scrape() -> impl IntoView {
                 <textarea
                     class="ty-textarea wb-m-scrape-ids"
                     rows="3"
-                    placeholder="粘贴曲目 ID（逗号 / 空格 / 换行分隔）；与上面勾选的范围合并"
+                    placeholder="粘贴歌曲 ID（逗号 / 空格 / 换行分隔）；与上面勾选的范围合并"
                     prop:value=move || ids.get()
                     on:input=move |ev| ids.set(event_target_value(&ev))
                 ></textarea>
@@ -680,7 +680,7 @@ pub fn Scrape() -> impl IntoView {
                     </Show>
                     <Show
                         when=move || !result_rows().is_empty()
-                        fallback=|| view! { <Empty text="没有可刮削的曲目" /> }
+                        fallback=|| view! { <Empty text="没有可刮削的歌曲" /> }
                     >
                         <div class="ty-list wb-m-scrape-res">{result_rows}</div>
                     </Show>

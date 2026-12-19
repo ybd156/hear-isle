@@ -15,7 +15,7 @@ pub fn loading_detail(s: crate::state::Store) -> String {
         return String::new();
     };
     let title = if t.title.trim().is_empty() {
-        "未知曲目"
+        "未知歌曲"
     } else {
         t.title.trim()
     };

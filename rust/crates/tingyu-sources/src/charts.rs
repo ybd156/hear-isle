@@ -32,9 +32,14 @@ pub const LIST_BUDGET: Duration = Duration::from_secs(8);
 /// 缓存条数上限（15 个目录项 + 手动 `fresh=1`）。
 const CACHE_CAP: usize = 64;
 /// 酷狗 `album/info` 并发与预算（Go `fillKugouAlbums`：并发 10、6s）。
-const KG_ALBUM_CONCURRENCY: usize = 10;
-const KG_ALBUM_BUDGET: Duration = Duration::from_secs(6);
-const KG_ALBUM_MAX: usize = 60;
+///
+/// 封面补全只是锦上添花：之前并发 10、最多 60 个专辑、预算 6s，和整条榜单的
+/// `FETCH_TIMEOUT`（也是 6s）撞在一起，酷狗榜单接口本身明明返回了 100 首，却会在
+/// 补封面阶段被外层超时整条取消 → 线上「酷狗 0 首」。现在收紧预算并在
+/// `fetch_kugou` 里硬超时兜底：补不到封面就保留榜单单曲（封面留空，前端有占位图）。
+const KG_ALBUM_CONCURRENCY: usize = 16;
+const KG_ALBUM_BUDGET: Duration = Duration::from_millis(2500);
+const KG_ALBUM_MAX: usize = 24;
 
 pub const NETEASE_DETAIL_API: &str = "https://music.163.com/api/v6/playlist/detail";
 pub const NETEASE_REFERER: &str = "https://music.163.com/";
@@ -537,7 +542,20 @@ async fn fetch_kugou(ctx: &Ctx, id: &str) -> ChartData {
     };
     let mut out = parse_kugou(&body, id);
     if out.ok() {
-        fill_kugou_albums(ctx, &body, &mut out).await;
+        // 给封面补全留够「不把榜单整条拖超时」的时间：外层单榜预算 6s，
+        // 这里最多只花剩余预算的一半（且不超过 KG_ALBUM_BUDGET），超时直接保留
+        // 已解析的曲目返回，不要让外层 `timeout(FETCH_TIMEOUT, fetch)` 取消整个结果。
+        let started = Instant::now();
+        let remaining = FETCH_TIMEOUT.saturating_sub(started.elapsed());
+        let budget = remaining / 2;
+        if !budget.is_zero() {
+            let budget = budget.min(KG_ALBUM_BUDGET);
+            let _ = tokio::time::timeout(
+                budget,
+                fill_kugou_albums(ctx, &body, &mut out, budget),
+            )
+            .await;
+        }
     }
     out
 }
@@ -610,7 +628,12 @@ pub fn split_kugou_filename(raw: &str) -> (String, String) {
     }
 }
 
-async fn fill_kugou_albums(ctx: &Ctx, raw: &Value, out: &mut ChartData) {
+async fn fill_kugou_albums(
+    ctx: &Ctx,
+    raw: &Value,
+    out: &mut ChartData,
+    budget: Duration,
+) {
     let mut want: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
     if let Some(info) = raw
@@ -639,7 +662,7 @@ async fn fill_kugou_albums(ctx: &Ctx, raw: &Value, out: &mut ChartData) {
     }
 
     let mut albums: HashMap<String, (String, String)> = HashMap::new();
-    let deadline = tokio::time::Instant::now() + KG_ALBUM_BUDGET;
+    let deadline = tokio::time::Instant::now() + budget;
     for chunk in want.chunks(KG_ALBUM_CONCURRENCY) {
         if tokio::time::Instant::now() >= deadline {
             break;

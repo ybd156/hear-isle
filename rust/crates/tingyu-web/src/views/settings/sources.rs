@@ -13,6 +13,7 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde::Deserialize;
+use std::collections::HashSet;
 
 use crate::api::{self, LxScripts};
 use crate::components::icons::Icon;
@@ -69,12 +70,8 @@ const ROUTING_PLATFORMS: &[(&str, &str)] = &[
     ("mg", "咪咕"),
 ];
 
-fn platform_order(key: &str) -> usize {
-    ROUTING_PLATFORMS
-        .iter()
-        .position(|(k, _)| *k == key)
-        .unwrap_or(ROUTING_PLATFORMS.len())
-}
+/// 每条跑道默认只展示前 3 个启用脚本，其余折叠。
+const LANE_FOLD_LIMIT: usize = 3;
 
 fn platform_label(key: &str, platform: &str) -> String {
     let p = platform.trim();
@@ -138,6 +135,443 @@ struct LxRoutingSource {
 struct LxRouting {
     config: LxRoutingConfig,
     sources: Vec<LxRoutingSource>,
+}
+
+/// 拉取 `/api/lx/routing`。只在数据与上次不同时才写信号 / 平台信号，
+/// 无变化时整个页面（跑道、机制量表、当前策略）完全不动，不重建 DOM。
+fn fetch_routing_now(
+    routing: RwSignal<Option<LxRouting>>,
+    routing_busy: RwSignal<bool>,
+    routing_err: RwSignal<String>,
+    lane_sigs: StoredValue<Vec<(String, RwSignal<Option<LxRoutingSource>>)>>,
+) {
+    if routing_busy.get_untracked() {
+        return;
+    }
+    routing_busy.set(true);
+    spawn_local(async move {
+        match api::get_any::<LxRouting>("/api/lx/routing").await {
+            Ok(v) => {
+                // 数据没变就别 set：每次轮询都重建 DOM 会让面板闪一下。
+                if routing.get_untracked().as_ref() != Some(&v) {
+                    // 按平台把各自的数据写进独立信号（只写变化了的平台），
+                    // 跑道内按平台粒度更新，与整页数据解耦。
+                    lane_sigs.with_value(|sigs| {
+                        for (k, sig) in sigs {
+                            let found = v
+                                .sources
+                                .iter()
+                                .find(|s| s.source == *k)
+                                .cloned()
+                                .unwrap_or_else(|| LxRoutingSource {
+                                    source: k.clone(),
+                                    platform: platform_label(k, ""),
+                                    ..Default::default()
+                                });
+                            if sig.get_untracked().as_ref() != Some(&found) {
+                                sig.set(Some(found));
+                            }
+                        }
+                    });
+                    routing.set(Some(v));
+                }
+                if !routing_err.get_untracked().is_empty() {
+                    routing_err.set(String::new());
+                }
+            }
+            Err(e) => {
+                // 已有数据时保留旧面板，仅记录错误；无数据时才在面板里显示。
+                if routing_err.get_untracked() != e {
+                    routing_err.set(e);
+                }
+            }
+        }
+        routing_busy.set(false);
+    });
+}
+
+/// 单平台取链跑道。
+///
+/// - 默认只显示前 [`LANE_FOLD_LIMIT`] 个启用脚本，其余行折叠（CSS 隐藏），
+///   点「展开其余 N 个」后再显示；折叠状态按平台 key 存在 `expanded` 里，
+///   10 秒轮询刷新数据时不会丢。
+/// - 脚本行用 keyed `<For>` + 响应式闭包：轮询只更新变化了的文本 / 类名，
+///   不重建整条跑道，列表不闪动、按钮焦点不丢、成功率条平滑过渡。
+/// - 调序真正保存成功时只 toast 一次；保存期间忽略连点。
+#[component]
+fn RoutingLane(
+    lane_key: String,
+    lane: RwSignal<Option<LxRoutingSource>>,
+    top_only: Signal<bool>,
+    expanded: RwSignal<HashSet<String>>,
+    on_refresh: Callback<()>,
+    on_reload: Callback<()>,
+) -> impl IntoView {
+    let key_sv = StoredValue::new(lane_key.clone());
+    let key_upper = lane_key.to_uppercase();
+
+    // 启用脚本：按 order 升序（同 order 按名字）；未启用：按名字排（待命区）。
+    let ordered = Memo::new(move |_| {
+        let Some(src) = lane.get() else {
+            return Vec::<LxRoutingScript>::new();
+        };
+        let mut on: Vec<LxRoutingScript> = src.scripts.into_iter().filter(|s| s.enabled).collect();
+        on.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
+        on
+    });
+    let idle = Memo::new(move |_| {
+        let Some(src) = lane.get() else {
+            return Vec::<LxRoutingScript>::new();
+        };
+        let mut off: Vec<LxRoutingScript> =
+            src.scripts.into_iter().filter(|s| !s.enabled).collect();
+        off.sort_by(|a, b| a.name.cmp(&b.name));
+        off
+    });
+
+    let label = move || {
+        let k = key_sv.get_value();
+        lane.get()
+            .map(|s| platform_label(&k, &s.platform))
+            .unwrap_or_else(|| platform_label(&k, ""))
+    };
+    let native = move || lane.get().map(|s| s.native).unwrap_or(false);
+    let enabled_n = move || ordered.get().len();
+    let total_n = move || enabled_n() + idle.get().len();
+    let empty_warn = move || lane.get().is_some() && enabled_n() == 0;
+    let has_idle = move || !idle.get().is_empty();
+    let expanded_now = move || {
+        let k = key_sv.get_value();
+        expanded.get().contains(&k)
+    };
+    let has_tail = move || enabled_n() > LANE_FOLD_LIMIT;
+    let fold_n = move || enabled_n().saturating_sub(LANE_FOLD_LIMIT);
+    // 一次调序请求只允许一个在飞：连点不会造成重复保存 / 重复 toast。
+    let saving = RwSignal::new(false);
+
+    // 启用脚本 id 序列：调序 / 展开只依赖这个列表。
+    let ordered_ids = move || -> Vec<String> { ordered.get().into_iter().map(|s| s.id).collect() };
+    let idle_items = move || -> Vec<LxRoutingScript> { idle.get() };
+
+    // 单个启用脚本的跑道行：数值全部走响应式闭包，轮询回来只改变化的文本 / 类名。
+    let render_row = move |id: String| {
+        let id_sv = StoredValue::new(id);
+        let script = move || {
+            let id = id_sv.get_value();
+            ordered
+                .get()
+                .into_iter()
+                .find(|s| s.id == id)
+                .unwrap_or_default()
+        };
+        let idx = move || {
+            let id = id_sv.get_value();
+            ordered.get().iter().position(|s| s.id == id).unwrap_or(0)
+        };
+        let seq = move || {
+            let sc = script();
+            if sc.order > 0 {
+                sc.order
+            } else {
+                (idx() + 1) as i64
+            }
+        };
+        let is_lead = move || seq() == 1;
+        let muted = move || top_only.get() && seq() > 1;
+        let is_new = move || {
+            let sc = script();
+            sc.ok + sc.fail <= 0
+        };
+        let rate_pct = move || {
+            let sc = script();
+            (sc.rate * 100.0).clamp(0.0, 100.0)
+        };
+        let rate_txt = move || {
+            if is_new() {
+                "新脚本 · 暂无样本".to_string()
+            } else {
+                format!("{:.0}%", rate_pct())
+            }
+        };
+        let width = move || {
+            if is_new() {
+                "0%".to_string()
+            } else {
+                format!("{:.1}%", rate_pct())
+            }
+        };
+        let name = move || script().name;
+        let version = move || script().version.trim().to_string();
+        let has_ver = move || !version().is_empty();
+        let ok_fail = move || {
+            let sc = script();
+            format!("ok {} · fail {}", sc.ok, sc.fail)
+        };
+        let tip = move || {
+            let sc = script();
+            let sq = seq();
+            let rate = if is_new() {
+                "新（暂无样本）".to_string()
+            } else {
+                format!("{:.1}%", rate_pct())
+            };
+            format!(
+                "{}｜序号 {}｜rank {}｜成功率 {}｜ok {} · fail {}",
+                sc.name, sq, sc.rank, rate, sc.ok, sc.fail
+            )
+        };
+        let name_up = move || format!("{} 上移", name());
+        let name_down = move || format!("{} 下移", name());
+        let name_off = move || format!("停用 {}", name());
+        let is_first = move || idx() == 0;
+        // 注意：比较运算都放在 view! 之外的闭包里 —— 属性里直接写 `>=` 会被视图宏
+        // 误当标签结束符，把剩余代码当文本节点渲染到按钮里。
+        let is_last = move || {
+            let i = idx();
+            i + 1 >= ordered.get().len()
+        };
+        let folded = move || idx() >= LANE_FOLD_LIMIT && !expanded_now();
+        view! {
+            <li
+                class="lxs-runner"
+                class:lxs-runner--lead=move || is_lead()
+                class:lxs-runner--muted=move || muted()
+                class:lxs-runner--folded=move || folded()
+                title=move || tip()
+            >
+                <span class="lxs-runner-no">{move || format!("{:02}", seq())}</span>
+                <div class="lxs-runner-body">
+                    <div class="lxs-runner-name">
+                        <b>{move || name()}</b>
+                        <Show when=move || has_ver() fallback=|| ()>
+                            <span class="lxs-runner-ver">{move || version()}</span>
+                        </Show>
+                        <Show when=move || muted() fallback=|| ()>
+                            <span class="lxs-runner-skip">"不参与"</span>
+                        </Show>
+                    </div>
+                    <div class="lxs-meter" aria-hidden="true">
+                        <span style:width=move || width()></span>
+                    </div>
+                    <div class="lxs-runner-meta">
+                        <span
+                            class="lxs-runner-rate"
+                            class:lxs-runner-rate--new=move || is_new()
+                        >
+                            {move || rate_txt()}
+                        </span>
+                        <span class="lxs-runner-count">{move || ok_fail()}</span>
+                    </div>
+                </div>
+                <div class="lxs-runner-ops">
+                    <button
+                        type="button"
+                        class="lxs-move"
+                        title="上移（更优先尝试）"
+                        aria-label=move || name_up()
+                        disabled=move || is_first()
+                        on:click=move |_| {
+                            if saving.get_untracked() {
+                                return;
+                            }
+                            let id = id_sv.get_value();
+                            let mut v: Vec<String> = ordered
+                                .get_untracked()
+                                .into_iter()
+                                .map(|s| s.id)
+                                .collect();
+                            let Some(pos) = v.iter().position(|x| *x == id) else {
+                                return;
+                            };
+                            if pos == 0 {
+                                return;
+                            }
+                            v.swap(pos - 1, pos);
+                            saving.set(true);
+                            let k = key_sv.get_value();
+                            spawn_local(async move {
+                                match api::lx_order(&k, &v).await {
+                                    Ok(_) => {
+                                        crate::state::toast(
+                                            "顺序已保存（该源的成功率统计已清零）",
+                                        );
+                                        on_refresh.run(());
+                                    }
+                                    Err(e) => crate::state::toast_err(&e),
+                                }
+                                saving.set(false);
+                            });
+                        }
+                    >
+                        <span aria-hidden="true">"↑"</span>
+                    </button>
+                    <button
+                        type="button"
+                        class="lxs-move"
+                        title="下移（更晚尝试）"
+                        aria-label=move || name_down()
+                        disabled=move || is_last()
+                        on:click=move |_| {
+                            if saving.get_untracked() {
+                                return;
+                            }
+                            let id = id_sv.get_value();
+                            let mut v: Vec<String> = ordered
+                                .get_untracked()
+                                .into_iter()
+                                .map(|s| s.id)
+                                .collect();
+                            let Some(pos) = v.iter().position(|x| *x == id) else {
+                                return;
+                            };
+                            if pos + 1 >= v.len() {
+                                return;
+                            }
+                            v.swap(pos, pos + 1);
+                            saving.set(true);
+                            let k = key_sv.get_value();
+                            spawn_local(async move {
+                                match api::lx_order(&k, &v).await {
+                                    Ok(_) => {
+                                        crate::state::toast(
+                                            "顺序已保存（该源的成功率统计已清零）",
+                                        );
+                                        on_refresh.run(());
+                                    }
+                                    Err(e) => crate::state::toast_err(&e),
+                                }
+                                saving.set(false);
+                            });
+                        }
+                    >
+                        <span aria-hidden="true">"↓"</span>
+                    </button>
+                    <button
+                        type="button"
+                        class="lxs-move lxs-move--off"
+                        title="停用（移出跑道，可在下方重新启用）"
+                        aria-label=move || name_off()
+                        on:click=move |_| {
+                            let id = id_sv.get_value();
+                            let k = key_sv.get_value();
+                            spawn_local(async move {
+                                match api::lx_enable(&id, &k, false).await {
+                                    Ok(_) => on_reload.run(()),
+                                    Err(e) => crate::state::toast_err(&e),
+                                }
+                            });
+                        }
+                    >
+                        "停用"
+                    </button>
+                </div>
+            </li>
+        }
+    };
+
+    // 未启用脚本的待命 chip。
+    let render_idle = move |sc: LxRoutingScript| {
+        let name = sc.name.clone();
+        let id = sc.id.clone();
+        let tip = format!("启用 {name}");
+        view! {
+            <button
+                type="button"
+                class="ty-chip lxs-idle-chip"
+                title=tip
+                on:click=move |_| {
+                    let id = id.clone();
+                    let src = key_sv.get_value();
+                    spawn_local(async move {
+                        match api::lx_enable(&id, &src, true).await {
+                            Ok(_) => on_reload.run(()),
+                            Err(e) => crate::state::toast_err(&e),
+                        }
+                    });
+                }
+            >
+                {name.clone()}
+            </button>
+        }
+    };
+
+    view! {
+        <article class="lxs-lane" class:lxs-lane--empty=move || empty_warn()>
+            <header class="lxs-lane-head">
+                <div class="lxs-lane-plat">
+                    <span class="lxs-lane-key">{key_upper}</span>
+                    <h3>{move || label()}</h3>
+                </div>
+                <div class="lxs-lane-badges">
+                    <Show when=move || native() fallback=|| ()>
+                        <span class="lxs-badge lxs-badge--ok">"原生可用"</span>
+                    </Show>
+                    <span class="lxs-badge lxs-badge--count">
+                        {move || format!("启用 {} / {}", enabled_n(), total_n())}
+                    </span>
+                </div>
+            </header>
+            <Show when=move || empty_warn() fallback=|| ()>
+                <p class="lxs-lane-warn">
+                    "这个平台没有启用任何脚本 —— 只能靠原生解析。"
+                </p>
+            </Show>
+            <ol class="lxs-runlist">
+                <For each=ordered_ids key=|id: &String| id.clone() children=render_row />
+            </ol>
+            <Show when=move || has_tail() fallback=|| ()>
+                <div class="lxs-fold">
+                    <button
+                        type="button"
+                        class="lxs-fold-btn"
+                        aria-expanded=move || if expanded_now() { "true" } else { "false" }
+                        on:click=move |_| {
+                            let k = key_sv.get_value();
+                            expanded.update(|set| {
+                                if set.contains(&k) {
+                                    set.remove(&k);
+                                } else {
+                                    set.insert(k);
+                                }
+                            });
+                        }
+                    >
+                        <span class="lxs-fold-caret" aria-hidden="true">
+                            {move || if expanded_now() { "▾" } else { "▸" }}
+                        </span>
+                        <span>
+                            {move || {
+                                if expanded_now() {
+                                    format!(
+                                        "收起，只显示前 {LANE_FOLD_LIMIT} 个（已隐藏 {} 个）",
+                                        fold_n()
+                                    )
+                                } else {
+                                    format!(
+                                        "展开其余 {} 个（共 {} 个启用）",
+                                        fold_n(),
+                                        enabled_n()
+                                    )
+                                }
+                            }}
+                        </span>
+                    </button>
+                </div>
+            </Show>
+            <Show when=move || has_idle() fallback=|| ()>
+                <div class="lxs-idle">
+                    <span class="lxs-idle-k">"未启用"</span>
+                    <div class="lxs-idle-chips">
+                        <For
+                            each=idle_items
+                            key=|sc: &LxRoutingScript| sc.id.clone()
+                            children=render_idle
+                        />
+                    </div>
+                </div>
+            </Show>
+        </article>
+    }
 }
 
 /// 把「更新脚本」接口的返回折成一句人话（t170）。
@@ -212,32 +646,20 @@ pub fn Sources() -> impl IntoView {
     let status = RwSignal::new(Option::<api::LxStatus>::None);
     let host_err = RwSignal::new(String::new());
 
+    // 跑道折叠状态（按平台 key）与五个固定平台各自的数据信号：
+    // 组件存活期间一直在，10 秒轮询刷新数据不会把折叠状态冲掉；
+    // 跑道按平台粒度更新，不会因为一次统计变化重建整个列表。
+    let expanded_lanes = RwSignal::new(HashSet::<String>::new());
+    let lane_sigs: Vec<(String, RwSignal<Option<LxRoutingSource>>)> = ROUTING_PLATFORMS
+        .iter()
+        .map(|(k, _)| ((*k).to_string(), RwSignal::new(None)))
+        .collect();
+    let lane_sigs_sv = StoredValue::new(lane_sigs);
+
     // 拉取匹配配置 + 各平台优先顺序（先试 `get_any`：轮询遇到 401 不触发登出，仍带 auth 头）。
-    // 注意：`fetch_routing` 也会在 `Effect` 同步体里调用；这里必须 `get_untracked`，
-    // 否则 effect 会订阅 routing_busy，而异步完成时 `set(false)` 又反过来触发
-    // effect → loading 反复 true/false、Spinner 一直闪 + 无限重拉。
-    let fetch_routing = move || {
-        if routing_busy.get_untracked() {
-            return;
-        }
-        routing_busy.set(true);
-        spawn_local(async move {
-            match api::get_any::<LxRouting>("/api/lx/routing").await {
-                Ok(v) => {
-                    // 数据没变就别 set：每次轮询都重建 DOM 会让面板闪一下。
-                    if routing.get_untracked().as_ref() != Some(&v) {
-                        routing.set(Some(v));
-                    }
-                    routing_err.set(String::new());
-                }
-                Err(e) => {
-                    // 已有数据时保留旧面板，仅记录错误；无数据时才在面板里显示。
-                    routing_err.set(e);
-                }
-            }
-            routing_busy.set(false);
-        });
-    };
+    // 注意：`fetch_routing` 也会在 `Effect` 同步体里调用；内部只用 get_untracked，
+    // 否则 effect 会订阅 routing_busy，异步完成时 set(false) 又触发 effect → 无限重拉。
+    let fetch_routing = move || fetch_routing_now(routing, routing_busy, routing_err, lane_sigs_sv);
 
     // 页面可见时每 10 秒刷新一次（成功率/顺序实时变化）；离开页面由 on_cleanup 清掉定时器。
     Effect::new(move |_| {
@@ -319,8 +741,38 @@ pub fn Sources() -> impl IntoView {
     };
 
     // ---- 调度总览（hero）用的读数：全部来自 routing / status / setup ----
-    let lx_only = move || resp.get().map(|r| r.settings.lx_only).unwrap_or(false);
-    let lx_first = move || resp.get().map(|r| r.settings.lx_first).unwrap_or(false);
+    // 四个开关（lxOnly / lxFirst / lxFixedOrder / lxTopOnly）当前对应的实际生效规则，
+    // 供「当前生效策略」摘要一眼看清。来源优先读设置，顺序/范围读后端实时 config。
+    let policy_summary = move || {
+        let (only, first) = resp
+            .get()
+            .map(|r| (r.settings.lx_only, r.settings.lx_first))
+            .unwrap_or((false, false));
+        let cfg = routing.get().map(|r| r.config).unwrap_or_default();
+        let source = if only {
+            "只用 LX 脚本源（完全不用内置原生解析，脚本全失败直接报错）"
+        } else if first {
+            "自定义脚本优先，全部取不到再回退内置原生解析"
+        } else {
+            "内置原生解析优先，失败或超时才走 LX 自定义脚本"
+        };
+        let order = if cfg.lx_fixed_order {
+            "固定顺序（按你手动排的序号尝试，成功率不再重排）"
+        } else {
+            "自动排序（按平滑成功率降序 → 手动序号，成功率变化会实时重排）"
+        };
+        let scope = if cfg.lx_top_only {
+            "只用每个平台序号 01（它失败就直接报错，不换后面的脚本）".to_string()
+        } else if routing.get().is_some() {
+            format!(
+                "整链并发分波（每波最多 {} 个，单脚本超时 {}s、整链预算 {}s；快速查询只试前 {} 个）",
+                cfg.wave, cfg.attempt_timeout_secs, cfg.link_budget_secs, cfg.cheap_top
+            )
+        } else {
+            "正在读取后端配置…".to_string()
+        };
+        format!("来源：{source}。顺序：{order}。范围：{scope}。")
+    };
 
     let total_scripts = move || {
         let st = status.get().unwrap_or_default();
@@ -919,285 +1371,36 @@ pub fn Sources() -> impl IntoView {
         }
     };
 
-    // ---- 02 取链跑道：每个平台一条跑道，序号 + 成功率条 + ↑↓ 调序 ----
-    let routing_view = move || match routing.get() {
-        None => {
-            let e = routing_err.get();
-            if e.is_empty() {
-                view! { <p class="lxs-dim lxs-small">"正在读取各平台顺序…"</p> }.into_any()
-            } else {
-                view! { <p class="lxs-bad" role="alert">{e}</p> }.into_any()
-            }
-        }
-        Some(r) => {
-            let top_only = r.config.lx_top_only;
-            let mut list = r.sources;
-            // 契约里的五个平台固定全部展示；后端没返回的补空项。
-            for (key, label) in ROUTING_PLATFORMS {
-                if !list.iter().any(|s| s.source == *key) {
-                    list.push(LxRoutingSource {
-                        source: (*key).to_string(),
-                        platform: (*label).to_string(),
-                        native: false,
-                        scripts: Vec::new(),
-                    });
-                }
-            }
-            list.sort_by_key(|s| platform_order(&s.source));
-
-            let lanes = list
-                .into_iter()
-                .map(move |src| {
-                    let label = platform_label(&src.source, &src.platform);
-                    let key = src.source.clone();
-                    let native = src.native;
-
-                    // 启用与未启用拆开：启用按 order 排（跑道），未启用按名字排（待命区）。
-                    let (mut on, mut off): (Vec<LxRoutingScript>, Vec<LxRoutingScript>) =
-                        src.scripts.into_iter().partition(|s| s.enabled);
-                    on.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
-                    off.sort_by(|a, b| a.name.cmp(&b.name));
-                    let total = on.len() + off.len();
-                    let enabled_n = on.len();
-                    let empty_warn = enabled_n == 0;
-                    let has_idle = !off.is_empty();
-
-                    // 调序用：当前启用脚本的完整 id 序列（StoredValue 可 Copy 进每个按钮）。
-                    let ids_sv =
-                        StoredValue::new(on.iter().map(|s| s.id.clone()).collect::<Vec<_>>());
-                    let key_sv = StoredValue::new(key.clone());
-                    let key_en = StoredValue::new(key.clone());
-                    let key_off = StoredValue::new(key.clone());
-                    let run_len = on.len();
-
-                    let runners = on
-                        .into_iter()
-                        .enumerate()
-                        .map(move |(i, sc)| {
-                            let seq = if sc.order > 0 { sc.order } else { (i + 1) as i64 };
-                            let tries = sc.ok + sc.fail;
-                            let is_new = tries <= 0;
-                            let rate_pct = (sc.rate * 100.0).clamp(0.0, 100.0);
-                            let rate_txt = if is_new {
-                                "新脚本 · 暂无样本".to_string()
-                            } else {
-                                format!("{rate_pct:.0}%")
-                            };
-                            let width = if is_new {
-                                String::from("0%")
-                            } else {
-                                format!("{rate_pct:.1}%")
-                            };
-                            let version = sc.version.trim().to_string();
-                            let has_ver = !version.is_empty();
-                            let name = sc.name.clone();
-                            let is_lead = seq == 1;
-                            let muted = top_only && seq > 1;
-                            let tip = format!(
-                                "{}｜序号 {}｜rank {}｜成功率 {}｜ok {} · fail {}",
-                                name,
-                                seq,
-                                sc.rank,
-                                if is_new {
-                                    "新（暂无样本）".to_string()
-                                } else {
-                                    format!("{:.1}%", rate_pct)
-                                },
-                                sc.ok,
-                                sc.fail
-                            );
-                            let name_up = format!("{name} 上移");
-                            let name_down = format!("{name} 下移");
-                            let name_off = format!("停用 {name}");
-                            let id_off = StoredValue::new(sc.id.clone());
-                            view! {
-                                <li
-                                    class="lxs-runner"
-                                    class:lxs-runner--lead=is_lead
-                                    class:lxs-runner--muted=muted
-                                    title=tip
-                                >
-                                    <span class="lxs-runner-no">{format!("{seq:02}")}</span>
-                                    <div class="lxs-runner-body">
-                                        <div class="lxs-runner-name">
-                                            <b>{name.clone()}</b>
-                                            <Show when=move || has_ver fallback=|| ()>
-                                                <span class="lxs-runner-ver">{version.clone()}</span>
-                                            </Show>
-                                            <Show when=move || muted fallback=|| ()>
-                                                <span class="lxs-runner-skip">"不参与"</span>
-                                            </Show>
-                                        </div>
-                                        <div class="lxs-meter" aria-hidden="true">
-                                            <span style:width=width.clone()></span>
-                                        </div>
-                                        <div class="lxs-runner-meta">
-                                            <span
-                                                class="lxs-runner-rate"
-                                                class:lxs-runner-rate--new=is_new
-                                            >
-                                                {rate_txt.clone()}
-                                            </span>
-                                            <span class="lxs-runner-count">
-                                                {format!("ok {} · fail {}", sc.ok, sc.fail)}
-                                            </span>
-                                        </div>
-                                    </div>
-                                    <div class="lxs-runner-ops">
-                                        <button
-                                            type="button"
-                                            class="lxs-move"
-                                            title="上移（更优先尝试）"
-                                            aria-label=name_up
-                                            disabled=move || i == 0
-                                            on:click=move |_| {
-                                                if i > 0 {
-                                                    let mut v = ids_sv.get_value();
-                                                    v.swap(i - 1, i);
-                                                    let k = key_sv.get_value();
-                                                    spawn_local(async move {
-                                                        match api::lx_order(&k, &v).await {
-                                                            Ok(_) => {
-                                                                crate::state::toast(
-                                                                    "顺序已保存（该源的成功率统计已清零）",
-                                                                );
-                                                                fetch_routing();
-                                                            }
-                                                            Err(e) => crate::state::toast_err(&e),
-                                                        }
-                                                    });
-                                                }
-                                            }
-                                        >
-                                            <span aria-hidden="true">"↑"</span>
-                                        </button>
-                                        <button
-                                            type="button"
-                                            class="lxs-move"
-                                            title="下移（更晚尝试）"
-                                            aria-label=name_down
-                                            disabled=move || i + 1 >= run_len
-                                            on:click=move |_| {
-                                                if i + 1 < run_len {
-                                                    let mut v = ids_sv.get_value();
-                                                    v.swap(i, i + 1);
-                                                    let k = key_sv.get_value();
-                                                    spawn_local(async move {
-                                                        match api::lx_order(&k, &v).await {
-                                                            Ok(_) => {
-                                                                crate::state::toast(
-                                                                    "顺序已保存（该源的成功率统计已清零）",
-                                                                );
-                                                                fetch_routing();
-                                                            }
-                                                            Err(e) => crate::state::toast_err(&e),
-                                                        }
-                                                    });
-                                                }
-                                            }
-                                        >
-                                            <span aria-hidden="true">"↓"</span>
-                                        </button>
-                                        <button
-                                            type="button"
-                                            class="lxs-move lxs-move--off"
-                                            title="停用（移出跑道，可在下方重新启用）"
-                                            aria-label=name_off
-                                            on:click=move |_| {
-                                                let id = id_off.get_value();
-                                                let k = key_off.get_value();
-                                                spawn_local(async move {
-                                                    match api::lx_enable(&id, &k, false).await {
-                                                        Ok(_) => {
-                                                            s.reload.update(|n| *n += 1);
-                                                            fetch_routing();
-                                                        }
-                                                        Err(e) => crate::state::toast_err(&e),
-                                                    }
-                                                });
-                                            }
-                                        >
-                                            "停用"
-                                        </button>
-                                    </div>
-                                </li>
-                            }
-                        })
-                        .collect_view();
-
-                    // 未启用脚本放进 StoredValue：`idle` 是闭包，每次渲染现场构造 view
-                    // （直接持有 `collect_view()` 的结果会在 <Show> 的子闭包里变成 FnOnce）。
-                    let off_sv = StoredValue::new(off);
-                    let idle = move || {
-                        off_sv.with_value(|items| {
-                            items
-                                .iter()
-                                .map(|sc| {
-                                    let name = sc.name.clone();
-                                    let id_sv = StoredValue::new(sc.id.clone());
-                                    let k = key_en.get_value();
-                                    let tip = format!("启用 {name}");
-                                    view! {
-                                        <button
-                                            type="button"
-                                            class="ty-chip lxs-idle-chip"
-                                            title=tip
-                                            on:click=move |_| {
-                                                let id = id_sv.get_value();
-                                                let src = k.clone();
-                                                spawn_local(async move {
-                                                    match api::lx_enable(&id, &src, true).await {
-                                                        Ok(_) => {
-                                                            s.reload.update(|n| *n += 1);
-                                                        }
-                                                        Err(e) => crate::state::toast_err(&e),
-                                                    }
-                                                });
-                                            }
-                                        >
-                                            {name.clone()}
-                                        </button>
-                                    }
-                                })
-                                .collect_view()
-                        })
-                    };
-
+    // ---- 02 取链跑道：每个平台一条可折叠跑道，按平台粒度响应式更新 ----
+    // 当前生效的「只用首选」开关；跑道组件直接订阅它，开关变化时行内「不参与」立即更新。
+    let top_only_sig = Signal::derive(move || {
+        routing
+            .get()
+            .map(|r| r.config.lx_top_only)
+            .unwrap_or(false)
+    });
+    let on_refresh = Callback::new(move |_: ()| fetch_routing());
+    let on_reload = Callback::new(move |_: ()| s.reload.update(|n| *n += 1));
+    // 跑道视图只创建一次（五个平台各挂一个常驻 RoutingLane）：
+    // 后续轮询只更新各平台信号里的数据，不重建跑道容器、不丢折叠状态、列表不闪。
+    let runway_view = move || {
+        let lanes = lane_sigs_sv.with_value(|sigs| {
+            sigs.iter()
+                .map(|(k, sig)| {
                     view! {
-                        <article class="lxs-lane" class:lxs-lane--empty=empty_warn>
-                            <header class="lxs-lane-head">
-                                <div class="lxs-lane-plat">
-                                    <span class="lxs-lane-key">{key.to_uppercase()}</span>
-                                    <h3>{label}</h3>
-                                </div>
-                                <div class="lxs-lane-badges">
-                                    <Show when=move || native fallback=|| ()>
-                                        <span class="lxs-badge lxs-badge--ok">"原生可用"</span>
-                                    </Show>
-                                    <span class="lxs-badge lxs-badge--count">
-                                        {format!("启用 {enabled_n} / {total}")}
-                                    </span>
-                                </div>
-                            </header>
-                            <Show when=move || empty_warn fallback=|| ()>
-                                <p class="lxs-lane-warn">
-                                    "这个平台没有启用任何脚本 —— 只能靠原生解析。"
-                                </p>
-                            </Show>
-                            <ol class="lxs-runlist">{runners}</ol>
-                            <Show when=move || has_idle fallback=|| ()>
-                                <div class="lxs-idle">
-                                    <span class="lxs-idle-k">"未启用"</span>
-                                    <div class="lxs-idle-chips">{idle}</div>
-                                </div>
-                            </Show>
-                        </article>
+                        <RoutingLane
+                            lane_key=k.clone()
+                            lane=*sig
+                            top_only=top_only_sig
+                            expanded=expanded_lanes
+                            on_refresh=on_refresh
+                            on_reload=on_reload
+                        />
                     }
                 })
-                .collect_view();
-
-            view! { <div class="lxs-runway">{lanes}</div> }.into_any()
-        }
+                .collect_view()
+        });
+        view! { <div class="lxs-runway">{lanes}</div> }.into_any()
     };
 
     view! {
@@ -1270,15 +1473,12 @@ pub fn Sources() -> impl IntoView {
                         |st| st.lx_top_only,
                     )}
                 </div>
-                <p class="lxs-note lxs-policy-now" role="status">
-                    {move || if lx_only() {
-                        "当前：只用 LX 脚本源 —— 完全不使用内置原生解析；脚本全失败时直接报错。"
-                    } else if lx_first() {
-                        "当前：自定义脚本优先，全部取不到才回退内置原生解析。"
-                    } else {
-                        "当前：内置原生解析优先，失败或超时才走 LX 自定义脚本。"
-                    }}
-                    " 「只用 LX 脚本源」开启时「优先自定义脚本」自动失效。"
+                <p class="lxs-note lxs-policy-now" role="status" aria-live="polite">
+                    <b class="lxs-policy-now-k">"当前生效策略"</b>
+                    <span class="lxs-policy-now-text">{move || policy_summary()}</span>
+                    <span class="lxs-policy-now-note">
+                        "「只用 LX 脚本源」开启时「优先自定义脚本」自动失效；「只用排最前的脚本」开启时快速查询同样只试 01。"
+                    </span>
                 </p>
             </section>
 
@@ -1290,11 +1490,10 @@ pub fn Sources() -> impl IntoView {
                         "每个平台一条跑道：01、02… 是实际尝试顺序；成功率条越满越靠前，↑ ↓ 调序立即保存并清零该源统计。"
                     </span>
                     <div class="lxs-sec-aside">
-                        <span class="lxs-dim lxs-small">"每 10 秒自动刷新"</span>
+                        <span class="lxs-dim lxs-small">"每 10 秒后台同步 · 数据有变化才更新"</span>
                         <button
                             type="button"
                             class="ty-btn small"
-                            disabled=move || routing_busy.get()
                             on:click=move |_| fetch_routing()
                         >
                             <Icon name="i-swap" />
@@ -1322,7 +1521,26 @@ pub fn Sources() -> impl IntoView {
                         {move || format!("最近一次刷新失败：{}（保留上次数据）", routing_err.get())}
                     </p>
                 </Show>
-                {routing_view}
+                <Show when=move || routing.get().is_some() fallback=|| ()>
+                    {runway_view}
+                </Show>
+                <Show when=move || routing.get().is_none() fallback=|| ()>
+                    <p
+                        class="lxs-small"
+                        class:lxs-bad=move || !routing_err.get().is_empty()
+                        class:lxs-dim=move || routing_err.get().is_empty()
+                        role="status"
+                    >
+                        {move || {
+                            let e = routing_err.get();
+                            if e.is_empty() {
+                                "正在读取各平台顺序…".to_string()
+                            } else {
+                                e
+                            }
+                        }}
+                    </p>
+                </Show>
             </section>
 
             // ============ 03 匹配机制 ============

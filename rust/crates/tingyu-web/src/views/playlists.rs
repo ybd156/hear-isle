@@ -196,7 +196,7 @@ pub fn Playlists() -> impl IntoView {
                     <Icon name="i-search" />
                     <input
                         type="search"
-                        placeholder="搜索歌单（名称 / 备注 / 曲目数）…"
+                        placeholder="搜索歌单（名称 / 备注 / 歌曲数）…"
                         aria-label="搜索歌单"
                         prop:value=move || q.get()
                         on:input=move |ev| q.set(event_target_value(&ev))
@@ -262,7 +262,7 @@ pub fn Playlists() -> impl IntoView {
                     }
                 }
             >
-                <Empty text="还没有歌单：在曲目页选中曲目后点「加入歌单」→「新建歌单」即可创建" />
+                <Empty text="还没有歌单：在歌曲页选中歌曲后点「加入歌单」→「新建歌单」即可创建" />
             </Show>
         </div>
     }

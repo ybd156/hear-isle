@@ -159,13 +159,13 @@ pub fn SearchPage(#[prop(into, default = String::new())] q: String) -> impl Into
 
     view! {
         <div class="ty-page">
-            <PageHead title="搜索" sub="曲目 · 专辑 · 艺术家 · 歌单" />
+            <PageHead title="搜索" sub="歌曲 · 专辑 · 歌手 · 歌单" />
             <div class="ty-toolbar wb-l-toolbar">
                 <div class="ty-search inline wb-l-search">
                     <Icon name="i-search" />
                     <input
                         type="search"
-                        placeholder="搜索曲目 / 专辑 / 艺术家 / 歌单…"
+                        placeholder="搜索歌曲 / 专辑 / 歌手 / 歌单…"
                         aria-label="搜索曲库"
                         prop:value=move || kw.get()
                         on:input=move |ev| kw.set(event_target_value(&ev))
@@ -239,7 +239,7 @@ pub fn SearchPage(#[prop(into, default = String::new())] q: String) -> impl Into
                         view! {
                             <div class="wb-l-empty state-view">
                                 <p class="hint">
-                                    {move || format!("没有匹配「{}」的曲目、专辑、艺术家或歌单", term())}
+                                    {move || format!("没有匹配「{}」的歌曲、专辑、歌手或歌单", term())}
                                 </p>
                                 <div class="ty-actions wb-l-empty-actions">
                                     <button
@@ -273,7 +273,7 @@ pub fn SearchPage(#[prop(into, default = String::new())] q: String) -> impl Into
                     <Show when=move || { n_tracks.get() > 0 } fallback=|| ()>
                         <section class="ty-sec">
                             <div class="ty-sec-head">
-                                <h2>"曲目"</h2>
+                                <h2>"歌曲"</h2>
                                 <span class="wb-l-count">{move || format!("{} 首", n_tracks.get())}</span>
                             </div>
                             <TrackTable tracks=tracks />
@@ -291,7 +291,7 @@ pub fn SearchPage(#[prop(into, default = String::new())] q: String) -> impl Into
                                         <tr>
                                             <th class="wb-l-cell-main">"歌单"</th>
                                             <th class="wb-l-cell-owner">"所有者"</th>
-                                            <th class="wb-l-cell-num">"曲目数"</th>
+                                            <th class="wb-l-cell-num">"歌曲数"</th>
                                         </tr>
                                     </thead>
                                     <tbody>{playlist_rows}</tbody>
@@ -311,7 +311,7 @@ pub fn SearchPage(#[prop(into, default = String::new())] q: String) -> impl Into
                     <Show when=move || { n_artists.get() > 0 } fallback=|| ()>
                         <section class="ty-sec">
                             <div class="ty-sec-head">
-                                <h2>"艺术家"</h2>
+                                <h2>"歌手"</h2>
                                 <span class="wb-l-count">{move || format!("{} 位", n_artists.get())}</span>
                             </div>
                             <div class="grid-cards">{artists}</div>

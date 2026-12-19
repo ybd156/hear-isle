@@ -16,6 +16,9 @@ pub const DIRECT_HOSTS: &[&str] = &[
     "dmhmusic.com",
     "taihe.com",
     "music.126.net",
+    // QQ 音乐图床（榜单/专辑封面 `y.gtimg.cn`）与 `qq.com` 不同域：不单独放行时
+    // `/api/proxy/image` 会 400，榜单卡片封面全裂（线上真机复现）。
+    "gtimg.cn",
     "qq.com",
     "sodaapi.com",
     "kuwo.cn",

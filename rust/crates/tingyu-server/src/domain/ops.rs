@@ -375,6 +375,7 @@ impl Ops {
                 }
                 "fnosCompat" => s.fnos_compat = truthy(val),
                 "lxAutoUpdate" => s.lx_auto_update = truthy(val),
+                "lxOnly" => s.lx_only = truthy(val),
                 "lxFirst" => s.lx_first = truthy(val),
                 "lxFixedOrder" => s.lx_fixed_order = truthy(val),
                 "lxTopOnly" => s.lx_top_only = truthy(val),
@@ -749,5 +750,48 @@ mod tests {
     fn root_count_without_roots_is_empty() {
         let tracks = vec![track("", "", false)];
         assert!(root_infos(&tracks, &[]).is_empty());
+    }
+
+    /// 取链策略四个开关（含 lxOnly）都必须进白名单并落盘，否则刷新/更新后回退。
+    #[test]
+    fn update_settings_persists_lx_policy_switches() {
+        let dir = std::env::temp_dir().join(format!(
+            "tingyu-ops-lx-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let db = Arc::new(Db::open(&dir).expect("开库"));
+        let scanner = Arc::new(Scanner::new(db.clone(), dir.join("lyrics")));
+        let ops = Ops::new(db.clone(), scanner, &dir);
+
+        let mut body = Map::new();
+        body.insert("lxOnly".to_string(), json!(true));
+        body.insert("lxFirst".to_string(), json!(true));
+        body.insert("lxFixedOrder".to_string(), json!(false));
+        body.insert("lxTopOnly".to_string(), json!(true));
+        let saved = ops.update_settings(&body).expect("保存取链策略");
+        assert!(saved.lx_only, "lxOnly 必须被白名单接受");
+        assert!(saved.lx_first);
+        assert!(!saved.lx_fixed_order);
+        assert!(saved.lx_top_only);
+
+        // 重新打开数据库验证真正落盘（刷新后 GET /api/settings 读同一份）。
+        let reopened = Db::open(&dir).expect("重开库");
+        let persisted = reopened.settings();
+        assert!(persisted.lx_only);
+        assert!(persisted.lx_first);
+        assert!(!persisted.lx_fixed_order);
+        assert!(persisted.lx_top_only);
+
+        // 关闭开关也必须能保存。
+        let mut off = Map::new();
+        off.insert("lxOnly".to_string(), json!(false));
+        assert!(!ops.update_settings(&off).expect("关闭 lxOnly").lx_only);
+        assert!(!Db::open(&dir).expect("重开库").settings().lx_only);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

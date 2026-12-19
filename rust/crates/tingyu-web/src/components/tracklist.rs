@@ -24,7 +24,7 @@ fn artist_of(t: &Track) -> String {
 
 fn del_track(s: Store, t: Track) {
     s.confirm(
-        "删除曲目",
+        "删除歌曲",
         format!("确定删除《{}》？文件会按「设置 → 存储」里的删除策略处理。", t.title),
         "删除",
         true,
@@ -434,7 +434,7 @@ pub fn TrackTable(
                     <tr>
                         <th class="idx">"#"</th>
                         <th class="col-title">"标题"</th>
-                        <th class="col-artist">"艺术家"</th>
+                        <th class="col-artist">"歌手"</th>
                         <th class="col-album" class:hidden=move || !show_album>
                             "专辑"
                         </th>
@@ -446,7 +446,7 @@ pub fn TrackTable(
                 <tbody>{rows}</tbody>
             </table>
             <div class="empty" class:hidden=move || !tracks.get().is_empty()>
-                <p class="hint">"这里还没有曲目。"</p>
+                <p class="hint">"这里还没有歌曲。"</p>
                 <Show when=move || !empty_hint.is_empty() fallback=|| ()>
                     <p class="dim small">{hint.clone()}</p>
                 </Show>

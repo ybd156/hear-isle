@@ -1303,4 +1303,262 @@ mod tests {
         assert!(!st.fnos_compat(), "-no-compat 必须压过库里的 true");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // ── 飞牛歌词：在线曲目回退在线源（假源，不依赖外网） ────────────────────
+
+    /// 假在线源：只实现歌词（按 id / 按歌名 + 歌手），调用顺序记进 `calls`。
+    struct FakeLyricSource {
+        by_id: Option<String>,
+        by_name: Option<String>,
+        calls: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl tingyu_sources::Source for FakeLyricSource {
+        fn key(&self) -> &'static str {
+            tingyu_sources::KEY_WY
+        }
+
+        fn label(&self) -> &'static str {
+            "假网易云"
+        }
+
+        fn search<'a>(
+            &'a self,
+            _ctx: &'a tingyu_sources::Ctx,
+            _keyword: &'a str,
+            _limit: usize,
+        ) -> tingyu_sources::BoxFut<'a, tingyu_sources::Result<Vec<tingyu_sources::Song>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn resolve<'a>(
+            &'a self,
+            _ctx: &'a tingyu_sources::Ctx,
+            _req: tingyu_sources::ResolveRequest<'a>,
+        ) -> tingyu_sources::BoxFut<'a, tingyu_sources::Result<tingyu_sources::Song>> {
+            Box::pin(async { Err(tingyu_sources::SourceError::unsupported("fake resolve")) })
+        }
+
+        fn lyric<'a>(
+            &'a self,
+            _ctx: &'a tingyu_sources::Ctx,
+            name: &'a str,
+            singer: &'a str,
+        ) -> tingyu_sources::BoxFut<'a, tingyu_sources::Result<String>> {
+            self.calls
+                .lock()
+                .expect("calls lock")
+                .push(format!("lyric:{name}:{singer}"));
+            let out = self.by_name.clone();
+            Box::pin(async move {
+                match out {
+                    Some(text) => Ok(text),
+                    None => Err(tingyu_sources::SourceError::not_found("假源没有搜到歌词")),
+                }
+            })
+        }
+
+        fn lyric_by_id<'a>(
+            &'a self,
+            _ctx: &'a tingyu_sources::Ctx,
+            id: &'a str,
+        ) -> tingyu_sources::BoxFut<'a, tingyu_sources::Result<String>> {
+            self.calls
+                .lock()
+                .expect("calls lock")
+                .push(format!("lyric_by_id:{id}"));
+            let out = self.by_id.clone();
+            Box::pin(async move {
+                match out {
+                    Some(text) => Ok(text),
+                    None => Err(tingyu_sources::SourceError::http("假源按 id 取词失败")),
+                }
+            })
+        }
+    }
+
+    /// 起一个把 `core_online` 换成假源的 harness：只走本机临时目录与内存源，
+    /// 不发起任何外网请求。
+    async fn harness_with_fake_lyric(
+        tag: &str,
+        by_id: Option<&str>,
+        by_name: Option<&str>,
+    ) -> (H, Arc<std::sync::Mutex<Vec<String>>>) {
+        let cfg = tmp_cfg(tag);
+        let dir = cfg.data_dir.clone();
+        let mut state = crate::state::AppState::boot(cfg).await.expect("boot 应成功");
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let src: Arc<dyn tingyu_sources::Source> = Arc::new(FakeLyricSource {
+            by_id: by_id.map(str::to_string),
+            by_name: by_name.map(str::to_string),
+            calls: calls.clone(),
+        });
+        let ocfg = tingyu_core::online::OnlineConfig::default().with_data_dir(dir.join("online-test"));
+        let mut core = tingyu_core::online::Online::new(ocfg)
+            .await
+            .expect("在线体系初始化应成功");
+        let ctx = core.ctx.clone();
+        core.resolver = Arc::new(tingyu_core::online::Resolver::new(
+            ctx,
+            Arc::new(tingyu_sources::Registry::with_sources(vec![src])),
+        ));
+        state.core_online = Some(Arc::new(core));
+        let st = Arc::new(state);
+        let token = crate::util::random_hex(16);
+        st.put_token(&token, "admin", 0);
+        let cookie = format!("music-token={token}");
+        (
+            H {
+                app: router_with_gate(st.clone()).with_state(st.clone()),
+                st,
+                dir,
+                cookie,
+            },
+            calls,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn put_lyric_test_track(
+        h: &H,
+        id: &str,
+        source: &str,
+        online_id: &str,
+        title: &str,
+        artist: &str,
+        lyric_path: &str,
+    ) {
+        let track = tingyu_core::model::Track {
+            id: id.to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            online_source: source.to_string(),
+            online_id: online_id.to_string(),
+            lyric_path: lyric_path.to_string(),
+            ..Default::default()
+        };
+        h.st.db.upsert_track(track);
+    }
+
+    /// 在线虚拟曲目（本地没有 .lrc）：按源内 id 精确取词，返回飞牛约定的
+    /// `{list:[{guid,content,isLRC,offset}], preferred}`。
+    #[tokio::test]
+    async fn lyric_list_online_track_uses_online_source_by_id() {
+        let (h, calls) = harness_with_fake_lyric(
+            "lyric-online-id",
+            Some("[00:01.00]晴天 - 在线歌词"),
+            Some("[00:09.00]不该走到按名兜底"),
+        )
+        .await;
+        put_lyric_test_track(&h, "on1001", "wy", "1001", "晴天", "周杰伦", "");
+
+        let v = h.get("/music/api/v1/lyric/list?trackGUID=on1001").await;
+        assert_eq!(code(&v), 0, "{v}");
+        assert_eq!(msg(&v), "ok", "{v}");
+        let list = data(&v)["list"].as_array().expect("list 应为数组");
+        assert_eq!(list.len(), 1, "应返回一条在线歌词：{v}");
+        assert_eq!(list[0]["guid"], "on1001");
+        assert_eq!(list[0]["content"], "[00:01.00]晴天 - 在线歌词");
+        assert_eq!(list[0]["isLRC"], true);
+        assert_eq!(list[0]["offset"], 0);
+        assert_eq!(data(&v)["preferred"], "on1001");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["lyric_by_id:1001".to_string()],
+            "有源内 id 时应优先按 id 取词，不走按名兜底"
+        );
+    }
+
+    /// 按 id 取词失败（或空）时，`Resolver::lyric_by_id` 自动回退按歌名 + 歌手搜索。
+    #[tokio::test]
+    async fn lyric_list_online_track_falls_back_to_name_search() {
+        let (h, calls) = harness_with_fake_lyric(
+            "lyric-online-name",
+            None,
+            Some("[00:02.00]按歌名搜到的歌词"),
+        )
+        .await;
+        put_lyric_test_track(&h, "on1002", "wy", "1002", "晴天", "周杰伦", "");
+
+        let v = h.get("/music/api/v1/lyric/list?trackGUID=on1002").await;
+        assert_eq!(code(&v), 0, "{v}");
+        let list = data(&v)["list"].as_array().expect("list 应为数组");
+        assert_eq!(list.len(), 1, "{v}");
+        assert_eq!(list[0]["guid"], "on1002");
+        assert_eq!(list[0]["content"], "[00:02.00]按歌名搜到的歌词");
+        assert_eq!(list[0]["isLRC"], true);
+        assert_eq!(data(&v)["preferred"], "on1002");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                "lyric_by_id:1002".to_string(),
+                "lyric:晴天:周杰伦".to_string(),
+            ],
+            "按 id 失败后应回退按歌名 + 歌手搜"
+        );
+    }
+
+    /// 本地已有歌词时优先用本地，不再请求在线源。
+    #[tokio::test]
+    async fn lyric_list_local_lyric_takes_priority_over_online() {
+        let (h, calls) = harness_with_fake_lyric(
+            "lyric-local-priority",
+            Some("[00:01.00]在线歌词"),
+            Some("[00:02.00]在线兜底"),
+        )
+        .await;
+        let local_path = h.dir.join("local.lrc");
+        std::fs::write(&local_path, "[00:01.00]本地歌词").expect("写本地歌词");
+        let local_path_text = local_path.to_string_lossy().into_owned();
+        put_lyric_test_track(
+            &h,
+            "on1003",
+            "wy",
+            "1003",
+            "晴天",
+            "周杰伦",
+            &local_path_text,
+        );
+
+        let v = h.get("/music/api/v1/lyric/list?trackGUID=on1003").await;
+        assert_eq!(code(&v), 0, "{v}");
+        let list = data(&v)["list"].as_array().expect("list 应为数组");
+        assert_eq!(list.len(), 1, "{v}");
+        assert_eq!(list[0]["content"], "[00:01.00]本地歌词");
+        assert!(calls.lock().unwrap().is_empty(), "本地已有歌词时不应再请求在线源");
+    }
+
+    /// 在线取词全失败 → 仍是 200 + 空列表；本地曲目没有歌词时也不误走在线搜索。
+    #[tokio::test]
+    async fn lyric_list_online_failure_is_empty_and_local_never_hits_online() {
+        let (h, calls) = harness_with_fake_lyric("lyric-online-fail", None, None).await;
+        put_lyric_test_track(&h, "on1004", "wy", "1004", "晴天", "周杰伦", "");
+
+        let v = h.get("/music/api/v1/lyric/list?trackGUID=on1004").await;
+        assert_eq!(code(&v), 0, "{v}");
+        assert_eq!(
+            data(&v)["list"].as_array().map(|a| a.len()),
+            Some(0),
+            "在线取词失败应退化成空列表：{v}"
+        );
+        assert_eq!(data(&v)["preferred"], "", "{v}");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                "lyric_by_id:1004".to_string(),
+                "lyric:晴天:周杰伦".to_string(),
+            ],
+            "两条在线路径都应尝试过"
+        );
+
+        put_lyric_test_track(&h, "local1005", "", "", "本地歌", "本地歌手", "");
+        let v2 = h.get("/music/api/v1/lyric/list?trackGUID=local1005").await;
+        assert_eq!(code(&v2), 0, "{v2}");
+        assert_eq!(
+            data(&v2)["list"].as_array().map(|a| a.len()),
+            Some(0),
+            "{v2}"
+        );
+        assert_eq!(calls.lock().unwrap().len(), 2, "本地曲目不应触发在线取词");
+    }
 }

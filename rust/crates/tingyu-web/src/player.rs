@@ -303,7 +303,7 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
                 FAILS.with(|c| c.set(0));
                 fail_toast(
                     me,
-                    format!("该曲目在当前网络环境下不可用（{src} 直链不可播），曲目已保留在队列中"),
+                    format!("该歌曲在当前网络环境下不可用（{src} 直链不可播），歌曲已保留在队列中"),
                     online_url,
                 );
                 let _ = a2.pause();
@@ -311,7 +311,7 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
             } else {
                 fail_toast(
                     me,
-                    format!("{src} 直链不可用，已跳到下一首（曲目保留在队列中）"),
+                    format!("{src} 直链不可用，已跳到下一首（歌曲保留在队列中）"),
                     online_url,
                 );
                 advance(me, true);

@@ -238,7 +238,7 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
                                         detail.get().map(|d| d.playlist.name).unwrap_or_default();
                                     s.confirm(
                                         "删除歌单",
-                                        &format!("确定删除歌单「{nm}」？曲目不会被删除。"),
+                                        &format!("确定删除歌单「{nm}」？歌曲不会被删除。"),
                                         "删除",
                                         true,
                                         move || playlists::remove(s, pid.clone(), String::new()),
@@ -265,7 +265,7 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
                                             .filter(|id| !have.contains(id) && seen.insert(id.clone()))
                                             .collect();
                                         if todo.is_empty() {
-                                            s.toast("歌单里的曲目都已收藏");
+                                            s.toast("歌单里的歌曲都已收藏");
                                             return;
                                         }
                                         let total = todo.len();

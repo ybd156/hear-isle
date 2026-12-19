@@ -390,7 +390,7 @@ pub fn Downloads() -> impl IntoView {
 
     view! {
         <div class="ty-page wb-m-dl">
-            <PageHead title="下载" sub="在线曲目下载队列与历史" />
+            <PageHead title="下载" sub="在线歌曲下载队列与历史" />
             <Show
                 when=move || {
                     let c = counts.get();
@@ -401,7 +401,7 @@ pub fn Downloads() -> impl IntoView {
             >
                 <p class="hint">
                     "还没有下载任务。到 " <a class="link" href="#/online">"在线搜索"</a>
-                    " 里点下载，或在曲目行点下载图标。"
+                    " 里点下载，或在歌曲行点下载图标。"
                 </p>
             </Show>
             <div class="wb-m-dl-bar">
@@ -573,7 +573,7 @@ pub fn Downloads() -> impl IntoView {
                     <table class="tracks wb-m-dl-table">
                         <thead>
                             <tr>
-                                <th class="col-name">"曲目"</th>
+                                <th class="col-name">"歌曲"</th>
                                 <th class="col-src">"来源"</th>
                                 <th class="col-size num">"大小"</th>
                                 <th class="col-time">"时间"</th>

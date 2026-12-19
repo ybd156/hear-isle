@@ -65,6 +65,9 @@ pub fn Appearance() -> impl IntoView {
             .map(|(i, c)| {
                 let id = c.id;
                 let shown = c.shown;
+                // `>=` 不能直接写在 view! 的属性里：宏会把 `>` 当成标签结束，
+                // 后面的 token 会漏成页面文本。移到外面闭包里。
+                let is_last = move || i + 1 >= cards.get().len();
                 view! {
                     <div class="ty-row">
                         <input
@@ -94,7 +97,7 @@ pub fn Appearance() -> impl IntoView {
                             <button
                                 class="icon-btn"
                                 title="下移"
-                                disabled=move || i + 1 >= cards.get().len()
+                                disabled=move || is_last()
                                 on:click=move |_| move_card(i, false)
                             >
                                 <Icon name="i-arrow-down" />

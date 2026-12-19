@@ -25,7 +25,7 @@ pub fn RailCard(album: Album) -> impl IntoView {
     let name_title = name.clone();
     let name_aria = name.clone();
     let sub = if album.artist.is_empty() {
-        "未知艺术家".to_string()
+        "未知歌手".to_string()
     } else {
         album.artist.clone()
     };
@@ -82,7 +82,7 @@ pub fn AlbumCard(album: Album, #[prop(optional)] pick: Option<CardPick>) -> impl
     let name_aria_link = name.clone();
     let name_aria_play = name.clone();
     let artist = if album.artist.is_empty() {
-        "未知艺术家".to_string()
+        "未知歌手".to_string()
     } else {
         album.artist.clone()
     };
@@ -201,7 +201,7 @@ pub fn ArtistCard(artist: Artist) -> impl IntoView {
                 <a
                     class="rail-cover"
                     href=href.clone()
-                    aria-label=format!("查看艺术家 {name_aria_link}")
+                    aria-label=format!("查看歌手 {name_aria_link}")
                 >
                     <Show
                         when=move || has_cover
@@ -215,8 +215,8 @@ pub fn ArtistCard(artist: Artist) -> impl IntoView {
                 <button
                     class="wb-l-play"
                     type="button"
-                    title="播放艺术家"
-                    aria-label=format!("播放艺术家 {name_aria_play}")
+                    title="播放歌手"
+                    aria-label=format!("播放歌手 {name_aria_play}")
                     on:click=move |ev| {
                         ev.prevent_default();
                         ev.stop_propagation();

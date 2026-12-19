@@ -555,7 +555,32 @@ fn disk_free(path: &Path) -> i64 {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn disk_free(path: &Path) -> i64 {
+    use std::ffi::{c_char, c_int, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    // `struct statvfs` 在 Linux / macOS 上开头都是：
+    //   unsigned long f_bsize, f_frsize;
+    //   fsblkcnt_t f_blocks, f_bfree, f_bavail; ...
+    // 只取前 5 个字段；用足够大的定长缓冲接收，避免手写各平台尾部字段。
+    extern "C" {
+        fn statvfs(path: *const c_char, buf: *mut u64) -> c_int;
+    }
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return 0;
+    };
+    let mut buf = [0u64; 32];
+    let rc = unsafe { statvfs(cpath.as_ptr(), buf.as_mut_ptr()) };
+    if rc != 0 {
+        return 0;
+    }
+    let block_size = if buf[1] > 0 { buf[1] } else { buf[0] };
+    let free = (buf[4] as u128).saturating_mul(block_size as u128);
+    free.min(i64::MAX as u128) as i64
+}
+
+#[cfg(not(any(windows, unix)))]
 fn disk_free(_path: &Path) -> i64 {
     0
 }
@@ -567,35 +592,57 @@ struct DirStat {
     newest: i64,
 }
 
-fn stat_dir(dir: &Path) -> DirStat {
+/// 递归收集目录下所有普通文件（不跟随目录符号链接的层级过深场景；缓存目录最大 4 层）。
+fn collect_files(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(SystemTime, u64, PathBuf)>,
+) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_dir() {
+            collect_files(&e.path(), depth - 1, out);
+        } else if ft.is_file() {
+            let Ok(md) = e.metadata() else { continue };
+            out.push((
+                md.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                md.len(),
+                e.path(),
+            ));
+        }
+    }
+}
+
+fn stat_dirs(dirs: &[PathBuf]) -> DirStat {
     let mut st = DirStat {
         files: 0,
         bytes: 0,
         oldest: 0,
         newest: 0,
     };
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return st;
-    };
-    for e in rd.flatten() {
-        let Ok(md) = e.metadata() else { continue };
-        if !md.is_file() {
-            continue;
-        }
+    let mut files = Vec::new();
+    for dir in dirs {
+        collect_files(dir, 4, &mut files);
+    }
+    for (mtime, len, _path) in files {
         st.files += 1;
-        st.bytes += md.len() as i64;
-        let mtime = md
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        st.bytes += len as i64;
+        let secs = mtime
+            .duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        if mtime > 0 {
-            if st.oldest == 0 || mtime < st.oldest {
-                st.oldest = mtime;
+        if secs > 0 {
+            if st.oldest == 0 || secs < st.oldest {
+                st.oldest = secs;
             }
-            if mtime > st.newest {
-                st.newest = mtime;
+            if secs > st.newest {
+                st.newest = secs;
             }
         }
     }
@@ -604,21 +651,17 @@ fn stat_dir(dir: &Path) -> DirStat {
 
 /// 按「先删超过 min_age 的，再按最旧优先压到 max_bytes 以内」清理目录。
 fn prune_dir(dir: &Path, max_bytes: i64, min_age: Duration) -> (usize, i64) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return (0, 0);
-    };
+    prune_dirs(std::slice::from_ref(&dir.to_path_buf()), max_bytes, min_age)
+}
+
+/// 跨多个目录统一统计总量并清理（淘汰顺序与单目录一致）。
+fn prune_dirs(dirs: &[PathBuf], max_bytes: i64, min_age: Duration) -> (usize, i64) {
     let now = SystemTime::now();
     let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
-    let mut total: i64 = 0;
-    for e in rd.flatten() {
-        let Ok(md) = e.metadata() else { continue };
-        if !md.is_file() {
-            continue;
-        }
-        let mtime = md.modified().unwrap_or(now);
-        total += md.len() as i64;
-        files.push((mtime, md.len(), e.path()));
+    for dir in dirs {
+        collect_files(dir, 4, &mut files);
     }
+    let mut total: i64 = files.iter().map(|(_, len, _)| *len as i64).sum();
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let mut removed = 0usize;
     let mut freed = 0i64;
@@ -655,6 +698,19 @@ fn tee_dir(st: &crate::state::AppState) -> PathBuf {
     st.data_dir().join("tee")
 }
 
+/// 统计 / 清理覆盖的真实图片缓存目录：
+/// - `<data>/covers`（含 `.thumbs/` 缩略图，递归统计）
+/// - `<data>/remote-cache`（外链封面服务端缓存 `.rc` 文件）
+/// - `<data>/imgcache`（旧版/兼容布局的图片缓存，存在才计）
+fn cache_dirs(st: &crate::state::AppState) -> Vec<PathBuf> {
+    let data = st.data_dir();
+    vec![
+        st.covers_dir(),
+        data.join(crate::api::media_api::REMOTE_CACHE_DIR),
+        data.join("imgcache"),
+    ]
+}
+
 pub async fn cache_stats(
     State(st): State<St>,
     headers: HeaderMap,
@@ -662,8 +718,8 @@ pub async fn cache_stats(
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     auth(&st, &headers, &method, &q)?;
-    let dir = st.covers_dir();
-    let s = stat_dir(&dir);
+    let dirs = cache_dirs(&st);
+    let s = stat_dirs(&dirs);
     let free = disk_free(st.data_dir());
     Ok(ok(json!({
         "cover": {
@@ -707,8 +763,8 @@ pub async fn cache_prune(
     if b.min_age_min <= 0 {
         b.min_age_min = 30;
     }
-    let (removed, freed) = prune_dir(
-        &st.covers_dir(),
+    let (removed, freed) = prune_dirs(
+        &cache_dirs(&st),
         b.max_mb.saturating_mul(1 << 20),
         Duration::from_secs((b.min_age_min as u64).saturating_mul(60)),
     );
@@ -873,4 +929,91 @@ pub async fn metrics(
 /// 避免 handler 签名各处不一致（Go 版没有这个查询参数）。
 pub fn _unused_addr(q: &HashMap<String, String>) -> String {
     q_trim(q, "addr")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        p.push(format!("tingyu-cache-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&p).expect("建临时目录");
+        p
+    }
+
+    /// 统计必须覆盖 covers 顶层、covers/.thumbs 缩略图、remote-cache 的 .rc 与 imgcache。
+    #[test]
+    fn cache_stats_include_thumb_and_remote_cache() {
+        let data = temp_dir("stats");
+        let covers = data.join("covers");
+        let thumbs = covers.join(".thumbs");
+        let remote = data.join(crate::api::media_api::REMOTE_CACHE_DIR);
+        let imgcache = data.join("imgcache");
+        std::fs::create_dir_all(&thumbs).unwrap();
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::create_dir_all(&imgcache).unwrap();
+
+        std::fs::write(covers.join("v3abc.jpg"), vec![1u8; 10]).unwrap();
+        std::fs::write(thumbs.join("v3abc@160.jpg"), vec![2u8; 20]).unwrap();
+        std::fs::write(remote.join("deadbeef.rc"), vec![3u8; 30]).unwrap();
+        std::fs::write(imgcache.join("legacy.bin"), vec![4u8; 40]).unwrap();
+
+        let dirs = vec![covers.clone(), remote.clone(), imgcache.clone()];
+        let st = stat_dirs(&dirs);
+        assert_eq!(st.files, 4, "4 个真实缓存文件都要计入");
+        assert_eq!(st.bytes, 100);
+        assert!(st.newest > 0, "mtime 应被记录");
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// 清理要跨目录统一执行：covers / .thumbs / remote-cache 中过期或超限的文件都被删掉。
+    #[test]
+    fn cache_prune_cleans_thumb_and_remote_cache() {
+        let data = temp_dir("prune");
+        let covers = data.join("covers");
+        let thumbs = covers.join(".thumbs");
+        let remote = data.join(crate::api::media_api::REMOTE_CACHE_DIR);
+        std::fs::create_dir_all(&thumbs).unwrap();
+        std::fs::create_dir_all(&remote).unwrap();
+
+        // min_age = 0 时刚写入的文件也会过期（now > mtime），应全部清理。
+        std::fs::write(covers.join("v3a.jpg"), vec![1u8; 5]).unwrap();
+        std::fs::write(thumbs.join("v3a@160.jpg"), vec![2u8; 7]).unwrap();
+        std::fs::write(remote.join("abc.rc"), vec![3u8; 11]).unwrap();
+
+        let dirs = vec![covers.clone(), remote.clone()];
+        let (removed, freed) = prune_dirs(&dirs, 1 << 20, Duration::from_secs(0));
+        assert_eq!(removed, 3);
+        assert_eq!(freed, 23);
+        assert!(!covers.join("v3a.jpg").exists());
+        assert!(!thumbs.join("v3a@160.jpg").exists());
+        assert!(!remote.join("abc.rc").exists());
+
+        // 未过期但总量超过 max_bytes：按最旧优先压到上限以内（这里上限 0 全删）。
+        std::fs::write(covers.join("v3b.jpg"), vec![1u8; 5]).unwrap();
+        std::fs::write(remote.join("def.rc"), vec![2u8; 9]).unwrap();
+        let (removed, freed) = prune_dirs(&dirs, 0, Duration::from_secs(3600));
+        assert_eq!(removed, 2);
+        assert_eq!(freed, 14);
+        assert!(!covers.join("v3b.jpg").exists());
+        assert!(!remote.join("def.rc").exists());
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Linux 分支必须返回真实可用空间（旧实现恒为 0）。
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn disk_free_reports_positive_space() {
+        let dir = temp_dir("free");
+        let free = disk_free(&dir);
+        assert!(free > 0, "临时目录所在分区应有可用空间，实际 {free}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

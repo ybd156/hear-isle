@@ -516,7 +516,7 @@ fn all_ips_public(ips: &[IpAddr]) -> bool {
 // SHA-1 做键，文件头记录过期时间与 MIME；TTL 7 天，总容量 128 MiB，超出按
 // mtime 淘汰最旧条目。失败/非位图/SVG/超大响应都不写缓存。
 
-const REMOTE_CACHE_DIR: &str = "remote-cache";
+pub(crate) const REMOTE_CACHE_DIR: &str = "remote-cache";
 const REMOTE_CACHE_TTL_SECS: i64 = 7 * 24 * 3600;
 const REMOTE_CACHE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const REMOTE_CACHE_MAX_IMAGE_BYTES: usize = 12 * 1024 * 1024;

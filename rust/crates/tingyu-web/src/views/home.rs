@@ -47,7 +47,7 @@ fn play_stat(it: StatItem, s: crate::state::Store) {
 /// 统计表格的一行：28px 小封面（可选）+ 曲名 / 艺术家 / 播放次数，整行点击即播。
 fn stat_row(it: StatItem, s: crate::state::Store) -> impl IntoView {
     let title = if it.title.is_empty() {
-        "未知曲目".to_string()
+        "未知歌曲".to_string()
     } else {
         it.title.clone()
     };
@@ -191,16 +191,11 @@ fn StatTable(items: RwSignal<Vec<StatItem>>, #[prop(into)] label: String) -> imp
     let s = store();
     view! {
         <div class="tracks-wrap wb-h-wrap">
-            <table class="tracks wb-h-table" aria-label=label>
-                <colgroup>
-                    <col class="wb-h-col-title" />
-                    <col class="wb-h-col-artist" />
-                    <col class="wb-h-col-plays" />
-                </colgroup>
+            <table class="tracks wb-h-table wb-h-table-stat" aria-label=label>
                 <thead>
                     <tr>
                         <th class="wb-h-c-title">"曲名"</th>
-                        <th class="wb-h-c-artist">"艺术家"</th>
+                        <th class="wb-h-c-artist">"歌手"</th>
                         <th class="num wb-h-c-plays">"播放次数"</th>
                     </tr>
                 </thead>
@@ -232,17 +227,11 @@ fn ContTable(list: RwSignal<Vec<Track>>) -> impl IntoView {
     };
     view! {
         <div class="tracks-wrap wb-h-wrap">
-            <table class="tracks wb-h-table" aria-label="继续听">
-                <colgroup>
-                    <col class="wb-h-col-title" />
-                    <col class="wb-h-col-artist" />
-                    <col class="wb-h-col-album" />
-                    <col class="wb-h-col-dur" />
-                </colgroup>
+            <table class="tracks wb-h-table wb-h-table-cont" aria-label="继续听">
                 <thead>
                     <tr>
                         <th class="wb-h-c-title">"曲名"</th>
-                        <th class="wb-h-c-artist">"艺术家"</th>
+                        <th class="wb-h-c-artist">"歌手"</th>
                         <th class="wb-h-c-album">"专辑"</th>
                         <th class="num wb-h-c-dur">"时长"</th>
                     </tr>
@@ -415,7 +404,7 @@ pub fn Home() -> impl IntoView {
                         } else {
                             view! {
                                 <NextStep
-                                    hint="还没有收藏，在曲目表里点右侧的心形"
+                                    hint="还没有收藏，在歌曲表里点右侧的心形"
                                     label="去曲库逛逛"
                                     icon="i-heart"
                                     href="#/tracks"
@@ -453,7 +442,7 @@ pub fn Home() -> impl IntoView {
                         on:click=move |_| navigate("#/tracks")
                     >
                         <Icon name="i-music" />
-                        "全部曲目"
+                        "全部歌曲"
                     </button>
                     <button
                         class="ty-btn ghost"
@@ -461,7 +450,7 @@ pub fn Home() -> impl IntoView {
                         on:click=move |_| navigate("#/artists")
                     >
                         <Icon name="i-artist" />
-                        "艺术家"
+                        "歌手"
                     </button>
                 </div>
             </section>
@@ -487,7 +476,7 @@ pub fn Home() -> impl IntoView {
         <div class="ty-page ty-home wb-home">
             <header class="ty-page-head">
                 <h1>"资料库"</h1>
-                <p class="sub">"曲目、专辑与播放统计的本地总览"</p>
+                <p class="sub">"歌曲、专辑与播放统计的本地总览"</p>
                 <div class="ty-actions">
                     <button
                         class="ty-btn"
@@ -495,7 +484,7 @@ pub fn Home() -> impl IntoView {
                         on:click=move |_| navigate("#/tracks")
                     >
                         <Icon name="i-music" />
-                        "全部曲目"
+                        "全部歌曲"
                     </button>
                     <button
                         class="ty-btn primary"
@@ -513,7 +502,7 @@ pub fn Home() -> impl IntoView {
             <section class="ty-stat-row" aria-label="曲库统计">
                 <div class="ty-stat">
                     <span class="num">{move || stats.get().tracks}</span>
-                    <span class="lbl">"曲目"</span>
+                    <span class="lbl">"歌曲"</span>
                 </div>
                 <div class="ty-stat">
                     <span class="num">{move || stats.get().albums}</span>
@@ -521,7 +510,7 @@ pub fn Home() -> impl IntoView {
                 </div>
                 <div class="ty-stat">
                     <span class="num">{move || stats.get().artists}</span>
-                    <span class="lbl">"艺术家"</span>
+                    <span class="lbl">"歌手"</span>
                 </div>
                 <div class="ty-stat">
                     <span class="num">{move || cont.get().len()}</span>
@@ -656,7 +645,7 @@ pub fn Home() -> impl IntoView {
                                                 <span class="num">{fmt_uptime(m.uptime_sec)}</span>
                                             </div>
                                             <div class="wb-h-metric">
-                                                <span class="lbl">"曲目"</span>
+                                                <span class="lbl">"歌曲"</span>
                                                 <span class="num">{m.tracks}</span>
                                             </div>
                                             <div class="wb-h-metric">

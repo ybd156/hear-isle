@@ -36,8 +36,8 @@ use crate::views;
 const NAV_LIB: &[(&str, &str, &str, bool)] = &[
     ("#/home", "i-home", "首页", false),
     ("#/albums", "i-album", "专辑", false),
-    ("#/artists", "i-artist", "艺术家", false),
-    ("#/tracks", "i-music", "曲目", false),
+    ("#/artists", "i-artist", "歌手", false),
+    ("#/tracks", "i-music", "歌曲", false),
     ("#/favorites", "i-heart", "收藏", false),
     ("#/playlists", "i-queue", "歌单", false),
     ("#/history", "i-history", "最近播放", false),
@@ -45,7 +45,10 @@ const NAV_LIB: &[(&str, &str, &str, bool)] = &[
 ];
 
 /// 在线分组导航项
-const NAV_ONLINE: &[(&str, &str, &str, bool)] = &[("#/online", "i-cloud", "在线", false)];
+const NAV_ONLINE: &[(&str, &str, &str, bool)] = &[
+    ("#/online", "i-cloud", "在线", false),
+    ("#/charts", "i-sparkle", "榜单", false),
+];
 
 /// 管理分组导航项（仅管理员段可见）
 const NAV_ADMIN: &[(&str, &str, &str, bool)] = &[
@@ -210,20 +213,21 @@ fn crumb(r: &Route) -> (&'static str, String) {
         Route::Now => ("播放", "正在播放".into()),
         Route::Albums => ("资料库", "专辑".into()),
         Route::AlbumsRecent => ("资料库", "最近添加".into()),
-        Route::Artists => ("资料库", "艺术家".into()),
+        Route::Artists => ("资料库", "歌手".into()),
         Route::Genres => ("资料库", "风格".into()),
-        Route::Tracks => ("资料库", "曲目".into()),
+        Route::Tracks => ("资料库", "歌曲".into()),
         Route::Favorites => ("资料库", "收藏".into()),
         Route::History => ("资料库", "最近播放".into()),
         Route::Folders { .. } => ("资料库", "文件夹".into()),
         Route::Scrape => ("管理", "刮削".into()),
         Route::Online => ("在线", "搜索".into()),
+        Route::Charts => ("在线", "榜单".into()),
         Route::OnlinePlaylist { .. } => ("在线", "歌单".into()),
         Route::Settings(_) => ("管理", "设置".into()),
         Route::Downloads => ("管理", "下载".into()),
         Route::Logs => ("管理", "日志".into()),
         Route::Album(_) => ("资料库", "专辑".into()),
-        Route::Artist(_) => ("资料库", "艺术家".into()),
+        Route::Artist(_) => ("资料库", "歌手".into()),
         Route::Playlists => ("资料库", "歌单".into()),
         Route::Playlist(_) => ("资料库", "歌单".into()),
         Route::Search(_) => ("资料库", "搜索".into()),
@@ -603,8 +607,8 @@ fn SearchBox() -> impl IntoView {
             <Icon name="i-search" />
             <input
                 type="search"
-                placeholder="搜索曲目 / 专辑 / 艺术家"
-                aria-label="搜索曲目、专辑或艺术家"
+                placeholder="搜索歌曲 / 专辑 / 歌手"
+                aria-label="搜索歌曲、专辑或歌手"
                 prop:value=move || q.get()
                 on:input=move |ev| q.set(event_target_value(&ev))
                 on:focus=move |_| {
@@ -711,6 +715,7 @@ fn Router(s: Store) -> impl IntoView {
             Route::Playlist(id) => view! { <views::playlist::PlaylistPage id=id /> }.into_any(),
             Route::Search(q) => view! { <views::search::SearchPage q=q /> }.into_any(),
             Route::Online => view! { <views::online::Online /> }.into_any(),
+            Route::Charts => view! { <views::charts::ChartsPage /> }.into_any(),
             Route::OnlinePlaylist { source, id } => {
                 view! { <views::online::OnlinePlaylistPage source=source id=id /> }.into_any()
             }

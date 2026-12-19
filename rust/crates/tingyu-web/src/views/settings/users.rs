@@ -207,7 +207,7 @@ pub fn Users() -> impl IntoView {
                 } else if is_pl {
                     "歌单".to_string()
                 } else {
-                    "曲目".to_string()
+                    "歌曲".to_string()
                 };
                 let subtitle = if !it.subtitle.is_empty() {
                     it.subtitle.clone()
@@ -216,7 +216,7 @@ pub fn Users() -> impl IntoView {
                 } else if it.track_ids.is_empty() {
                     String::new()
                 } else {
-                    format!("{} 个曲目 id", it.track_ids.len())
+                    format!("{} 个歌曲 id", it.track_ids.len())
                 };
                 let title = if !it.title.is_empty() {
                     it.title.clone()
@@ -354,7 +354,7 @@ pub fn Users() -> impl IntoView {
                     >
                         <option value="album">"专辑"</option>
                         <option value="playlist">"歌单"</option>
-                        <option value="artist">"艺术家"</option>
+                        <option value="artist">"歌手"</option>
                     </select>
                 </div>
                 <div class="ty-field">

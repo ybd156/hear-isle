@@ -121,6 +121,18 @@
   padding: 10px 12px;
 }
 
+/* `.ty-card`（workbench.css 后加载）把方向设成 column，.oas-dl 本身没写方向时会
+   继承成纵向排列；上面的 hint 又有 `flex: 1 1 220px`，在纵向里变成 220px+ 的
+   高度基准，整块面板被撑出 ~540px 空白。这里用更高优先级把方向钉回横向。 */
+.oas .oas-dl.ty-card {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px 16px;
+  padding: 10px 12px;
+}
+
 .oas .oas-dl-f {
   display: flex;
   flex-direction: column;
@@ -168,6 +180,47 @@
   margin-left: auto;
   font-size: 12px;
   flex: 0 0 auto;
+}
+
+.oas .oas-strip-hint {
+  flex: 1 1 100%;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--content-secondary);
+}
+
+.oas .oas-kept {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px dashed var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-raised);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--content-secondary);
+}
+
+/* ---- 榜单独立页（#/charts） ---- */
+.charts-page .charts-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 8px;
+}
+
+.charts-page .charts-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.charts-page .charts-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--content);
 }
 
 /* ---- 阶段容器 ---- */

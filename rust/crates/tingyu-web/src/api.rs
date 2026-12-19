@@ -1267,7 +1267,7 @@ pub async fn track(id: &str) -> Result<Track, String> {
     // 会因为每个字段都有 default 而「成功」返回一个空 id 的曲目（persist.rs 踩过这个坑）。
     let w: TrackWrap = get(&format!("/api/track/{}", crate::util::enc(id))).await?;
     if w.track.id.is_empty() {
-        return Err("曲目不存在".to_string());
+        return Err("歌曲不存在".to_string());
     }
     Ok(w.track)
 }

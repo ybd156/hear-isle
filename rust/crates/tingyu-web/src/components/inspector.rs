@@ -31,7 +31,7 @@ pub fn Inspector() -> impl IntoView {
             .map(|t| {
                 let v = t.title.trim();
                 if v.is_empty() {
-                    "未知曲目".to_string()
+                    "未知歌曲".to_string()
                 } else {
                     v.to_string()
                 }
@@ -223,7 +223,7 @@ pub fn Inspector() -> impl IntoView {
                         class="insp-act"
                         class:on=is_fav
                         aria-pressed=move || if is_fav() { "true" } else { "false" }
-                        title="收藏当前曲目"
+                        title="收藏当前歌曲"
                         on:click=on_fav
                     >
                         <span class="ico" class:hidden=move || !is_fav()><Icon name="i-heart-fill" /></span>
@@ -331,7 +331,7 @@ fn local_kv(t: &Track) -> Vec<KvRow> {
         } else {
             format!("{:02}", t.track_no)
         };
-        rows.push(("曲目号", no, false));
+        rows.push(("音轨号", no, false));
     }
     if t.year > 0 {
         rows.push(("年份", t.year.to_string(), false));

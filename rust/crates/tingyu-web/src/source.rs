@@ -138,7 +138,7 @@ pub fn tried_text(list: &[String]) -> String {
 
 /// 全失败时的解释：说清「不可用」「试过哪些源」「服务端给的原因」。
 pub fn unavailable_message(err: &str, tried: &[String]) -> String {
-    let mut m = String::from("该曲目在当前网络环境下不可用");
+    let mut m = String::from("该歌曲在当前网络环境下不可用");
     if !tried.is_empty() {
         m.push_str(&format!("（已尝试：{}）", tried_text(tried)));
     }

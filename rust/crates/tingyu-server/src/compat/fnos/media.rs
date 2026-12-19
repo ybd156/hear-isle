@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -16,8 +17,63 @@ use tingyu_core::media::cover;
 
 use super::view::strip_cover_prefix;
 use super::{envelope, require};
+use crate::domain::playback::LyricDoc;
 use crate::domain::sharing::parse_multipart;
 use crate::state::AppState;
+
+/// 在线取词的总预算：按 id 精确取词失败后 `Resolver::lyric_by_id` 会自动用
+/// 「歌名 + 歌手」兜底，两步共用这一份额度，避免飞牛客户端长时间转圈。
+const ONLINE_LYRIC_BUDGET: Duration = Duration::from_secs(20);
+
+/// 在线曲目取词：只对带在线源标记的曲目生效；任何失败都退化成「没有歌词」，
+/// 不影响 `lyric/list` 的正常信封响应。
+async fn online_lyric(st: &AppState, track: &tingyu_core::model::Track) -> Option<String> {
+    let source = track.online_source.trim();
+    if source.is_empty() {
+        return None;
+    }
+    let core = st.core_online.as_ref()?;
+    let id = track.online_id.trim();
+    let name = track.title.trim();
+    let singer = track.artist.trim();
+    if id.is_empty() && name.is_empty() {
+        return None;
+    }
+    let budget = tingyu_core::online::Budget::new(ONLINE_LYRIC_BUDGET);
+    let result = if id.is_empty() {
+        // 没有源内 id：直接按歌名 + 歌手搜。
+        core.resolver.lyric(source, name, singer, &budget).await
+    } else {
+        // `Resolver::lyric_by_id` 内部已含兜底：按 id 取不到（报错或空串）会
+        // 自己回退到 `lyric(source, name, singer, budget)`。
+        core.resolver
+            .lyric_by_id(source, id, name, singer, &budget)
+            .await
+    };
+    match result {
+        Ok(text) if !text.trim().is_empty() => Some(text),
+        Ok(_) => None,
+        Err(e) => {
+            tracing::debug!(source, id, error = %e, "飞牛歌词：在线取词失败，返回空歌词");
+            None
+        }
+    }
+}
+
+/// 歌词列表：本地文件优先；本地没有时，在线曲目回退到真实在线源取词。
+async fn lyric_docs(st: &AppState, track: &tingyu_core::model::Track) -> Vec<LyricDoc> {
+    let mut docs = st.play.lyric_list(track).await;
+    if docs.is_empty() {
+        if let Some(text) = online_lyric(st, track).await {
+            docs.push(LyricDoc {
+                lyric: text,
+                preferred: true,
+                source: "online".to_string(),
+            });
+        }
+    }
+    docs
+}
 
 /// `GET /lyric/list?trackGUID=` —— `{list:[Lyric], preferred}`。
 pub async fn lyric_list(
@@ -32,7 +88,7 @@ pub async fn lyric_list(
     let Some(track) = st.lib.track(guid.trim()) else {
         return envelope::fail(envelope::CODE_NOT_FOUND, "track not found");
     };
-    let docs = st.play.lyric_list(&track).await;
+    let docs = lyric_docs(&st, &track).await;
     let v = super::view::View::new(&st, &who.user);
     let mut list: Vec<Value> = Vec::new();
     let mut preferred = String::new();

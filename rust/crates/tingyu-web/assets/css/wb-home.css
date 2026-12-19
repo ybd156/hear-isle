@@ -4,7 +4,8 @@
  * .tracks / .tracks-wrap / .grid-cards / .card / .ty-btn / .empty / .sk-list）一律走
  * workbench.css，这里只写首页专属排版：
  *   - .wb-h-pair   最近播放 / 最常听 两列并排网格（窄屏单列）
- *   - .wb-h-table  首页紧凑表格（固定列宽、行可点、28px 小封面）
+ *   - .wb-h-table  首页紧凑表格（行可点、28px 小封面；列轨道由 grid-template-columns 决定）
+ *   - .wb-h-table-stat / .wb-h-table-cont  首页统计表 / 继续听表各自的列轨道
  *   - .wb-h-empty  紧凑空态（带可点下一步）
  *   - .wb-h-metrics 管理员系统状态折叠面板
  */
@@ -36,24 +37,17 @@
     table-layout: fixed;
 }
 
-.ty-shell .wb-h-table col.wb-h-col-title {
-    width: auto;
+/* ios.css 把 .tracks 行改成 display:grid（默认 5 列轨道），colgroup 在 grid 行上无效。
+   首页表格只有 3 / 4 列，必须用更高优先级的选择器给行指定各自轨道，否则首列会落进
+   52px 的默认列，歌名只剩 4 个字。 */
+.ty-shell .wb-h-table.wb-h-table-stat thead tr,
+.ty-shell .wb-h-table.wb-h-table-stat tbody tr {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 30%) 64px;
 }
 
-.ty-shell .wb-h-table col.wb-h-col-artist {
-    width: 32%;
-}
-
-.ty-shell .wb-h-table col.wb-h-col-album {
-    width: 28%;
-}
-
-.ty-shell .wb-h-table col.wb-h-col-plays {
-    width: 78px;
-}
-
-.ty-shell .wb-h-table col.wb-h-col-dur {
-    width: 64px;
+.ty-shell .wb-h-table.wb-h-table-cont thead tr,
+.ty-shell .wb-h-table.wb-h-table-cont tbody tr {
+    grid-template-columns: minmax(0, 2.2fr) minmax(0, 1.1fr) minmax(0, 1.3fr) 56px;
 }
 
 /* 小封面 28px（基础 .row-cover 为 24px，首页表格行高允许放到 28px） */
@@ -248,22 +242,6 @@
 }
 
 @media (max-width: 640px) {
-    .ty-shell .wb-h-table col.wb-h-col-artist {
-        width: 34%;
-    }
-
-    .ty-shell .wb-h-table col.wb-h-col-album {
-        width: 30%;
-    }
-
-    .ty-shell .wb-h-table col.wb-h-col-plays {
-        width: 66px;
-    }
-
-    .ty-shell .wb-h-table col.wb-h-col-dur {
-        width: 52px;
-    }
-
     .ty-shell .wb-h-metrics-grid {
         grid-template-columns: repeat(2, minmax(0, 1fr));
     }

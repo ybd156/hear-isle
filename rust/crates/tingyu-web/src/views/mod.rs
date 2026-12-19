@@ -2,6 +2,7 @@
 
 pub mod album;
 pub mod artist;
+pub mod charts;
 pub mod downloads;
 pub mod home;
 pub mod library;

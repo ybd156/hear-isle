@@ -44,7 +44,7 @@ pub fn ArtistPage(#[prop(into)] id: String) -> impl IntoView {
         detail
             .get()
             .map(|d| d.artist.name)
-            .unwrap_or_else(|| "艺术家".into())
+            .unwrap_or_else(|| "歌手".into())
     };
     let meta = move || match detail.get() {
         Some(d) => {
@@ -52,7 +52,7 @@ pub fn ArtistPage(#[prop(into)] id: String) -> impl IntoView {
             let mut parts: Vec<AnyView> = Vec::new();
             parts.push(view! { <span>{format!("{} 张专辑", a.album_count)}</span> }.into_any());
             parts.push(
-                view! { <span>{format!("{} 首曲目", a.track_count)}</span> }.into_any(),
+                view! { <span>{format!("{} 首歌曲", a.track_count)}</span> }.into_any(),
             );
             if !a.cover_key.is_empty() {
                 // cover_key 只用于拼封面地址，元数据行不直接展示它。
@@ -82,14 +82,14 @@ pub fn ArtistPage(#[prop(into)] id: String) -> impl IntoView {
     let track_count = Signal::derive(move || tracks.get().len());
     let has_detail_sig = Signal::derive(move || if has_detail() { 1 } else { 0 });
     let retry = Callback::new(move |_| s.reload.update(|n| *n += 1));
-    let vs = state_view::derive_state(loading, err, has_detail_sig, "没有找到这位艺术家", retry);
+    let vs = state_view::derive_state(loading, err, has_detail_sig, "没有找到这位歌手", retry);
 
     view! {
         <div class="ty-page">
             <div class="wb-l-crumbs">
                 <a class="wb-l-back" href="#/artists">
                     <Icon name="i-arrow-left" />
-                    <span>"艺术家"</span>
+                    <span>"歌手"</span>
                 </a>
             </div>
             <StateView state=vs rows=6 />
@@ -104,7 +104,7 @@ pub fn ArtistPage(#[prop(into)] id: String) -> impl IntoView {
                         </Show>
                     </div>
                     <div class="wb-l-hero-body">
-                        <p class="wb-l-eyebrow">"艺术家"</p>
+                        <p class="wb-l-eyebrow">"歌手"</p>
                         <h1>{name}</h1>
                         <p class="wb-l-meta">{meta}</p>
                         <div class="wb-l-hero-actions">
@@ -132,12 +132,12 @@ pub fn ArtistPage(#[prop(into)] id: String) -> impl IntoView {
                 </Show>
                 <section class="ty-sec">
                     <div class="ty-sec-head">
-                        <h2>"曲目"</h2>
+                        <h2>"歌曲"</h2>
                         <span class="wb-l-count">{move || format!("{} 首", track_count.get())}</span>
                     </div>
                     <Show
                         when=move || { track_count.get() > 0 }
-                        fallback=|| view! { <Empty text="没有曲目" /> }
+                        fallback=|| view! { <Empty text="没有歌曲" /> }
                     >
                         <TrackTable tracks=tracks />
                     </Show>
