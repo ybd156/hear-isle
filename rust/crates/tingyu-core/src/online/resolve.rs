@@ -404,13 +404,11 @@ impl Resolver {
         if budget.remaining() <= MIN_WAVE_BUDGET {
             return Err(OnlineError::budget("预算用完，无法跨源兜底"));
         }
-        let keyword = if req.singer.trim().is_empty() {
-            name.to_string()
-        } else {
-            format!("{} {}", name, req.singer.trim())
-        };
+        // 只按歌名搜：带上歌手会把「别的歌手唱的原曲」筛掉（原唱往往不是点歌的
+        // 这位），候选交给 cross_match_score 按标题/歌手/版本综合排。
+        let keyword = name.to_string();
         let sreq = SearchRequest::new(&keyword)
-            .with_limit(12)
+            .with_limit(24)
             .with_quality(&req.quality);
         let cap = budget.remaining().min(CROSS_SEARCH_BUDGET);
         let outcome = match tokio::time::timeout(
@@ -836,6 +834,10 @@ fn cross_match_score(item: &Item, name: &str, singer: &str) -> Option<f64> {
     }
     let cand = matching::Candidate::new(item.clone());
     let mut score = matching::score_inner(&cand, &nq, MatchMode::Smart).unwrap_or(0.0);
+    // 标题一字不差（不带任何括号注释）比「主干相同」更贴近原曲。
+    if nt == nq {
+        score += 0.15;
+    }
     let ns = matching::norm_match(singer);
     if !ns.is_empty() {
         let cs = matching::norm_match(&item.singer);
@@ -868,7 +870,8 @@ fn is_variant_name(name: &str) -> bool {
         "dj", "remix", "伴奏", "纯音乐", "现场", "live", "翻唱", "cover", "加速", "降速",
         "降调", "升调", "慢摇", "铃声",
     ];
-    WORDS.iter().any(|w| n.contains(w))
+    // 「…版」（戏曲版 / 女声版 / Live版 / 钢琴版…）同样是另一个版本。
+    n.contains('版') || WORDS.iter().any(|w| n.contains(w))
 }
 
 #[cfg(test)]
