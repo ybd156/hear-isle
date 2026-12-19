@@ -275,6 +275,18 @@ impl Db {
         inner.by_id.get(id).map(|&i| inner.data.tracks[i].clone())
     }
 
+    /// 按 id 列表取曲目：保序、忽略不存在的 id、重复 id 各自返回。
+    ///
+    /// 直接走 `by_id` 索引，一次读锁内只 clone 命中的那几首。旧做法每次把
+    /// 整库 `tracks()` clone 出来再建一份 `HashMap<String, Track>`，歌单/历史/
+    /// 收藏一刷新就是整库复制（5000 首库上每次十几毫秒）。
+    pub fn tracks_by_ids(&self, ids: &[String]) -> Vec<Track> {
+        let inner = self.read();
+        ids.iter()
+            .filter_map(|id| inner.by_id.get(id).map(|&i| inner.data.tracks[i].clone()))
+            .collect()
+    }
+
     pub fn tracks(&self) -> Vec<Track> {
         self.read().data.tracks.clone()
     }
@@ -1219,6 +1231,25 @@ mod tests {
         assert_eq!(s.artists.len(), 1);
         assert_eq!(s.albums[0].track_count, 1);
         assert_eq!(s.tracks[0].album_id, s.albums[0].id);
+    }
+
+    /// 按 id 批量取：保序、丢缺失、重复 id 保留，且只 clone 命中项。
+    #[test]
+    fn tracks_by_ids_keeps_order_skips_missing_and_duplicates() {
+        let dir = tmpdir("tracks-by-ids");
+        let db = Db::open(&dir).unwrap();
+        db.upsert_track(track("a", "艺人", "专辑", "甲", 100));
+        db.upsert_track(track("b", "艺人", "专辑", "乙", 200));
+        db.upsert_track(track("c", "艺人", "专辑", "丙", 300));
+        db.reindex();
+        let ids: Vec<String> = ["c", "missing", "a", "c", "b"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let got: Vec<String> = db.tracks_by_ids(&ids).into_iter().map(|t| t.id).collect();
+        assert_eq!(got, vec!["c", "a", "c", "b"]);
+        assert!(db.tracks_by_ids(&[]).is_empty());
+        assert!(db.tracks_by_ids(&["nope".to_string()]).is_empty());
     }
 
     /// 恢复（folder-view/recover）只按目录范围摘「不再收录」记录，不能误伤兄弟目录。

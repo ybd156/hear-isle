@@ -336,19 +336,31 @@ pub fn Downloads() -> impl IntoView {
             .map(|d| {
                 let id_sv = StoredValue::new(d.id.clone());
                 let ok = d.ok;
+                let singer = d.singer.trim();
+                let album = d.album.trim();
+                let sub = match (singer.is_empty(), album.is_empty()) {
+                    (true, true) => String::new(),
+                    (false, true) => singer.to_string(),
+                    (true, false) => album.to_string(),
+                    (false, false) => format!("{singer} · {album}"),
+                };
+                let full_title = if sub.is_empty() {
+                    d.name.clone()
+                } else {
+                    format!("{} · {}", d.name, sub)
+                };
                 view! {
                     <tr class:bad=move || !ok>
-                        <td class="col-name wb-m-dl-name">
+                        <td class="col-name wb-m-dl-name" title=full_title>
                             <div class="t-title">{d.name.clone()}</div>
-                            <div class="t-sub">
-                                {format!("{} · {}", d.singer, d.album)}
-                            </div>
+                            {(!sub.is_empty())
+                                .then(|| view! { <div class="t-sub">{sub.clone()}</div> })}
                         </td>
                         // 源名统一走 source::label()：后端给的是 key（`wy`/`kw`…），
                         // 直出 key 用户看不懂。
-                        <td>{crate::source::label(&d.source)}</td>
-                        <td>{fmt_size(d.bytes as f64)}</td>
-                        <td>{fmt_when_iso(&d.at.to_string())}</td>
+                        <td class="col-src">{crate::source::label(&d.source)}</td>
+                        <td class="col-size num">{fmt_size(d.bytes as f64)}</td>
+                        <td class="col-time">{fmt_when_iso(&d.at.to_string())}</td>
                         <td>
                             <Show when=move || !ok fallback=|| view! { <span class="tag ok">"完成"</span> }>
                                 <span class="tag bad" title=d.error.clone()>"失败"</span>

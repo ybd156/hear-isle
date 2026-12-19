@@ -184,6 +184,9 @@ pub struct Store {
     pub lyric_offset: RwSignal<f64>,
     /// 没有时间轴时的兜底纯文本（解析失败不退化成「没有歌词」）。
     pub lyric_plain: RwSignal<String>,
+    /// 当前曲目是否用了手动换词（歌词搜索面板「用这个歌词」）。
+    /// 换歌时由 `lyrics::load` 清零，晚到的默认歌词请求据此避免覆盖手动选择。
+    pub lyric_manual: RwSignal<bool>,
     pub autosave: RwSignal<bool>,
     pub confirm: RwSignal<Option<Confirm>>,
     pub prompt: RwSignal<Option<Prompt>>,
@@ -240,6 +243,7 @@ impl Store {
             lyric_for: RwSignal::new(String::new()),
             lyric_offset: RwSignal::new(crate::lyrics::load_offset()),
             lyric_plain: RwSignal::new(String::new()),
+            lyric_manual: RwSignal::new(false),
             autosave: RwSignal::new(true),
             confirm: RwSignal::new(None),
             prompt: RwSignal::new(None),

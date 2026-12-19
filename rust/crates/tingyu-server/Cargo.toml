@@ -34,6 +34,9 @@ reqwest.workspace = true
 # 备份归档：自己拼 zip（离线 registry 里没有 zip crate），读 deflate 用 flate2。
 flate2 = "1"
 crc32fast = "1"
+# 静态资源预压缩：br q11（与 flate2 gzip 9 一起，构建期写进 OUT_DIR，运行期
+# 直接吐预压缩字节；磁盘目录服务时用同一份算法按需压缩并缓存）。
+brotli = "9"
 # 封面缩略图（t133）：只开 png/jpeg/webp 三个编解码；default-features=false
 # 关掉 avif/tiff/dds 等一大票解码器，编译时间与二进制体积都省一半以上。
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
@@ -51,3 +54,9 @@ lx-rquickjs = ["tingyu-core/lx-rquickjs"]
 [dev-dependencies]
 # 兼容层单测要直接用 `tower::ServiceExt::oneshot` 打 axum Router（不是手调 handler）。
 tower = { workspace = true, features = ["util"] }
+
+[build-dependencies]
+# build.rs 在构建期为 dist 里的文本资源生成 .br / .gz 变体（写入 OUT_DIR，
+# 由 dist_manifest.rs 以 include_bytes! 编进二进制），运行期零压缩开销。
+brotli = "9"
+flate2 = "1"

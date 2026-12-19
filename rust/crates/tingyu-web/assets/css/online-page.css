@@ -303,6 +303,65 @@
   white-space: nowrap;
 }
 
+/* ---- 分页条（搜索结果 / 在线歌单详情） ---- */
+.oas .oas-pager {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 2px 2px;
+  font-size: 12.5px;
+  color: var(--content-secondary);
+}
+
+.oas .oas-pager-total {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.oas .oas-pager-btns {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.oas .oas-pg-btn {
+  min-width: 28px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-raised);
+  color: var(--content);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.oas .oas-pg-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.oas .oas-pg-btn.on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.oas .oas-pg-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.oas .oas-pager-pos {
+  margin-left: auto;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
 .oas .oas-plname {
   margin: 0;
   font-size: 15px;
@@ -1029,4 +1088,43 @@
   .oas .oas-row-play-ico {
     transition: none;
   }
+}
+
+/* ---- t10：搜用户 / 用户歌单 ---- */
+.oas .oas-user-card {
+  width: 100%;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.oas .oas-user-cover {
+  flex-basis: 48px;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+}
+
+.oas .oas-user-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.oas .oas-user-title {
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--content);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.oas .oas-more {
+  display: flex;
+  justify-content: center;
+  margin-top: 12px;
 }

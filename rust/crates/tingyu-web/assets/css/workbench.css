@@ -1944,16 +1944,15 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
 }
 
 /* ==========================================================================
-   11. 播放条（§2.5）—— 停靠底栏，去掉圆角 / 阴影 / 毛玻璃
+   11. 播放条（§2.5）—— 底部悬浮胶囊（实色 + 细描边 + 悬浮阴影，无毛玻璃）
    ========================================================================== */
 
 .ty-shell .player {
     background: var(--surface-raised);
     color: var(--content);
-    border: 0;
-    border-top: 1px solid var(--line);
-    border-radius: 0;
-    box-shadow: none;
+    border: 1px solid var(--line);
+    border-radius: var(--r-pill);
+    box-shadow: var(--shadow-3);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
 }
@@ -1961,10 +1960,10 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
 /* 播放条内部公共视觉（全尺寸生效；几何布局只在桌面媒体查询里定义） */
 .ty-shell .pl-cover {
     position: relative;
-    border-radius: 4px;
+    border-radius: 10px;
     overflow: hidden;
     background: var(--surface-sunken);
-    box-shadow: none;
+    box-shadow: var(--shadow-1);
     border: 1px solid var(--line);
     padding: 0;
     flex: 0 0 auto;
@@ -1991,7 +1990,7 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
 .ty-shell .pl-meta {
     display: flex;
     flex-direction: column;
-    gap: 1px;
+    gap: 2px;
     min-width: 0;
     flex: 1 1 auto;
     overflow: hidden;
@@ -1999,7 +1998,7 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
 }
 
 .ty-shell .pl-title {
-    font-size: 13px;
+    font-size: 13.5px;
     font-weight: 600;
     line-height: 1.3;
     color: var(--content);
@@ -2022,16 +2021,16 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 2px;
-    height: 30px;
+    gap: 6px;
+    height: 36px;
 }
 
 .ty-shell .pl-btns .icon-btn {
-    width: 28px;
-    height: 28px;
-    min-width: 28px;
-    min-height: 28px;
-    border-radius: 4px;
+    width: 32px;
+    height: 32px;
+    min-width: 32px;
+    min-height: 32px;
+    border-radius: 50%;
     color: var(--content-secondary);
 }
 
@@ -2045,20 +2044,29 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
     background: transparent;
 }
 
+.ty-shell .pl-btns .icon-btn.on:hover {
+    background: var(--row-hover);
+    color: var(--accent);
+}
+
 .ty-shell .pl-btns .icon-btn.play {
-    width: 32px;
-    height: 32px;
-    min-width: 32px;
-    min-height: 32px;
-    border-radius: 5px;
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+    min-height: 36px;
+    border-radius: 50%;
     background: var(--accent-fill);
     color: var(--accent-ink);
+    box-shadow: var(--shadow-1);
+    transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease),
+        box-shadow var(--dur-1) var(--ease), filter var(--dur-1) var(--ease);
 }
 
 .ty-shell .pl-btns .icon-btn.play:hover {
     background: var(--accent-fill);
     color: var(--accent-ink);
-    filter: brightness(1.06);
+    box-shadow: var(--shadow-2);
+    filter: brightness(1.08);
 }
 
 .ty-shell .pl-btns .icon-btn .ico {
@@ -2066,17 +2074,22 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
     height: 17px;
 }
 
+.ty-shell .pl-btns .icon-btn.play .ico {
+    width: 18px;
+    height: 18px;
+}
+
 .ty-shell .pl-seek {
     display: grid;
-    grid-template-columns: 38px minmax(0, 1fr) 38px;
+    grid-template-columns: 42px minmax(0, 1fr) 42px;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
     width: 100%;
 }
 
 .ty-shell .pl-seek .t {
     font-family: var(--font-num);
-    font-size: 11.5px;
+    font-size: 11px;
     line-height: 1;
     font-variant-numeric: tabular-nums;
     color: var(--content-secondary);
@@ -2099,12 +2112,12 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
 }
 
 .ty-shell .pl-left .icon-btn {
-    width: 28px;
-    height: 28px;
-    min-width: 28px;
-    min-height: 28px;
-    flex: 0 0 28px;
-    border-radius: 4px;
+    width: 32px;
+    height: 32px;
+    min-width: 32px;
+    min-height: 32px;
+    flex: 0 0 32px;
+    border-radius: 50%;
 }
 
 .ty-shell .pl-left .icon-btn.fav.on {
@@ -2113,11 +2126,11 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
 }
 
 .ty-shell .pl-right .icon-btn {
-    width: 28px;
-    height: 28px;
-    min-width: 28px;
-    min-height: 28px;
-    border-radius: 4px;
+    width: 32px;
+    height: 32px;
+    min-width: 32px;
+    min-height: 32px;
+    border-radius: 50%;
     color: var(--content-secondary);
 }
 
@@ -2129,6 +2142,17 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
 .ty-shell .pl-right .icon-btn.on {
     color: var(--accent);
     background: transparent;
+}
+
+.ty-shell .pl-right .icon-btn.on:hover {
+    background: var(--row-hover);
+    color: var(--accent);
+}
+
+.ty-shell .pl-left .icon-btn .ico,
+.ty-shell .pl-right .icon-btn .ico {
+    width: 17px;
+    height: 17px;
 }
 
 .ty-shell .pl-right .pl-vol {
@@ -2148,7 +2172,7 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
 .ty-shell .sleep-pop {
     position: absolute;
     right: 0;
-    bottom: calc(100% + 6px);
+    bottom: calc(100% + 8px);
     min-width: 132px;
     padding: 4px;
     border: 1px solid var(--line);
@@ -2187,20 +2211,20 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
     color: var(--signal);
 }
 
-/* 桌面端：三栏网格停靠底栏（左：封面+曲目信息+收藏 / 中：控制+进度 / 右：歌词/队列/音量） */
+/* 桌面端：悬浮胶囊三栏网格（左：封面+曲目信息+收藏 / 中：控制+进度 / 右：睡眠/歌词/音量） */
 @media (min-width: 641px) {
     .ty-shell .player {
         position: fixed;
-        left: var(--sidebar-w);
-        right: 0;
+        left: calc(var(--sidebar-w) + 16px);
+        right: 16px;
         bottom: var(--player-inset);
         height: var(--player-h);
         margin: 0;
-        padding: 0 16px;
+        padding: 0 16px 0 12px;
         display: grid;
         align-items: center;
-        column-gap: 16px;
-        grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1fr);
+        column-gap: 18px;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(190px, 1fr);
         grid-template-areas: "left center right";
         z-index: var(--z-player);
     }
@@ -2209,7 +2233,7 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
         grid-area: left;
         display: flex;
         align-items: center;
-        gap: 10px;
+        gap: 12px;
         min-width: 0;
     }
 
@@ -2219,9 +2243,9 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
         flex-direction: column;
         align-items: center;
         justify-content: center;
-        gap: 3px;
+        gap: 2px;
         width: 100%;
-        max-width: 560px;
+        max-width: 620px;
         min-width: 0;
         justify-self: center;
     }
@@ -2231,28 +2255,60 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
         display: flex;
         align-items: center;
         justify-content: flex-end;
-        gap: 2px;
+        gap: 4px;
         min-width: 0;
     }
 
     .ty-shell .player .pl-cover {
-        width: 44px;
-        height: 44px;
-        flex: 0 0 44px;
+        width: 46px;
+        height: 46px;
+        flex: 0 0 46px;
+    }
+
+    /* 胶囊 68px 高：36 播放键 + 2 gap + 24 进度条命中区 = 62，内高 66 上下各留 2px */
+    .ty-shell .player .pl-seek .range {
+        min-height: 24px;
     }
 }
 
-/* 抽屉式侧栏（≤860px，与 app.css 的侧栏断点一致）：播放条铺满视口底部，不贴侧栏偏移 */
+/* 抽屉式侧栏（≤860px，与 app.css 的侧栏断点一致）：同样悬浮胶囊，左右各留 10px */
 @media (max-width: 860px) {
     .ty-shell .player {
-        left: 0;
-        right: 0;
+        left: 10px;
+        right: 10px;
         bottom: var(--player-inset);
-        border-left: 0;
-        border-right: 0;
-        border-bottom: 0;
-        border-radius: 0;
-        box-shadow: none;
+        border: 1px solid var(--line);
+        border-radius: 26px;
+        box-shadow: var(--shadow-2);
+    }
+
+    /* 641–860 单行胶囊：隐藏音量滑块，给曲名与进度条让位 */
+    .ty-shell .player .pl-right .vol {
+        display: none;
+    }
+}
+
+@media (min-width: 641px) and (max-width: 860px) {
+    .ty-shell .player {
+        column-gap: 12px;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1.8fr) minmax(0, 1fr);
+    }
+}
+
+/* 手机两行胶囊（几何在 ios.css ≤640，这里只把外轮廓从 26px 收到 24px） */
+@media (max-width: 640px) {
+    .ty-shell .player {
+        border-radius: 24px;
+    }
+
+    /* 手机上行三格抢宽度：时间列收窄、间距收紧，避免进度条被挤出胶囊 */
+    .ty-shell .player .pl-seek {
+        grid-template-columns: 34px minmax(0, 1fr) 34px;
+        gap: 6px;
+    }
+
+    .ty-shell .player .pl-left {
+        gap: 8px;
     }
 }
 
@@ -2351,15 +2407,15 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
         min-height: var(--hit);
     }
 
-    /* 播放条内的按钮保持紧凑，避免把 104px 的移动端底栏撑爆 */
+    /* 播放条内的按钮保持紧凑（32px 圆形，主播放键 36px） */
     .ty-shell .player .icon-btn {
-        min-width: 28px;
-        min-height: 28px;
+        min-width: 32px;
+        min-height: 32px;
     }
 
     .ty-shell .player .pl-btns .icon-btn.play {
-        min-width: 32px;
-        min-height: 32px;
+        min-width: 36px;
+        min-height: 36px;
     }
 
     .ty-shell .ty-nav-item {
@@ -3120,13 +3176,21 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
     color: var(--content-secondary);
 }
 
-/* ---- 13.6 播放条几何：fixed left = 48 + 216，h 64 ----------------------- */
+/* ---- 13.6 播放条几何：悬浮胶囊 left = sidebar + 16，right 16，h 68 --------- */
 @media (min-width: 641px) {
     .ty-shell .player {
-        left: var(--player-left);
-        right: 0;
+        left: calc(var(--sidebar-w) + 16px);
+        right: 16px;
         height: var(--player-h);
-        padding: 0 14px;
+        padding: 0 16px 0 12px;
+    }
+}
+
+/* 861–980：侧栏已收成抽屉（browse 不占列），胶囊只留窗口 16px 边距 */
+@media (min-width: 861px) and (max-width: 980px) {
+    .ty-shell .player {
+        left: 16px;
+        right: 16px;
     }
 }
 
@@ -3202,9 +3266,6 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
         display: inline-flex;
     }
 
-    .ty-shell .player {
-        left: 0;
-    }
 }
 
 @media (max-width: 620px) {
@@ -3287,10 +3348,6 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
         padding: 12px 12px calc(var(--player-h) + var(--player-inset) + 18px);
     }
 
-    .ty-shell .player {
-        left: 0;
-        right: 0;
-    }
 }
 
 /* ---- 补充：browse 头部新建按钮 + 播放条单行信息 -------------------------- */

@@ -149,8 +149,11 @@ pub async fn search(
             crate::domain::online::NOT_CONFIGURED.to_string(),
         ));
     };
-    let limit = crate::util::q_int_opt(&q, "limit").unwrap_or(30).clamp(1, 200) as usize;
-    let mut req = tingyu_core::online::search::SearchRequest::new(&term).with_limit(limit);
+    let (page, limit) = page_window(&q);
+    let offset = (page - 1).saturating_mul(limit);
+    let mut req = tingyu_core::online::search::SearchRequest::new(&term)
+        .with_limit(limit)
+        .with_offset(offset);
     if let Some(raw) = q.get("sources") {
         let list: Vec<String> = raw
             .split(',')
@@ -169,13 +172,21 @@ pub async fn search(
     let outcome = tingyu_core::online::search::collect(&core.ctx, &core.registry, &req)
         .await
         .map_err(|e| map_err(e.to_string()))?;
-    Ok(ok(shape_search(outcome.to_json())))
+    Ok(ok(shape_search(outcome.to_json(), page, limit)))
+}
+
+/// 解析搜索分页窗口：`limit` 1..=200（默认 30），`page` 从 1 开始（默认 1，
+/// 0/负数/非法值都按第 1 页处理）。
+fn page_window(q: &HashMap<String, String>) -> (usize, usize) {
+    let limit = crate::util::q_int_opt(q, "limit").unwrap_or(30).clamp(1, 200) as usize;
+    let page = crate::util::q_int_opt(q, "page").unwrap_or(1).max(1) as usize;
+    (page, limit)
 }
 
 /// 把源层 `Item` 的原始形状调成前端与官方 App 认的形状：
 /// `duration` 统一成秒（源层是 `"3:51"` 文本 + `duration_s`），并补齐
 /// `total` / `partial` / `token` / `songmid` / `cover` 这些前端直接读的键。
-fn shape_search(mut v: Value) -> Value {
+fn shape_search(mut v: Value, page: usize, limit: usize) -> Value {
     let mut total = 0i64;
     if let Some(arr) = v.get_mut("items").and_then(|x| x.as_array_mut()) {
         total = arr.len() as i64;
@@ -197,6 +208,11 @@ fn shape_search(mut v: Value) -> Value {
         .map(|e| !e.is_empty())
         .unwrap_or(false);
     v["partial"] = json!(partial);
+    v["page"] = json!(page);
+    v["limit"] = json!(limit);
+    v["offset"] = json!((page - 1).saturating_mul(limit));
+    // 满页就认为后面可能还有：宁可让前端多翻一页看到空结果，也不提前截断。
+    v["has_more"] = json!(total >= limit as i64 && limit > 0);
     v
 }
 
@@ -1326,6 +1342,9 @@ online_op!(online_probe, "probe", admin);
 online_op!(online_meta, "meta", auth);
 online_op!(online_playlist, "playlist", auth);
 online_op!(online_playlist_search, "playlist.search", auth);
+online_op!(online_playlist_tracks, "playlist.tracks", auth);
+online_op!(online_user_search, "user.search", auth);
+online_op!(online_user_playlists, "user.playlists", auth);
 online_op!(online_playlist_import, "playlist.import", auth, user);
 online_op!(online_playlist_import_get, "playlist.import.get", auth, id);
 online_op!(online_playlist_favorite, "playlist.favorite", auth, user);
@@ -1373,6 +1392,47 @@ pub async fn online_resolve(
     // 「边听边存」的触发点之一，对齐 Go `online.go:2065/2086/2141/2215`。
     // 试听响应**不等**入库：Go 也是起 goroutine，任何失败只记日志。
     maybe_autosave(&st, &played);
+    Ok(ok(json!({ "item": played })))
+}
+/// `GET /api/online/warm`：预热一首在线曲目（把直链写进 play_memo，切歌时秒开）。
+///
+/// 与 `/api/online/resolve` 同一套鉴权与参数；命中记忆时零网络直接返回。
+pub async fn online_warm(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let Some(core) = st.core_online.clone() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::domain::online::NOT_CONFIGURED.to_string(),
+        ));
+    };
+    let source = crate::util::q_trim(&q, "source").to_string();
+    let id = crate::util::q_first(&q, &["id"]);
+    if source.is_empty() || id.is_empty() {
+        return Err(ApiError::bad_request("缺少 source 或 id"));
+    }
+    let req = tingyu_core::online::PlayRequest {
+        source,
+        id,
+        name: crate::util::q_trim(&q, "name").to_string(),
+        singer: crate::util::q_trim(&q, "singer").to_string(),
+        album: crate::util::q_trim(&q, "album").to_string(),
+        duration: crate::util::q_int_opt(&q, "interval")
+            .or_else(|| crate::util::q_int_opt(&q, "duration"))
+            .unwrap_or(0) as i64,
+        quality: crate::util::q_trim(&q, "quality").to_string(),
+        lx_only: lx_only_setting(&st),
+        lx_policy: lx_policy_setting(&st),
+    };
+    let budget = tingyu_core::online::Budget::new(std::time::Duration::from_secs(30));
+    let played = core
+        .warm(&req, &budget)
+        .await
+        .map_err(|e| map_err(e.to_string()))?;
     Ok(ok(json!({ "item": played })))
 }
 online_op!(online_chart, "chart", auth);
@@ -2169,6 +2229,58 @@ mod tests {
         let mut out = head.into_bytes();
         out.extend_from_slice(body);
         out
+    }
+
+    #[test]
+    fn page_window_defaults_and_clamps_page() {
+        let q = HashMap::new();
+        assert_eq!(page_window(&q), (1, 30));
+
+        let mut q = HashMap::new();
+        q.insert("page".to_string(), "3".to_string());
+        q.insert("limit".to_string(), "50".to_string());
+        let (page, limit) = page_window(&q);
+        assert_eq!((page, limit), (3, 50));
+        assert_eq!((page - 1) * limit, 100);
+
+        // page=0 / 负数 / 非法值一律回落到第 1 页；limit 越界被夹到 1..=200。
+        for bad in ["0", "-3", "abc", ""] {
+            let mut q = HashMap::new();
+            q.insert("page".to_string(), bad.to_string());
+            q.insert("limit".to_string(), "500".to_string());
+            assert_eq!(page_window(&q), (1, 200), "page={bad:?}");
+        }
+        let mut q = HashMap::new();
+        q.insert("limit".to_string(), "0".to_string());
+        assert_eq!(page_window(&q), (1, 1));
+    }
+
+    #[test]
+    fn shape_search_exposes_page_limit_offset_and_has_more() {
+        let full = shape_search(
+            json!({"items": [{"id": "1"}, {"id": "2"}], "errors": []}),
+            2,
+            2,
+        );
+        assert_eq!(full["page"], 2);
+        assert_eq!(full["limit"], 2);
+        assert_eq!(full["offset"], 2);
+        assert_eq!(full["has_more"], true, "满页应提示可能还有下一页");
+        assert_eq!(full["total"], 2);
+        assert_eq!(full["partial"], false);
+        assert_eq!(full["items"][0]["duration"], 0);
+        assert_eq!(full["items"][0]["cover"], "");
+
+        let last = shape_search(
+            json!({"items": [{"id": "3"}], "errors": [{"source": "wy", "error": "x"}]}),
+            3,
+            2,
+        );
+        assert_eq!(last["page"], 3);
+        assert_eq!(last["offset"], 4);
+        assert_eq!(last["has_more"], false, "不满页说明已到末页");
+        assert_eq!(last["partial"], true);
+        assert_eq!(last["total"], 1);
     }
 
     #[test]

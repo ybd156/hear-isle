@@ -20,6 +20,40 @@ pub const DEFAULT_TRUSTED_CIDRS: [&str; 5] = [
     "::1/128",
 ];
 
+/// Cloudflare 公开边缘段（IPv4，https://www.cloudflare.com/ips-v4）。
+///
+/// 走 Cloudflare 代理（橙云）时，回源请求的 TCP 对端是 CF 边缘节点，真实
+/// 客户端在 `CF-Connecting-IP` / `X-Forwarded-For` 里。只有对端落在这些段
+/// （或原可信网段）时才采信转发头。
+pub const CLOUDFLARE_IPV4_CIDRS: [&str; 15] = [
+    "173.245.48.0/20",
+    "103.21.244.0/22",
+    "103.22.200.0/22",
+    "103.31.4.0/22",
+    "141.101.64.0/18",
+    "108.162.192.0/18",
+    "190.93.240.0/20",
+    "188.114.96.0/20",
+    "197.234.240.0/22",
+    "198.41.128.0/17",
+    "162.158.0.0/15",
+    "104.16.0.0/13",
+    "104.24.0.0/14",
+    "172.64.0.0/13",
+    "131.0.72.0/22",
+];
+
+/// Cloudflare 公开边缘段（IPv6，https://www.cloudflare.com/ips-v6）。
+pub const CLOUDFLARE_IPV6_CIDRS: [&str; 7] = [
+    "2400:cb00::/32",
+    "2606:4700::/32",
+    "2803:f800::/32",
+    "2405:b500::/32",
+    "2405:8100::/32",
+    "2a06:98c0::/29",
+    "2c0f:f248::/32",
+];
+
 /// 一个 CIDR 段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IpNet {
@@ -157,6 +191,8 @@ pub struct ProxyTrust {
     /// 规范化后的网段字符串（掩码后），用于展示/回写设置。
     pub trusted_cidrs: Vec<String>,
     networks: Vec<IpNet>,
+    /// Cloudflare 公开边缘段：始终视为可信代理（仍受 `enabled` 总开关约束）。
+    cf_networks: Vec<IpNet>,
 }
 
 impl ProxyTrust {
@@ -183,6 +219,7 @@ impl ProxyTrust {
             enabled,
             trusted_cidrs,
             networks,
+            cf_networks: cloudflare_networks(),
         })
     }
 
@@ -193,6 +230,12 @@ impl ProxyTrust {
 
     pub fn trusted(&self, ip: IpAddr) -> bool {
         self.networks.iter().any(|n| n.contains(ip))
+            || self.cf_networks.iter().any(|n| n.contains(ip))
+    }
+
+    /// 对端是否属于 Cloudflare 边缘段（决定是否优先采信 `CF-Connecting-IP`）。
+    pub fn is_cloudflare(&self, ip: IpAddr) -> bool {
+        self.cf_networks.iter().any(|n| n.contains(ip))
     }
 
     /// 从 `X-Forwarded-For` 里取真实客户端：
@@ -226,6 +269,44 @@ impl ProxyTrust {
             None => false,
         }
     }
+
+    /// 从转发头里取真实客户端（仅当对端是可信代理：原网段或 Cloudflare 段）。
+    ///
+    /// * 对端是 Cloudflare：优先 `CF-Connecting-IP`，缺失/非法再走 XFF；
+    /// * 对端是普通可信反代（本机/私网）：优先 XFF，缺失再退 `CF-Connecting-IP`
+    ///   （常见拓扑：本机 nginx 再转发到 Cloudflare）。
+    /// * 对端不可信或未启用：返回 `None`，调用方应退回 TCP 对端。
+    pub fn client_ip(
+        &self,
+        remote_addr: &str,
+        xff: Option<&str>,
+        cf_connecting_ip: Option<&str>,
+    ) -> Option<String> {
+        if !self.should_trust_remote(remote_addr) {
+            return None;
+        }
+        let remote_ip = parse_addr_ip(remote_addr)?;
+        let from_cf = || {
+            cf_connecting_ip
+                .and_then(|v| v.split(',').next())
+                .and_then(parse_addr_ip)
+                .map(|ip| ip.to_string())
+        };
+        let from_xff = || xff.and_then(|v| self.client_from_xff(v));
+        if self.is_cloudflare(remote_ip) {
+            from_cf().or_else(from_xff)
+        } else {
+            from_xff().or_else(from_cf)
+        }
+    }
+}
+
+fn cloudflare_networks() -> Vec<IpNet> {
+    CLOUDFLARE_IPV4_CIDRS
+        .iter()
+        .chain(CLOUDFLARE_IPV6_CIDRS.iter())
+        .map(|s| IpNet::parse(s).expect("Cloudflare 网段字面量必须合法"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -337,5 +418,59 @@ mod tests {
         assert!(p.should_trust_remote("127.0.0.1:1234"));
         assert!(!p.should_trust_remote("8.8.8.8:1234"));
         assert!(!p.should_trust_remote(""));
+    }
+
+    #[test]
+    fn cloudflare_ranges_are_trusted_when_enabled() {
+        let p = ProxyTrust::new(true, "").unwrap();
+        // 全部 22 段都能解析且各自网络地址命中。
+        for s in CLOUDFLARE_IPV4_CIDRS.iter().chain(CLOUDFLARE_IPV6_CIDRS.iter()) {
+            let n = IpNet::parse(s).unwrap();
+            assert!(p.trusted(n.addr), "CF 段 {s} 应可信");
+            assert!(p.is_cloudflare(n.addr), "CF 段 {s} 应识别为 Cloudflare");
+        }
+        assert!(p.trusted(ip("173.245.48.1")));
+        assert!(p.trusted(ip("104.16.0.1")));
+        assert!(p.trusted(ip("2606:4700::1111")));
+        assert!(p.should_trust_remote("162.158.1.2:443"));
+        assert!(!p.is_cloudflare(ip("10.0.0.1")));
+        assert!(!p.trusted(ip("8.8.8.8")));
+        // 总开关关闭时 CF 段也不可信。
+        let off = ProxyTrust::new(false, "").unwrap();
+        assert!(!off.should_trust_remote("104.16.0.1"));
+        assert_eq!(off.client_ip("104.16.0.1", Some("1.2.3.4"), Some("5.6.7.8")), None);
+    }
+
+    #[test]
+    fn cloudflare_peer_prefers_cf_connecting_ip() {
+        let p = ProxyTrust::new(true, "10.0.0.0/8").unwrap();
+        // CF 对端：CF-Connecting-IP 优先于 XFF。
+        assert_eq!(
+            p.client_ip("172.64.1.2", Some("1.2.3.4, 172.64.1.2"), Some("9.9.9.9")).as_deref(),
+            Some("9.9.9.9")
+        );
+        // CF-Connecting-IP 缺失或非法 → 退回 XFF 最右非可信跳。
+        assert_eq!(
+            p.client_ip("172.64.1.2", Some("1.2.3.4, 172.64.1.2"), None).as_deref(),
+            Some("1.2.3.4")
+        );
+        assert_eq!(
+            p.client_ip("172.64.1.2", Some("1.2.3.4"), Some("not-an-ip")).as_deref(),
+            Some("1.2.3.4")
+        );
+        // 私网反代：XFF 优先；XFF 缺失时才看 CF-Connecting-IP。
+        assert_eq!(
+            p.client_ip("10.0.0.5", Some("1.2.3.4, 10.0.0.5"), Some("9.9.9.9")).as_deref(),
+            Some("1.2.3.4")
+        );
+        assert_eq!(
+            p.client_ip("10.0.0.5", None, Some("9.9.9.9")).as_deref(),
+            Some("9.9.9.9")
+        );
+        // 不可信对端：伪造 CF-Connecting-IP / XFF 一律不采信。
+        assert_eq!(
+            p.client_ip("8.8.8.8", Some("1.2.3.4"), Some("9.9.9.9")),
+            None
+        );
     }
 }

@@ -26,6 +26,8 @@ use crate::{
 };
 
 pub const SEARCH_API: &str = "https://m.music.migu.cn/migu/remoting/scr_search_tag";
+/// 歌曲搜索单页上限。
+pub const SEARCH_MAX_LIMIT: usize = 100;
 pub const LISTEN_API: &str = "https://app.c.nf.migu.cn/MIGUM2.0/v1.0/content/sub/listenSong.do";
 pub const LYRIC_API: &str = "https://music.migu.cn/v3/api/music/audioPlayer/getLyric";
 pub const REFERER: &str = "https://m.music.migu.cn/";
@@ -322,12 +324,25 @@ impl Source for Migu {
         keyword: &'a str,
         limit: usize,
     ) -> crate::BoxFut<'a, Result<Vec<Song>>> {
+        self.search_page(ctx, keyword, limit, 0)
+    }
+
+    fn search_page<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        keyword: &'a str,
+        limit: usize,
+        offset: usize,
+    ) -> crate::BoxFut<'a, Result<Vec<Song>>> {
         Box::pin(async move {
             let kw = keyword.trim();
             if kw.is_empty() {
                 return Ok(Vec::new());
             }
-            let want = limit.clamp(1, 50);
+            let want = limit.clamp(1, SEARCH_MAX_LIMIT);
+            // 分页接口的 `pageNo` 从 1 开始，`pageSize` 与本地页大小对齐；
+            // 页内偏移在本地切掉，保证任意 offset 都正确。
+            let (page, skip) = crate::page_and_skip(want, offset);
             let resp = self
                 .client
                 .get(SEARCH_API)
@@ -336,13 +351,21 @@ impl Source for Migu {
                     ("type", "2".to_string()),
                     ("rows", want.to_string()),
                     ("pgc", "1".to_string()),
+                    ("pageNo", page.to_string()),
+                    ("pageSize", want.to_string()),
                 ])
                 .headers(self.headers())
                 .timeout(self.timeout(ctx))
                 .send()
                 .await?;
             let data: Value = resp.json().await.unwrap_or(Value::Null);
-            let rows = search_rows(&data);
+            let mut rows = search_rows(&data);
+            if skip > 0 {
+                if skip >= rows.len() {
+                    return Ok(Vec::new());
+                }
+                rows.drain(..skip);
+            }
             Ok(rows.iter().take(want).map(song_from_row).collect())
         })
     }

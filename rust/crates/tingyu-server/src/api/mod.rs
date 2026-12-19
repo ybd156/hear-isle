@@ -205,6 +205,9 @@ pub fn router() -> Router<St> {
         .route("/api/online/preview", get(online_api::online_preview))
         .route("/api/online/playlist", get(online_api::online_playlist))
         .route("/api/online/playlist/search", get(online_api::online_playlist_search))
+        .route("/api/online/playlist/tracks", get(online_api::online_playlist_tracks))
+        .route("/api/online/user/search", get(online_api::online_user_search))
+        .route("/api/online/user/playlists", get(online_api::online_user_playlists))
         .route("/api/online/playlist/import", post(online_api::online_playlist_import))
         .route(
             "/api/online/playlist/import/:id",
@@ -216,6 +219,7 @@ pub fn router() -> Router<St> {
         )
         .route("/api/online/enrich", get(online_api::online_enrich))
         .route("/api/online/resolve", get(online_api::online_resolve))
+        .route("/api/online/warm", get(online_api::online_warm))
         .route("/api/online/chart", get(online_api::online_chart))
         .route("/api/online/download/batch", post(online_api::online_download_batch))
         .route("/api/online/status", get(online_api::status))
@@ -743,9 +747,20 @@ mod router_tests {
         );
         one_nosniff(&headers, "Subsonic 二进制口 /rest/getCoverArt.view（错误分支）");
 
-        // ⑧ 静态资源：SPA 壳、wasm 胶水、wasm 本体。
-        for uri in ["/", "/tingyu-web.js", "/tingyu-web_bg.wasm"] {
-            let (status, headers, body) = h.get(uri).await;
+        // ⑧ 静态资源：SPA 壳、wasm 胶水、wasm 本体（名字可能是 trunk 哈希后的）。
+        let names = crate::web::embedded_names();
+        let js = names
+            .iter()
+            .find(|n| n.ends_with(".js"))
+            .copied()
+            .unwrap_or("tingyu-web.js");
+        let wasm = names
+            .iter()
+            .find(|n| n.ends_with("_bg.wasm"))
+            .copied()
+            .unwrap_or("tingyu-web_bg.wasm");
+        for uri in ["/".to_string(), format!("/{js}"), format!("/{wasm}")] {
+            let (status, headers, body) = h.get(&uri).await;
             assert!(
                 status == StatusCode::OK,
                 "{uri} 应来自内嵌 dist（status={status}）：{}",

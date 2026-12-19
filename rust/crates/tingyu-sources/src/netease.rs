@@ -25,7 +25,8 @@ use serde_json::Value;
 use crate::quality::Quality;
 use crate::{
     clean_field, squeeze_ws, Ctx, Playlist, PlaylistItem, PlaylistSearch, PlaylistTrack,
-    ResolveRequest, Result, Song, Source, SourceError, PREVIEW_UA,
+    PlaylistTracksPage, ResolveRequest, Result, Song, Source, SourceError, UserPlaylistItem,
+    UserPlaylistPage, UserProfile, UserSearchPage, PREVIEW_UA,
 };
 
 pub const API_BASE: &str = "https://music.163.com";
@@ -35,9 +36,20 @@ pub const LYRIC_API: &str = "https://music.163.com/api/song/lyric";
 pub const PLAYLIST_DETAIL_API: &str = "https://music.163.com/api/v6/playlist/detail";
 pub const SONG_DETAIL_API: &str = "https://music.163.com/api/song/detail";
 pub const CLOUDSEARCH_API: &str = "https://music.163.com/api/cloudsearch/pc";
+pub const USER_PLAYLIST_API: &str = "https://music.163.com/api/user/playlist";
 pub const REFERER: &str = "https://music.163.com/";
+/// 歌曲搜索单页上限（`cloudsearch/pc` 的 `limit` 实测最多 100）。
+pub const SEARCH_MAX_LIMIT: usize = 100;
 /// 单批 song/detail 的 id 数（Python `_SONG_DETAIL_BATCH`）。
 pub const SONG_DETAIL_BATCH: usize = 100;
+/// 用户搜索单页上限。
+pub const USER_SEARCH_MAX_LIMIT: usize = 50;
+/// 用户歌单单页上限。
+pub const USER_PLAYLIST_MAX_LIMIT: usize = 100;
+/// 用户歌单一次性从源站拉取的最大条数（本地切片保证 offset 语义正确）。
+pub const USER_PLAYLIST_FETCH_CAP: usize = 5000;
+/// 歌单曲目分页单页上限（详情每批 100，一页最多 5 批）。
+pub const PLAYLIST_PAGE_MAX_LIMIT: usize = 500;
 
 /// 把 `NETEASE_COOKIE` 拆成 cookie 对（`_netease_cookies`）。
 pub fn parse_cookie(raw: &str) -> Vec<(String, String)> {
@@ -315,6 +327,198 @@ pub fn chunk_ids(ids: &[String], batch: usize) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// JSON 里的 id（数字或字符串）统一成字符串。
+fn id_text(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// 解析用户搜索响应：`result.userprofiles[]`（cloudsearch 与 search/get 同形）。
+///
+/// 兼容 `result.users` 这种旧形状；没有 userId 的行跳过。
+pub fn user_profiles(data: &Value) -> Vec<UserProfile> {
+    let result = data.get("result").unwrap_or(&Value::Null);
+    let list = result
+        .get("userprofiles")
+        .or_else(|| result.get("users"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for row in list {
+        let uid = id_text(row.get("userId"));
+        if uid.is_empty() {
+            continue;
+        }
+        let avatar = row
+            .get("avatarUrl")
+            .and_then(Value::as_str)
+            .map(crate::charts::https_cover)
+            .unwrap_or_default();
+        out.push(UserProfile {
+            source: crate::KEY_WY.to_string(),
+            uid,
+            nickname: row
+                .get("nickname")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            avatar,
+            signature: row
+                .get("signature")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            playlist_count: row.get("playlistCount").and_then(Value::as_u64).unwrap_or(0),
+        });
+    }
+    out
+}
+
+/// 用户搜索的总命中数（`result.userprofileCount`，旧形状 `result.userCount`）。
+pub fn user_search_total(data: &Value) -> u64 {
+    let result = data.get("result").unwrap_or(&Value::Null);
+    result
+        .get("userprofileCount")
+        .or_else(|| result.get("userCount"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// 把从 0 取回的整段用户歌单按 `limit/offset` 切片（源站 offset 有 off-by-one）。
+pub fn slice_user_playlists(
+    all: Vec<UserPlaylistItem>,
+    api_more: bool,
+    limit: usize,
+    offset: usize,
+) -> UserPlaylistPage {
+    let api_total = all.len();
+    let start = offset.min(api_total);
+    let end = start.saturating_add(limit).min(api_total);
+    let items: Vec<UserPlaylistItem> = all[start..end].to_vec();
+    let more = api_more || end < api_total;
+    UserPlaylistPage {
+        items,
+        more,
+        limit,
+        offset,
+    }
+}
+
+/// 解析用户歌单响应：`playlist[]`（id/name/coverImgUrl/trackCount/playCount/
+/// creator.nickname/description/subscribed）。没有 id 的行跳过。
+pub fn user_playlist_items(data: &Value) -> Vec<UserPlaylistItem> {
+    let list = data
+        .get("playlist")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for pl in list {
+        let id = id_text(pl.get("id"));
+        if id.is_empty() {
+            continue;
+        }
+        let creator = pl.get("creator");
+        let cover = pl
+            .get("coverImgUrl")
+            .and_then(Value::as_str)
+            .map(crate::charts::https_cover)
+            .unwrap_or_default();
+        out.push(UserPlaylistItem {
+            id,
+            name: pl
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            cover,
+            track_count: pl.get("trackCount").and_then(Value::as_u64).unwrap_or(0),
+            play_count: pl.get("playCount").and_then(Value::as_u64),
+            creator: creator
+                .and_then(|c| c.get("nickname"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            creator_uid: creator
+                .and_then(|c| c.get("userId"))
+                .map(|v| id_text(Some(v)))
+                .unwrap_or_default(),
+            description: pl
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            subscribed: pl.get("subscribed").and_then(Value::as_bool),
+        });
+    }
+    out
+}
+
+/// 从 `/api/v6/playlist/detail` 的 `playlist` 对象里取元信息：
+/// `(name, cover, trackIds, total, tracks)`。
+///
+/// `total` 以 `trackCount` 为准（>0 时），否则退回 `trackIds` 长度。
+pub fn playlist_detail_meta(pl: &Value) -> (String, String, Vec<String>, u64, Vec<PlaylistTrack>) {
+    let cover = pl
+        .get("coverImgUrl")
+        .and_then(Value::as_str)
+        .map(crate::charts::https_cover)
+        .unwrap_or_default();
+    let name = pl
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let ids: Vec<String> = pl
+        .get("trackIds")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|x| {
+                    let id = id_text(x.get("id"));
+                    if id.is_empty() { None } else { Some(id) }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let tracks: Vec<PlaylistTrack> = pl
+        .get("tracks")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|t| playlist_track(t, &cover))
+                .collect()
+        })
+        .unwrap_or_default();
+    let total = pl
+        .get("trackCount")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)
+        .unwrap_or(ids.len() as u64);
+    (name, cover, ids, total, tracks)
+}
+
+/// 歌单曲目分页切片：给定完整 id 顺序与总曲目数，算出本页要取详情的 id、
+/// 归一后的 limit/offset 与 `has_more`。
+pub fn page_slice(
+    ids: &[String],
+    total: u64,
+    limit: usize,
+    offset: usize,
+) -> (Vec<String>, usize, usize, bool) {
+    let limit = limit.clamp(1, PLAYLIST_PAGE_MAX_LIMIT);
+    let len = ids.len() as u64;
+    let start = offset.min(len as usize);
+    let end = start.saturating_add(limit).min(ids.len());
+    let page: Vec<String> = ids[start..end].to_vec();
+    let has_more = (end as u64) < total.max(len);
+    (page, limit, offset, has_more)
+}
+
 /// 从 `/api/song/detail` 响应里取第一首的封面地址（`al.picUrl` / `album.picUrl`）。
 pub fn detail_cover(data: &Value) -> Option<String> {
     let song = data.get("songs")?.as_array()?.first()?;
@@ -556,12 +760,22 @@ impl Source for Netease {
         keyword: &'a str,
         limit: usize,
     ) -> crate::BoxFut<'a, Result<Vec<Song>>> {
+        self.search_page(ctx, keyword, limit, 0)
+    }
+
+    fn search_page<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        keyword: &'a str,
+        limit: usize,
+        offset: usize,
+    ) -> crate::BoxFut<'a, Result<Vec<Song>>> {
         Box::pin(async move {
             let kw = keyword.trim();
             if kw.is_empty() {
                 return Ok(Vec::new());
             }
-            let want = limit.clamp(1, 50);
+            let want = limit.clamp(1, SEARCH_MAX_LIMIT);
             // 先走 `cloudsearch/pc`：只有它回 `al.picUrl`（老 `/api/search/get`
             // 的 `album` 只有 `picId`，搜索条目因此没有封面）。限流/改版时退回
             // 老接口——那时封面会是空，但结果本身还在。
@@ -572,7 +786,7 @@ impl Source for Netease {
                     ("s", kw.to_string()),
                     ("type", "1".to_string()),
                     ("limit", want.to_string()),
-                    ("offset", "0".to_string()),
+                    ("offset", offset.to_string()),
                 ])
                 .headers(base_headers(""))
                 .timeout(Duration::from_secs(8))
@@ -588,7 +802,7 @@ impl Source for Netease {
                         ("s", kw.to_string()),
                         ("type", "1".to_string()),
                         ("limit", want.to_string()),
-                        ("offset", "0".to_string()),
+                        ("offset", offset.to_string()),
                     ])
                     .headers(base_headers(""))
                     .timeout(Duration::from_secs(8))
@@ -929,6 +1143,216 @@ impl Source for Netease {
             })
         })
     }
+
+    fn search_users<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        keyword: &'a str,
+        limit: usize,
+        offset: usize,
+    ) -> crate::BoxFut<'a, Result<UserSearchPage>> {
+        Box::pin(async move {
+            let kw = keyword.trim().to_string();
+            if kw.is_empty() {
+                return Err(SourceError::api(400, "q is required"));
+            }
+            if kw.chars().count() > 60 {
+                return Err(SourceError::api(400, "q is too long"));
+            }
+            let limit = limit.clamp(1, USER_SEARCH_MAX_LIMIT);
+            let form = [
+                ("s", kw.clone()),
+                ("type", "1002".to_string()),
+                ("limit", limit.to_string()),
+                ("offset", offset.to_string()),
+            ];
+            let mut headers = base_headers(&ctx.cfg.netease_cookie);
+            headers.insert(
+                reqwest::header::CONTENT_TYPE,
+                reqwest::header::HeaderValue::from_static("application/x-www-form-urlencoded"),
+            );
+            let resp = self
+                .client
+                .post(CLOUDSEARCH_API)
+                .form(&form)
+                .headers(headers)
+                .timeout(self.timeout(ctx))
+                .send()
+                .await
+                .map_err(|e| SourceError::api(502, format!("user search failed: {e}")))?;
+            let mut data: Value = resp.json().await.unwrap_or(Value::Null);
+            let mut items = user_profiles(&data);
+            let mut total = user_search_total(&data);
+            // 限流/改版时退回 GET /api/search/get?type=1002（返回同样的 result 形状）。
+            if items.is_empty() {
+                let limit_s = limit.to_string();
+                let offset_s = offset.to_string();
+                let fallback = self
+                    .client
+                    .get(SEARCH_API)
+                    .query(&[
+                        ("s", kw.as_str()),
+                        ("type", "1002"),
+                        ("limit", limit_s.as_str()),
+                        ("offset", offset_s.as_str()),
+                    ])
+                    .headers(base_headers(&ctx.cfg.netease_cookie))
+                    .timeout(self.timeout(ctx))
+                    .send()
+                    .await;
+                if let Ok(resp) = fallback {
+                    let fb: Value = resp.json().await.unwrap_or(Value::Null);
+                    let fb_items = user_profiles(&fb);
+                    if !fb_items.is_empty() || total == 0 {
+                        data = fb;
+                        items = fb_items;
+                        total = user_search_total(&data);
+                    }
+                }
+            }
+            if total == 0 && !items.is_empty() {
+                // 源站没给总数时，至少保证本页翻页判断正确。
+                total = (offset + items.len()) as u64;
+            }
+            let has_more = (offset.saturating_add(items.len()) as u64) < total;
+            Ok(UserSearchPage {
+                items,
+                total,
+                limit,
+                offset,
+                has_more,
+            })
+        })
+    }
+
+    fn user_playlists<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        uid: &'a str,
+        limit: usize,
+        offset: usize,
+    ) -> crate::BoxFut<'a, Result<UserPlaylistPage>> {
+        Box::pin(async move {
+            let uid = uid.trim();
+            if uid.is_empty() {
+                return Err(SourceError::api(400, "uid is required"));
+            }
+            let limit = limit.clamp(1, USER_PLAYLIST_MAX_LIMIT);
+            // 源站 `/api/user/playlist` 的 offset 存在 off-by-one（实测 uid=639943
+            // 时 offset=5 从第 6 条开始返回），直接透传会漏歌单。这里固定从 0
+            // 取到 `offset + limit`，在本地切片，分页语义完全由我们保证。
+            let want = offset.saturating_add(limit).clamp(1, USER_PLAYLIST_FETCH_CAP);
+            let limit_s = want.to_string();
+            let resp = self
+                .client
+                .get(USER_PLAYLIST_API)
+                .query(&[
+                    ("uid", uid),
+                    ("limit", limit_s.as_str()),
+                    ("offset", "0"),
+                ])
+                .headers(base_headers(&ctx.cfg.netease_cookie))
+                .timeout(self.timeout(ctx))
+                .send()
+                .await
+                .map_err(|e| SourceError::api(502, format!("user playlists failed: {e}")))?;
+            let data: Value = resp
+                .json()
+                .await
+                .map_err(|e| SourceError::api(502, format!("user playlists failed: {e}")))?;
+            if !data.is_object() {
+                return Err(SourceError::api(
+                    502,
+                    "user playlists failed: 源站返回的不是 JSON 对象",
+                ));
+            }
+            let code = data.get("code").and_then(Value::as_u64);
+            if data.get("playlist").is_none() && code != Some(200) {
+                return Err(SourceError::api(
+                    502,
+                    format!("user playlists failed: code {}", code.unwrap_or(0)),
+                ));
+            }
+            let all = user_playlist_items(&data);
+            let api_more = data.get("more").and_then(Value::as_bool).unwrap_or(false);
+            Ok(slice_user_playlists(all, api_more, limit, offset))
+        })
+    }
+
+    fn playlist_tracks_page<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        id: &'a str,
+        limit: usize,
+        offset: usize,
+    ) -> crate::BoxFut<'a, Result<PlaylistTracksPage>> {
+        Box::pin(async move {
+            let pid = id.trim();
+            if pid.is_empty() {
+                return Err(SourceError::api(400, "url or id is required"));
+            }
+            let api = format!("{PLAYLIST_DETAIL_API}?id={pid}&n=1000&s=0");
+            let resp = self
+                .client
+                .get(&api)
+                .headers(base_headers(&ctx.cfg.netease_cookie))
+                .timeout(self.timeout(ctx))
+                .send()
+                .await
+                .map_err(|e| SourceError::api(502, format!("playlist fetch failed: {e}")))?;
+            let data: Value = resp
+                .json()
+                .await
+                .map_err(|e| SourceError::api(502, format!("playlist fetch failed: {e}")))?;
+            let pl = data.get("playlist").cloned().unwrap_or(Value::Null);
+            if !pl.is_object() || pl.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+                return Err(SourceError::api(404, "playlist not found or private"));
+            }
+            let (name, cover, ids, raw_total, inline_tracks) = playlist_detail_meta(&pl);
+            let (page_ids, limit, offset, has_more) =
+                page_slice(&ids, raw_total, limit, offset);
+            let total = raw_total.max(ids.len() as u64);
+            let mut items: Vec<PlaylistTrack> = Vec::new();
+            if ids.is_empty() {
+                // 极端情况：详情里没有 trackIds，只能对已回传的 tracks 切片。
+                let start = offset.min(inline_tracks.len());
+                let end = start.saturating_add(limit).min(inline_tracks.len());
+                items.extend(inline_tracks[start..end].iter().cloned());
+            } else if !page_ids.is_empty() {
+                // 详情自带的前 10 首直接复用，其余按本页 id 顺序分批 song/detail 补齐。
+                let mut have: HashMap<String, PlaylistTrack> = inline_tracks
+                    .into_iter()
+                    .map(|t| (t.id.clone(), t))
+                    .collect();
+                let missing: Vec<String> = page_ids
+                    .iter()
+                    .filter(|id| !have.contains_key(*id))
+                    .cloned()
+                    .collect();
+                if !missing.is_empty() {
+                    for t in self.songs_by_ids(ctx, &missing, &cover).await {
+                        have.entry(t.id.clone()).or_insert(t);
+                    }
+                }
+                for id in &page_ids {
+                    if let Some(t) = have.remove(id) {
+                        items.push(t);
+                    }
+                }
+            }
+            Ok(PlaylistTracksPage {
+                source: crate::KEY_WY.to_string(),
+                id: pid.to_string(),
+                name,
+                cover,
+                items,
+                total,
+                limit,
+                offset,
+                has_more,
+            })
+        })
+    }
 }
 
 /// 便捷：从歌名/歌手拼关键词（`_kw_for`）。
@@ -1117,5 +1541,126 @@ mod tests {
     fn quality_maps_to_br() {
         assert_eq!(Quality::Lossless.netease_br(), 999_000);
         assert_eq!(Quality::K320.netease_br(), 320_000);
+    }
+
+    #[test]
+    fn user_profiles_maps_cloudsearch_shape() {
+        let data = serde_json::json!({"result": {
+            "userprofileCount": 301,
+            "userprofiles": [
+                {"userId": 639943, "nickname": "周杰伦", "avatarUrl": "http://p1.music.126.net/a.jpg",
+                 "signature": "哎哟不错哦", "playlistCount": 12},
+                {"userId": "42", "nickname": "无头像", "avatarUrl": ""},
+                {"nickname": "缺 id"}
+            ]
+        }});
+        let rows = user_profiles(&data);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].uid, "639943");
+        assert_eq!(rows[0].nickname, "周杰伦");
+        assert_eq!(rows[0].avatar, "https://p1.music.126.net/a.jpg");
+        assert_eq!(rows[0].signature, "哎哟不错哦");
+        assert_eq!(rows[0].playlist_count, 12);
+        assert_eq!(rows[0].source, "wy");
+        assert_eq!(rows[1].uid, "42");
+        assert_eq!(rows[1].playlist_count, 0);
+        assert_eq!(user_search_total(&data), 301);
+        assert!(user_profiles(&serde_json::json!({})).is_empty());
+        assert_eq!(user_search_total(&serde_json::json!({"result": {"userCount": 7}})), 7);
+    }
+
+    #[test]
+    fn user_playlist_items_maps_fields() {
+        let data = serde_json::json!({
+            "more": true,
+            "code": 200,
+            "playlist": [
+                {"id": 123, "name": "我喜欢的音乐", "coverImgUrl": "http://p2/b.jpg",
+                 "trackCount": 88, "playCount": 1024, "subscribed": false,
+                 "description": "收藏", "creator": {"nickname": "小明", "userId": 9}},
+                {"name": "缺 id"}
+            ]
+        });
+        let rows = user_playlist_items(&data);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "123");
+        assert_eq!(rows[0].name, "我喜欢的音乐");
+        assert_eq!(rows[0].cover, "https://p2/b.jpg");
+        assert_eq!(rows[0].track_count, 88);
+        assert_eq!(rows[0].play_count, Some(1024));
+        assert_eq!(rows[0].creator, "小明");
+        assert_eq!(rows[0].creator_uid, "9");
+        assert_eq!(rows[0].description, "收藏");
+        assert_eq!(rows[0].subscribed, Some(false));
+        assert!(user_playlist_items(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn slice_user_playlists_has_exact_offset_semantics() {
+        let mk = |i: usize| UserPlaylistItem {
+            id: i.to_string(),
+            name: format!("p{i}"),
+            ..Default::default()
+        };
+        let all: Vec<UserPlaylistItem> = (1..=12).map(mk).collect();
+        let p1 = slice_user_playlists(all.clone(), false, 5, 0);
+        assert_eq!(p1.items.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["1", "2", "3", "4", "5"]);
+        assert!(p1.more);
+        let p2 = slice_user_playlists(all.clone(), false, 5, 5);
+        assert_eq!(p2.items[0].id, "6");
+        assert_eq!(p2.items.len(), 5);
+        assert!(p2.more);
+        let p3 = slice_user_playlists(all, false, 5, 10);
+        assert_eq!(p3.items.len(), 2);
+        assert!(!p3.more);
+        // 源站说还有更多时，即便本地切片到末尾也保持 more=true。
+        let p4 = slice_user_playlists(Vec::new(), true, 5, 0);
+        assert!(p4.items.is_empty());
+        assert!(p4.more);
+    }
+
+    #[test]
+    fn playlist_detail_meta_reads_track_ids_and_total() {
+        let pl = serde_json::json!({
+            "name": "大歌单", "coverImgUrl": "http://p3/c.jpg", "trackCount": 2500,
+            "trackIds": [{"id": 1}, {"id": 2}, {"id": "3"}],
+            "tracks": [{"id": 1, "name": "a", "ar": [], "al": {"picUrl": ""}}]
+        });
+        let (name, cover, ids, total, tracks) = playlist_detail_meta(&pl);
+        assert_eq!(name, "大歌单");
+        assert_eq!(cover, "https://p3/c.jpg");
+        assert_eq!(ids, vec!["1", "2", "3"]);
+        assert_eq!(total, 2500);
+        assert_eq!(tracks.len(), 1);
+        // 没有 trackCount 时退回 trackIds 长度
+        let pl2 = serde_json::json!({"trackIds": [{"id": 7}, {"id": 8}]});
+        assert_eq!(playlist_detail_meta(&pl2).3, 2);
+    }
+
+    #[test]
+    fn page_slice_pages_and_clamps() {
+        let ids: Vec<String> = (1..=1200).map(|i| i.to_string()).collect();
+        let (page, limit, offset, more) = page_slice(&ids, 1200, 500, 0);
+        assert_eq!(page.len(), 500);
+        assert_eq!((limit, offset, more), (500, 0, true));
+        let (page, _, offset, more) = page_slice(&ids, 1200, 500, 500);
+        assert_eq!(page[0], "501");
+        assert_eq!(offset, 500);
+        assert!(more);
+        let (page, _, _, more) = page_slice(&ids, 1200, 500, 1000);
+        assert_eq!(page.len(), 200);
+        assert!(!more);
+        // offset 超出范围 → 空页，不 panic
+        let (page, _, _, more) = page_slice(&ids, 1200, 100, 5000);
+        assert!(page.is_empty());
+        assert!(!more);
+        // limit 被夹到上限
+        let (page, limit, _, _) = page_slice(&ids, 1200, 9999, 0);
+        assert_eq!(limit, PLAYLIST_PAGE_MAX_LIMIT);
+        assert_eq!(page.len(), 500);
+        // total 比 ids 多时仍以 ids 为切片边界，has_more 反映 total
+        let (page, _, _, more) = page_slice(&ids[..10], 100, 10, 0);
+        assert_eq!(page.len(), 10);
+        assert!(more);
     }
 }

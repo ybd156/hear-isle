@@ -222,11 +222,77 @@ pub fn fmt_stamp(ts: i64) -> String {
     )
 }
 
-/// RFC3339 字符串 → `YYYY-MM-DD HH:MM`；解析不了就原样返回。
+/// 纯数字 epoch 字符串 → 毫秒时间戳（10 位秒 / 13 位毫秒）；其余返回 None。
+fn parse_epoch_ms(s: &str) -> Option<i64> {
+    let t = s.trim();
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match t.len() {
+        10 => t.parse::<i64>().ok().map(|v| v.saturating_mul(1000)),
+        13 => t.parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// 公历日期换算（Howard Hinnant 的 civil_from_days）：自 1970-01-01 起的天数 → (年, 月, 日)。
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (y + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+/// epoch 毫秒 + UTC 偏移（分钟，东区为正）→ `YYYY-MM-DD HH:MM`。
+fn fmt_epoch_ms(ms: i64, offset_min: i64) -> String {
+    let total_min = ms.div_euclid(60_000) + offset_min;
+    let days = total_min.div_euclid(1440);
+    let mins = total_min.rem_euclid(1440);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        y,
+        m,
+        d,
+        mins / 60,
+        mins % 60
+    )
+}
+
+/// 本地时区相对 UTC 的偏移分钟数（东区为正）。非 wasm 测试环境按 UTC 处理。
+fn local_offset_minutes() -> i64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // get_timezone_offset 返回「UTC − 本地」分钟数（东区为负），取反。
+        -(js_sys::Date::new_0().get_timezone_offset() as i64)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        0
+    }
+}
+
+/// RFC3339 字符串 / epoch（秒或毫秒）→ 本地时间 `YYYY-MM-DD HH:MM`；解析不了就原样返回。
 pub fn fmt_when_iso(s: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
+    if let Some(ms) = parse_epoch_ms(s) {
+        return fmt_epoch_ms(ms, local_offset_minutes());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // 非 wasm 宿主单测环境没有 JS Date，ISO 串原样返回（与解析失败分支一致）。
+        return s.to_string();
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
     let ms = js_sys::Date::parse(s);
     if !ms.is_finite() {
         return s.to_string();
@@ -240,6 +306,7 @@ pub fn fmt_when_iso(s: &str) -> String {
         d.get_hours(),
         d.get_minutes()
     )
+    }
 }
 
 // ------------------------------------------------------------ 封面 / URL
@@ -455,6 +522,44 @@ mod play_src_tests {
         // 空字段不追加
         let bare = super::online_preview_url_meta("wy", "1", "", "", "", 0, None);
         assert_eq!(bare, "/api/online/preview?source=wy&id=1");
+    }
+}
+
+#[cfg(test)]
+mod when_iso_tests {
+    use super::{fmt_epoch_ms, fmt_when_iso, parse_epoch_ms};
+
+    #[test]
+    fn epoch_seconds_and_millis_parse_to_ms() {
+        assert_eq!(parse_epoch_ms("1700000000"), Some(1_700_000_000_000));
+        assert_eq!(parse_epoch_ms("1700000000000"), Some(1_700_000_000_000));
+        assert_eq!(parse_epoch_ms(" 1700000000 "), Some(1_700_000_000_000));
+    }
+
+    #[test]
+    fn invalid_numeric_strings_are_rejected() {
+        assert_eq!(parse_epoch_ms(""), None);
+        assert_eq!(parse_epoch_ms("12345"), None);
+        assert_eq!(parse_epoch_ms("17000000000"), None);
+        assert_eq!(parse_epoch_ms("1700000000abc"), None);
+        assert_eq!(parse_epoch_ms("-1700000000"), None);
+    }
+
+    #[test]
+    fn epoch_ms_formats_in_utc_and_east8() {
+        // 2023-11-14 22:13:20 UTC
+        assert_eq!(fmt_epoch_ms(1_700_000_000_000, 0), "2023-11-14 22:13");
+        assert_eq!(fmt_epoch_ms(1_700_000_000_000, 480), "2023-11-15 06:13");
+        // 2026-12-18 09:20:00 UTC（用户反馈的 1797580... 一类毫秒时间戳）
+        assert_eq!(fmt_epoch_ms(1_797_585_600_000, 0), "2026-12-18 09:20");
+        assert_eq!(fmt_epoch_ms(1_797_585_600_000, 480), "2026-12-18 17:20");
+    }
+
+    #[test]
+    fn empty_and_illegal_strings_fall_back() {
+        assert_eq!(fmt_when_iso(""), "");
+        assert_eq!(fmt_when_iso("not-a-date"), "not-a-date");
+        assert_eq!(fmt_when_iso("12345"), "12345");
     }
 }
 

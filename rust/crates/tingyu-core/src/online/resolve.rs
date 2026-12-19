@@ -23,6 +23,7 @@ use crate::online::lx::{LinkQuery, LxEngine};
 use crate::online::matching::{self, MatchMode};
 use crate::online::memo::{Flight, Link, LINK_MEMO_TTL};
 use crate::online::search::{self, SearchRequest};
+use crate::online::warm::{self, WarmKey, WarmPolicy, WarmStats, Warmed};
 use crate::online::LruTtl;
 
 /// 默认冷却时长：源刚挂的时候，5 分钟内不再优先试它。
@@ -30,7 +31,10 @@ pub const DEFAULT_COOLDOWN: Duration = Duration::from_secs(300);
 /// 整首 `Playable` 的记忆容量（15 分钟 TTL，见 [`LINK_MEMO_TTL`]）。
 pub const PLAY_MEMO_CAP: usize = 1024;
 /// 廉价阶段（前 `cheap_top` 个脚本）的预算上限：快速出结果，失败再由全量补位。
-const FAST_LINK_BUDGET: Duration = Duration::from_secs(5);
+///
+/// 需不小于单脚本超时（8s），否则廉价阶段超时的脚本会带着冷却进入全量阶段、
+/// 再也拿不到第二次机会。
+const FAST_LINK_BUDGET: Duration = Duration::from_secs(10);
 /// 低于这个剩余预算就不再进入全量阶段。
 const MIN_WAVE_BUDGET: Duration = Duration::from_millis(500);
 /// 跨源兜底：按歌名 + 歌手去其它源搜同曲的总预算上限。
@@ -231,6 +235,12 @@ pub struct Resolver {
     recent: Mutex<LruTtl<String, Playable>>,
     /// 同一 `source:id+音质` 的并发请求只解析一次（single-flight）。
     flights: Flight<Playable>,
+    /// 预热策略（往后看几首 / TTL / 并发上限）。
+    warm_policy: WarmPolicy,
+    /// 已预热集合（带 TTL；warm.rs 的 [`Warmed`]）。
+    warmed: Mutex<Warmed>,
+    /// 预热统计（planned / warmed / failed / hit）。
+    warm_stats: Mutex<WarmStats>,
 }
 
 impl Resolver {
@@ -244,6 +254,9 @@ impl Resolver {
             play_memo: Mutex::new(LruTtl::new(PLAY_MEMO_CAP, LINK_MEMO_TTL)),
             recent: Mutex::new(LruTtl::new(512, LINK_MEMO_TTL)),
             flights: Flight::new(),
+            warm_policy: WarmPolicy::default(),
+            warmed: Mutex::new(Warmed::default()),
+            warm_stats: Mutex::new(WarmStats::default()),
         }
     }
 
@@ -255,6 +268,112 @@ impl Resolver {
     pub fn with_cooldown_ttl(mut self, ttl: Duration) -> Self {
         self.cooldown_ttl = ttl;
         self
+    }
+
+    /// 换预热策略（已预热集合的 TTL 同步跟着换）。
+    pub fn with_warm_policy(mut self, p: WarmPolicy) -> Self {
+        self.warmed = Mutex::new(Warmed::new(warm::DEFAULT_CAP, p.ttl));
+        self.warm_policy = p;
+        self
+    }
+
+    pub fn warm_policy(&self) -> &WarmPolicy {
+        &self.warm_policy
+    }
+
+    fn warm_key_of(&self, source: &str, id: &str) -> WarmKey {
+        let source = tingyu_sources::normalize_source(source)
+            .map(str::to_string)
+            .unwrap_or_else(|| source.trim().to_ascii_lowercase());
+        WarmKey::new(&source, id.trim())
+    }
+
+    /// 这首是否已经预热过（TTL 内）。
+    pub fn is_warmed(&self, source: &str, id: &str) -> bool {
+        let key = self.warm_key_of(source, id);
+        self.warmed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&key)
+    }
+
+    pub fn warm_stats(&self) -> WarmStats {
+        self.warm_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 规划这一轮该预热哪些（跳过当前这首 / 已预热 / 空 key，绕回队首）。
+    pub fn warm_plan(&self, queue: &[WarmKey], current: usize) -> Vec<WarmKey> {
+        let normalized: Vec<WarmKey> = queue
+            .iter()
+            .map(|k| self.warm_key_of(&k.source, &k.id))
+            .collect();
+        let out = {
+            let mut w = self.warmed.lock().unwrap_or_else(|e| e.into_inner());
+            warm::plan(&normalized, current, &self.warm_policy, &mut w)
+        };
+        if !out.is_empty() {
+            self.warm_stats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_plan(out.len());
+        }
+        out
+    }
+
+    /// 预热一首：命中 play_memo 直接返回（零网络），否则完整取一次链并写入
+    /// play_memo（跨源兜底同样生效）。成功后标记已预热并计入 warmed。
+    pub async fn warm(&self, req: &PlayRequest, budget: &Budget) -> OnlineResult<Playable> {
+        if req.is_empty() {
+            return Err(OnlineError::validation("在线曲目缺少 source 或 id"));
+        }
+        let key = self.warm_key_of(&req.source, &req.id);
+        let (msrc, mid, mq, mmode) = self.memo_key(req);
+        if let Some(hit) = self.memo_get(&msrc, &mid, &mq, mmode) {
+            self.warmed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .mark(&key);
+            self.warm_stats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_warmed();
+            return Ok(hit);
+        }
+        match self.play(req, budget).await {
+            Ok(p) => {
+                self.warmed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mark(&key);
+                self.warm_stats
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_warmed();
+                Ok(p)
+            }
+            Err(e) => {
+                self.warm_stats
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_failed();
+                Err(e)
+            }
+        }
+    }
+
+    /// 播放用上了预热结果：记一次 hit 并移出已预热集合（下一次切走再切回会重新预热）。
+    fn note_warm_hit(&self, key: &WarmKey) {
+        self.warmed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget(key);
+        self.warm_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_hit();
     }
 
     pub fn ctx(&self) -> &Ctx {
@@ -368,8 +487,17 @@ impl Resolver {
         if req.is_empty() {
             return Err(OnlineError::validation("在线曲目缺少 source 或 id"));
         }
+        let warm_key = self.warm_key_of(&req.source, &req.id);
+        let prewarmed = self
+            .warmed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&warm_key);
         match self.play_via(req, || self.play_uncached(req, budget)).await {
             Ok(p) => {
+                if prewarmed {
+                    self.note_warm_hit(&warm_key);
+                }
                 self.remember_play(req, &p);
                 Ok(p)
             }
@@ -383,6 +511,9 @@ impl Resolver {
                     Ok(alt) => {
                         let (msrc, mid, mq, mmode) = self.memo_key(req);
                         self.memo_put(&msrc, &mid, &mq, mmode, &alt);
+                        if prewarmed {
+                            self.note_warm_hit(&warm_key);
+                        }
                         self.remember_play(req, &alt);
                         Ok(alt)
                     }
@@ -496,6 +627,9 @@ impl Resolver {
         // 歌手对不上的同名曲默认直接丢掉 —— 同名翻唱/另一位歌手的作品不是这一首，
         // 自动换过去会让用户听到「歌名对、内容不对」的音频（探故知 → 八七七）。
         // 仅当歌名一字不差、不是版本变体、且时长对得上时，才当作别名条目保留。
+        // 例外：请求歌名本身带版本词（DJ/弹鼓/0.8x/Remix/伴奏…）时，各源对
+        // 「谁唱的/谁 remix 的」写法经常对不上（DJ 版常署 DJ 名字而非原唱），
+        // 只要标题（含版本词）对得上就接受，不再被歌手不一致一票否决。
         let mut ranked: Vec<(u8, f64, Item)> = merged
             .into_iter()
             .filter_map(|item| {
@@ -507,18 +641,22 @@ impl Resolver {
                 let score = cross_match_score(&item, name, &req.singer)?;
                 let variant = is_variant_name(&item.name) || is_variant_name(&item.singer);
                 let title_exact = matching::norm_match(&item.name) == nq && !nq.is_empty();
+                let variant_ok = variant_title_match(name, &item.name);
                 let dur_ok = duration_close(
                     item.duration_s.map(|v| v as i64).unwrap_or(0),
                     req.duration,
                 );
                 let tier = match match_singer(&item.singer, singer) {
                     Some(false) => {
-                        if title_exact && !variant && dur_ok {
+                        if variant_ok {
+                            1
+                        } else if title_exact && !variant && dur_ok {
                             0
                         } else {
                             return None;
                         }
                     }
+                    _ if variant_ok => 0,
                     _ if variant => 1,
                     _ => 2,
                 };
@@ -769,7 +907,7 @@ impl Resolver {
         }
         q.fixed_order = req.lx_policy.fixed_order;
         q.top_only = req.lx_policy.top_only;
-        // 整链预算：`LxConfig::link_budget`（默认 12s）必须真正生效，不能拿请求
+        // 整链预算：`LxConfig::link_budget`（默认 20s）必须真正生效，不能拿请求
         // 的外层预算（resolve 60s / url 45s）让波浪一轮轮跑到 20–40s。
         let user_quality =
             !req.quality.trim().is_empty() && !req.quality.trim().eq_ignore_ascii_case("auto");
@@ -781,7 +919,7 @@ impl Resolver {
             }
             lx.resolve_link(&q, &Budget::new(cap)).await?
         } else if !user_quality && lx.cfg.cheap_top > 0 {
-            // 先廉价模式（前 cheap_top 个脚本）快速出结果（默认上限 5s）；
+            // 先廉价模式（前 cheap_top 个脚本）快速出结果（默认上限 10s，单脚本仍可跑满 8s）；
             // 失败再让全量脚本补位：廉价阶段失败的脚本已进短冷却，不会被重打。
             let fast_cap = lx
                 .cfg
@@ -967,7 +1105,8 @@ fn cross_match_score(item: &Item, name: &str, singer: &str) -> Option<f64> {
     }
     let nt = matching::norm_match(&item.name);
     let core = matching::title_core(&item.name);
-    let title_hit = nt == nq || core == nq || core.contains(&nq) || nt.contains(&nq);
+    let variant_ok = variant_title_match(name, &item.name);
+    let title_hit = nt == nq || core == nq || core.contains(&nq) || nt.contains(&nq) || variant_ok;
     if !title_hit {
         return None;
     }
@@ -988,6 +1127,15 @@ fn cross_match_score(item: &Item, name: &str, singer: &str) -> Option<f64> {
     // 换源时优先拿原曲，这些排到后面（歌手也不对时基本被筛掉）。
     if is_variant_name(&item.name) || is_variant_name(&item.singer) {
         score -= 0.35;
+    }
+    // 请求本身就是版本曲（DJ/弹鼓/0.8x…）：标题（含版本词）对得上即通过。
+    // 歌手署名不一致是常态（DJ 版署 DJ 名、0.8x 版署搬运者），不再用歌手扣分
+    // 把它压到门槛下；给一个保底分，仍低于同名同歌手的候选，只作兜底。
+    if variant_ok {
+        let floor = if nt == nq { 0.6 } else { 0.5 };
+        if score < floor {
+            score = floor;
+        }
     }
     if score < 0.25 {
         return None;
@@ -1063,12 +1211,35 @@ fn duration_close(a: i64, b: i64) -> bool {
 /// 歌名里带「版本修饰」：DJ / remix / 伴奏 / 现场 / 翻唱 / 加速降调…
 fn is_variant_name(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    const WORDS: [&str; 14] = [
+    const WORDS: [&str; 26] = [
         "dj", "remix", "伴奏", "纯音乐", "现场", "live", "翻唱", "cover", "加速", "降速",
-        "降调", "升调", "慢摇", "铃声",
+        "降调", "升调", "慢摇", "铃声", "弹鼓", "咚鼓", "0.8x", "0.9x", "1.1x", "1.2x",
+        "speed up", "sped up", "slowed", "nightcore", "8d", "串烧",
     ];
     // 「…版」（戏曲版 / 女声版 / Live版 / 钢琴版…）同样是另一个版本。
     n.contains('版') || WORDS.iter().any(|w| n.contains(w))
+}
+
+/// 请求歌名本身是版本曲（DJ/弹鼓/0.8x/Remix/伴奏…）时，候选标题是否对得上：
+/// 归一化后完全一致（含版本词），或去掉括号注释后的主干一致且候选同样带版本词。
+///
+/// 例：请求「卜卦 (DJ弹鼓)」↔ 候选「卜卦 (DJ弹鼓版)」/「卜卦 (DJ版)」/「卜卦 (弹鼓)」
+/// 都算对得上；候选只是裸歌名「卜卦」时交给正常的同名规则处理。
+fn variant_title_match(req_name: &str, cand_name: &str) -> bool {
+    if !is_variant_name(req_name) {
+        return false;
+    }
+    let nq = matching::norm_match(req_name);
+    let nt = matching::norm_match(cand_name);
+    if nq.is_empty() || nt.is_empty() {
+        return false;
+    }
+    if nt == nq {
+        return true;
+    }
+    let cq = matching::title_core(req_name);
+    let ct = matching::title_core(cand_name);
+    !cq.is_empty() && cq == ct && is_variant_name(cand_name)
 }
 
 #[cfg(test)]
@@ -1340,6 +1511,38 @@ mod tests {
         assert!(same > dj_same, "{same} 应大于 {dj_same}");
     }
 
+    /// 版本曲（DJ/弹鼓/0.8x…）跨源匹配：请求本身带版本词时，标题（含版本词）
+    /// 对得上即通过，即使各源歌手署名不同（DJ 版常署 DJ 名而非原唱）。
+    #[test]
+    fn cross_match_score_accepts_variant_title_with_different_artist() {
+        let req = "卜卦 (DJ弹鼓)";
+        let exact = cross_match_score(&item("卜卦 (DJ弹鼓)", "DJ阿远", "kuwo"), req, "陈瑞")
+            .expect("同名同版本、歌手署名不同应可候选");
+        assert!(exact >= 0.5, "{exact}");
+        let edition = cross_match_score(&item("卜卦 (DJ弹鼓版)", "DJ阿远", "kugou"), req, "陈瑞")
+            .expect("版本词写法差一个「版」应可候选");
+        assert!(edition >= 0.5, "{edition}");
+        let other_dj = cross_match_score(&item("卜卦 (DJ版)", "别人", "qq"), req, "陈瑞")
+            .expect("同主干的版本曲应可候选");
+        assert!(other_dj >= 0.5, "{other_dj}");
+        // 同名同歌手仍排在最前
+        let same_singer = cross_match_score(&item("卜卦 (DJ弹鼓)", "陈瑞", "kuwo"), req, "陈瑞")
+            .expect("同名同歌手应命中");
+        assert!(same_singer > exact, "{same_singer} 应大于 {exact}");
+        // 裸歌名（无版本词）与无关歌曲仍不冒充版本曲
+        assert!(cross_match_score(&item("卜卦", "别人", "qq"), req, "陈瑞").is_none());
+        assert!(cross_match_score(&item("另一首歌 (DJ弹鼓)", "别人", "qq"), req, "陈瑞").is_none());
+        // 非版本请求维持原有严格规则：别家歌手的 DJ 版不能冒充原曲
+        assert!(
+            cross_match_score(&item("探故知 (DJ版)", "别人", "kugou"), "探故知", "吉泽树").is_none()
+        );
+        // 0.8x 版本同样放宽
+        assert!(
+            cross_match_score(&item("晴天 (0.8x)", "慢放君", "kw"), "晴天 (0.8x)", "周杰伦")
+                .is_some()
+        );
+    }
+
     /// 「只走自定义源」且没装自定义源：直接返回原错误，不发起跨源搜索。
     #[tokio::test]
     async fn lx_only_without_engine_skips_cross_source() {
@@ -1595,5 +1798,128 @@ mod tests {
         let p = r.play(&req, &b).await.expect("时长与歌名都对得上应可兜底");
         assert_eq!(p.id, "alias");
         assert!(p.note.contains("杨乐"), "{}", p.note);
+    }
+
+    /// 跨源兜底：请求是版本曲「卜卦 (DJ弹鼓)」时，其它源只搜到署名不同的同版本曲
+    /// 也应取到链，而不是报「跨源没有匹配到同一首歌」。
+    #[tokio::test]
+    async fn cross_source_accepts_variant_title_with_different_artist() {
+        let c = ctx();
+        let wy: Arc<dyn tingyu_sources::Source> = Arc::new(FakeSource {
+            key: "wy",
+            fail_resolve: true,
+            hits: vec![],
+        });
+        let kg: Arc<dyn tingyu_sources::Source> = Arc::new(KeywordFakeSource {
+            key: "kg",
+            by_kw: vec![
+                ("卜卦 (DJ弹鼓) 陈瑞", vec![]),
+                (
+                    "卜卦 (DJ弹鼓)",
+                    vec![
+                        song("unrelated", "另一首歌 (DJ弹鼓)", "别人"),
+                        song("dj", "卜卦 (DJ弹鼓版)", "DJ阿远"),
+                    ],
+                ),
+            ],
+        });
+        let reg = Arc::new(Registry::with_sources(vec![wy, kg]));
+        let r = Resolver::new(c, reg);
+        let mut req = PlayRequest::new("wy", "186016", "卜卦 (DJ弹鼓)");
+        req.singer = "陈瑞".to_string();
+        req.duration = 200;
+        let b = Budget::new(Duration::from_secs(10));
+        let p = r.play(&req, &b).await.expect("版本曲应可跨源兜底");
+        assert_eq!(p.id, "dj", "应命中同版本曲而非无关歌曲：{p:?}");
+        assert!(p.fallback);
+    }
+
+    /// 预热：完整取链并写入 play_memo；再次预热命中记忆零网络；真正播放命中时记 hit。
+    #[tokio::test]
+    async fn warm_writes_memo_and_play_counts_hit() {
+        let c = ctx();
+        let wy: Arc<dyn tingyu_sources::Source> = Arc::new(FakeSource {
+            key: "wy",
+            fail_resolve: false,
+            hits: vec![tingyu_sources::Song {
+                source: "wy".to_string(),
+                id: "42".to_string(),
+                name: "探故知".to_string(),
+                singer: "吉泽树".to_string(),
+                download_url: "https://example.invalid/a.mp3".to_string(),
+                ext: "mp3".to_string(),
+                bitrate: 320_000,
+                duration_s: Some(332),
+                ..Default::default()
+            }],
+        });
+        let r = Resolver::new(c, Arc::new(Registry::with_sources(vec![wy])));
+        let req = PlayRequest::new("wy", "42", "探故知").with_duration(332);
+        let b = Budget::new(Duration::from_secs(5));
+
+        let p = r.warm(&req, &b).await.expect("预热应成功");
+        assert_eq!(p.url, "https://example.invalid/a.mp3");
+        assert_eq!(r.memo_len(), 1, "预热结果要写进 play_memo");
+        assert!(r.is_warmed("wy", "42"));
+        let s = r.warm_stats();
+        assert_eq!((s.planned, s.warmed, s.failed, s.hit), (0, 1, 0, 0));
+
+        // 再次预热：命中记忆，不再取链，warmed 再 +1。
+        let p2 = r.warm(&req, &b).await.expect("第二次预热命中记忆");
+        assert_eq!(p2.url, p.url);
+        assert_eq!(r.warm_stats().warmed, 2);
+
+        // 真正播放：命中预热记忆 → hit+1，并从已预热集合移除。
+        let played = r.play(&req, &b).await.expect("播放应命中记忆");
+        assert_eq!(played.url, p.url);
+        let s = r.warm_stats();
+        assert_eq!(s.hit, 1, "命中率 {:.2}", s.hit_rate());
+        assert!(!r.is_warmed("wy", "42"), "命中后移出预热集合");
+
+        // 预热失败：计入 failed，不污染 play_memo。
+        let bad = PlayRequest::new("nosuch", "1", "x");
+        let err = r.warm(&bad, &b).await.unwrap_err();
+        assert_eq!(err.kind(), ErrKind::Unsupported);
+        assert_eq!(r.warm_stats().failed, 1);
+    }
+
+    /// 预热规划：跳过当前这首与已预热曲目；ahead=2 只往后看两步。
+    #[tokio::test]
+    async fn warm_plan_skips_current_and_warmed() {
+        let queue = vec![
+            WarmKey::new("wy", "1"),
+            WarmKey::new("wy", "2"),
+            WarmKey::new("wy", "3"),
+            WarmKey::new("wy", "4"),
+        ];
+        let c = ctx();
+        let wy: Arc<dyn tingyu_sources::Source> = Arc::new(FakeSource {
+            key: "wy",
+            fail_resolve: false,
+            hits: vec![tingyu_sources::Song {
+                source: "wy".to_string(),
+                id: "2".to_string(),
+                name: "歌2".to_string(),
+                singer: "某人".to_string(),
+                download_url: "https://example.invalid/2.mp3".to_string(),
+                ext: "mp3".to_string(),
+                bitrate: 320_000,
+                ..Default::default()
+            }],
+        });
+        let r = Resolver::new(c, Arc::new(Registry::with_sources(vec![wy])))
+            .with_warm_policy(WarmPolicy::default().with_ahead(2));
+        assert_eq!(
+            r.warm_plan(&queue, 0),
+            vec![WarmKey::new("wy", "2"), WarmKey::new("wy", "3")]
+        );
+        assert_eq!(r.warm_stats().planned, 2);
+
+        let b = Budget::new(Duration::from_secs(5));
+        r.warm(&PlayRequest::new("wy", "2", "歌2"), &b)
+            .await
+            .expect("预热 2");
+        assert_eq!(r.warm_plan(&queue, 0), vec![WarmKey::new("wy", "3")]);
+        assert_eq!(r.warm_stats().planned, 3);
     }
 }

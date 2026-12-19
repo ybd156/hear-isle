@@ -120,6 +120,8 @@ pub fn unauthorized() -> ApiError {
 pub struct ProxyTrust {
     enabled: bool,
     nets: Vec<(IpAddr, u8)>,
+    /// Cloudflare 公开边缘段：始终视为可信代理（仍受 enabled 总开关约束）。
+    cf_nets: Vec<(IpAddr, u8)>,
 }
 
 /// Go 的默认信任网段（`defaultTrustedCIDRs`）：本机 + 三段私有地址。
@@ -137,6 +139,7 @@ impl ProxyTrust {
         Self {
             enabled: false,
             nets: Vec::new(),
+            cf_nets: Vec::new(),
         }
     }
 
@@ -164,7 +167,18 @@ impl ProxyTrust {
         for item in &raw {
             nets.push(parse_trusted_net(item)?);
         }
-        Ok(Self { enabled: true, nets })
+        let mut cf_nets = Vec::new();
+        for item in tingyu_core::infra::proxytrust::CLOUDFLARE_IPV4_CIDRS
+            .iter()
+            .chain(tingyu_core::infra::proxytrust::CLOUDFLARE_IPV6_CIDRS.iter())
+        {
+            cf_nets.push(parse_trusted_net(item)?);
+        }
+        Ok(Self {
+            enabled: true,
+            nets,
+            cf_nets,
+        })
     }
 
     pub fn enabled(&self) -> bool {
@@ -183,6 +197,17 @@ impl ProxyTrust {
         self.nets
             .iter()
             .any(|(net, bits)| ip_in_net(ip, *net, *bits))
+            || self
+                .cf_nets
+                .iter()
+                .any(|(net, bits)| ip_in_net(ip, *net, *bits))
+    }
+
+    /// 对端是否属于 Cloudflare 边缘段（决定是否优先采信 `CF-Connecting-IP`）。
+    fn is_cloudflare(&self, ip: IpAddr) -> bool {
+        self.cf_nets
+            .iter()
+            .any(|(net, bits)| ip_in_net(ip, *net, *bits))
     }
 
     /// 客户端 IP。采信条件与 Go 完全一致：**开启 + 对端落在可信网段**；
@@ -199,15 +224,37 @@ impl ProxyTrust {
         if !self.enabled || !self.trusted(peer_ip) {
             return peer_str;
         }
-        if let Some(v) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        let from_cf = || {
+            headers
+                .get("cf-connecting-ip")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(',').next())
+                .and_then(parse_ip_loose)
+                .map(|ip| ip.to_string())
+        };
+        let from_xff = || {
+            let v = headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())?;
             for part in v.rsplit(',') {
                 if let Some(ip) = parse_ip_loose(part) {
                     if self.trusted(ip) {
                         continue;
                     }
-                    return ip.to_string();
+                    return Some(ip.to_string());
                 }
             }
+            None
+        };
+        // 对端是 Cloudflare：优先 CF-Connecting-IP（CF 会覆盖该头），缺失/非法再走 XFF；
+        // 对端是普通可信反代（本机/私网）：XFF 优先，缺失时退 CF-Connecting-IP。
+        let picked = if self.is_cloudflare(peer_ip) {
+            from_cf().or_else(from_xff)
+        } else {
+            from_xff().or_else(from_cf)
+        };
+        if let Some(ip) = picked {
+            return ip;
         }
         peer_str
     }
@@ -391,6 +438,57 @@ mod tests {
         assert_eq!(
             ProxyTrust::from_config(true, "192.168.1.5").expect("单个 IP 按 /32").cidrs(),
             vec!["192.168.1.5/32"]
+        );
+    }
+
+    fn cf(v: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("cf-connecting-ip", HeaderValue::from_str(v).expect("头部合法"));
+        h
+    }
+
+    /// Cloudflare 橙云回源：对端是 CF 段 → 采信转发头，且 CF-Connecting-IP 优先。
+    #[test]
+    fn cloudflare_peer_prefers_cf_connecting_ip() {
+        let p = ProxyTrust::from_config(true, "").expect("合法网段");
+        // 自定义网段里没有 CF，但 CF 段始终可信（enabled 时）。
+        let p_custom = ProxyTrust::from_config(true, "10.0.0.0/8").expect("合法网段");
+        assert_eq!(
+            p_custom.client_ip(&xff("1.2.3.4, 172.64.1.2"), ip("172.64.1.2")),
+            "1.2.3.4"
+        );
+        assert_eq!(
+            p_custom.client_ip(&cf("9.9.9.9"), ip("172.64.1.2")),
+            "9.9.9.9"
+        );
+        let mut both = xff("1.2.3.4, 172.64.1.2");
+        both.insert("cf-connecting-ip", HeaderValue::from_str("9.9.9.9").unwrap());
+        assert_eq!(
+            p.client_ip(&both, ip("172.64.1.2")),
+            "9.9.9.9",
+            "CF 对端时 CF-Connecting-IP 优先于 XFF"
+        );
+        // CF-Connecting-IP 非法 → 退回 XFF。
+        let mut bad = xff("1.2.3.4, 172.64.1.2");
+        bad.insert("cf-connecting-ip", HeaderValue::from_str("nope").unwrap());
+        assert_eq!(p.client_ip(&bad, ip("172.64.1.2")), "1.2.3.4");
+        // IPv6 CF 段同样可信。
+        assert_eq!(p.client_ip(&cf("9.9.9.9"), ip("2606:4700::1")), "9.9.9.9");
+        // 非可信对端伪造 CF-Connecting-IP：忽略，退回对端。
+        assert_eq!(
+            p.client_ip(&cf("9.9.9.9"), ip("8.8.8.8")),
+            "8.8.8.8",
+            "只有可信代理段（原网段 + CF 段）才采信 CF-Connecting-IP"
+        );
+        // 私网反代：XFF 优先；XFF 缺失时退 CF-Connecting-IP。
+        assert_eq!(p.client_ip(&cf("9.9.9.9"), ip("10.0.0.5")), "9.9.9.9");
+        let mut priv_both = xff("1.2.3.4, 10.0.0.5");
+        priv_both.insert("cf-connecting-ip", HeaderValue::from_str("9.9.9.9").unwrap());
+        assert_eq!(p.client_ip(&priv_both, ip("10.0.0.5")), "1.2.3.4");
+        // 关闭总开关：CF 段也不采信。
+        assert_eq!(
+            ProxyTrust::disabled().client_ip(&cf("9.9.9.9"), ip("172.64.1.2")),
+            "172.64.1.2"
         );
     }
 }

@@ -24,6 +24,8 @@ pub const SEARCH_API: &str = "https://songsearch.kugou.com/song_search_v2";
 /// 移动端搜索（v3）：`songsearch v2` 已对多数关键词返回空列表（`total:0, lists:[]`），
 /// 搜索先走这个端点，返回字段在 `data.info[]`。
 pub const SEARCH_MOBILE_API: &str = "http://mobilecdn.kugou.com/api/v3/search/song";
+/// 歌曲搜索单页上限（mobile v3 / songsearch v2 的 `pagesize` 实测最多 100）。
+pub const SEARCH_MAX_LIMIT: usize = 100;
 pub const LYRIC_SEARCH_API: &str = "https://krcs.kugou.com/search";
 pub const LYRIC_DOWNLOAD_API: &str = "https://lyrics.kugou.com/download";
 pub const TRACKER_API: &str = "http://trackercdn.kugou.com/i/v2/";
@@ -478,16 +480,38 @@ impl Source for Kugou {
 
     fn search<'a>(
         &'a self,
+        ctx: &'a Ctx,
+        keyword: &'a str,
+        limit: usize,
+    ) -> crate::BoxFut<'a, Result<Vec<Song>>> {
+        self.search_page(ctx, keyword, limit, 0)
+    }
+
+    fn search_page<'a>(
+        &'a self,
         _ctx: &'a Ctx,
         keyword: &'a str,
         limit: usize,
+        offset: usize,
     ) -> crate::BoxFut<'a, Result<Vec<Song>>> {
         Box::pin(async move {
             let kw = keyword.trim();
             if kw.is_empty() {
                 return Ok(Vec::new());
             }
-            let want = limit.clamp(1, 50);
+            let want = limit.clamp(1, SEARCH_MAX_LIMIT);
+            // 两个接口的 `page` 都从 1 开始；按 pagesize 对齐后本地切掉页内偏移。
+            let (page, skip) = crate::page_and_skip(want, offset);
+            let slice = |mut rows: Vec<KugouRow>| -> Vec<KugouRow> {
+                if skip > 0 {
+                    if skip >= rows.len() {
+                        return Vec::new();
+                    }
+                    rows.drain(..skip);
+                }
+                rows.truncate(want);
+                rows
+            };
             // ① 移动端 v3 搜索：结果更全（含版权下架后的原版曲目），先走它。
             let mobile = self
                 .client
@@ -495,7 +519,7 @@ impl Source for Kugou {
                 .query(&[
                     ("format", "json".to_string()),
                     ("keyword", kw.to_string()),
-                    ("page", "1".to_string()),
+                    ("page", page.to_string()),
                     ("pagesize", want.to_string()),
                     ("showtype", "1".to_string()),
                 ])
@@ -505,9 +529,9 @@ impl Source for Kugou {
                 .await;
             if let Ok(resp) = mobile {
                 let data: Value = resp.json().await.unwrap_or(Value::Null);
-                let rows = search_rows_mobile(&data);
+                let rows = slice(search_rows_mobile(&data));
                 if !rows.is_empty() {
-                    return Ok(rows.iter().take(want).map(song_from_row).collect());
+                    return Ok(rows.iter().map(song_from_row).collect());
                 }
             }
             // ② 旧版 songsearch v2 兜底。
@@ -516,7 +540,7 @@ impl Source for Kugou {
                 .get(SEARCH_API)
                 .query(&[
                     ("keyword", kw.to_string()),
-                    ("page", "1".to_string()),
+                    ("page", page.to_string()),
                     ("pagesize", want.to_string()),
                     ("platform", "WebFilter".to_string()),
                     ("userid", "-1".to_string()),
@@ -529,8 +553,8 @@ impl Source for Kugou {
                 .send()
                 .await?;
             let data: Value = resp.json().await.unwrap_or(Value::Null);
-            let rows = search_rows(&data);
-            Ok(rows.iter().take(want).map(song_from_row).collect())
+            let rows = slice(search_rows(&data));
+            Ok(rows.iter().map(song_from_row).collect())
         })
     }
 

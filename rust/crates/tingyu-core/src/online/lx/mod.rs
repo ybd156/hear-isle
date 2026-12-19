@@ -60,7 +60,10 @@ pub use types::{
 /// 宿主默认单脚本超时。
 pub const DEFAULT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(8);
 /// 一次取链的总预算。
-pub const DEFAULT_LINK_BUDGET: Duration = Duration::from_secs(12);
+///
+/// 必须显著大于单脚本超时（[`DEFAULT_ATTEMPT_TIMEOUT`]）：否则脚本还没跑满自己的
+/// 8s 就被整链预算砍掉（旧值 12s 叠加「预算减半」曾让所有脚本在 5998ms 被截断）。
+pub const DEFAULT_LINK_BUDGET: Duration = Duration::from_secs(20);
 /// 每波并发脚本数。
 pub const DEFAULT_WAVE: usize = 32;
 /// 廉价模式只看前几个脚本。
@@ -627,11 +630,13 @@ impl LxEngine {
     }
 }
 
-/// 一次调用的超时上限：取「配置的单脚本超时」与「预算剩余的一半」的较小者，
+/// 一次调用的超时上限：取「配置的单脚本超时」与「预算剩余」的较小者，
 /// 但不少于 1.5s（太短连 TLS 握手都不够）。
+///
+/// 不再取「预算剩余的一半」：同波脚本是并发跑的，整链预算已经由外层
+/// [`Budget`] 兜底，单次尝试应当拿满配置的超时，而不是被整链预算提前腰斩。
 pub fn attempt_timeout(cfg: &LxConfig, budget: &Budget) -> Duration {
-    let half = budget.remaining() / 2;
-    let mut d = cfg.attempt_timeout.min(half);
+    let mut d = cfg.attempt_timeout.min(budget.remaining());
     if d < Duration::from_millis(1500) {
         d = Duration::from_millis(1500);
     }
@@ -693,10 +698,17 @@ mod tests {
         let cfg = LxConfig::default();
         let big = Budget::new(Duration::from_secs(30));
         assert_eq!(attempt_timeout(&cfg, &big), cfg.attempt_timeout);
+        // 旧实现取半预算：12s 整链预算下 4 个脚本只有 6s，全部在 5998ms 被砍。
+        // 现在只要预算剩余 >= 单脚本超时，就应拿满 cfg.attempt_timeout。
+        let default_budget = Budget::new(DEFAULT_LINK_BUDGET);
+        assert_eq!(
+            attempt_timeout(&cfg, &default_budget),
+            cfg.attempt_timeout,
+            "默认整链预算下单脚本应拿满 8s"
+        );
         let small = Budget::new(Duration::from_secs(4));
-        // 半预算 = 2s；Duration 除法会截断到 1999ms，所以给 2ms 容差
-        let got = attempt_timeout(&cfg, &small).as_millis() as i64;
-        assert!((got - 2000).abs() <= 2, "got={got}ms");
+        let got = attempt_timeout(&cfg, &small);
+        assert!(got <= Duration::from_secs(4) && got >= Duration::from_millis(3990), "got={got:?}");
         let tiny = Budget::new(Duration::from_millis(200));
         assert_eq!(
             attempt_timeout(&cfg, &tiny),

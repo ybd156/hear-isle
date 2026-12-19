@@ -104,6 +104,18 @@ pub fn disk_fingerprint(dir: &Path) -> std::io::Result<DiskFingerprint> {
     walk(dir, &mut files)?;
     files.sort();
 
+    // trunk `filehash = true` 时产物名带内容哈希（`tingyu-web-<hex>.js` /
+    // `tingyu-web-<hex>_bg.wasm`），旧构建是固定名；两种形状都认，优先哈希名。
+    let find = |prefix: &str, suffix: &str, fallback: &str| -> String {
+        files
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+            .find(|n| n.starts_with(prefix) && n.ends_with(suffix))
+            .unwrap_or(fallback)
+            .to_string()
+    };
+    let wasm_name = find("tingyu-web-", "_bg.wasm", "tingyu-web_bg.wasm");
+    let js_name = find("tingyu-web-", ".js", "tingyu-web.js");
     let sha = |name: &str| -> String {
         crate::sha256::sha256_file_hex(&dir.join(name)).unwrap_or_default()
     };
@@ -121,9 +133,9 @@ pub fn disk_fingerprint(dir: &Path) -> std::io::Result<DiskFingerprint> {
     }
 
     Ok(DiskFingerprint {
-        wasm_sha: sha("tingyu-web_bg.wasm"),
+        wasm_sha: sha(&wasm_name),
         index_sha: sha("index.html"),
-        js_sha: sha("tingyu-web.js"),
+        js_sha: sha(&js_name),
         built_at: newest,
         files: files.len() as u64,
         bytes,
@@ -295,6 +307,24 @@ mod tests {
         let b = disk_fingerprint(&dir).expect("再算指纹");
         assert_ne!(a.wasm_sha, b.wasm_sha, "内容变了摘要是必须变");
         assert_eq!(a.index_sha, b.index_sha);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// trunk `filehash = true`：哈希名产物也能被指纹识别（旧固定名仍兼容）。
+    #[test]
+    fn disk_fingerprint_finds_hashed_assets() {
+        let dir = tmpdir("hashed");
+        std::fs::write(dir.join("index.html"), b"<html>hashed</html>").unwrap();
+        std::fs::write(dir.join("tingyu-web-1d417e8078f1e933.js"), b"hashed-js").unwrap();
+        std::fs::write(
+            dir.join("tingyu-web-c2ad91ad8ef8f031_bg.wasm"),
+            b"hashed-wasm",
+        )
+        .unwrap();
+        let fp = disk_fingerprint(&dir).expect("算指纹");
+        assert_eq!(fp.js_sha, crate::sha256::sha256_hex(b"hashed-js"));
+        assert_eq!(fp.wasm_sha, crate::sha256::sha256_hex(b"hashed-wasm"));
+        assert_eq!(fp.files, 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

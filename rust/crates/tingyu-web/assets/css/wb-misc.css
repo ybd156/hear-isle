@@ -875,6 +875,15 @@ html[data-theme="dark"] .ty-shell .wb-m-now-lyr {
     background: var(--accent-wash);
 }
 
+.ty-shell .wb-m-now .wb-m-sim-row.on {
+    background: var(--accent-wash);
+    box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.ty-shell .wb-m-now .wb-m-sim-row.on .wb-m-sim-name {
+    color: var(--accent);
+}
+
 .ty-shell .wb-m-now .wb-m-sim-main {
     flex: 1;
     min-width: 0;
@@ -918,6 +927,11 @@ html[data-theme="dark"] .ty-shell .wb-m-now-lyr {
     padding: 0 10px;
     border-radius: 999px;
     font-size: 12px;
+}
+
+.ty-shell .wb-m-now .wb-m-sim-row .wb-m-sim-try.on {
+    border-color: var(--accent);
+    color: var(--accent);
 }
 
 /* 进度条 */
@@ -1995,9 +2009,17 @@ html[data-theme="dark"] .ty-shell .wb-m-now-lyr {
 }
 
 .ty-shell .wb-m-dl-name {
-    max-width: 420px;
-    min-width: 180px;
+    /* 歌曲列吃掉剩余宽度：不设上限，歌名/歌手·专辑完整换行显示 */
+    width: 100%;
+    max-width: none;
+    min-width: 240px;
     white-space: normal;
+    word-break: break-word;
+}
+
+.ty-shell .wb-m-dl-table td.wb-m-dl-name {
+    white-space: normal;
+    word-break: break-word;
 }
 
 .ty-shell .wb-m-dl-name .t-title {
@@ -2005,18 +2027,16 @@ html[data-theme="dark"] .ty-shell .wb-m-now-lyr {
     font-weight: 500;
     line-height: 1.35;
     color: var(--content);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    white-space: normal;
+    word-break: break-word;
 }
 
 .ty-shell .wb-m-dl-name .t-sub {
     font-size: 11.5px;
     line-height: 1.35;
     color: var(--content-secondary);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    white-space: normal;
+    word-break: break-word;
 }
 
 .ty-shell .wb-m-dl-table .col-size,
@@ -2025,6 +2045,11 @@ html[data-theme="dark"] .ty-shell .wb-m-now-lyr {
     font-size: 12px;
     font-variant-numeric: tabular-nums;
     color: var(--content-secondary);
+}
+
+.ty-shell .wb-m-dl-table .col-time {
+    min-width: 132px;
+    white-space: nowrap;
 }
 
 .ty-shell .wb-m-dl-table .col-acts {
@@ -3562,7 +3587,7 @@ html[data-theme="dark"] .ty-shell .wb-m-now-lyr {
     }
 
     .ty-shell .wb-m-dl-table {
-        min-width: 560px;
+        min-width: 680px;
     }
 
     .ty-shell .wb-m-dl-stat {
@@ -3703,4 +3728,301 @@ html[data-theme="dark"] .ty-shell .wb-m-now-lyr {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+/* ---- 歌词搜索 / 换歌词面板（正在播放页歌词区头部） ---- */
+.ty-shell .wb-m-now .wb-ls-wrap {
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+}
+
+.ty-shell .wb-m-now .wb-ls-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    min-height: 26px;
+    padding: 0 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    white-space: nowrap;
+}
+
+.ty-shell .wb-m-now .wb-ls-btn .ico,
+.ty-shell .wb-m-now .wb-ls-btn svg {
+    width: 13px;
+    height: 13px;
+    flex: none;
+}
+
+.ty-shell .wb-m-now .wb-ls-mask {
+    position: fixed;
+    inset: 0;
+    z-index: 80;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: rgba(0, 0, 0, .42);
+    backdrop-filter: blur(2px);
+}
+
+.ty-shell .wb-m-now .wb-ls-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    width: min(560px, 100%);
+    max-height: min(78vh, 640px);
+    padding: 16px;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: var(--surface);
+    color: var(--content);
+    box-shadow: 0 18px 48px rgba(0, 0, 0, .32);
+    overflow: hidden;
+}
+
+.ty-shell .wb-m-now .wb-ls-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.ty-shell .wb-m-now .wb-ls-title {
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: .04em;
+}
+
+.ty-shell .wb-m-now .wb-ls-close {
+    margin-left: auto;
+    width: 28px;
+    height: 28px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 18px;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.ty-shell .wb-m-now .wb-ls-close:hover {
+    background: var(--accent-wash);
+    color: var(--content);
+}
+
+.ty-shell .wb-m-now .wb-ls-form {
+    display: flex;
+    gap: 8px;
+}
+
+.ty-shell .wb-m-now .wb-ls-input {
+    flex: 1;
+    min-width: 0;
+    height: 34px;
+    padding: 0 12px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--surface-raised, var(--surface));
+    color: var(--content);
+    font-size: 12.5px;
+}
+
+.ty-shell .wb-m-now .wb-ls-input:focus {
+    outline: none;
+    border-color: var(--accent);
+}
+
+.ty-shell .wb-m-now .wb-ls-form .wb-ls-go {
+    flex: none;
+    height: 34px;
+    min-height: 34px;
+    padding: 0 16px;
+    border-radius: 999px;
+    font-size: 12.5px;
+}
+
+.ty-shell .wb-m-now .wb-ls-status {
+    margin: 0;
+    min-height: 16px;
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--muted);
+}
+
+.ty-shell .wb-m-now .wb-ls-status.err,
+.ty-shell .wb-m-now .wb-ls-pv-msg.err {
+    color: var(--danger, #c0392b);
+}
+
+.ty-shell .wb-m-now .wb-ls-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-height: 0;
+    max-height: 240px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--line-strong) transparent;
+}
+
+.ty-shell .wb-m-now .wb-ls-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 8px;
+}
+
+.ty-shell .wb-m-now .wb-ls-item:hover {
+    background: var(--accent-wash);
+}
+
+.ty-shell .wb-m-now .wb-ls-item.on {
+    background: var(--accent-wash);
+    box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.ty-shell .wb-m-now .wb-ls-item.on .wb-ls-name {
+    color: var(--accent);
+}
+
+.ty-shell .wb-m-now .wb-ls-item-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+}
+
+.ty-shell .wb-m-now .wb-ls-name {
+    font-size: 13px;
+    color: var(--content);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ty-shell .wb-m-now .wb-ls-sub {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ty-shell .wb-m-now .wb-ls-singer {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ty-shell .wb-m-now .wb-ls-dot {
+    flex: none;
+    opacity: .6;
+}
+
+.ty-shell .wb-m-now .wb-ls-src {
+    flex: none;
+    color: var(--content-secondary, var(--muted));
+}
+
+.ty-shell .wb-m-now .wb-ls-view {
+    flex: none;
+    height: 26px;
+    min-height: 26px;
+    padding: 0 10px;
+    border-radius: 999px;
+    font-size: 12px;
+}
+
+.ty-shell .wb-m-now .wb-ls-preview {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--surface-raised, var(--surface)) 60%, transparent);
+}
+
+.ty-shell .wb-m-now .wb-ls-pv-head {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+}
+
+.ty-shell .wb-m-now .wb-ls-pv-title {
+    min-width: 0;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--content);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ty-shell .wb-m-now .wb-ls-pv-tag {
+    flex: none;
+    margin-left: auto;
+    font-size: 11px;
+    color: var(--muted);
+}
+
+.ty-shell .wb-m-now .wb-ls-pv-msg {
+    margin: 0;
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--muted);
+}
+
+.ty-shell .wb-m-now .wb-ls-pv-lines {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 150px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--line-strong) transparent;
+}
+
+.ty-shell .wb-m-now .wb-ls-pv-line {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.65;
+    color: var(--content-secondary, var(--content));
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ty-shell .wb-m-now .wb-ls-pv-foot {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.ty-shell .wb-m-now .wb-ls-pv-hint {
+    flex: 1;
+    min-width: 0;
+    font-size: 11px;
+    line-height: 1.4;
+    color: var(--muted);
+}
+
+.ty-shell .wb-m-now .wb-ls-use {
+    flex: none;
+    height: 30px;
+    min-height: 30px;
+    padding: 0 14px;
+    border-radius: 999px;
+    font-size: 12.5px;
 }

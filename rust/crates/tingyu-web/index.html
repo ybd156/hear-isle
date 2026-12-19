@@ -34,7 +34,7 @@
     window.__tyWasmLoaded = false;
     window.fetch = function (input, init) {
       var url = typeof input === 'string' ? input : (input && input.url) || '';
-      if (url.indexOf('tingyu-web_bg.wasm') < 0) return orig.apply(this, arguments);
+      if (url.indexOf('_bg.wasm') < 0) return orig.apply(this, arguments);
       window.__tyWasmFetching++;
       var p = orig.apply(this, arguments);
       p.then(function (r) { window.__tyWasmFetching--; window.__tyWasmLoaded = true; return r; },
@@ -173,14 +173,14 @@
       function (n) { if (n.parentNode) n.parentNode.removeChild(n); }
     );
     var stamp = Date.now();
-    var bust = '/tingyu-web_bg.wasm?boot=' + tries + '-' + stamp;
+    var bust = '__TY_WASM__?boot=' + tries + '-' + stamp;
     fetch(bust, { cache: 'no-store' })
       .then(function (r) {
         if (!r.ok) throw new Error('wasm ' + r.status);
         return r.arrayBuffer();
       })
       .then(function (buf) {
-        return import('/tingyu-web.js?boot=' + tries + '-' + stamp).then(function (m) { return m.default(buf); });
+        return import('__TY_JS__?boot=' + tries + '-' + stamp).then(function (m) { return m.default(buf); });
       })
       .then(function () { window.__tyBootRescued = tries; })
       .catch(function (e) { window.__tyBootRescueError = String((e && e.message) || e); });

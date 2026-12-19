@@ -1019,6 +1019,72 @@ impl CoreBackend {
         }))
     }
 
+    /// `/api/online/user/search`：搜索网易云用户。
+    async fn search_users(&self, req: &Value) -> Result<Value, String> {
+        let q = v_str(req, "q");
+        if q.is_empty() {
+            return Err("缺少用户搜索关键词".to_string());
+        }
+        let limit = req_usize(
+            req,
+            "limit",
+            tingyu_core::online::USER_SEARCH_DEFAULT_LIMIT,
+            tingyu_core::online::USER_SEARCH_MAX_LIMIT,
+        );
+        let offset = req_offset(req, "offset");
+        let page = tingyu_core::online::search_users(&self.core, &q, limit, offset)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_value(page).map_err(|e| format!("序列化用户搜索结果失败：{e}"))
+    }
+
+    /// `/api/online/user/playlists`：用户空间歌单列表（分页）。
+    async fn user_playlists(&self, req: &Value) -> Result<Value, String> {
+        let uid = v_str(req, "uid");
+        if uid.is_empty() {
+            return Err("缺少用户 uid".to_string());
+        }
+        let limit = req_usize(
+            req,
+            "limit",
+            tingyu_core::online::USER_PLAYLIST_DEFAULT_LIMIT,
+            tingyu_core::online::USER_PLAYLIST_MAX_LIMIT,
+        );
+        let offset = req_offset(req, "offset");
+        let page = tingyu_core::online::user_playlists(&self.core, &uid, limit, offset)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_value(page).map_err(|e| format!("序列化用户歌单失败：{e}"))
+    }
+
+    /// `/api/online/playlist/tracks`：歌单曲目分页（突破 1000 首上限）。
+    async fn playlist_tracks(&self, req: &Value) -> Result<Value, String> {
+        let raw_source = v_str(req, "source");
+        let source = if raw_source.is_empty() {
+            "wy".to_string()
+        } else {
+            tingyu_sources::normalize_source(&raw_source)
+                .map(str::to_string)
+                .unwrap_or(raw_source)
+        };
+        let id = v_str(req, "id");
+        if id.is_empty() {
+            return Err("缺少歌单 id".to_string());
+        }
+        let limit = req_usize(
+            req,
+            "limit",
+            tingyu_core::online::PLAYLIST_TRACKS_DEFAULT_LIMIT,
+            tingyu_core::online::PLAYLIST_TRACKS_MAX_LIMIT,
+        );
+        let offset = req_offset(req, "offset");
+        let page =
+            tingyu_core::online::playlist_tracks_page(&self.core, &source, &id, limit, offset)
+                .await
+                .map_err(|e| e.to_string())?;
+        serde_json::to_value(page).map_err(|e| format!("序列化歌单曲目页失败：{e}"))
+    }
+
     /// `/api/online/artists`：源站普遍没有稳定的歌手检索接口，
     /// 拿一次歌曲搜索的结果按演唱者聚合成歌手条目（与 Go 版同策略）。
     async fn artists(&self, req: &Value) -> Result<Value, String> {
@@ -3796,6 +3862,9 @@ impl OnlineBackend for CoreBackend {
                 "cover_backfill" => self.cover_backfill_run(req).await,
                 "playlist" => self.playlist(req).await,
                 "playlist.search" => self.playlist_search(req).await,
+                "playlist.tracks" => self.playlist_tracks(req).await,
+                "user.search" => self.search_users(req).await,
+                "user.playlists" => self.user_playlists(req).await,
                 "artists" => self.artists(req).await,
                 "probe" => self.probe(req).await,
                 "meta" => self.meta(req).await,
@@ -4194,6 +4263,15 @@ fn req_usize(req: &Value, key: &str, default: usize, max: usize) -> usize {
         _ => None,
     };
     raw.unwrap_or(default).clamp(1, max)
+}
+
+/// 分页偏移量：允许 0，缺失/非法按 0 处理（与 `req_usize` 的 `1..=max` 区分）。
+fn req_offset(req: &Value, key: &str) -> usize {
+    match req.get(key) {
+        Some(Value::Number(n)) => n.as_u64().map(|v| v as usize).unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<usize>().unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// 曲目是否已有**在盘**的封面：`cover_key` 非空且 `covers/` 里那张图还在。
@@ -6420,6 +6498,10 @@ mod dispatch_table_tests {
         "artists",
         "playlist",
         "playlist.search",
+        "playlist.tracks",
+        // 用户 / 用户歌单（网易云）
+        "user.search",
+        "user.playlists",
         "alternatives",
         "meta",
         "probe",

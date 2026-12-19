@@ -518,8 +518,8 @@ mod tests {
     #[tokio::test]
     async fn share_page_renders_created_share_over_http() {
         let h = harness("ok").await;
-        // 往库里放一首真曲目：`db.tracks()` 直接读 `data.tracks`（store.rs:67-73），
-        // 所以 push 进去就能被 `tracks_by_ids` 取到。
+        // 往库里放一首真曲目：走 `upsert_track` 才会同步 `by_id` 索引，
+        // `tracks_by_ids` 按 id 直查索引（不再扫全库）。
         let mut t = Track::default();
         t.id = "trk-1".to_string();
         t.title = "夜曲 <script>alert(1)</script>".to_string();
@@ -527,7 +527,7 @@ mod tests {
         t.album = "十一月的萧邦".to_string();
         t.duration = 227;
         t.cover_key = "cover-abc".to_string();
-        h.st.db.write().data.tracks.push(t);
+        h.st.db.upsert_track(t);
 
         let s = h.st.shares.create(
             vec!["trk-1".to_string()],

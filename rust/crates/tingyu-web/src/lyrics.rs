@@ -12,6 +12,15 @@ pub const OFFSET_KEY: &str = "ty_lyric_offset";
 pub const OFFSET_STEP: f64 = 0.5;
 /// 最多 ±10s：再大就不是「校准」而是对错歌词了。
 pub const OFFSET_LIMIT: f64 = 10.0;
+/// 自适应时间轴缩放的触发阈值：歌词末时间戳与歌曲时长偏差超过 8% 才缩放。
+/// 低于此值视为正常尾奏留白，保持原时间轴（避免把正常歌曲越修越偏）。
+pub const SCALE_TOLERANCE: f64 = 0.08;
+/// 合理时长下限：太短的音频（提示音、试听片段）不参与缩放判断。
+pub const SCALE_MIN_DURATION: f64 = 20.0;
+/// 缩放系数上限：超出说明歌词根本不是这一版（错词），硬缩放只会更离谱。
+pub const SCALE_LIMIT: f64 = 2.5;
+/// 标题倍速标记与实测 `duration/end` 的匹配容差（相对误差 ≤ 10% 才采信）。
+pub const SPEED_MATCH_TOLERANCE: f64 = 0.10;
 
 pub fn load_offset() -> f64 {
     crate::util::ls_get(OFFSET_KEY)
@@ -41,9 +50,178 @@ pub fn reset_offset(s: Store) {
     tick(s);
 }
 
+/// 歌词时间轴跨度（最后一条时间戳，秒）。
+pub fn timeline_end(lines: &[(f64, String)]) -> f64 {
+    lines
+        .iter()
+        .map(|(t, _)| *t)
+        .filter(|t| t.is_finite())
+        .fold(0.0, f64::max)
+}
+
+/// 在文本里找第一个「数字 + x/X/×/倍」形式（如 `0.8x`、`0.8X`、`1.2×`、`0.8 倍`）。
+/// 返回 `(字节位置, 倍速)`。
+fn find_numeric_speed(text: &str) -> Option<(usize, f64)> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j + 1 < bytes.len() && bytes[j] == b'.' && bytes[j + 1].is_ascii_digit() {
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+        }
+        let num = &text[start..j];
+        let mut k = j;
+        while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
+            k += 1;
+        }
+        let rest = &text[k..];
+        let unit = rest.starts_with('x')
+            || rest.starts_with('X')
+            || rest.starts_with('×')
+            || rest.starts_with('倍');
+        if unit {
+            if let Ok(f) = num.parse::<f64>() {
+                return Some((start, f));
+            }
+        }
+        i = j.max(i + 1);
+    }
+    None
+}
+
+/// 文字倍速提示：慢速/降速/slowed ≈ 0.8，加速 ≈ 1.2，sped up/nightcore ≈ 1.25。
+/// 返回 `(字节位置, 倍速)`。
+fn find_text_speed(lower: &str) -> Option<(usize, f64)> {
+    let mut best: Option<(usize, f64)> = None;
+    let mut consider = |pos: Option<usize>, f: f64| {
+        if let Some(p) = pos {
+            if best.map(|(bp, _)| p < bp).unwrap_or(true) {
+                best = Some((p, f));
+            }
+        }
+    };
+    consider(lower.find("slow"), 0.8);
+    consider(lower.find("sped"), 1.25);
+    consider(lower.find("speed up"), 1.25);
+    consider(lower.find("nightcore"), 1.25);
+    consider(lower.find("慢速"), 0.8);
+    consider(lower.find("降速"), 0.8);
+    consider(lower.find("加速"), 1.2);
+    best
+}
+
+/// 从标题（可拼上歌手/专辑）解析倍速标记，返回「歌词轴 → 播放轴」的期望缩放 `1/f`。
+/// 取文本里最先出现的倍速标记；`f` 不在 `[0.5, 2.0]` 或 `f≈1` 视为没有标记。
+pub fn parse_speed_hint(text: &str) -> Option<f64> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let lower = text.to_lowercase();
+    let num = find_numeric_speed(&lower);
+    let txt = find_text_speed(&lower);
+    let speed = match (num, txt) {
+        (Some((np, nf)), Some((tp, tf))) => {
+            if np <= tp {
+                nf
+            } else {
+                tf
+            }
+        }
+        (Some((_, f)), None) | (None, Some((_, f))) => f,
+        (None, None) => return None,
+    };
+    if speed.is_finite() && (0.5..=2.0).contains(&speed) && (speed - 1.0).abs() > 0.01 {
+        Some(speed)
+    } else {
+        None
+    }
+}
+
+/// 当前歌曲的歌词时间轴缩放系数（无倍速证据时的保守版本，等价于 `lyric_scale_for("", ..)`）。
+///
+/// 0.8x / 1.2x 变速版、DJ 版常直接复用原版 LRC（时间轴按 1.0x 写），
+/// 表现就是「歌词整体比播放快/慢且越到后面偏得越多」。
+pub fn lyric_scale(duration: f64, lines: &[(f64, String)]) -> f64 {
+    lyric_scale_for("", duration, lines)
+}
+
+/// 带倍速证据的歌词时间轴缩放系数：`title` 传当前曲目标题（可拼上歌手/专辑）。
+///
+/// - 歌词轴比音频长（`end > duration` 且偏差 > 8%）：通常是加速版/截短版，
+///   `scale = duration / end` 可信，直接采用；
+/// - 歌词轴比音频短（`end < duration` 且偏差 > 8%）：可能只是正常的长尾奏，
+///   **只有标题里有倍速标记**且 `duration/end` 与期望缩放 `1/f` 相对误差 ≤ 10%
+///   时才缩放（用实测值 `duration/end`，更贴合真实 LRC）；否则保持 1.0；
+/// - 偏差 ≤ 8%、时长不可信、缩放超界：一律 1.0。
+pub fn lyric_scale_for(title: &str, duration: f64, lines: &[(f64, String)]) -> f64 {
+    let end = timeline_end(lines);
+    if !duration.is_finite() || !end.is_finite() || duration < SCALE_MIN_DURATION || end <= 0.0 {
+        return 1.0;
+    }
+    let diff = (end - duration).abs();
+    if diff / duration <= SCALE_TOLERANCE {
+        return 1.0;
+    }
+    let scale = duration / end;
+    if !scale.is_finite() || !(1.0 / SCALE_LIMIT..=SCALE_LIMIT).contains(&scale) {
+        return 1.0;
+    }
+    if end > duration {
+        // 歌词轴比音频长：音频更短 → 加速/截短，按实测缩放
+        return scale;
+    }
+    // 歌词轴比音频短：可能是长尾奏，必须有倍速证据才缩放
+    let Some(f) = parse_speed_hint(title) else {
+        return 1.0;
+    };
+    let expect = 1.0 / f;
+    if ((scale - expect) / expect).abs() <= SPEED_MATCH_TOLERANCE {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// 当前曲目的倍速线索文本（标题 + 歌手 + 专辑）；untracked 读取，不引入响应式依赖。
+fn current_speed_text(s: Store) -> String {
+    let i = s.qindex.get_untracked();
+    if i < 0 {
+        return String::new();
+    }
+    s.queue.with_untracked(|q| {
+        q.get(i as usize)
+            .map(|t| format!("{} {} {}", t.title, t.artist, t.album))
+            .unwrap_or_default()
+    })
+}
+
+/// 播放头（秒）→ 歌词时间轴上的位置（秒）：先按比例缩放，再叠加手动偏移。
+/// 偏移语义不变：正值 = 歌词提前。
+pub fn lyric_pos(playhead: f64, scale: f64, offset: f64) -> f64 {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    playhead * scale + offset
+}
+
 /// 点某一行 = 把播放头挪到这一行**真正响起**的时刻（要抵消偏移）。
 pub fn seek_line(s: Store, t: f64) {
-    let at = (t - s.lyric_offset.get_untracked()).max(0.0);
+    let lines = s.lyric_lines.get_untracked();
+    let scale = lyric_scale_for(&current_speed_text(s), s.dur.get_untracked(), &lines);
+    let at = ((t - s.lyric_offset.get_untracked()) / scale).max(0.0);
     crate::player::seek(s, at);
 }
 
@@ -62,11 +240,14 @@ struct LyricResp {
 }
 
 fn parse_ts(tag: &str) -> Option<f64> {
-    let mut it = tag.split(':');
-    let m: f64 = it.next()?.trim().parse().ok()?;
-    let rest = it.next()?.trim();
+    // 用 split_once 而不是 split(':')：`[mm:ss:xx]` 的第三段（百分秒）也要保留，
+    // 旧写法 `it.next()` 只拿到 `ss`，`[00:03:25]` 会被误解析成 3.00s。
+    let (m_part, rest) = tag.trim().split_once(':')?;
+    let m: f64 = m_part.trim().parse().ok()?;
+    let rest = rest.trim();
     let s: f64 = if let Some((ss, frac)) = rest.split_once(['.', ':']) {
-        let base: f64 = ss.parse().ok()?;
+        let base: f64 = ss.trim().parse().ok()?;
+        let frac = frac.trim();
         let f: f64 = frac.parse().ok()?;
         base + f / 10f64.powi(frac.len() as i32)
     } else {
@@ -166,6 +347,8 @@ pub fn load(s: Store, track: &crate::api::Track) {
     let oid = track.online_id.trim().to_string();
     let name = track.title.trim().to_string();
     let singer = track.artist.trim().to_string();
+    // 切歌即清掉上一首的手动换词标记，回到默认歌词流程。
+    s.lyric_manual.set(false);
     leptos::task::spawn_local(async move {
         let mut raw = String::new();
         if online {
@@ -189,8 +372,8 @@ pub fn load(s: Store, track: &crate::api::Track) {
                 }
             }
         }
-        if s.lyric_for.get_untracked() != id {
-            return; // 已经切歌
+        if s.lyric_for.get_untracked() != id || s.lyric_manual.get_untracked() {
+            return; // 已经切歌 / 用户已手动换词
         }
         let lines = parse_lrc(&raw);
         // 有 `[mm:ss]` 时间轴就按行渲染；没有（纯文本 / 解析失败 / 空）就走纯文本兜底。
@@ -223,6 +406,7 @@ pub fn reload_online(
     let oid = id.trim().to_string();
     let nm = name.trim().to_string();
     let sg = singer.trim().to_string();
+    let manual_was = s.lyric_manual.get_untracked();
     leptos::task::spawn_local(async move {
         let token = api::token();
         let path = online_lyric_path(&src, &oid, &nm, &sg, token.as_deref());
@@ -230,7 +414,10 @@ pub fn reload_online(
         if let Ok(v) = api::get::<serde_json::Value>(&path).await {
             raw = pick_online_lyric(&v);
         }
-        if raw.trim().is_empty() || s.lyric_for.get_untracked() != tid {
+        if raw.trim().is_empty()
+            || s.lyric_for.get_untracked() != tid
+            || s.lyric_manual.get_untracked() != manual_was
+        {
             return;
         }
         let lines = parse_lrc(&raw);
@@ -242,7 +429,32 @@ pub fn reload_online(
         s.lyric_plain.set(plain);
         s.lyric_lines.set(lines);
         s.lyric_idx.set(-1);
+        s.lyric_manual.set(false);
     });
+}
+
+/// 手动换词（歌词搜索面板「用这个歌词」）：仅当当前曲目仍是 `track_id` 时生效。
+/// 记为手动覆盖后，默认歌词请求即使晚到也不会把它盖掉；换歌时 `load` 重置标记。
+/// 返回是否已应用。
+pub fn apply_online_lyric(s: Store, track_id: &str, raw: &str) -> bool {
+    if track_id.is_empty() || s.lyric_for.get_untracked() != track_id {
+        return false;
+    }
+    let lines = parse_lrc(raw);
+    let plain = if lines.is_empty() {
+        raw.trim().to_string()
+    } else {
+        String::new()
+    };
+    if lines.is_empty() && plain.is_empty() {
+        return false;
+    }
+    s.lyric_manual.set(true);
+    s.lyric_plain.set(plain);
+    s.lyric_lines.set(lines);
+    s.lyric_idx.set(-2);
+    tick(s);
+    true
 }
 
 /// 每帧（timeupdate）调用：更新当前行并滚动居中。
@@ -251,8 +463,12 @@ pub fn tick(s: Store) {
     if lines.is_empty() {
         return;
     }
-    let pos = s.pos.get_untracked() + 0.18;
-    let pos = pos + s.lyric_offset.get_untracked();
+    let scale = lyric_scale_for(&current_speed_text(s), s.dur.get_untracked(), &lines);
+    let pos = lyric_pos(
+        s.pos.get_untracked() + 0.18,
+        scale,
+        s.lyric_offset.get_untracked(),
+    );
     let mut idx: i32 = -1;
     for (i, (t, _)) in lines.iter().enumerate() {
         if *t <= pos {
@@ -313,5 +529,99 @@ mod tests {
         let t = online_lyric_path("kuwo", "", "晴天", "周杰伦", Some("tok"));
         assert!(t.ends_with("&token=tok"));
         assert!(!online_lyric_path("kuwo", "", "x", "y", Some("  ")).contains("token="));
+    }
+
+    #[test]
+    fn parses_multiple_tags_and_colon_centiseconds() {
+        let raw = "[ti:x]\n[00:01.50][00:03:25]副歌\n[00:02.00]主歌\n";
+        let v = parse_lrc(raw);
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0], (1.5, "副歌".to_string()));
+        assert_eq!(v[1], (2.0, "主歌".to_string()));
+        assert_eq!(v[2], (3.25, "副歌".to_string()));
+    }
+
+    #[test]
+    fn scales_stretched_timeline_for_slowed_version() {
+        // 线上真实样本：0.8xDJ 版时长 234s，LRC 末时间戳 182.51s（未随 0.8x 拉长）
+        let lines = vec![
+            (4.78, "我醉提酒游寒山".to_string()),
+            (182.51, "我画美观带你出".to_string()),
+        ];
+        let scale = lyric_scale_for("游山恋 (0.8xDJ版) DJ筱轩", 234.0, &lines);
+        assert!((scale - 234.0 / 182.51).abs() < 1e-9);
+        // 11s 播放头 → 歌词轴 ~14.1s（0.18s 延迟补偿另算）
+        assert!((lyric_pos(11.0 + 0.18, scale, 0.0) - 14.34).abs() < 0.05);
+        // 手动偏移仍叠加在缩放之后：-6s 延迟
+        assert!((lyric_pos(11.0, scale, -6.0) - (11.0 * scale - 6.0)).abs() < 1e-9);
+        // 点行 seek 是 tick 的逆运算：((t - offset) / scale) * scale + offset = t
+        let t = 60.0;
+        let off = -1.5;
+        let playhead = (t - off) / scale;
+        assert!((lyric_pos(playhead, scale, off) - t).abs() < 1e-9);
+        // 标题没有倍速标记时不缩放（哪怕偏差一样大）
+        assert_eq!(lyric_scale_for("游山恋 DJ筱轩", 234.0, &lines), 1.0);
+        assert_eq!(lyric_scale(234.0, &lines), 1.0);
+    }
+
+    #[test]
+    fn normal_long_outro_keeps_scale_one() {
+        // 普通歌 240s、LRC 末时间戳 200s（40s 尾奏）、标题无倍速 → 1.0
+        let lines = vec![(10.0, "a".to_string()), (200.0, "b".to_string())];
+        assert_eq!(lyric_scale_for("晴天 周杰伦", 240.0, &lines), 1.0);
+        assert_eq!(lyric_scale(240.0, &lines), 1.0);
+    }
+
+    #[test]
+    fn longer_lyric_than_audio_scales_down_without_title_hint() {
+        // 标题 1.2x、duration 200s、end 240s → 音频比歌词轴短，scale≈0.833
+        let lines = vec![(10.0, "a".to_string()), (240.0, "b".to_string())];
+        let s = lyric_scale_for("某某 (1.2x版)", 200.0, &lines);
+        assert!((s - 200.0 / 240.0).abs() < 1e-9);
+        // 标题无倍速，但 end > duration*1.08 → 仍按 duration/end（截短版/加速版）
+        let s2 = lyric_scale_for("某某", 200.0, &lines);
+        assert!((s2 - 200.0 / 240.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn speed_hint_must_match_measured_ratio() {
+        // 标题 0.8x（期望 1.25），但 duration/end = 2.0，不匹配 → 1.0
+        let lines = vec![(10.0, "a".to_string()), (100.0, "b".to_string())];
+        assert_eq!(lyric_scale_for("某某 (0.8x)", 200.0, &lines), 1.0);
+        // 匹配（1.282 vs 1.25，相对误差 2.6%）→ 采用实测值
+        let lines2 = vec![(10.0, "a".to_string()), (182.51, "b".to_string())];
+        assert!((lyric_scale_for("游山恋 (0.8xDJ版)", 234.0, &lines2) - 234.0 / 182.51).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parses_speed_hints() {
+        assert_eq!(parse_speed_hint("游山恋 (0.8xDJ版)"), Some(0.8));
+        assert_eq!(parse_speed_hint("Song (1.2X)"), Some(1.2));
+        assert_eq!(parse_speed_hint("某某 0.8 倍"), Some(0.8));
+        assert_eq!(parse_speed_hint("某某（慢速版）"), Some(0.8));
+        assert_eq!(parse_speed_hint("某某 降速"), Some(0.8));
+        assert_eq!(parse_speed_hint("Song (Slowed + Reverb)"), Some(0.8));
+        assert_eq!(parse_speed_hint("Song (Sped Up)"), Some(1.25));
+        assert_eq!(parse_speed_hint("Song (Nightcore)"), Some(1.25));
+        assert_eq!(parse_speed_hint("某某 加速版"), Some(1.2));
+        assert_eq!(parse_speed_hint("晴天 周杰伦"), None);
+        assert_eq!(parse_speed_hint("某某 1.0x"), None);
+        assert_eq!(parse_speed_hint("某某 0.3x"), None);
+        assert_eq!(parse_speed_hint("某某 3x"), None);
+        assert_eq!(parse_speed_hint(""), None);
+        // 数字倍速优先于文本提示：标题里同时出现两者时取先出现的
+        assert_eq!(parse_speed_hint("0.8x 慢速版"), Some(0.8));
+        assert_eq!(parse_speed_hint("慢速 0.9x"), Some(0.8));
+    }
+
+    #[test]
+    fn keeps_scale_one_when_timeline_is_close_or_untrusted() {
+        let close = vec![(10.0, "a".to_string()), (100.0, "b".to_string())];
+        assert_eq!(lyric_scale_for("0.8x", 105.0, &close), 1.0); // 偏差 4.8% < 8%
+        assert_eq!(lyric_scale_for("0.8x", 0.0, &close), 1.0); // 时长未知
+        assert_eq!(lyric_scale_for("0.8x", 10.0, &close), 1.0); // 时长太短不可信
+        let wrong_song = vec![(10.0, "a".to_string()), (20.0, "b".to_string())];
+        assert_eq!(lyric_scale_for("0.8x", 234.0, &wrong_song), 1.0); // 系数 11.7 超上限 = 错词
+        assert_eq!(lyric_scale_for("0.8x", 234.0, &[]), 1.0);
     }
 }

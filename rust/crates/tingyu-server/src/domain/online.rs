@@ -74,6 +74,28 @@ pub trait OnlineBackend: Send + Sync {
     fn covers_enrich<'a>(&'a self, _limit: usize) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
     }
+    /// 搜索用户（网易云）。
+    fn search_users<'a>(
+        &'a self,
+        _q: &'a str,
+        _limit: usize,
+        _offset: usize,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
+    }
+    /// 用户空间歌单列表（网易云）。
+    fn user_playlists<'a>(
+        &'a self,
+        _uid: &'a str,
+        _limit: usize,
+        _offset: usize,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
+    }
+    /// 歌单曲目分页。
+    fn playlist_tracks<'a>(&'a self, _req: &'a Value) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
+    }
 
     /// 通用入口：`/api/online/*` 与 `/api/lx/*` 里那些只在特定后端才有意义的
     /// 操作（health/setup/playlist/scripts/…）都从这里进，后端按 `op` 分派。
@@ -167,6 +189,21 @@ impl Online {
     }
     pub async fn covers_enrich(&self, limit: usize) -> Result<Value, String> {
         self.backend.covers_enrich(limit).await
+    }
+    pub async fn search_users(&self, q: &str, limit: usize, offset: usize) -> Result<Value, String> {
+        counted(
+            "user.search",
+            self.backend.search_users(q, limit, offset).await,
+        )
+    }
+    pub async fn user_playlists(&self, uid: &str, limit: usize, offset: usize) -> Result<Value, String> {
+        counted(
+            "user.playlists",
+            self.backend.user_playlists(uid, limit, offset).await,
+        )
+    }
+    pub async fn playlist_tracks(&self, req: &Value) -> Result<Value, String> {
+        counted("playlist.tracks", self.backend.playlist_tracks(req).await)
     }
     pub async fn call(&self, op: &str, req: &Value) -> Result<Value, String> {
         counted(op, self.backend.call(op, req).await)

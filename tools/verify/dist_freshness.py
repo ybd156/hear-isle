@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import glob
 import hashlib
 import json
 import os
@@ -155,6 +156,14 @@ def _walk_files(root: str, exts=None):
     return out
 
 
+def resolve_wasm(dist_dir: str) -> str:
+    """Trunk filehash 后 wasm 叫 tingyu-web-<hex>_bg.wasm；兼容旧的固定名。"""
+    hits = sorted(glob.glob(os.path.join(dist_dir, "tingyu-web-*_bg.wasm")))
+    if hits:
+        return hits[0]
+    return os.path.join(dist_dir, "tingyu-web_bg.wasm")
+
+
 def _fmt_ts(ts: float) -> str:
     import time as _t
 
@@ -166,7 +175,7 @@ def check(dist_dir: str, src_dir: str = "", exe: str = ""):
     rows, warns = [], []
     dist_dir = os.path.abspath(dist_dir)
     index = os.path.join(dist_dir, "index.html")
-    wasm = os.path.join(dist_dir, "tingyu-web_bg.wasm")
+    wasm = resolve_wasm(dist_dir)
 
     if not os.path.isfile(index):
         rows.append(
@@ -248,7 +257,7 @@ def check(dist_dir: str, src_dir: str = "", exe: str = ""):
                     {
                         "name": "build-stamp.json 哈希一致",
                         "status": "FAIL",
-                        "detail": "stamp 存在但 dist/tingyu-web_bg.wasm 缺失",
+                        "detail": "stamp 存在但 dist 里缺 tingyu-web*_bg.wasm",
                     }
                 )
             else:
@@ -451,7 +460,7 @@ def selftest(dist_dir: str) -> int:
             print("[SKIP] B 删资源  index.html 里没有可删的本地资源引用")
 
         # C stamp：正确 → PASS；改一位 → FAIL；删掉 → SKIP
-        wasm = os.path.join(dst, "tingyu-web_bg.wasm")
+        wasm = resolve_wasm(dst)
         stamp_p = os.path.join(dst, "build-stamp.json")
         if os.path.isfile(wasm):
             good = sha256_16(wasm)
@@ -485,7 +494,7 @@ def selftest(dist_dir: str) -> int:
             bad += 0 if ok else 1
             os.remove(stamp_p)
         else:
-            print("[SKIP] C stamp  dist 里没有 tingyu-web_bg.wasm，跳过哈希用例")
+            print("[SKIP] C stamp  dist 里没有 tingyu-web*_bg.wasm，跳过哈希用例")
 
         # D 只把「源码」弄新（mtime）→ 只 WARN，零 FAIL
         fake_src = os.path.join(tmp, "src")

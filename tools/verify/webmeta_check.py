@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import json
 import os
@@ -54,9 +55,26 @@ def sha256_file(path: str) -> str:
 
 def disk_shas(dist_dir: str) -> dict:
     out = {}
-    for key, name in DIST_FILES.items():
+    resolved = resolve_dist_files(dist_dir)
+    for key, name in resolved.items():
         p = os.path.join(dist_dir, name)
         out[key] = sha256_file(p) if os.path.isfile(p) else ""
+    return out
+
+
+def resolve_dist_files(dist_dir: str) -> dict:
+    """Trunk filehash 后 js/wasm 带内容哈希；优先匹配哈希名，回退固定名。"""
+    out = dict(DIST_FILES)
+    wasm_hits = sorted(glob.glob(os.path.join(dist_dir, "tingyu-web-*_bg.wasm")))
+    js_hits = sorted(
+        p
+        for p in glob.glob(os.path.join(dist_dir, "tingyu-web-*.js"))
+        if not p.endswith("_bg.js")
+    )
+    if wasm_hits:
+        out["wasm"] = os.path.basename(wasm_hits[0])
+    if js_hits:
+        out["js"] = os.path.basename(js_hits[0])
     return out
 
 

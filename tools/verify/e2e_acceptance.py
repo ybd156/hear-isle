@@ -1567,9 +1567,15 @@ def check_native(ctx):
         re.search(r"<link[^>]*modulepreload[^>]*>", body_tags)
         or re.search(r'<link[^>]*as="fetch"[^>]*>', body_tags)
     )
+    # 静态资源带内容哈希（Trunk filehash=true）：从首页实际引用里取文件名，
+    # 取不到再回落到未哈希的旧名字，保证两种产物形态都能校验。
+    m_js = re.search(r"/tingyu-web(?:-[0-9a-f]+)?\.js", body)
+    m_wasm = re.search(r"/tingyu-web(?:-[0-9a-f]+)?_bg\.wasm", body)
+    js_path = m_js.group(0) if m_js else "/tingyu-web.js"
+    wasm_path = m_wasm.group(0) if m_wasm else "/tingyu-web_bg.wasm"
     leptos_ok = (
         r.status == 200
-        and "/tingyu-web.js" in body
+        and m_js is not None
         and 'type="module"' in body
         and "__ASSET_V__" not in body
         and not injected_preload
@@ -1579,29 +1585,29 @@ def check_native(ctx):
         "GET / (Leptos dist，非 Go 旧前端)",
         PASS if leptos_ok else FAIL,
         r.status,
-        "bytes=%d /tingyu-web.js=%s modulepreload=%s wasm_type=%s go_marker=%s"
+        "bytes=%d js=%s modulepreload=%s wasm_type=%s go_marker=%s"
         % (
             len(body),
-            "/tingyu-web.js" in body,
+            js_path,
             injected_preload,
             'type="module"' in body,
             "__ASSET_V__" in body,
         ),
     )
 
-    r = http.get("/tingyu-web_bg.wasm", timeout=60)
+    r = http.get(wasm_path, timeout=60)
     rep.add(
         "native",
-        "GET /tingyu-web_bg.wasm (Content-Type: application/wasm)",
+        "GET %s (Content-Type: application/wasm)" % wasm_path,
         PASS if r.status == 200 and r.ctype.split(";")[0].strip() == "application/wasm" else FAIL,
         r.status,
         "content-type=%s bytes=%d" % (r.ctype, len(r.raw)),
     )
 
-    r = http.get("/tingyu-web.js", timeout=30)
+    r = http.get(js_path, timeout=30)
     rep.add(
         "native",
-        "GET /tingyu-web.js (200 + JS MIME)",
+        "GET %s (200 + JS MIME)" % js_path,
         PASS
         if r.status == 200 and r.ctype.split(";")[0].strip() in ("text/javascript", "application/javascript")
         else FAIL,

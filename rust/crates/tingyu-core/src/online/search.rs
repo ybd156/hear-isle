@@ -30,6 +30,8 @@ pub struct SearchRequest {
     /// 源 key（可空 → 用默认源）。
     pub sources: Vec<String>,
     pub limit: usize,
+    /// 分页偏移：从各源结果的第 `offset` 条开始取（`(page - 1) * limit`）。
+    pub offset: usize,
     /// `auto` / `flac` / `320k` / `128k`。
     pub quality: String,
     /// 名称匹配方式。
@@ -44,6 +46,7 @@ impl Default for SearchRequest {
             keyword: String::new(),
             sources: Vec::new(),
             limit: 10,
+            offset: 0,
             quality: "auto".to_string(),
             mode: MatchMode::Smart,
             prefer_source: String::new(),
@@ -66,6 +69,11 @@ impl SearchRequest {
 
     pub fn with_limit(mut self, limit: usize) -> Self {
         self.limit = limit;
+        self
+    }
+
+    pub fn with_offset(mut self, offset: usize) -> Self {
+        self.offset = offset;
         self
     }
 
@@ -131,7 +139,7 @@ pub async fn collect(
     let quality = tingyu_sources::quality::Quality::parse(&req.quality).ok_or_else(|| {
         OnlineError::new(ErrKind::Validation, format!("未知音质 {}", req.quality))
     })?;
-    let mut opts = SearchOptions::new(keyword, &req.sources, req.limit);
+    let mut opts = SearchOptions::new(keyword, &req.sources, req.limit).with_offset(req.offset);
     opts.quality = quality;
 
     let result = search::search_multi(ctx, registry, &opts).await?;
@@ -409,5 +417,88 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrKind::Validation);
+    }
+
+    #[test]
+    fn request_offset_defaults_to_zero_and_builder_sets_it() {
+        let req = SearchRequest::new("晴天");
+        assert_eq!(req.offset, 0);
+        let req = req.with_offset(60);
+        assert_eq!(req.offset, 60);
+    }
+
+    struct OffsetSource;
+
+    impl Source for OffsetSource {
+        fn key(&self) -> &'static str {
+            "wy"
+        }
+        fn label(&self) -> &'static str {
+            "分页假源"
+        }
+        fn supported(&self) -> bool {
+            true
+        }
+        fn search<'a>(
+            &'a self,
+            _ctx: &'a Ctx,
+            _keyword: &'a str,
+            _limit: usize,
+        ) -> BoxFut<'a, tingyu_sources::Result<Vec<Song>>> {
+            Box::pin(async move {
+                Err(tingyu_sources::SourceError::api(
+                    500,
+                    "分页源应走 search_page，而不是旧 search",
+                ))
+            })
+        }
+        fn search_page<'a>(
+            &'a self,
+            _ctx: &'a Ctx,
+            _keyword: &'a str,
+            limit: usize,
+            offset: usize,
+        ) -> BoxFut<'a, tingyu_sources::Result<Vec<Song>>> {
+            Box::pin(async move {
+                Ok((offset..offset + limit)
+                    .map(|i| Song {
+                        source: "wy".into(),
+                        id: format!("p{i}"),
+                        name: format!("分页歌{i}"),
+                        singer: "某某".into(),
+                        album: "专辑".into(),
+                        ext: "mp3".into(),
+                        duration_s: Some(200),
+                        download_url: "http://127.0.0.1:1/a.mp3".into(),
+                        ..Default::default()
+                    })
+                    .collect())
+            })
+        }
+        fn resolve<'a>(
+            &'a self,
+            _ctx: &'a Ctx,
+            _req: tingyu_sources::ResolveRequest<'a>,
+        ) -> BoxFut<'a, tingyu_sources::Result<Song>> {
+            Box::pin(async move {
+                Err(tingyu_sources::SourceError::not_found("x".to_string()))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn collect_forwards_offset_to_source_search_page() {
+        let ctx = Ctx::new(tingyu_sources::Config::default()).expect("ctx");
+        let registry = Registry::with_sources(vec![Arc::new(OffsetSource) as Arc<dyn Source>]);
+        let req = SearchRequest::new("分页歌")
+            .with_sources(["wy"])
+            .with_limit(10)
+            .with_offset(20);
+        let out = collect(&ctx, &registry, &req).await.unwrap();
+        assert!(out.errors.is_empty(), "errors: {:?}", out.errors);
+        assert_eq!(out.items.len(), 10);
+        assert_eq!(out.items[0].id, "p20");
+        assert_eq!(out.items[9].id, "p29");
+        assert_eq!(out.items[0].name, "分页歌20");
     }
 }

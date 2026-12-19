@@ -6,7 +6,8 @@
 //!
 //! 这里做三件事：
 //! 1. 每个源各自的公开接口真取曲目（网易云 `v6/playlist/detail`、
-//!    QQ `fcg_v8_toplist_cp`、酷狗 `rank/song` + `album/info` 补封面）；
+//!    QQ `fcg_v8_toplist_cp`、酷狗 `rank/song` + `album/info` 补封面、
+//!    酷我 `kbangserver.kuwo.cn/ksong.s`、咪咕 `bmw/rank/rank-info`）；
 //! 2. 进程内缓存（[`CACHE_TTL`]，键 `源:id`），**取到 0 条不缓存**，
 //!    否则上游限流一次就会在 TTL 内稳定返回空榜；
 //! 3. 单源失败只降级该源：`ChartData.error` 带原因，其它源照常返回。
@@ -50,6 +51,13 @@ pub const QQ_REFERER: &str = "https://y.qq.com/";
 pub const QQ_ALBUM_COVER: &str = "https://y.gtimg.cn/music/photo_new/T002R300x300M000{albummid}_3.jpg";
 pub const KUGOU_RANK_API: &str = "http://mobilecdn.kugou.com/api/v3/rank/song";
 pub const KUGOU_ALBUM_API: &str = "http://mobilecdn.kugou.com/api/v3/album/info";
+/// 酷我旧版榜单接口（`ksong.s`）：无需登录/CSRF，`fmt=json` 直接回 `musiclist`。
+/// Web 的 `/api/www/bang/bang/musicList` 要 CSRF，裸请求会回 `The request is illegal!`。
+pub const KUWO_RANK_API: &str = "https://kbangserver.kuwo.cn/ksong.s";
+pub const KUWO_REFERER: &str = "http://www.kuwo.cn/rankList";
+/// 咪咕榜单接口（免登录）：`data.contents[].songData` 是内嵌 JSON 字符串。
+pub const MIGU_RANK_API: &str = "https://app.c.nf.migu.cn/bmw/rank/rank-info/v1.0";
+pub const MIGU_REFERER: &str = "https://music.migu.cn/";
 
 /// 榜单里的一首曲目。字段名与 `tingyu_core::online::charts::ChartTrack` 对齐，
 /// 由 server 侧转成 `Value`。
@@ -90,14 +98,14 @@ impl ChartData {
     }
 }
 
-/// 该源是否有真取实现。`kw`/`mg` 在目录里但上游没有可用的公开榜单接口，
+/// 该源是否有真取实现（网易云/QQ/酷狗/酷我/咪咕）。
 /// `/api/online/charts` 只回能取到的源，避免再出现「零首」的条目。
 pub fn fetchable(source: &str) -> bool {
-    matches!(norm_key(source).as_str(), "wy" | "kg" | "tx")
+    matches!(norm_key(source).as_str(), "wy" | "kg" | "tx" | "kw" | "mg")
 }
 
-/// 源键归一：认别名（`netease`→`wy`、`qq`→`tx`…），不认的原样保留
-/// （`kw`/`mg` 在目录里但没有取数实现，由 [`fetchable`] 决定去留）。
+/// 源键归一：认别名（`netease`→`wy`、`qq`→`tx`、`kuwo`→`kw`、`migu`→`mg`…），
+/// 不认的原样保留。
 fn norm_key(source: &str) -> String {
     let s = source.trim().to_ascii_lowercase();
     crate::normalize_source(&s)
@@ -262,6 +270,8 @@ async fn fetch(ctx: &Ctx, source: &str, id: &str) -> ChartData {
         "wy" => fetch_netease(ctx, id).await,
         "tx" => fetch_qq(ctx, id).await,
         "kg" => fetch_kugou(ctx, id).await,
+        "kw" => fetch_kuwo(ctx, id).await,
+        "mg" => fetch_migu(ctx, id).await,
         other => ChartData {
             source: other.to_string(),
             id: id.to_string(),
@@ -741,6 +751,271 @@ async fn fill_kugou_albums(
 }
 
 // --------------------------------------------------------------------------
+// 酷我
+// --------------------------------------------------------------------------
+
+async fn fetch_kuwo(ctx: &Ctx, id: &str) -> ChartData {
+    let url = format!(
+        "{KUWO_RANK_API}?from=pc&fmt=json&pn=0&rn=100&type=bang&data=content&id={id}&show_copyright_off=1&pcmp4=1"
+    );
+    let resp = ctx
+        .http
+        .get(&url)
+        .header(reqwest::header::USER_AGENT, PREVIEW_UA)
+        .header(reqwest::header::REFERER, KUWO_REFERER)
+        .send()
+        .await;
+    let body: Value = match resp {
+        Ok(r) => match r.json().await {
+            Ok(v) => v,
+            Err(e) => {
+                return ChartData {
+                    source: "kw".to_string(),
+                    id: id.to_string(),
+                    error: Some(format!("榜单返回不是 JSON：{e}")),
+                    ..Default::default()
+                }
+            }
+        },
+        Err(e) => {
+            return ChartData {
+                source: "kw".to_string(),
+                id: id.to_string(),
+                error: Some(format!("请求榜单失败：{e}")),
+                ..Default::default()
+            }
+        }
+    };
+    parse_kuwo(&body, id)
+}
+
+/// 解析酷我 `ksong.s`。`musiclist[].song_duration` 是秒；`duration` 是分钟，
+/// 只在 `song_duration` 缺失时兜底。接口不返回单曲封面，统一用榜单图。
+pub fn parse_kuwo(v: &Value, id: &str) -> ChartData {
+    let mut out = ChartData::new("kw", id);
+    out.name = v
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let pic = v.get("pic").and_then(Value::as_str).unwrap_or("");
+    out.cover = if pic.trim().is_empty() {
+        https_cover(v.get("v9_pic2").and_then(Value::as_str).unwrap_or(""))
+    } else {
+        https_cover(pic)
+    };
+    let (mut rank, mut seen) = (0i64, HashSet::new());
+    if let Some(list) = v.get("musiclist").and_then(Value::as_array) {
+        for t in list {
+            let rid = json_id(t.get("id"));
+            let name = t
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if rid.is_empty() || name.is_empty() || !seen.insert(rid.clone()) {
+                continue;
+            }
+            let mut duration = json_i64(t.get("song_duration"));
+            if duration <= 0 {
+                duration = json_i64(t.get("duration"));
+            }
+            rank += 1;
+            out.items.push(ChartItem {
+                source: "kw".to_string(),
+                id: rid,
+                name,
+                singer: t
+                    .get("artist")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                album: t
+                    .get("album")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                cover: out.cover.clone(),
+                duration,
+                rank,
+            });
+        }
+    }
+    if out.items.is_empty() {
+        out.error = Some("榜单这次没取到曲目（接口可能改了或限流）".to_string());
+    }
+    out
+}
+
+// --------------------------------------------------------------------------
+// 咪咕
+// --------------------------------------------------------------------------
+
+async fn fetch_migu(ctx: &Ctx, id: &str) -> ChartData {
+    let mut pages = Vec::new();
+    for page_no in 1..=4 {
+        let url = format!("{MIGU_RANK_API}?pageNo={page_no}&rankId={id}");
+        let resp = ctx
+            .http
+            .get(&url)
+            .header(reqwest::header::USER_AGENT, PREVIEW_UA)
+            .header(reqwest::header::REFERER, MIGU_REFERER)
+            .send()
+            .await;
+        match resp {
+            Ok(r) => match r.json::<Value>().await {
+                Ok(v) => {
+                    let has_next = v
+                        .pointer("/data/hasNextPage")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let count = v
+                        .pointer("/data/contents")
+                        .and_then(Value::as_array)
+                        .map(Vec::len)
+                        .unwrap_or(0);
+                    pages.push(v);
+                    if !has_next || count == 0 {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    if pages.is_empty() {
+                        return ChartData {
+                            source: "mg".to_string(),
+                            id: id.to_string(),
+                            error: Some(format!("榜单返回不是 JSON：{e}")),
+                            ..Default::default()
+                        };
+                    }
+                    break;
+                }
+            },
+            Err(e) => {
+                if pages.is_empty() {
+                    return ChartData {
+                        source: "mg".to_string(),
+                        id: id.to_string(),
+                        error: Some(format!("请求榜单失败：{e}")),
+                        ..Default::default()
+                    };
+                }
+                break;
+            }
+        }
+    }
+    parse_migu(&pages, id)
+}
+
+/// 解析咪咕 `bmw/rank/rank-info`（多页合并、按 id 去重）。
+/// `songData` 是内嵌 JSON 字符串；`id` 用 `copyrightId`（与 `migu::direct`
+/// 播放解析的 id 口径一致），缺失时回退 `contentId`/`resId`/`songId`。
+pub fn parse_migu(pages: &[Value], id: &str) -> ChartData {
+    let mut out = ChartData::new("mg", id);
+    let (mut rank, mut seen) = (0i64, HashSet::new());
+    for (i, page) in pages.iter().enumerate() {
+        let code = page.get("code").and_then(Value::as_str).unwrap_or("");
+        if !code.is_empty() && code != "000000" {
+            if out.items.is_empty() {
+                let info = page.get("info").and_then(Value::as_str).unwrap_or("").trim();
+                out.error = Some(format!("榜单接口报错：{info}（code {code}）"));
+            }
+            return out;
+        }
+        let Some(data) = page.get("data").filter(|d| !d.is_null()) else {
+            continue;
+        };
+        if i == 0 {
+            out.name = data
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            out.cover = https_cover(data.get("titlePic").and_then(Value::as_str).unwrap_or(""));
+        }
+        let Some(contents) = data.get("contents").and_then(Value::as_array) else {
+            continue;
+        };
+        for row in contents {
+            let parsed: Option<Value> = match row.get("songData") {
+                Some(Value::String(raw)) => serde_json::from_str(raw.trim()).ok(),
+                Some(v @ Value::Object(_)) => Some(v.clone()),
+                _ => None,
+            };
+            let Some(sd) = parsed.as_ref() else {
+                continue;
+            };
+            let sid = first_nonempty(&[
+                json_id(sd.get("copyrightId")),
+                json_id(row.get("copyrightId")),
+                json_id(sd.get("contentId")),
+                json_id(row.get("resId")),
+                json_id(sd.get("songId")),
+            ]);
+            let name = sd
+                .get("songName")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if sid.is_empty() || name.is_empty() || !seen.insert(sid.clone()) {
+                continue;
+            }
+            let mut singer = migu_singers(sd);
+            if singer.is_empty() {
+                singer = row
+                    .get("txt2")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+            }
+            let mut cover = String::new();
+            for key in ["img1", "img2", "img3"] {
+                let u = sd.get(key).and_then(Value::as_str).unwrap_or("");
+                if !u.trim().is_empty() {
+                    cover = https_cover(u);
+                    break;
+                }
+            }
+            if cover.is_empty() {
+                cover = https_cover(row.get("img").and_then(Value::as_str).unwrap_or(""));
+            }
+            if cover.is_empty() {
+                cover = out.cover.clone();
+            }
+            let duration =
+                crate::migu::duration_secs(json_i64(sd.get("duration")).max(0) as u64) as i64;
+            rank += 1;
+            out.items.push(ChartItem {
+                source: "mg".to_string(),
+                id: sid,
+                name,
+                singer,
+                album: sd
+                    .get("album")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                cover,
+                duration,
+                rank,
+            });
+        }
+    }
+    if out.items.is_empty() && out.error.is_none() {
+        out.error = Some("榜单这次没取到曲目（接口可能改了或限流）".to_string());
+    }
+    out
+}
+
+// --------------------------------------------------------------------------
 // 小工具
 // --------------------------------------------------------------------------
 
@@ -750,6 +1025,51 @@ fn json_id(v: Option<&Value>) -> String {
         Some(Value::Number(n)) => n.to_string(),
         _ => String::new(),
     }
+}
+
+fn json_i64(v: Option<&Value>) -> i64 {
+    match v {
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn first_nonempty(xs: &[String]) -> String {
+    xs.iter()
+        .find(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// 咪咕 `singerList` 兼容数组与单对象两种形状，多人用 `/` 连接（对齐其它源）。
+fn migu_singers(sd: &Value) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    match sd.get("singerList") {
+        Some(Value::Array(xs)) => {
+            for x in xs {
+                if let Some(n) = x.get("name").and_then(Value::as_str) {
+                    let n = n.trim();
+                    if !n.is_empty() {
+                        names.push(n);
+                    }
+                }
+            }
+        }
+        Some(Value::Object(o)) => {
+            if let Some(n) = o.get("name").and_then(Value::as_str) {
+                let n = n.trim();
+                if !n.is_empty() {
+                    names.push(n);
+                }
+            }
+        }
+        _ => {}
+    }
+    names.join("/")
 }
 
 /// 封面地址归一：`http://` → `https://`，去掉 `?param=` 之类的尺寸参数
@@ -878,6 +1198,96 @@ mod tests {
     }
 
     #[test]
+    fn kuwo_rank_is_parsed() {
+        let v = json!({
+            "name": "酷我热歌榜",
+            "pic": "http://img1.kuwo.cn/star/mboxAlbum/BangPic/small/au_16_30.jpg",
+            "musiclist": [
+                {"id": "668801544", "name": "慌啥子嘛 (赵本山版)", "artist": "赵本山", "album": "慌啥子嘛 (赵本山版)", "song_duration": "189", "duration": "35"},
+                {"id": "668801544", "name": "重复", "artist": "x", "album": "", "song_duration": "1"},
+                {"id": 2, "name": "第二首", "artist": "A&B", "album": "专辑", "duration": "200"}
+            ]
+        });
+        let d = parse_kuwo(&v, "16");
+        assert!(d.ok(), "error={:?}", d.error);
+        assert_eq!(d.name, "酷我热歌榜");
+        assert_eq!(d.cover, "https://img1.kuwo.cn/star/mboxAlbum/BangPic/small/au_16_30.jpg");
+        assert_eq!(d.items.len(), 2);
+        assert_eq!(d.items[0].id, "668801544");
+        assert_eq!(d.items[0].name, "慌啥子嘛 (赵本山版)");
+        assert_eq!(d.items[0].singer, "赵本山");
+        assert_eq!(d.items[0].album, "慌啥子嘛 (赵本山版)");
+        assert_eq!(d.items[0].cover, d.cover);
+        assert_eq!(d.items[0].duration, 189);
+        assert_eq!(d.items[0].rank, 1);
+        assert_eq!(d.items[1].id, "2");
+        assert_eq!(d.items[1].duration, 200);
+        assert_eq!(d.items[1].rank, 2);
+    }
+
+    #[test]
+    fn migu_rank_is_parsed() {
+        let song1 = json!({
+            "copyrightId": "60054701923",
+            "contentId": "600902000006889366",
+            "songId": "3790007",
+            "songName": "晴天",
+            "album": "叶惠美",
+            "duration": 270,
+            "img1": "https://d.musicapp.migu.cn/data/oss/resource/00/4t/9y/a.webp",
+            "singerList": [{"name": "周杰伦"}, {"name": "方文山"}]
+        });
+        let song2 = json!({
+            "copyrightId": "C2",
+            "songName": "第二首",
+            "album": "专辑",
+            "duration": 210000,
+            "singerList": {"name": "林俊杰"}
+        });
+        let page = json!({
+            "code": "000000",
+            "info": "SUCCESS",
+            "data": {
+                "title": "尖叫热歌榜",
+                "titlePic": "https://d.musicapp.migu.cn/data/oss/column/cover.webp",
+                "hasNextPage": false,
+                "contents": [
+                    {"songData": song1.to_string(), "txt2": "周杰伦"},
+                    {"songData": song2.to_string()},
+                    {"songData": "not-json"},
+                    {"songData": song1.to_string()}
+                ]
+            }
+        });
+        let d = parse_migu(&[page], "27186466");
+        assert!(d.ok(), "error={:?}", d.error);
+        assert_eq!(d.name, "尖叫热歌榜");
+        assert_eq!(d.cover, "https://d.musicapp.migu.cn/data/oss/column/cover.webp");
+        assert_eq!(d.items.len(), 2);
+        let first = &d.items[0];
+        assert_eq!(first.id, "60054701923");
+        assert_eq!(first.name, "晴天");
+        assert_eq!(first.singer, "周杰伦/方文山");
+        assert_eq!(first.album, "叶惠美");
+        assert_eq!(first.cover, "https://d.musicapp.migu.cn/data/oss/resource/00/4t/9y/a.webp");
+        assert_eq!(first.duration, 270);
+        assert_eq!(first.rank, 1);
+        let second = &d.items[1];
+        assert_eq!(second.id, "C2");
+        assert_eq!(second.singer, "林俊杰");
+        assert_eq!(second.duration, 210, "毫秒要归一成秒");
+        assert_eq!(second.rank, 2);
+        assert_eq!(second.cover, d.cover, "无单曲封面回落榜单图");
+    }
+
+    #[test]
+    fn migu_api_error_is_reported() {
+        let d = parse_migu(&[json!({"code": "1001", "info": "参数错误"})], "1");
+        assert!(!d.ok());
+        assert!(d.error.unwrap().contains("参数错误"));
+    }
+
+    #[test]
     fn cache_roundtrips_and_ignores_empty_results() {
         let key = ("wy", "test-cache-only");
         invalidate(key.0, key.1);
@@ -906,8 +1316,10 @@ mod tests {
         assert!(fetchable("netease"));
         assert!(fetchable("qq"));
         assert!(fetchable("kugou"));
-        assert!(!fetchable("kw"));
-        assert!(!fetchable("mg"));
+        assert!(fetchable("kw"));
+        assert!(fetchable("kuwo"));
+        assert!(fetchable("mg"));
+        assert!(fetchable("migu"));
     }
 
     #[test]

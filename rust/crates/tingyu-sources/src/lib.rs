@@ -437,6 +437,16 @@ pub fn clean_field(value: &str) -> String {
     }
 }
 
+/// 把「每页 `want` 条、从第 `offset` 条开始」换算成 1 起始页码与页内偏移。
+///
+/// 返回 `(page, skip)`：`page = offset / want + 1`（1 起始），`skip = offset % want`；
+/// 源接口的 `pageNo`/`pn`（1 起始）直接用 `page`，返回行先在本地 `drain(..skip)`
+/// 再截断，保证任意 offset 都能对齐。`want` 为 0 时按 1 处理，避免除零。
+pub fn page_and_skip(want: usize, offset: usize) -> (usize, usize) {
+    let want = want.max(1);
+    (offset / want + 1, offset % want)
+}
+
 /// 一条源错误（`errors[]`）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SourceErrorInfo {
@@ -511,6 +521,66 @@ pub struct PlaylistSearch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<u64>,
     pub keyword: String,
+}
+
+/// 平台用户（目前网易云支持用户搜索/用户歌单）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct UserProfile {
+    pub source: String,
+    pub uid: String,
+    pub nickname: String,
+    pub avatar: String,
+    pub signature: String,
+    pub playlist_count: u64,
+}
+
+/// 用户搜索的一页结果。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UserSearchPage {
+    pub items: Vec<UserProfile>,
+    pub total: u64,
+    pub limit: usize,
+    pub offset: usize,
+    pub has_more: bool,
+}
+
+/// 用户空间里的一个歌单。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UserPlaylistItem {
+    pub id: String,
+    pub name: String,
+    pub cover: String,
+    pub track_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub play_count: Option<u64>,
+    pub creator: String,
+    pub creator_uid: String,
+    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subscribed: Option<bool>,
+}
+
+/// 用户歌单列表的一页（网易云接口只给 `more`，没有总数）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UserPlaylistPage {
+    pub items: Vec<UserPlaylistItem>,
+    pub more: bool,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+/// 歌单曲目分页：`items` 是本页曲目，`total` 是歌单总曲目数（不受分页限制）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlaylistTracksPage {
+    pub source: String,
+    pub id: String,
+    pub name: String,
+    pub cover: String,
+    pub items: Vec<PlaylistTrack>,
+    pub total: u64,
+    pub limit: usize,
+    pub offset: usize,
+    pub has_more: bool,
 }
 
 // --------------------------------------------------------------------------
@@ -771,6 +841,32 @@ pub trait Source: Send + Sync {
     fn search<'a>(&'a self, ctx: &'a Ctx, keyword: &'a str, limit: usize)
         -> BoxFut<'a, Result<Vec<Song>>>;
 
+    /// 分页搜索：从第 `offset` 条开始取 `limit` 条。
+    ///
+    /// 默认实现回落到 [`Source::search`] 拉 `offset + limit` 条后本地切片；
+    /// 支持真实分页的源（网易云/酷我/酷狗/咪咕）覆写为带 offset/page 参数的请求。
+    fn search_page<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        keyword: &'a str,
+        limit: usize,
+        offset: usize,
+    ) -> BoxFut<'a, Result<Vec<Song>>> {
+        Box::pin(async move {
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let want = limit.saturating_add(offset);
+            let mut songs = self.search(ctx, keyword, want).await?;
+            if offset >= songs.len() {
+                return Ok(Vec::new());
+            }
+            songs.drain(..offset);
+            songs.truncate(limit);
+            Ok(songs)
+        })
+    }
+
     fn resolve<'a>(&'a self, ctx: &'a Ctx, req: ResolveRequest<'a>) -> BoxFut<'a, Result<Song>>;
 
     fn lyric<'a>(
@@ -818,6 +914,51 @@ pub trait Source: Send + Sync {
         Box::pin(async move {
             Err(SourceError::unsupported(
                 "playlist not supported by source",
+            ))
+        })
+    }
+
+    /// 搜索用户（目前网易云实现）。
+    fn search_users<'a>(
+        &'a self,
+        _ctx: &'a Ctx,
+        _keyword: &'a str,
+        _limit: usize,
+        _offset: usize,
+    ) -> BoxFut<'a, Result<UserSearchPage>> {
+        Box::pin(async move {
+            Err(SourceError::unsupported(
+                "user search not supported by source",
+            ))
+        })
+    }
+
+    /// 用户空间歌单列表（目前网易云实现）。
+    fn user_playlists<'a>(
+        &'a self,
+        _ctx: &'a Ctx,
+        _uid: &'a str,
+        _limit: usize,
+        _offset: usize,
+    ) -> BoxFut<'a, Result<UserPlaylistPage>> {
+        Box::pin(async move {
+            Err(SourceError::unsupported(
+                "user playlists not supported by source",
+            ))
+        })
+    }
+
+    /// 歌单曲目分页（网易云按 trackIds 切片后分批补详情，其余源默认走整单切片）。
+    fn playlist_tracks_page<'a>(
+        &'a self,
+        _ctx: &'a Ctx,
+        _id: &'a str,
+        _limit: usize,
+        _offset: usize,
+    ) -> BoxFut<'a, Result<PlaylistTracksPage>> {
+        Box::pin(async move {
+            Err(SourceError::unsupported(
+                "playlist tracks page not supported by source",
             ))
         })
     }
@@ -1194,5 +1335,14 @@ mod tests {
         for key in &keys {
             assert!(SUPPORTED_KEYS.contains(&key.as_str()), "{key}");
         }
+    }
+
+    #[test]
+    fn page_and_skip_aligns_offsets_to_pages() {
+        assert_eq!(page_and_skip(20, 0), (1, 0));
+        assert_eq!(page_and_skip(20, 20), (2, 0));
+        assert_eq!(page_and_skip(20, 35), (2, 15));
+        assert_eq!(page_and_skip(100, 250), (3, 50));
+        assert_eq!(page_and_skip(0, 5), (6, 0), "want=0 不除零");
     }
 }

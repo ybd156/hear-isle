@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;
 
-use crate::cache::query_key;
+use crate::cache::query_key_page;
 use crate::error::ErrorKind;
 use crate::metrics;
 use crate::quality::Quality;
@@ -35,6 +35,8 @@ pub struct SearchOptions {
     /// 源 key 列表（已归一）。
     pub sources: Vec<String>,
     pub limit: usize,
+    /// 分页偏移（从第 offset 条开始取）。
+    pub offset: usize,
     pub quality: Quality,
 }
 
@@ -44,8 +46,14 @@ impl SearchOptions {
             keyword: keyword.trim().to_string(),
             sources: sources.to_vec(),
             limit,
+            offset: 0,
             quality: Quality::default(),
         }
+    }
+
+    pub fn with_offset(mut self, offset: usize) -> Self {
+        self.offset = offset;
+        self
     }
 
     /// 归一源列表：非法项进 `errors`，空列表回落到默认源。
@@ -75,7 +83,7 @@ impl SearchOptions {
 
     pub fn cache_key(&self) -> String {
         let (keys, _) = self.normalize_sources();
-        query_key(&self.keyword, &keys, self.limit)
+        query_key_page(&self.keyword, &keys, self.limit, self.offset)
     }
 }
 
@@ -216,6 +224,7 @@ async fn run_one(
     budget: &Arc<Budget>,
     keyword: &str,
     limit: usize,
+    offset: usize,
     quality: Quality,
 ) -> (Vec<Song>, Vec<Item>, Option<SourceErrorInfo>) {
     let Some(source) = source else {
@@ -254,7 +263,8 @@ async fn run_one(
     }
 
     let timer = metrics::Timer::start();
-    let outcome = crate::budget::within(budget, key, source.search(ctx, keyword, limit)).await;
+    let outcome =
+        crate::budget::within(budget, key, source.search_page(ctx, keyword, limit, offset)).await;
     timer.observe_search_source(key);
 
     match outcome {
@@ -300,9 +310,10 @@ pub async fn search_multi(
         return Err(SourceError::validation("q is too long"));
     }
     let limit = clamp_limit(opts.limit, ctx.cfg.limit_default, ctx.cfg.limit_max);
+    let offset = opts.offset;
     let (keys, mut errors) = opts.normalize_sources();
 
-    let cache_key = query_key(&keyword, &keys, limit);
+    let cache_key = query_key_page(&keyword, &keys, limit, offset);
     if let Some(cached_items) = ctx.caches.get_query(&cache_key) {
         metrics::incr("search_cache_hit");
         let items = reissue_from_cache(ctx, &cached_items);
@@ -342,6 +353,7 @@ pub async fn search_multi(
                 &budget2,
                 &keyword2,
                 limit,
+                offset,
                 quality,
             )
             .await;
@@ -443,6 +455,7 @@ pub async fn spawn_search_stream(
         return;
     }
     let limit = clamp_limit(opts.limit, ctx.cfg.limit_default, ctx.cfg.limit_max);
+    let offset = opts.offset;
     let (keys, mut errors) = opts.normalize_sources();
     let _ = tx
         .send(SearchEvent::Meta {
@@ -484,6 +497,7 @@ pub async fn spawn_search_stream(
                 &budget2,
                 &keyword2,
                 limit,
+                offset,
                 opts.quality,
             )
             .await;
@@ -826,5 +840,63 @@ mod tests {
             .errors
             .iter()
             .any(|e| e.error.contains("not implemented")));
+    }
+
+    #[tokio::test]
+    async fn default_search_page_slices_legacy_search_results() {
+        let ctx = Ctx::new(Config::default()).unwrap();
+        let songs: Vec<Song> = (0..10)
+            .map(|i| song("wy", &i.to_string(), &format!("歌{i}")))
+            .collect();
+        let fake = FakeSource {
+            key: "wy",
+            songs,
+            delay_ms: 0,
+            fail: false,
+        };
+        let ids = |rows: Vec<Song>| -> Vec<String> { rows.into_iter().map(|s| s.id).collect() };
+
+        let first = fake.search_page(&ctx, "x", 3, 0).await.unwrap();
+        assert_eq!(ids(first), vec!["0", "1", "2"]);
+        let mid = fake.search_page(&ctx, "x", 3, 2).await.unwrap();
+        assert_eq!(ids(mid), vec!["2", "3", "4"]);
+        let tail = fake.search_page(&ctx, "x", 5, 9).await.unwrap();
+        assert_eq!(ids(tail), vec!["9"]);
+        let past_end = fake.search_page(&ctx, "x", 3, 10).await.unwrap();
+        assert!(past_end.is_empty());
+        let zero = fake.search_page(&ctx, "x", 0, 0).await.unwrap();
+        assert!(zero.is_empty());
+    }
+
+    #[tokio::test]
+    async fn search_multi_forwards_offset_and_keeps_pages_in_separate_cache_entries() {
+        let ctx = Ctx::new(Config::default()).unwrap();
+        let songs: Vec<Song> = (0..6)
+            .map(|i| song("wy", &i.to_string(), &format!("歌{i}")))
+            .collect();
+        let registry = Registry::with_sources(vec![Arc::new(FakeSource {
+            key: "wy",
+            songs,
+            delay_ms: 0,
+            fail: false,
+        }) as Arc<dyn Source>]);
+
+        let page1 = SearchOptions::new("测试", &["wy".into()], 2);
+        let page2 = SearchOptions::new("测试", &["wy".into()], 2).with_offset(2);
+        assert_ne!(page1.cache_key(), page2.cache_key());
+
+        let r1 = search_multi(&ctx, &registry, &page1).await.unwrap();
+        assert_eq!(r1.cached, Some(false));
+        let r1_ids: Vec<&str> = r1.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(r1_ids, vec!["0", "1"]);
+
+        // 第二页必须真的换 offset 取到不同的歌，而且不能命中第一页的缓存。
+        let r2 = search_multi(&ctx, &registry, &page2).await.unwrap();
+        assert_eq!(r2.cached, Some(false));
+        let r2_ids: Vec<&str> = r2.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(r2_ids, vec!["2", "3"]);
+
+        let r2_again = search_multi(&ctx, &registry, &page2).await.unwrap();
+        assert_eq!(r2_again.cached, Some(true));
     }
 }

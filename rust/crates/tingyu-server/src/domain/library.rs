@@ -202,15 +202,9 @@ impl Library {
 
     /// 按 id 列表取曲目（保序、丢缺失）。歌单/历史/收藏都用它。
     pub fn tracks_by_ids(&self, ids: &[String]) -> Vec<Track> {
-        let map: HashMap<String, Track> = self
-            .db
-            .tracks()
-            .into_iter()
-            .map(|t| (t.id.clone(), t))
-            .collect();
-        ids.iter()
-            .filter_map(|id| map.get(id).cloned())
-            .collect::<Vec<_>>()
+        // 走 Db 的 by_id 索引，只 clone 命中的那几首；旧实现每次整库 clone +
+        // 重建 HashMap，小歌单/历史列表也要付整库代价。
+        self.db.tracks_by_ids(ids)
     }
 
     /// 批量取，带 hidden 过滤（歌单详情默认不显示已隐藏曲目）。

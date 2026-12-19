@@ -1,8 +1,9 @@
 //! 榜单独立页（`#/charts`，侧栏「在线 → 榜单」入口）。
 //!
-//! 数据和在线页「榜单」标签页同源（`/api/online/charts`）。这里按来源分组展示，
-//! 封面走服务端缓存代理（`img_src` → `/api/proxy/image`），点卡片进榜单详情
-//! `#/online/pl/<id>?source=<source>`。
+//! 数据来自 `/api/online/charts`（在线页已去掉榜单 tab，侧栏「榜单」是唯一入口）。
+//! 这里按来源分组展示，封面走服务端缓存代理（`img_src` → `/api/proxy/image`），
+//! 点卡片进榜单详情 `#/online/pl/<id>?source=<source>`。
+//! 榜单目录有前端缓存：进入先立即渲染缓存，再后台静默刷新；内容相同不重绘。
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -37,40 +38,92 @@ fn group_by_source(items: Vec<OnlineChartEntry>) -> Vec<(String, Vec<(usize, Onl
     grouped
 }
 
+thread_local! {
+    /// 榜单目录前端缓存（module-level，跨路由切换保留）。
+    static CHARTS_CACHE: std::cell::RefCell<Option<Vec<OnlineChartEntry>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 内容相同就不 set 信号，避免后台静默刷新触发重绘/滚动跳动。
+fn same_chart_list(a: &[OnlineChartEntry], b: &[OnlineChartEntry]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.source == y.source
+                && x.id == y.id
+                && x.name == y.name
+                && x.cover == y.cover
+                && x.count == y.count
+        })
+}
+
 #[component]
 pub fn ChartsPage() -> impl IntoView {
     let s = store();
-    let charts = RwSignal::new(Vec::<OnlineChartEntry>::new());
-    let loading = RwSignal::new(true);
+    let cached = CHARTS_CACHE.with(|c| c.borrow().clone());
+    let charts = RwSignal::new(cached.unwrap_or_default());
+    let loading = RwSignal::new(charts.get_untracked().is_empty());
     let err = RwSignal::new(String::new());
-    let reload = RwSignal::new(0u32);
+    let refreshing = RwSignal::new(false);
 
-    let load = move || {
-        loading.set(true);
-        err.set(String::new());
+    // fresh=false：先用前端缓存立即渲染，再后台静默刷新（内容相同不重绘）；
+    // fresh=true：「刷新」按钮强制带 fresh=1 拉取。
+    let load = move |fresh: bool| {
+        let has_data = !charts.get_untracked().is_empty();
+        if !has_data {
+            loading.set(true);
+        }
+        if fresh {
+            refreshing.set(true);
+            err.set(String::new());
+        }
         spawn_local(async move {
-            match api::online_charts().await {
-                Ok(v) => charts.set(v.items),
+            let res = if fresh {
+                api::online_charts_fresh().await
+            } else {
+                api::online_charts().await
+            };
+            match res {
+                Ok(v) => {
+                    let items = v.items;
+                    CHARTS_CACHE.with(|c| *c.borrow_mut() = Some(items.clone()));
+                    let cur = charts.get_untracked();
+                    if !same_chart_list(&cur, &items) {
+                        charts.set(items);
+                    }
+                    if !err.get_untracked().is_empty() {
+                        err.set(String::new());
+                    }
+                    if loading.get_untracked() {
+                        loading.set(false);
+                    }
+                }
                 Err(e) => {
-                    charts.set(Vec::new());
-                    err.set(e);
+                    // 有缓存时的后台静默刷新失败不清空页面；无缓存或手动刷新才报错
+                    let has_data = !charts.get_untracked().is_empty();
+                    if !has_data || fresh {
+                        err.set(e);
+                    }
+                    if loading.get_untracked() {
+                        loading.set(false);
+                    }
                 }
             }
-            loading.set(false);
+            if fresh {
+                refreshing.set(false);
+            }
         });
     };
     // 首次加载直接发起，不依赖 Effect 的首轮调度：从榜单详情按浏览器「后退」回本页时
     // 曾出现 Effect 未触发、页面永久停在「正在拉取榜单…」且不发请求的情况。
-    load();
+    load(false);
     let first_effect = StoredValue::new(true);
     Effect::new(move |_| {
-        let _ = reload.get();
         let _ = s.reload.get();
         if first_effect.get_value() {
             first_effect.set_value(false);
             return;
         }
-        load();
+        load(false);
     });
 
     let groups = move || {
@@ -124,10 +177,11 @@ pub fn ChartsPage() -> impl IntoView {
                 <button
                     type="button"
                     class="ty-btn small"
-                    on:click=move |_| reload.update(|n| *n = n.wrapping_add(1))
+                    disabled=move || refreshing.get()
+                    on:click=move |_| load(true)
                 >
                     <Icon name="i-swap" />
-                    "刷新"
+                    {move || if refreshing.get() { "刷新中…" } else { "刷新" }}
                 </button>
             </div>
             <ErrLine err=err />
@@ -135,7 +189,7 @@ pub fn ChartsPage() -> impl IntoView {
                 <Spinner text="正在拉取榜单…" />
             </Show>
             <Show
-                when=move || !loading.get() && charts.get().is_empty() && err.get_untracked().is_empty()
+                when=move || !loading.get() && charts.get().is_empty() && err.get().is_empty()
                 fallback=|| ()
             >
                 <Empty text="暂时没有榜单数据" />

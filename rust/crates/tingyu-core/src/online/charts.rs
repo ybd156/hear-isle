@@ -86,9 +86,9 @@ pub const CHARTS: [Chart; 15] = [
     Chart { source: "kg", id: "6666", name: "酷狗 飙升榜", kind: ChartKind::Rising },
     Chart { source: "kg", id: "59703", name: "酷狗 新歌榜", kind: ChartKind::New },
     Chart { source: "kw", id: "16", name: "酷我 热歌榜", kind: ChartKind::Hot },
-    Chart { source: "kw", id: "93", name: "酷我 新歌榜", kind: ChartKind::New },
-    Chart { source: "mg", id: "15127315", name: "咪咕 热歌榜", kind: ChartKind::Hot },
-    Chart { source: "mg", id: "27186466", name: "咪咕 新歌榜", kind: ChartKind::New },
+    Chart { source: "kw", id: "17", name: "酷我 新歌榜", kind: ChartKind::New },
+    Chart { source: "mg", id: "27186466", name: "咪咕 热歌榜", kind: ChartKind::Hot },
+    Chart { source: "mg", id: "27553319", name: "咪咕 新歌榜", kind: ChartKind::New },
 ];
 
 /// 全部榜单。

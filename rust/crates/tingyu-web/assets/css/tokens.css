@@ -134,8 +134,8 @@ html[data-theme="light"] {
   --inspector-w: 284px;
   --sidebar-w: 228px;
   --topbar-h: 44px;
-  --player-h: 64px;
-  --player-inset: 0px;
+  --player-h: 68px;
+  --player-inset: 14px;
   --player-left: var(--browse-w);
   --player-clearance: calc(var(--player-h) + var(--player-inset) + 24px);
   --content-max: none;

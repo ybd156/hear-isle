@@ -1084,6 +1084,81 @@ impl OnlinePlaylist {
     }
 }
 
+/// `/api/online/user/search`：用户搜索一页（对应 `tingyu-sources::UserSearchPage`）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct OnlineUserProfile {
+    pub source: String,
+    pub uid: String,
+    pub nickname: String,
+    pub avatar: String,
+    pub signature: String,
+    #[serde(deserialize_with = "de_i64_lossy")]
+    pub playlist_count: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct OnlineUserSearch {
+    pub items: Vec<OnlineUserProfile>,
+    #[serde(deserialize_with = "de_i64_lossy")]
+    pub total: i64,
+    #[serde(deserialize_with = "de_i64_lossy")]
+    pub limit: i64,
+    #[serde(deserialize_with = "de_i64_lossy")]
+    pub offset: i64,
+    #[serde(rename = "has_more")]
+    pub has_more: bool,
+}
+
+/// 用户空间里的一个歌单（对应 `tingyu-sources::UserPlaylistItem`）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct OnlineUserPlaylist {
+    pub id: String,
+    pub name: String,
+    pub cover: String,
+    #[serde(deserialize_with = "de_i64_lossy")]
+    pub track_count: i64,
+    pub play_count: Option<i64>,
+    pub creator: String,
+    pub creator_uid: String,
+    pub description: String,
+    pub subscribed: Option<bool>,
+}
+
+/// `/api/online/user/playlists`：用户歌单列表一页（网易云只给 `more`，没有总数）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct OnlineUserPlaylists {
+    pub items: Vec<OnlineUserPlaylist>,
+    #[serde(rename = "more")]
+    pub more: bool,
+    #[serde(deserialize_with = "de_i64_lossy")]
+    pub limit: i64,
+    #[serde(deserialize_with = "de_i64_lossy")]
+    pub offset: i64,
+}
+
+/// `/api/online/playlist/tracks`：歌单曲目分页一页（突破源站 1000 首上限）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct OnlinePlaylistTracksPage {
+    pub source: String,
+    pub id: String,
+    pub name: String,
+    pub cover: String,
+    pub items: Vec<OnlineItem>,
+    #[serde(deserialize_with = "de_i64_lossy")]
+    pub total: i64,
+    #[serde(deserialize_with = "de_i64_lossy")]
+    pub limit: i64,
+    #[serde(deserialize_with = "de_i64_lossy")]
+    pub offset: i64,
+    #[serde(rename = "has_more")]
+    pub has_more: bool,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct ProbeResp {
@@ -1846,6 +1921,18 @@ pub async fn online_search(q: &str, sources: &str, limit: i64) -> Result<OnlineS
     .await
 }
 
+/// 在线曲目歌词（按源内 id 精确取该版本 LRC；空串 = 该源没取到词）。
+pub async fn online_lyric(
+    source: &str,
+    id: &str,
+    name: &str,
+    singer: &str,
+) -> Result<String, String> {
+    let path = crate::lyrics::online_lyric_path(source, id, name, singer, token().as_deref());
+    let v = get::<serde_json::Value>(&path).await?;
+    Ok(crate::lyrics::pick_online_lyric(&v))
+}
+
 // ---------------------------------------------------------------- 流式搜索（NDJSON）
 
 /// 一个源的结果块（流式搜索按源分组渲染用）。
@@ -2113,6 +2200,11 @@ pub async fn online_charts() -> Result<OnlineChartList, String> {
     get("/api/online/charts").await
 }
 
+/// 强制刷新榜单目录：带 `fresh=1`（服务端支持时跳过读缓存；当前旧服务端会忽略该参数）。
+pub async fn online_charts_fresh() -> Result<OnlineChartList, String> {
+    get("/api/online/charts?fresh=1").await
+}
+
 pub async fn online_chart(source: &str, id: &str) -> Result<OnlineChart, String> {
     get(&format!(
         "/api/online/chart?source={}&id={}",
@@ -2146,6 +2238,70 @@ pub async fn online_playlist_search(q: &str, source: &str) -> Result<OnlinePlayl
         "/api/online/playlist/search?q={}&limit=24&source={}",
         crate::util::enc(q),
         crate::util::enc(source)
+    ))
+    .await
+}
+
+/// 搜索在线用户（目前网易云支持；`/api/online/user/search`）。
+pub async fn online_user_search(
+    q: &str,
+    limit: usize,
+    offset: usize,
+) -> Result<OnlineUserSearch, String> {
+    get(&format!(
+        "/api/online/user/search?q={}&limit={}&offset={}",
+        crate::util::enc(q),
+        limit,
+        offset
+    ))
+    .await
+}
+
+/// 用户空间里的歌单列表（分页；`/api/online/user/playlists`）。
+pub async fn online_user_playlists(
+    uid: &str,
+    limit: usize,
+    offset: usize,
+) -> Result<OnlineUserPlaylists, String> {
+    get(&format!(
+        "/api/online/user/playlists?uid={}&limit={}&offset={}",
+        crate::util::enc(uid),
+        limit,
+        offset
+    ))
+    .await
+}
+
+/// 歌单曲目分页（突破源站 1000 首上限；`/api/online/playlist/tracks`）。
+pub async fn online_playlist_tracks(
+    source: &str,
+    id: &str,
+    limit: usize,
+    offset: usize,
+) -> Result<OnlinePlaylistTracksPage, String> {
+    get(&format!(
+        "/api/online/playlist/tracks?source={}&id={}&limit={}&offset={}",
+        crate::util::enc(source),
+        crate::util::enc(id),
+        limit,
+        offset
+    ))
+    .await
+}
+
+/// 强制刷新歌单曲目页：带 `fresh=1`（服务端支持时跳过读缓存）。
+pub async fn online_playlist_tracks_fresh(
+    source: &str,
+    id: &str,
+    limit: usize,
+    offset: usize,
+) -> Result<OnlinePlaylistTracksPage, String> {
+    get(&format!(
+        "/api/online/playlist/tracks?source={}&id={}&limit={}&offset={}&fresh=1",
+        crate::util::enc(source),
+        crate::util::enc(id),
+        limit,
+        offset
     ))
     .await
 }

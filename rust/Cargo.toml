@@ -60,3 +60,9 @@ opt-level = 2
 
 [profile.release.package.tingyu-core]
 opt-level = 3
+
+# 服务端（axum 路由、媒体流、静态资源、在线取链）是长期驻留的请求处理进程，
+# 整体 opt-level = "z" 偏体积优化，会让热路径（JSON 序列化、SQLite、加密、压缩）
+# 明显变慢。只给 tingyu-server 提到 3，其余包仍按 workspace 的 "z" 控制体积。
+[profile.release.package.tingyu-server]
+opt-level = 3

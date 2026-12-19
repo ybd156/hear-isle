@@ -31,6 +31,8 @@ pub const COVER_BASE: &str = "http://img3.kuwo.cn/star/albumcover/";
 pub const PLAYLIST_SEARCH: &str = "http://search.kuwo.cn/r.s";
 pub const PLAYLIST_DETAIL: &str = "http://nplserver.kuwo.cn/pl.svc";
 pub const HOME: &str = "http://www.kuwo.cn/";
+/// 歌曲搜索单页上限（www 接口 `rn` 与老接口 `rn` 实测均可到 100）。
+pub const SEARCH_MAX_LIMIT: usize = 100;
 
 /// 搜索命中行（Python 的 row dict）。
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -628,9 +630,17 @@ impl Kuwo {
     }
 
     /// `_kuwo_old_search`：老接口（伪 JSON）。
-    async fn old_search(&self, ctx: &Ctx, keyword: &str, limit: usize) -> Result<Vec<KuwoRow>> {
+    async fn old_search(
+        &self,
+        ctx: &Ctx,
+        keyword: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<KuwoRow>> {
         let deadline = Instant::now() + Duration::from_secs_f64(ctx.cfg.kuwo_direct_budget);
-        let rn = limit.clamp(1, 50);
+        let rn = limit.clamp(1, SEARCH_MAX_LIMIT);
+        let page = offset / rn;
+        let skip = offset % rn;
         let resp = self
             .client
             .get(SEARCH_OLD)
@@ -639,7 +649,7 @@ impl Kuwo {
                 ("ft", "music".to_string()),
                 ("itemset", "web_2013".to_string()),
                 ("client", "kt".to_string()),
-                ("pn", "0".to_string()),
+                ("pn", page.to_string()),
                 ("rn", rn.to_string()),
                 ("rformat", "json".to_string()),
                 ("encoding", "utf8".to_string()),
@@ -655,11 +665,23 @@ impl Kuwo {
             )));
         }
         let text = resp.text().await?;
-        Ok(rows_from_old(&parse_pseudo_json(&text)?))
+        let mut rows = rows_from_old(&parse_pseudo_json(&text)?);
+        if skip >= rows.len() {
+            return Ok(Vec::new());
+        }
+        rows.drain(..skip);
+        rows.truncate(rn);
+        Ok(rows)
     }
 
     /// `_kuwo_www_search`：先拿 `kw_token` cookie，再带 `csrf` 头请求。
-    async fn www_search(&self, ctx: &Ctx, keyword: &str, limit: usize) -> Vec<KuwoRow> {
+    async fn www_search(
+        &self,
+        ctx: &Ctx,
+        keyword: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Vec<KuwoRow> {
         if ctx.caches.kuwo_www_remaining() > 0.0 {
             return Vec::new();
         }
@@ -667,6 +689,9 @@ impl Kuwo {
             Instant::now() + Duration::from_secs_f64(ctx.cfg.kuwo_www_budget.max(0.5));
         let mut failed = false;
         let mut rows: Vec<KuwoRow> = Vec::new();
+        let rn = limit.clamp(1, SEARCH_MAX_LIMIT);
+        // www 接口 `pn` 从 1 开始，按 rn 对齐后本地切掉页内偏移。
+        let (page, skip) = crate::page_and_skip(rn, offset);
 
         // 1) 拿 cookie
         let mut token = String::new();
@@ -694,13 +719,12 @@ impl Kuwo {
             return Vec::new();
         }
         if !token.is_empty() {
-            let rn = limit.clamp(1, 50);
             let req = self
                 .client
                 .get(SEARCH_WWW)
                 .query(&[
                     ("key", keyword.to_string()),
-                    ("pn", "1".to_string()),
+                    ("pn", page.to_string()),
                     ("rn", rn.to_string()),
                     ("httpsStatus", "1".to_string()),
                 ])
@@ -733,6 +757,13 @@ impl Kuwo {
         if failed {
             ctx.caches.kuwo_www_mark(ctx.cfg.kuwo_www_cooldown);
         }
+        if skip > 0 {
+            if skip >= rows.len() {
+                return Vec::new();
+            }
+            rows.drain(..skip);
+        }
+        rows.truncate(rn);
         rows
     }
 
@@ -801,7 +832,7 @@ impl Kuwo {
         if keyword.is_empty() {
             return Err(SourceError::not_found("kuwo: no direct url".to_string()));
         }
-        let rows = self.old_search(ctx, &keyword, 3).await?;
+        let rows = self.old_search(ctx, &keyword, 3, 0).await?;
         if let Some(row) = rows.first() {
             let url = self.direct_url(ctx, &row.rid, deadline).await;
             if !url.is_empty() {
@@ -840,6 +871,16 @@ impl Source for Kuwo {
         keyword: &'a str,
         limit: usize,
     ) -> crate::BoxFut<'a, Result<Vec<Song>>> {
+        self.search_page(ctx, keyword, limit, 0)
+    }
+
+    fn search_page<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        keyword: &'a str,
+        limit: usize,
+        offset: usize,
+    ) -> crate::BoxFut<'a, Result<Vec<Song>>> {
         Box::pin(async move {
             let kw = keyword.trim();
             if kw.is_empty() {
@@ -848,16 +889,16 @@ impl Source for Kuwo {
             let want = limit.max(1);
             let deadline = Instant::now() + Duration::from_secs_f64(ctx.cfg.kuwo_direct_budget);
 
-            let mut rows = self.www_search(ctx, kw, want).await;
+            let mut rows = self.www_search(ctx, kw, want, offset).await;
             if rows.is_empty() {
-                rows = match self.old_search(ctx, kw, want).await {
+                rows = match self.old_search(ctx, kw, want, offset).await {
                     Ok(rows) => rows,
                     Err(err) => {
                         // 老接口抖动一次就重试（预算还够时），否则交给上层记错。
                         if Instant::now() + Duration::from_millis(1500) >= deadline {
                             return Err(err);
                         }
-                        self.old_search(ctx, kw, want).await?
+                        self.old_search(ctx, kw, want, offset).await?
                     }
                 };
             }
@@ -972,7 +1013,7 @@ impl Source for Kuwo {
             if kw.is_empty() {
                 return Ok(String::new());
             }
-            let rows = self.old_search(ctx, &kw, 3).await.unwrap_or_default();
+            let rows = self.old_search(ctx, &kw, 3, 0).await.unwrap_or_default();
             Ok(rows
                 .into_iter()
                 .map(|r| r.cover)

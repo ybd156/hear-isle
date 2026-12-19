@@ -1,7 +1,9 @@
 [build]
 target = "index.html"
 dist = "dist"
-filehash = false
+# 内容哈希文件名（tingyu-web-<hash>.js / tingyu-web-<hash>_bg.wasm）：
+# 让 Cloudflare / 浏览器可以按 immutable 长缓存，发版即自动失效。
+filehash = true
 # 关掉 SRI：内联 init 的 modulepreload/preload 带 integrity 时，在 chunked
 # 无 Content-Length 的响应上会与 module 请求互锁，wasm 一直不发起（线上 6 秒白屏）。
 no_sri = true
@@ -11,6 +13,14 @@ no_sri = true
 # （pattern_script 保留默认：<script type="module"> 走胶水默认的 init）。
 pattern_preload = ""
 offline = true
+
+# filehash 后 index.html 里的兜底脚本拿不到固定文件名：
+# 构建结束后把 index.html 中的 __TY_WASM__ / __TY_JS__ 占位符替换成 dist 里的实际哈希文件名。
+# 钩子 cwd = 本目录，dist 路径从 Trunk 注入的 TRUNK_DIST_DIR 读取。
+[[hooks]]
+stage = "post_build"
+command = "python"
+command_arguments = ["scripts/post_build_hash.py"]
 
 [watch]
 watch = ["src", "assets", "index.html"]

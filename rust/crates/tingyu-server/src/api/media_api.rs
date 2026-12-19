@@ -112,9 +112,10 @@ pub async fn cover(
         }
         tracing::warn!(key = %key, width, "缩略图生成失败，回落原图");
     }
-    let data = match st.covers().read(&key) {
-        Some(d) => d,
-        None => return Ok((StatusCode::NOT_FOUND, "封面不存在\n").into_response()),
+    // `src` 已是 resolve 出来的封面路径；读盘改走 tokio::fs，不在 async worker 上阻塞。
+    let data = match tokio::fs::read(&src).await {
+        Ok(d) => d,
+        Err(_) => return Ok((StatusCode::NOT_FOUND, "封面不存在\n").into_response()),
     };
     let mime = cover_mime(&data);
     Ok(cover_response(data, mime, None))
@@ -148,7 +149,7 @@ fn thumb_path(dir: &FsPath, key: &str, width: u32, ext: &str) -> PathBuf {
 }
 
 /// 读缓存。`None` = 没生成过 / 源图比缩略图新（mtime 失效）/ 读失败 → 调用方重新生成。
-fn cached_thumb(
+async fn cached_thumb(
     dir: &FsPath,
     key: &str,
     width: u32,
@@ -156,14 +157,14 @@ fn cached_thumb(
 ) -> Option<(Vec<u8>, &'static str)> {
     for (ext, mime) in [("jpg", "image/jpeg"), ("png", "image/png")] {
         let p = thumb_path(dir, key, width, ext);
-        let Ok(meta) = std::fs::metadata(&p) else { continue };
+        let Ok(meta) = tokio::fs::metadata(&p).await else { continue };
         if let (Some(sm), Ok(tm)) = (src_mtime, meta.modified()) {
             // 源图被替换（同 key 重传）→ 旧缩略图作废，按未命中处理。
             if tm < sm {
                 continue;
             }
         }
-        if let Ok(bytes) = std::fs::read(&p) {
+        if let Ok(bytes) = tokio::fs::read(&p).await {
             return Some((bytes, mime));
         }
     }
@@ -203,22 +204,22 @@ fn make_thumb(src: &FsPath, width: u32) -> Result<(Vec<u8>, &'static str), Strin
 }
 
 /// 原子写缩略图（先写 `.tmp` 同目录再 rename），并清掉另一种扩展名的旧档。
-fn write_thumb(
+async fn write_thumb(
     dir: &FsPath,
     key: &str,
     width: u32,
     bytes: &[u8],
     ext: &str,
 ) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir.join(THUMB_DIR))?;
+    tokio::fs::create_dir_all(dir.join(THUMB_DIR)).await?;
     let final_path = thumb_path(dir, key, width, ext);
     let tmp = dir
         .join(THUMB_DIR)
         .join(format!(".{key}@{width}.{ext}.tmp{}", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, &final_path)?;
+    tokio::fs::write(&tmp, bytes).await?;
+    tokio::fs::rename(&tmp, &final_path).await?;
     let other = if ext == "jpg" { "png" } else { "jpg" };
-    let _ = std::fs::remove_file(thumb_path(dir, key, width, other));
+    let _ = tokio::fs::remove_file(thumb_path(dir, key, width, other)).await;
     Ok(())
 }
 
@@ -231,8 +232,11 @@ async fn thumbnail(
     key: &str,
     width: u32,
 ) -> Option<(Vec<u8>, &'static str)> {
-    let src_mtime = std::fs::metadata(src).ok().and_then(|m| m.modified().ok());
-    if let Some(hit) = cached_thumb(covers_dir, key, width, src_mtime) {
+    let src_mtime = tokio::fs::metadata(src)
+        .await
+        .ok()
+        .and_then(|m| m.modified().ok());
+    if let Some(hit) = cached_thumb(covers_dir, key, width, src_mtime).await {
         return Some(hit);
     }
     let flight = format!("{key}@{width}");
@@ -245,7 +249,7 @@ async fn thumbnail(
         // 已有人在生成：最多等 1.5s（60 × 25ms）吃他的结果，超时自己上手，不无限等。
         for _ in 0..60 {
             tokio::time::sleep(Duration::from_millis(25)).await;
-            if let Some(hit) = cached_thumb(covers_dir, key, width, src_mtime) {
+            if let Some(hit) = cached_thumb(covers_dir, key, width, src_mtime).await {
                 return Some(hit);
             }
         }
@@ -255,7 +259,7 @@ async fn thumbnail(
     thumb_inflight().lock().unwrap().remove(&flight);
     match res {
         Ok(Ok((bytes, ext))) => {
-            if let Err(err) = write_thumb(covers_dir, key, width, &bytes, ext) {
+            if let Err(err) = write_thumb(covers_dir, key, width, &bytes, ext).await {
                 // 写盘失败不影响这次请求：字节已在内存里，直接下发。
                 tracing::warn!(%err, key = %key, width, "缩略图写盘失败（本次直接下发）");
             }
@@ -272,17 +276,19 @@ async fn thumbnail(
     }
 }
 
-/// `/api/cover` 的统一响应装配：MIME + 私有长缓存 + nosniff（+ svg 沙箱 CSP）
+/// `/api/cover` 的统一响应装配：MIME + 公共长缓存 + nosniff（+ svg 沙箱 CSP）
 /// + `X-Cover-Size-Applied`（档位数字或 `none`）。
 fn cover_response(data: Vec<u8>, mime: &'static str, applied: Option<u32>) -> Response {
     let mut resp = Response::new(axum::body::Body::from(data));
     let h = resp.headers_mut();
     h.insert(header::CONTENT_TYPE, header::HeaderValue::from_static(mime));
-    // 封面是**登录后**才下发的私有资源：`public` 会让中间缓存把 A 用户的封面
-    // 发给 B（或给未登录者命中），改成 private；长缓存本身保留（文件按 key 不变）。
+    // 封面 key 已版本化（v3<hex>，内容变了 key 就变），字节本身不含用户私有信息：
+    // 用 `public` 让 Cloudflare 免费版能缓存封面（`private` 会被 CF 直接跳过，
+    // 每次回源读盘）。配合 CF Cache Rules 忽略 Cookie 命中边缘缓存。
+    // 鉴权仍在源站入口：缓存未命中时 `/api/cover` 照常校验登录态。
     h.insert(
         header::CACHE_CONTROL,
-        header::HeaderValue::from_static("private, max-age=604800, immutable"),
+        header::HeaderValue::from_static("public, max-age=604800, immutable"),
     );
     h.insert(
         header::HeaderName::from_static("x-content-type-options"),
@@ -586,6 +592,20 @@ fn remote_cache_get_in(
     Some((body.to_vec(), mime?))
 }
 
+/// async 入口：把同步读盘/清理挪到 `spawn_blocking`，行为与 `remote_cache_get_in` 一致。
+async fn remote_cache_get(
+    dir: &FsPath,
+    url: &str,
+    now: i64,
+) -> Option<(Vec<u8>, &'static str)> {
+    let dir = dir.to_path_buf();
+    let url = url.to_string();
+    tokio::task::spawn_blocking(move || remote_cache_get_in(&dir, &url, now))
+        .await
+        .ok()
+        .flatten()
+}
+
 fn remote_cache_put_in(
     dir: &FsPath,
     url: &str,
@@ -624,16 +644,24 @@ fn remote_cache_put_in(
     prune_remote_cache(dir, max_bytes, &final_path);
 }
 
-fn remote_cache_put(dir: &FsPath, url: &str, mime: &str, bytes: &[u8], now: i64) {
-    remote_cache_put_in(
-        dir,
-        url,
-        mime,
-        bytes,
-        now,
-        REMOTE_CACHE_TTL_SECS,
-        REMOTE_CACHE_MAX_BYTES,
-    );
+/// async 入口：写缓存 + 容量淘汰（目录扫描/删文件）整体放到 `spawn_blocking`。
+async fn remote_cache_put(dir: &FsPath, url: &str, mime: &str, bytes: &[u8], now: i64) {
+    let dir = dir.to_path_buf();
+    let url = url.to_string();
+    let mime = mime.to_string();
+    let bytes = bytes.to_vec();
+    let _ = tokio::task::spawn_blocking(move || {
+        remote_cache_put_in(
+            &dir,
+            &url,
+            &mime,
+            &bytes,
+            now,
+            REMOTE_CACHE_TTL_SECS,
+            REMOTE_CACHE_MAX_BYTES,
+        );
+    })
+    .await;
 }
 
 /// 容量淘汰：只在写入新条目后调用，按 mtime 从旧到新删到总量不超上限
@@ -774,7 +802,7 @@ async fn fetch_remote_image_cached(
     host: &str,
     addrs: &[SocketAddr],
 ) -> Result<(Vec<u8>, String), ApiError> {
-    if let Some((bytes, mime)) = remote_cache_get_in(cache_dir, url, crate::util::now_unix()) {
+    if let Some((bytes, mime)) = remote_cache_get(cache_dir, url, crate::util::now_unix()).await {
         return Ok((bytes, mime.to_string()));
     }
     let mut last_err = ApiError::new(StatusCode::BAD_GATEWAY, "上游不可用");
@@ -793,7 +821,7 @@ async fn fetch_remote_image_cached(
         None => return Err(last_err),
     };
     if !bytes.is_empty() {
-        remote_cache_put(cache_dir, url, &mime, &bytes, crate::util::now_unix());
+        remote_cache_put(cache_dir, url, &mime, &bytes, crate::util::now_unix()).await;
     }
     Ok((bytes, mime))
 }
@@ -959,12 +987,12 @@ async fn proxy_fetch_cached(
     pin: Option<(String, SocketAddr)>,
     cache_dir: &FsPath,
 ) -> Result<(StatusCode, String, Bytes), ApiError> {
-    if let Some((bytes, mime)) = remote_cache_get_in(cache_dir, url, crate::util::now_unix()) {
+    if let Some((bytes, mime)) = remote_cache_get(cache_dir, url, crate::util::now_unix()).await {
         return Ok((StatusCode::OK, mime.to_string(), Bytes::from(bytes)));
     }
     let (status, mime, bytes) = proxy_fetch_raw(url, pin).await?;
     if status == StatusCode::OK && !bytes.is_empty() {
-        remote_cache_put(cache_dir, url, &mime, &bytes, crate::util::now_unix());
+        remote_cache_put(cache_dir, url, &mime, &bytes, crate::util::now_unix()).await;
     }
     Ok((status, mime, bytes))
 }
@@ -1532,6 +1560,20 @@ mod tests {
         assert!(find_svg_tag(b"<?xml version=\"1.0\"?><svg/>"));
         assert!(!find_svg_tag(b"<?xml version=\"1.0\"?><html/>"));
         assert!(!find_svg_tag(b""));
+    }
+
+    /// 封面 key 版本化 → 响应必须是 `public` + immutable，Cloudflare 才会缓存。
+    #[test]
+    fn cover_cache_control_is_public_immutable() {
+        let resp = cover_response(b"png".to_vec(), "image/png", None);
+        assert_eq!(
+            resp.headers()[header::CACHE_CONTROL],
+            "public, max-age=604800, immutable"
+        );
+        assert_eq!(
+            resp.headers()[header::HeaderName::from_static("x-content-type-options")],
+            "nosniff"
+        );
     }
 
     /// 每个用例一个干净目录（没有 tempfile dev-dep，就用进程号 + 标签）。

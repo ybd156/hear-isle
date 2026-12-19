@@ -27,6 +27,83 @@ use std::path::{Path, PathBuf};
 #[path = "src/sha256.rs"]
 mod sha256;
 
+/// 与运行期 `web.rs` 的压缩窗口保持一致：小于 1 KiB 不值得压，大于 8 MiB
+/// （debug wasm 等）不压，避免构建时间与二进制体积失控。
+const COMPRESS_MIN_BYTES: u64 = 1024;
+const COMPRESS_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// 这个相对路径是不是可预压缩的文本类资源（与 `web.rs::is_textual` 同口径）。
+fn compressible_rel(rel: &str) -> bool {
+    let ext = rel
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "html" | "htm" | "js" | "mjs" | "css" | "json" | "map" | "svg" | "wasm" | "txt" | "webmanifest"
+    )
+}
+
+/// 在 dist 里找 trunk 产物：优先带内容哈希的名字（`filehash = true`），
+/// 找不到再回落到固定名（旧构建 / `filehash = false`）。
+fn find_asset(files: &[(String, PathBuf)], prefix: &str, suffix: &str, fallback: &str) -> String {
+    files
+        .iter()
+        .find(|(rel, _)| {
+            !rel.contains('/') && rel.starts_with(prefix) && rel.ends_with(suffix)
+        })
+        .map(|(rel, _)| rel.clone())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn brotli_q11(data: &[u8]) -> std::io::Result<Vec<u8>> {
+    use std::io::Write;
+    let mut w = brotli::CompressorWriter::new(Vec::new(), 4096, 11, 22);
+    w.write_all(data)?;
+    w.finish()
+}
+
+fn gzip_9(data: &[u8]) -> std::io::Result<Vec<u8>> {
+    use std::io::Write;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(9));
+    enc.write_all(data)?;
+    enc.finish()
+}
+
+/// 构建期把文本资源压成 `.br`（q11）与 `.gz`（9），写到 `OUT_DIR/precompressed/`。
+/// 返回 `rel -> (br 路径, gz 路径)`；不可压或压缩失败时该文件回落到运行时原始字节。
+fn precompress(
+    out_dir: &Path,
+    files: &[(String, PathBuf)],
+) -> std::collections::HashMap<String, (PathBuf, PathBuf)> {
+    let dir = out_dir.join("precompressed");
+    let mut map = std::collections::HashMap::new();
+    if fs::create_dir_all(&dir).is_err() {
+        return map;
+    }
+    for (rel, abs) in files {
+        if !compressible_rel(rel) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(abs) else { continue };
+        let len = meta.len();
+        if !(COMPRESS_MIN_BYTES..=COMPRESS_MAX_BYTES).contains(&len) {
+            continue;
+        }
+        let Ok(raw) = fs::read(abs) else { continue };
+        let Ok(br) = brotli_q11(&raw) else { continue };
+        let Ok(gz) = gzip_9(&raw) else { continue };
+        let stem = rel.replace(['/', '\\'], "__");
+        let br_path = dir.join(format!("{stem}.br"));
+        let gz_path = dir.join(format!("{stem}.gz"));
+        if fs::write(&br_path, &br).is_err() || fs::write(&gz_path, &gz).is_err() {
+            continue;
+        }
+        map.insert(rel.clone(), (br_path, gz_path));
+    }
+    map
+}
+
 /// 递归收集 `dir` 下的普通文件，相对路径用 `/` 分隔。
 fn collect(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) -> std::io::Result<()> {
     for entry in fs::read_dir(dir)? {
@@ -77,9 +154,11 @@ fn emit_fingerprint(dist: &Path, files: &[(String, PathBuf)]) {
     let one = |name: &str| -> String {
         sha256::sha256_file_hex(&dist.join(name)).unwrap_or_default()
     };
-    let wasm_sha = one("tingyu-web_bg.wasm");
+    let wasm_name = find_asset(files, "tingyu-web-", "_bg.wasm", "tingyu-web_bg.wasm");
+    let js_name = find_asset(files, "tingyu-web-", ".js", "tingyu-web.js");
+    let wasm_sha = one(&wasm_name);
     let index_sha = one("index.html");
-    let js_sha = one("tingyu-web.js");
+    let js_sha = one(&js_name);
 
     let mut bytes: u64 = 0;
     let mut newest: Option<std::time::SystemTime> = None;
@@ -161,17 +240,30 @@ fn main() {
         println!("cargo:rerun-if-changed={}", abs.display());
     }
 
+    // 构建期预压缩：文本资源各生成 br(q11) / gz(9)，清单里直接 include_bytes!。
+    // 运行期按 Accept-Encoding 零拷贝吐预压缩字节，不再每次请求现压。
+    let pre = precompress(&out_dir, &files);
+
     let mut body = String::from(
         "// 由 build.rs 生成：Leptos dist 的编译期内嵌清单，请勿手改。\n\
          #[allow(dead_code)]\n\
-         pub static DIST_FILES: &[(&str, &[u8])] = &[\n",
+         pub static DIST_FILES: &[(&str, &[u8], Option<&[u8]>, Option<&[u8]>)] = &[\n",
     );
     for (rel, abs) in &files {
-        body.push_str(&format!(
-            "    ({:?}, include_bytes!({:?})),\n",
-            rel,
-            abs.to_string_lossy()
-        ));
+        match pre.get(rel) {
+            Some((br, gz)) => body.push_str(&format!(
+                "    ({:?}, include_bytes!({:?}), Some(include_bytes!({:?})), Some(include_bytes!({:?}))),\n",
+                rel,
+                abs.to_string_lossy(),
+                br.to_string_lossy(),
+                gz.to_string_lossy()
+            )),
+            None => body.push_str(&format!(
+                "    ({:?}, include_bytes!({:?}), None, None),\n",
+                rel,
+                abs.to_string_lossy()
+            )),
+        }
     }
     body.push_str("];\n");
 

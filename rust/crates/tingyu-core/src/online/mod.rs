@@ -37,6 +37,7 @@ pub mod lx_health;
 pub mod matching;
 pub mod memo;
 pub mod mock;
+pub mod netease_user;
 pub mod pending;
 pub mod resolve;
 pub mod search;
@@ -67,6 +68,11 @@ pub use error::{ErrKind, OnlineError, OnlineResult};
 pub use lx::{LxBackend, LxConfig, LxEngine};
 pub use lx_health::{Health, HealthStatus};
 pub use memo::{Flight, Link, LinkMemo};
+pub use netease_user::{
+    playlist_tracks_page, search_users, user_playlists, PLAYLIST_TRACKS_DEFAULT_LIMIT,
+    PLAYLIST_TRACKS_MAX_LIMIT, USER_PLAYLIST_DEFAULT_LIMIT, USER_PLAYLIST_MAX_LIMIT,
+    USER_SEARCH_DEFAULT_LIMIT, USER_SEARCH_MAX_LIMIT,
+};
 pub use pending::{PendingRequest, Target};
 pub use resolve::{LxPolicy, PlayRequest, Playable, Resolver};
 pub use tingyu_sources::search::SearchOptions;
@@ -221,6 +227,21 @@ impl Online {
     /// 取链。
     pub async fn play(&self, req: &PlayRequest, budget: &Budget) -> OnlineResult<Playable> {
         self.resolver.play(req, budget).await
+    }
+
+    /// 预热一首：把直链写进 play_memo（命中记忆时零网络）。
+    pub async fn warm(&self, req: &PlayRequest, budget: &Budget) -> OnlineResult<Playable> {
+        self.resolver.warm(req, budget).await
+    }
+
+    /// 规划这一轮该预热哪些（跳过当前这首 / 已预热 / 空 key）。
+    pub fn warm_plan(&self, queue: &[WarmKey], current: usize) -> Vec<WarmKey> {
+        self.resolver.warm_plan(queue, current)
+    }
+
+    /// 预热统计（观测/测试用）。
+    pub fn warm_stats(&self) -> crate::online::warm::WarmStats {
+        self.resolver.warm_stats()
     }
 
     /// 关掉子进程（node 后端）与队列。

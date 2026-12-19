@@ -462,15 +462,26 @@ impl Caches {
 
 /// `/search` 的缓存键：关键词 + 源集合 + limit（顺序无关）。
 pub fn query_key(keyword: &str, keys: &[String], limit: usize) -> String {
+    query_key_page(keyword, keys, limit, 0)
+}
+
+/// 分页版查询缓存键：关键词 + 源集合 + limit + offset（顺序无关）。
+/// `offset == 0` 时与 [`query_key`] 完全一致，老缓存键保持兼容。
+pub fn query_key_page(keyword: &str, keys: &[String], limit: usize, offset: usize) -> String {
     let mut sorted: Vec<String> = keys.iter().map(|k| k.to_ascii_lowercase()).collect();
     sorted.sort();
     sorted.dedup();
-    format!(
+    let base = format!(
         "q:{}|{}|{}",
         keyword.trim().to_lowercase(),
         sorted.join(","),
         limit
-    )
+    );
+    if offset == 0 {
+        base
+    } else {
+        format!("{base}|o:{offset}")
+    }
 }
 
 #[cfg(test)]
@@ -567,6 +578,12 @@ mod tests {
         assert_eq!(a, b);
         let c = query_key("晴天", &["wy".to_string()], 10);
         assert_ne!(a, c);
+        // 分页键：offset=0 与旧键一致，offset>0 必须区分开。
+        assert_eq!(query_key_page("晴天", &["wy".to_string(), "kw".to_string()], 10, 0), a);
+        let p2 = query_key_page("晴天", &["wy".to_string(), "kw".to_string()], 10, 10);
+        assert_ne!(a, p2);
+        let p3 = query_key_page("晴天", &["kw".to_string(), "wy".to_string()], 10, 10);
+        assert_eq!(p2, p3, "offset 键也应与源顺序无关");
     }
 
     #[test]

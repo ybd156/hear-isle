@@ -622,12 +622,12 @@ td.num,
   html.dark,
   html[data-theme="dark"] {
     --player-h: 104px;
-    --player-inset: calc(var(--sp-1) + env(safe-area-inset-bottom));
+    --player-inset: calc(8px + env(safe-area-inset-bottom));
   }
 
   .player {
     /* 左格给固定比例：auto 会被「媒体文本可以 0 宽折叠」拖成封面宽度，曲名看不见 */
-    grid-template-columns: minmax(0, 42%) minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr) auto;
     grid-template-rows: minmax(0, 1fr) auto;
     grid-template-areas:
       "left seek right"
@@ -636,7 +636,7 @@ td.num,
     align-content: stretch;
     gap: 2px var(--sp-2);
     height: var(--player-h);
-    padding: 6px var(--sp-3) calc(6px + env(safe-area-inset-bottom));
+    padding: 8px 14px;
   }
 
   /* .pl-center 只是桌面端的「竖排容器」，手机端解散它，让 btns/seek 各占一格 */
@@ -682,7 +682,7 @@ td.num,
   }
 
   .player .pl-seek {
-    min-width: 96px;
+    min-width: 0;
     overflow: hidden;
   }
 
