@@ -1240,12 +1240,31 @@ pub async fn online_preview(
             return Err(ApiError::bad_request("缺少 id 或 url"));
         }
         let source = crate::util::q_trim(&q, "source");
-        let reference = if source.trim().is_empty() || id.contains(':') {
-            id.trim().to_string()
+        // 带元数据取链：`name/singer/duration` 齐了以后，服务端才能判「试听片段」
+        // （时长决定码率）并在主源全失败时按歌名 + 歌手跨源兜底。
+        let (src_key, track_id) = if !source.trim().is_empty() {
+            (source.trim().to_string(), id.trim().to_string())
+        } else if let Some((s, r)) = id.trim().split_once(':') {
+            (s.trim().to_string(), r.trim().to_string())
         } else {
-            format!("{}:{}", source.trim(), id.trim())
+            (String::new(), id.trim().to_string())
         };
-        let info = st.online.url(&reference, &quality).await.map_err(map_err)?;
+        let info = if src_key.is_empty() {
+            st.online.url(&track_id, &quality).await.map_err(map_err)?
+        } else {
+            let meta = json!({
+                "source": src_key,
+                "id": track_id,
+                "quality": quality,
+                "name": crate::util::q_trim(&q, "name"),
+                "singer": crate::util::q_trim(&q, "singer"),
+                "album": crate::util::q_trim(&q, "album"),
+                "duration": crate::util::q_int_opt(&q, "duration")
+                    .or_else(|| crate::util::q_int_opt(&q, "interval"))
+                    .unwrap_or(0),
+            });
+            st.online.url_meta(&meta).await.map_err(map_err)?
+        };
         let url = info
             .get("url")
             .and_then(Value::as_str)

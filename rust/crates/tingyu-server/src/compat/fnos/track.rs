@@ -392,7 +392,23 @@ pub async fn stream(
             requested.trim()
         };
         let reference = online_reference(&track.online_source, &track.online_id);
-        match st.online.url(&reference, quality).await {
+        // 带歌名 / 歌手 / 时长取链：时长让「试听片段」码率校验生效，主源全失败时
+        // 还能按歌名 + 歌手去其它源搜同一首兜底（不再直接报错）。
+        let resolved = if track.online_source.trim().is_empty() {
+            st.online.url(&reference, quality).await
+        } else {
+            let meta = serde_json::json!({
+                "source": track.online_source.trim(),
+                "id": track.online_id.trim(),
+                "quality": quality,
+                "name": track.title,
+                "singer": track.artist,
+                "album": track.album,
+                "duration": track.duration,
+            });
+            st.online.url_meta(&meta).await
+        };
+        match resolved {
             Ok(v) => {
                 if let Some(url) = v.get("url").and_then(|x| x.as_str()) {
                     let url = url.trim();

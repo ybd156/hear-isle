@@ -188,7 +188,10 @@ pub struct Resolved {
 impl Resolved {
     /// 需要提示用户时返回一句话；正常命中首选源则返回 None。
     pub fn notice(&self) -> Option<String> {
-        let changed = !self.source.trim().is_empty() && self.source != self.requested;
+        // 服务端给的是内部短 key（`wy`），请求里是别名（`netease`），按展示名比较，
+        // 否则同源正常命中也会被当成「已切换到网易云」。
+        let changed = !self.source.trim().is_empty()
+            && crate::source::label(&self.source) != crate::source::label(&self.requested);
         if !changed && !self.fallback && self.note.trim().is_empty() {
             return None;
         }
@@ -271,6 +274,7 @@ pub async fn resolve_full(it: &OnlineItem, quality: &str) -> Result<Resolved, St
         }
     };
     let fallback = v.get("fallback").and_then(|x| x.as_bool()).unwrap_or(false)
+        || item.get("fallback").and_then(|x| x.as_bool()).unwrap_or(false)
         || source != it.source;
     Ok(Resolved {
         url,

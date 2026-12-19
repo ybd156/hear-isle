@@ -338,16 +338,57 @@ pub fn play_src(t: &crate::api::Track) -> String {
     // 用户看到的就是「在线歌曲根本播放不了」。服务端鉴权支持 `?token=`，
     // 这里把当前会话 token 一并带上（为空则保持原 URL，不加空参数）。
     let token = crate::api::token();
-    online_preview_url(src, id, token.as_deref())
+    online_preview_url_meta(
+        src,
+        id,
+        t.title.trim(),
+        t.artist.trim(),
+        t.album.trim(),
+        t.duration,
+        token.as_deref(),
+    )
 }
 
 /// 拼在线试听地址（纯函数便于单测）：有非空 token 才追加 `&token=`。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn online_preview_url(src: &str, id: &str, token: Option<&str>) -> String {
     let base = format!("/api/online/preview?source={}&id={}", enc(src), enc(id));
     match token.map(str::trim).filter(|t| !t.is_empty()) {
         Some(t) => format!("{base}&token={}", enc(t)),
         None => base,
     }
+}
+
+/// 带歌名 / 歌手 / 专辑 / 时长的试听地址：服务端据此判「试听片段」并在主源
+/// 失败时跨源兜底。空字段不追加，URL 保持干净。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn online_preview_url_meta(
+    src: &str,
+    id: &str,
+    name: &str,
+    singer: &str,
+    album: &str,
+    duration: i64,
+    token: Option<&str>,
+) -> String {
+    let mut out = format!("/api/online/preview?source={}&id={}", enc(src), enc(id));
+    if !name.is_empty() {
+        out.push_str(&format!("&name={}", enc(name)));
+    }
+    if !singer.is_empty() {
+        out.push_str(&format!("&singer={}", enc(singer)));
+    }
+    if !album.is_empty() {
+        out.push_str(&format!("&album={}", enc(album)));
+    }
+    if duration > 0 {
+        out.push_str(&format!("&duration={duration}"));
+    }
+    match token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => out.push_str(&format!("&token={}", enc(t))),
+        None => {}
+    }
+    out
 }
 
 #[cfg(test)]
@@ -392,6 +433,28 @@ mod play_src_tests {
         );
         let with = super::online_preview_url("kuwo", "abc/1", Some("t k"));
         assert_eq!(with, format!("{base}&token=t%20k"));
+    }
+
+    #[test]
+    fn preview_url_meta_carries_name_singer_duration() {
+        let u = super::online_preview_url_meta(
+            "wy",
+            "2613724903",
+            "探故知",
+            "吉泽树",
+            "探故知",
+            332,
+            Some("tk"),
+        );
+        assert!(u.starts_with("/api/online/preview?source=wy&id=2613724903"));
+        assert!(u.contains("&name=%E6%8E%A2%E6%95%85%E7%9F%A5"));
+        assert!(u.contains("&singer=%E5%90%89%E6%B3%BD%E6%A0%91"));
+        assert!(u.contains("&album=%E6%8E%A2%E6%95%85%E7%9F%A5"));
+        assert!(u.contains("&duration=332"));
+        assert!(u.ends_with("&token=tk"));
+        // 空字段不追加
+        let bare = super::online_preview_url_meta("wy", "1", "", "", "", 0, None);
+        assert_eq!(bare, "/api/online/preview?source=wy&id=1");
     }
 }
 

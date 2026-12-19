@@ -3717,6 +3717,12 @@ impl OnlineBackend for CoreBackend {
         })
     }
 
+    /// 带元数据（歌名 / 歌手 / 专辑 / 时长）的取链：走 `play_from`，让时长参与
+    /// 试听片段校验、并在主源全失败时触发 `Resolver` 的跨源兜底。
+    fn url_meta<'a>(&'a self, req: &'a Value) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async move { self.play_from(req, false, 45).await })
+    }
+
     /// 取封面原始字节。`id` 三种形态：`http(s)://…`、`源:id`、`源:歌名|歌手`。
     fn cover<'a>(&'a self, id: &'a str, size: i64) -> BoxFuture<'a, Result<Vec<u8>, String>> {
         Box::pin(async move {

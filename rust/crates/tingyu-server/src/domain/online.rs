@@ -39,6 +39,14 @@ pub trait OnlineBackend: Send + Sync {
     fn url<'a>(&'a self, _id: &'a str, _quality: &'a str) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
     }
+    /// 带元数据的取链：`{source,id,quality,name,singer,album,duration}`。
+    ///
+    /// 元数据齐全时才能做「试听片段码率校验」（时长决定码率）与跨源兜底
+    /// （主源失败后按歌名 + 歌手去其它源搜同曲）；只给 id + quality 的旧接口
+    /// 拿不到时长，这两条都开不起来。
+    fn url_meta<'a>(&'a self, _req: &'a Value) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
+    }
     fn cover<'a>(&'a self, _id: &'a str, _size: i64) -> BoxFuture<'a, Result<Vec<u8>, String>> {
         Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
     }
@@ -129,6 +137,9 @@ impl Online {
     }
     pub async fn url(&self, id: &str, quality: &str) -> Result<Value, String> {
         counted("url", self.backend.url(id, quality).await)
+    }
+    pub async fn url_meta(&self, req: &Value) -> Result<Value, String> {
+        counted("url", self.backend.url_meta(req).await)
     }
     pub async fn cover(&self, id: &str, size: i64) -> Result<Vec<u8>, String> {
         self.backend.cover(id, size).await

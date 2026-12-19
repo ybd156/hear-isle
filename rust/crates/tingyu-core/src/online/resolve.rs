@@ -15,12 +15,14 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use tingyu_sources::quality::Quality;
-use tingyu_sources::{Ctx, Registry, ResolveRequest};
+use tingyu_sources::{Ctx, Item, Registry, ResolveRequest};
 
 use crate::online::budget::{within_budget, Budget};
 use crate::online::error::{ErrKind, OnlineError, OnlineResult};
 use crate::online::lx::{LinkQuery, LxEngine};
+use crate::online::matching::{self, MatchMode};
 use crate::online::memo::{Flight, Link, LINK_MEMO_TTL};
+use crate::online::search::{self, SearchRequest};
 use crate::online::LruTtl;
 
 /// 默认冷却时长：源刚挂的时候，5 分钟内不再优先试它。
@@ -31,6 +33,12 @@ pub const PLAY_MEMO_CAP: usize = 1024;
 const FAST_LINK_BUDGET: Duration = Duration::from_secs(5);
 /// 低于这个剩余预算就不再进入全量阶段。
 const MIN_WAVE_BUDGET: Duration = Duration::from_millis(500);
+/// 跨源兜底：按歌名 + 歌手去其它源搜同曲的总预算上限。
+const CROSS_SEARCH_BUDGET: Duration = Duration::from_secs(8);
+/// 跨源兜底：最多拿几条候选去试链（按匹配分排序）。
+const CROSS_TRY_LIMIT: usize = 3;
+/// 跨源兜底：单条候选的取链预算上限。
+const CROSS_TRY_BUDGET: Duration = Duration::from_secs(12);
 
 /// 取链请求。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -158,6 +166,15 @@ pub struct Playable {
     /// 播放时要带的请求头（Referer/UA 缺一个就 403）。
     #[serde(default)]
     pub headers: Vec<(String, String)>,
+    /// 跨源兜底：主源（原生 + 该源自定义脚本）都没取到，改从其它源取到。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fallback: bool,
+    /// 兜底说明（给前端提示用）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// 自定义源（LX）报错摘要。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lx_error: String,
 }
 
 impl Playable {
@@ -347,8 +364,115 @@ impl Resolver {
         if req.is_empty() {
             return Err(OnlineError::validation("在线曲目缺少 source 或 id"));
         }
-        self.play_via(req, || self.play_uncached(req, budget))
-            .await
+        match self.play_via(req, || self.play_uncached(req, budget)).await {
+            Ok(p) => Ok(p),
+            // 没有自定义源却要求「只走自定义源」：跨源兜底同样无路可走，别白搜一轮。
+            Err(primary) if req.lx_only && self.lx.is_none() => Err(primary),
+            Err(primary) => {
+                // 主源（原生 + 该源自定义脚本）全都没取到链：按歌名 + 歌手去其它源
+                // 搜同一首再取链。用户点的是「网易云」，但酷狗/酷我/QQ 有这首歌时
+                // 不该直接报失败。成功结果同样写进主源键的记忆，重复播放秒回。
+                match self.play_cross_source(req, budget).await {
+                    Ok(alt) => {
+                        let (msrc, mid, mq, mmode) = self.memo_key(req);
+                        self.memo_put(&msrc, &mid, &mq, mmode, &alt);
+                        Ok(alt)
+                    }
+                    Err(alt_err) => Err(primary.context(format!(
+                        "跨源兜底也未取到（{}）",
+                        alt_err.message()
+                    ))),
+                }
+            }
+        }
+    }
+
+    /// 跨源兜底：按 `name` + `singer` 在全部源里搜同曲，按匹配分挑候选逐条取链。
+    ///
+    /// 只尝试标题确实对得上的候选（归一化后相等 / 主干包含），最多
+    /// [`CROSS_TRY_LIMIT`] 条；每条候选走完整的「原生 + 自定义脚本」链路
+    /// （`play_uncached`，不再递归兜底）。
+    async fn play_cross_source(
+        &self,
+        req: &PlayRequest,
+        budget: &Budget,
+    ) -> OnlineResult<Playable> {
+        let name = req.name.trim();
+        if name.is_empty() {
+            return Err(OnlineError::validation("缺少歌名，无法跨源搜索"));
+        }
+        if budget.remaining() <= MIN_WAVE_BUDGET {
+            return Err(OnlineError::budget("预算用完，无法跨源兜底"));
+        }
+        let keyword = if req.singer.trim().is_empty() {
+            name.to_string()
+        } else {
+            format!("{} {}", name, req.singer.trim())
+        };
+        let sreq = SearchRequest::new(&keyword)
+            .with_limit(12)
+            .with_quality(&req.quality);
+        let cap = budget.remaining().min(CROSS_SEARCH_BUDGET);
+        let outcome = match tokio::time::timeout(
+            cap,
+            search::collect(&self.ctx, &self.registry, &sreq),
+        )
+        .await
+        {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(OnlineError::budget("跨源搜索超时")),
+        };
+
+        let orig_key = source_key(&req.source);
+        let mut ranked: Vec<(f64, Item)> = outcome
+            .items
+            .into_iter()
+            .filter_map(|item| {
+                let key = source_key(&item.source);
+                // 主源同一首已经在前面试过了，不重复试。
+                if key == orig_key && item.id == req.id {
+                    return None;
+                }
+                let score = cross_match_score(&item, name, &req.singer)?;
+                Some((score, item))
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut last_err: Option<OnlineError> = None;
+        for (_, item) in ranked.into_iter().take(CROSS_TRY_LIMIT) {
+            let remain = budget.remaining();
+            if remain <= MIN_WAVE_BUDGET {
+                break;
+            }
+            let key = source_key(&item.source);
+            let alt = PlayRequest {
+                source: key.clone(),
+                id: item.id.clone(),
+                name: item.name.clone(),
+                singer: item.singer.clone(),
+                album: item.album.clone(),
+                duration: item.duration_s.map(|v| v as i64).unwrap_or(0),
+                quality: req.quality.clone(),
+                lx_only: req.lx_only,
+                lx_policy: req.lx_policy,
+            };
+            let sub = Budget::new(remain.min(CROSS_TRY_BUDGET));
+            match self.play_uncached(&alt, &sub).await {
+                Ok(mut p) => {
+                    p.fallback = true;
+                    p.note = format!(
+                        "{}未取到，已从{}换源",
+                        source_label(&orig_key),
+                        source_label(&key)
+                    );
+                    return Ok(p);
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| OnlineError::not_found("跨源没有匹配到同一首歌")))
     }
 
     /// `play` 的骨架：记忆 → 单飞 → 取链 → 回写记忆。
@@ -528,6 +652,9 @@ impl Resolver {
             script: String::new(),
             direct: false,
             headers: song.headers.clone(),
+            fallback: false,
+            note: String::new(),
+            lx_error: String::new(),
         })
     }
 
@@ -616,6 +743,9 @@ impl Resolver {
             script: link.script.clone(),
             direct: true,
             headers: Vec::new(),
+            fallback: false,
+            note: String::new(),
+            lx_error: String::new(),
         })
     }
 
@@ -663,6 +793,60 @@ impl Resolver {
         }
         Ok(text)
     }
+}
+
+/// 源名归一成内部短 key（`wy`/`kw`/`kg`/`tx`/`mg`）；认不出时原样小写返回。
+fn source_key(raw: &str) -> String {
+    tingyu_sources::normalize_source(raw)
+        .map(str::to_string)
+        .unwrap_or_else(|| raw.trim().to_ascii_lowercase())
+}
+
+/// 源 key → 展示名（跨源兜底的 `note` 文案用）。
+fn source_label(key: &str) -> &'static str {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "wy" | "netease" => "网易云",
+        "kw" | "kuwo" => "酷我",
+        "kg" | "kugou" => "酷狗",
+        "tx" | "qq" | "tencent" => "QQ 音乐",
+        "mg" | "migu" => "咪咕",
+        _ => "其它源",
+    }
+}
+
+/// 跨源候选的匹配分：标题必须对得上（归一化相等，或一方包含另一方），
+/// 歌手不沾边时降权（避免换到同名不同人的翻唱）。不够像的返回 `None`。
+fn cross_match_score(item: &Item, name: &str, singer: &str) -> Option<f64> {
+    let nq = matching::norm_match(name);
+    if nq.is_empty() {
+        return None;
+    }
+    let nt = matching::norm_match(&item.name);
+    let core = matching::title_core(&item.name);
+    let title_hit = nt == nq || core == nq || core.contains(&nq) || nt.contains(&nq);
+    if !title_hit {
+        return None;
+    }
+    let cand = matching::Candidate::new(item.clone());
+    let mut score = matching::score_inner(&cand, &nq, MatchMode::Smart).unwrap_or(0.0);
+    let ns = matching::norm_match(singer);
+    if !ns.is_empty() {
+        let cs = matching::norm_match(&item.singer);
+        let same_singer = !cs.is_empty()
+            && (cs.contains(&ns)
+                || ns.contains(&cs)
+                || matching::char_coverage(&ns, &cs) >= 0.6
+                || matching::char_coverage(&cs, &ns) >= 0.6);
+        if same_singer {
+            score += 0.1;
+        } else {
+            score -= 0.5;
+        }
+    }
+    if score < 0.25 {
+        return None;
+    }
+    Some(score)
 }
 
 #[cfg(test)]
@@ -791,6 +975,9 @@ mod tests {
             script: "星海音乐源".into(),
             direct: true,
             headers: vec![],
+            fallback: false,
+            note: String::new(),
+            lx_error: String::new(),
         }
     }
 
@@ -902,5 +1089,134 @@ mod tests {
             .expect("第三次应走记忆");
         assert_eq!(third.url, sample_playable().url);
         assert_eq!(calls.load(Ordering::SeqCst), 1, "命中记忆后不再打上游");
+    }
+
+    fn item(name: &str, singer: &str, source: &str) -> Item {
+        Item {
+            source: source.to_string(),
+            id: "1".to_string(),
+            name: name.to_string(),
+            singer: singer.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// 跨源候选匹配：同名同歌手得分最高；同名不同人降权；不同名直接不要。
+    #[test]
+    fn cross_match_score_prefers_same_title_and_singer() {
+        let same = cross_match_score(&item("探故知", "吉泽树", "kuwo"), "探故知", "吉泽树")
+            .expect("同名同歌手应命中");
+        let other_singer = cross_match_score(&item("探故知", "别人", "kugou"), "探故知", "吉泽树")
+            .expect("同名不同人仍可候选但分数更低");
+        assert!(same > other_singer, "{same} 应大于 {other_singer}");
+        assert!(cross_match_score(&item("完全不同的歌", "吉泽树", "qq"), "探故知", "吉泽树").is_none());
+        assert!(cross_match_score(&item("探故知 (Live版)", "吉泽树", "qq"), "探故知", "吉泽树").is_some());
+    }
+
+    /// 「只走自定义源」且没装自定义源：直接返回原错误，不发起跨源搜索。
+    #[tokio::test]
+    async fn lx_only_without_engine_skips_cross_source() {
+        let r = resolver();
+        let mut req = PlayRequest::new("wy", "42", "探故知");
+        req.singer = "吉泽树".to_string();
+        req.lx_only = true;
+        let b = Budget::new(Duration::from_secs(2));
+        let err = r.play(&req, &b).await.unwrap_err();
+        assert_eq!(err.kind(), ErrKind::Unsupported, "{err}");
+        assert!(!err.message().contains("跨源"), "{err}");
+    }
+
+    /// 假源：`fail_resolve` 时 resolve 必失败；search 返回固定命中（用于跨源兜底）。
+    struct FakeSource {
+        key: &'static str,
+        fail_resolve: bool,
+        hits: Vec<tingyu_sources::Song>,
+    }
+
+    impl tingyu_sources::Source for FakeSource {
+        fn key(&self) -> &'static str {
+            self.key
+        }
+        fn label(&self) -> &'static str {
+            self.key
+        }
+        fn search<'a>(
+            &'a self,
+            _ctx: &'a Ctx,
+            _keyword: &'a str,
+            _limit: usize,
+        ) -> tingyu_sources::BoxFut<
+            'a,
+            std::result::Result<Vec<tingyu_sources::Song>, tingyu_sources::SourceError>,
+        > {
+            let hits = self.hits.clone();
+            Box::pin(async move { Ok(hits) })
+        }
+        fn resolve<'a>(
+            &'a self,
+            _ctx: &'a Ctx,
+            req: ResolveRequest<'a>,
+        ) -> tingyu_sources::BoxFut<
+            'a,
+            std::result::Result<tingyu_sources::Song, tingyu_sources::SourceError>,
+        > {
+            let fail = self.fail_resolve;
+            let id = req.id.to_string();
+            let hits = self.hits.clone();
+            Box::pin(async move {
+                if fail {
+                    return Err(tingyu_sources::SourceError::http("模拟主源取链失败"));
+                }
+                let mut s = hits
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| tingyu_sources::SourceError::not_found("没有这首歌"))?;
+                if !id.is_empty() {
+                    s.id = id;
+                }
+                Ok(s)
+            })
+        }
+    }
+
+    /// 主源（原生 + LX 脚本）全失败后，按歌名 + 歌手跨源搜同曲并取到链。
+    #[tokio::test]
+    async fn play_falls_back_to_other_source_when_primary_fails() {
+        let c = ctx();
+        let wy: Arc<dyn tingyu_sources::Source> = Arc::new(FakeSource {
+            key: "wy",
+            fail_resolve: true,
+            hits: vec![],
+        });
+        let kw: Arc<dyn tingyu_sources::Source> = Arc::new(FakeSource {
+            key: "kw",
+            fail_resolve: false,
+            hits: vec![tingyu_sources::Song {
+                source: "kw".to_string(),
+                id: "777".to_string(),
+                name: "探故知".to_string(),
+                singer: "吉泽树".to_string(),
+                download_url: "https://example.invalid/a.mp3".to_string(),
+                ext: "mp3".to_string(),
+                bitrate: 320_000,
+                duration_s: Some(332),
+                ..Default::default()
+            }],
+        });
+        let reg = Arc::new(Registry::with_sources(vec![wy, kw]));
+        let r = Resolver::new(c, reg);
+        let mut req = PlayRequest::new("wy", "2613724903", "探故知");
+        req.singer = "吉泽树".to_string();
+        req.duration = 332;
+        let b = Budget::new(Duration::from_secs(10));
+        let p = r.play(&req, &b).await.expect("应跨源兜底成功");
+        assert!(p.fallback, "{p:?}");
+        assert_eq!(p.source, "kw");
+        assert_eq!(p.url, "https://example.invalid/a.mp3");
+        assert!(p.note.contains("换源"), "{}", p.note);
+        // 兜底结果写进主源键的记忆：再播一次直接命中（不再搜索/取链）。
+        let again = r.play(&req, &b).await.expect("第二次应命中记忆");
+        assert_eq!(again.url, "https://example.invalid/a.mp3");
+        assert!(again.fallback);
     }
 }
