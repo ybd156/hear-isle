@@ -364,24 +364,30 @@ pub async fn stream(
             super::cache::entry_for(&st, &track.id),
             super::cache::cached_path(&st, &track.id),
         ) {
-            let mut local = track.clone();
-            local.path = path.to_string_lossy().to_string();
-            if !entry.format.trim().is_empty() {
-                local.format = entry.format.clone();
+            // 旧缓存里可能躺着试听片段（例如 20kbps 的 m4a）：清掉它、重新取链，
+            // 不能一直拿试听片段冒充整首。
+            if super::cache::looks_like_preview(entry.bitrate_kbps) {
+                super::cache::evict(&st, &track.id);
+            } else {
+                let mut local = track.clone();
+                local.path = path.to_string_lossy().to_string();
+                if !entry.format.trim().is_empty() {
+                    local.format = entry.format.clone();
+                }
+                if entry.bitrate_kbps > 0 {
+                    local.bitrate = entry.bitrate_kbps as i32;
+                }
+                if entry.size > 0 {
+                    local.size = entry.size as i64;
+                }
+                if entry.duration > 0 {
+                    local.duration = entry.duration as i32;
+                }
+                return match st.play.stream(&local, &opts).await {
+                    Ok(resp) => envelope::no_sniff(resp),
+                    Err(e) => stream_error(e),
+                };
             }
-            if entry.bitrate_kbps > 0 {
-                local.bitrate = entry.bitrate_kbps as i32;
-            }
-            if entry.size > 0 {
-                local.size = entry.size as i64;
-            }
-            if entry.duration > 0 {
-                local.duration = entry.duration as i32;
-            }
-            return match st.play.stream(&local, &opts).await {
-                Ok(resp) => envelope::no_sniff(resp),
-                Err(e) => stream_error(e),
-            };
         }
         // 飞牛客户端默认不带 quality（「原始音质」）：显式请求无损，源站没有无损时
         // 在线层按 Lossless → 320k → 128k 逐档降级，始终拿到源站能给的最高音质。

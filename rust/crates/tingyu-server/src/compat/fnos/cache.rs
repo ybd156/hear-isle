@@ -25,6 +25,14 @@ pub const CACHE_DIR: &str = "fnos-cache";
 const INDEX_FILE: &str = "index.json";
 /// 单个缓存文件上限（防止异常响应把盘写满）。
 const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// 低于这个码率（kbps）的缓存/直链视为「试听片段」：不读它、也不落它。
+/// 与 LX 取链的码率门槛（默认 64kbps）同口径，避免把 20kbps 的试听 m4a 当整首缓存。
+pub(crate) const MIN_CACHE_KBPS: i64 = 64;
+
+/// 码率过低（像试听片段）？0 / 未知不算。
+pub(crate) fn looks_like_preview(kbps: i64) -> bool {
+    kbps > 0 && kbps < MIN_CACHE_KBPS
+}
 /// 下载总超时。
 const DOWNLOAD_TIMEOUT_SECS: u64 = 600;
 
@@ -113,6 +121,11 @@ pub(super) fn cached_path(st: &AppState, id: &str) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+/// 删掉某首曲目的缓存（旧版本把试听片段当成整首缓存时用来清掉它）。
+pub(super) fn evict(st: &AppState, id: &str) {
+    let _ = remove_ids(st, &[id.to_string()]);
 }
 
 /// 缓存列表（新缓存排前面）。
@@ -429,6 +442,13 @@ async fn download_and_store(
     }
 
     let probe = probe_audio(&head, total, track.duration as i64);
+    if looks_like_preview(probe.bitrate_kbps) {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(format!(
+            "疑似试听片段（{}kbps < {}kbps），不写入缓存",
+            probe.bitrate_kbps, MIN_CACHE_KBPS
+        ));
+    }
     let format = ext_for(&probe, &track.format);
     let file_name = format!("{}.{}", track.id, format);
     let final_path = dir.join(&file_name);
@@ -576,6 +596,18 @@ mod tests {
         let p = Probe::default();
         assert_eq!(ext_for(&p, "FLAC"), "flac");
         assert_eq!(ext_for(&p, ""), "bin");
+    }
+
+    #[test]
+    fn preview_bitrates_are_recognised() {
+        // 825KB / 332s ≈ 20kbps 的试听片段：要认出来
+        assert!(looks_like_preview(20));
+        assert!(looks_like_preview(63));
+        // 未知码率（0）不拦；正常码率不拦
+        assert!(!looks_like_preview(0));
+        assert!(!looks_like_preview(64));
+        assert!(!looks_like_preview(320));
+        assert!(!looks_like_preview(1000));
     }
 
     #[test]
