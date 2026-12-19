@@ -89,6 +89,10 @@ pub fn NowInfoView(#[prop(default = false)] compact: bool) -> impl IntoView {
         }
     };
     let has_info = move || info().is_some();
+    let dur = move || {
+        let _ = (s.queue.get(), s.qindex.get());
+        s.current().map(|t| t.duration).unwrap_or(0)
+    };
     let body = move || {
         let ni = info()?;
         // 播放条（compact）：只给一行摘要——长错误/多枚 chip 会撑破 64px 的底栏被裁掉。
@@ -115,6 +119,10 @@ pub fn NowInfoView(#[prop(default = false)] compact: bool) -> impl IntoView {
             let q = crate::online_info::quality_text(&ni);
             if !q.is_empty() {
                 parts.push(q);
+            }
+            let br = crate::online_info::bitrate_text(&ni, dur());
+            if !br.is_empty() {
+                parts.push(br);
             }
             let sz = crate::online_info::size_text(&ni);
             if !sz.is_empty() {
@@ -148,6 +156,8 @@ pub fn NowInfoView(#[prop(default = false)] compact: bool) -> impl IntoView {
         let script = crate::online_info::script_text(&ni);
         let quality = crate::online_info::quality_text(&ni);
         let has_quality = !quality.is_empty();
+        let bitrate = crate::online_info::bitrate_text(&ni, dur());
+        let has_bitrate = !bitrate.is_empty();
         let size = crate::online_info::size_text(&ni);
         let has_size = !size.is_empty();
         let link = crate::online_info::link_kind_text(&ni);
@@ -167,6 +177,12 @@ pub fn NowInfoView(#[prop(default = false)] compact: bool) -> impl IntoView {
                 <span class="ni-chip" title="实际音质 / 格式">
                     <span class="ni-k">"音质"</span>
                     <span class="ni-v">{quality.clone()}</span>
+                </span>
+            </Show>
+            <Show when=move || has_bitrate fallback=|| ()>
+                <span class="ni-chip" title="按文件大小与时长折算的平均码率">
+                    <span class="ni-k">"码率"</span>
+                    <span class="ni-v">{bitrate.clone()}</span>
                 </span>
             </Show>
             <Show when=move || has_size fallback=|| ()>

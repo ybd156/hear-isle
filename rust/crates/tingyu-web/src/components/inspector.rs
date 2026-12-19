@@ -83,7 +83,8 @@ pub fn Inspector() -> impl IntoView {
         if ni.pending || ni.error.is_some() {
             return Vec::new();
         }
-        online_kv(&ni)
+        let dur = cur().map(|t| t.duration).unwrap_or(0);
+        online_kv(&ni, dur)
     };
     let show_local_kv = move || !online() && !local_rows().is_empty();
     let show_online_kv = move || !online_rows().is_empty();
@@ -283,7 +284,13 @@ fn local_kv(t: &Track) -> Vec<KvRow> {
     rows.push((
         "码率",
         if t.bitrate > 0 {
-            format!("{} kbps", t.bitrate / 1000)
+            // 扫描器写入的是 kbps（lofty 的 audio_bitrate）；旧数据可能是 bps，做一次归一。
+            let kbps = if t.bitrate >= 10_000 {
+                (t.bitrate as f64 / 1000.0).round() as i64
+            } else {
+                t.bitrate
+            };
+            format!("{} kbps", kbps)
         } else {
             "—".to_string()
         },
@@ -348,7 +355,7 @@ fn local_kv(t: &Track) -> Vec<KvRow> {
 }
 
 /// 在线曲目解析结果行。
-fn online_kv(ni: &NowInfo) -> Vec<KvRow> {
+fn online_kv(ni: &NowInfo, duration_sec: i64) -> Vec<KvRow> {
     let mut rows: Vec<KvRow> = Vec::new();
     rows.push(("平台", ni.platform_label(), false));
     let script = ni.script.trim();
@@ -364,6 +371,10 @@ fn online_kv(ni: &NowInfo) -> Vec<KvRow> {
     let q = crate::online_info::quality_text(ni);
     if !q.is_empty() {
         rows.push(("音质", q, false));
+    }
+    let br = crate::online_info::bitrate_text(ni, duration_sec);
+    if !br.is_empty() {
+        rows.push(("码率", br, false));
     }
     let sz = crate::online_info::size_text(ni);
     if !sz.is_empty() {

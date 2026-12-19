@@ -498,6 +498,21 @@ fn spawn_maintenance(state: Arc<AppState>) {
             }
         });
     }
+
+    // 在线虚拟曲目真实音质：启动后马上跑一轮，之后每 5 分钟补一轮（只处理
+    // 还没探测过的曲目）。把占位的 FLAC/999kbps 换成实际取链结果的格式、
+    // 文件大小与按「大小 × 8 / 时长」折算的码率；失败的留待下一轮。
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(300));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let _ = crate::domain::core_backend::probe_virtual_track_quality(&st).await;
+            }
+        });
+    }
 }
 
 /// `30m` / `2h` / `0` → 分钟数。

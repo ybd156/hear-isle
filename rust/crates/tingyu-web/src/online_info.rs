@@ -200,6 +200,19 @@ pub fn size_text(info: &NowInfo) -> String {
     raw
 }
 
+/// 「1066 kbps」：按解析到的文件大小与曲目时长折算的平均码率。
+/// 任一缺失（或算出来不在合理范围）显示空串，界面据此隐藏该行。
+pub fn bitrate_text(info: &NowInfo, duration_sec: i64) -> String {
+    if info.size == 0 || duration_sec <= 0 {
+        return String::new();
+    }
+    let kbps = (info.size as f64 * 8.0 / duration_sec as f64 / 1000.0).round() as i64;
+    if !(1..=20_000).contains(&kbps) {
+        return String::new();
+    }
+    format!("{kbps} kbps")
+}
+
 /// 「脚本名 v1.2」或「原生源」。
 pub fn script_text(info: &NowInfo) -> String {
     let name = info.script.trim();
@@ -255,6 +268,9 @@ mod tests {
         assert!(info.error.is_none());
         assert_eq!(quality_text(&info), "320k / mp3");
         assert_eq!(size_text(&info), "3.4 MB");
+        // 3,578,265B / 240s ≈ 119 kbps
+        assert_eq!(bitrate_text(&info, 240), "119 kbps");
+        assert_eq!(bitrate_text(&info, 0), "");
         assert_eq!(link_kind_text(&info), "LX 直链");
         assert_eq!(script_text(&info), "LX测试源");
     }

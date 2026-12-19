@@ -247,7 +247,12 @@ impl AppState {
         }
         // 老库里在线虚拟曲目按 MP3 128kbps 登记，飞牛 App 会显示成低音质；
         // 启动时统一升级成 FLAC 无损口径（与在线层实际取流一致），幂等。
-        let upgraded = crate::domain::core_backend::upgrade_virtual_track_quality(st.db.as_ref());
+        // 已经按真实取链回填过音质元数据的曲目（id 记在 `<data>/quality-probed.json`）不动。
+        let probed = crate::domain::core_backend::load_probed_quality_ids(&st.cfg.data_dir);
+        let upgraded = crate::domain::core_backend::upgrade_virtual_track_quality(
+            st.db.as_ref(),
+            &probed,
+        );
         if upgraded > 0 {
             tracing::info!("[boot] 已把 {upgraded} 首在线虚拟曲目升级为无损音质元数据");
         }

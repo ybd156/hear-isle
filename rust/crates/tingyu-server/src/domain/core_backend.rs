@@ -1761,13 +1761,58 @@ pub(crate) fn backfill_local_online_covers(db: &Db) -> usize {
     n
 }
 
+/// 「已按真实取链回填过音质元数据」的在线曲目 id 集合，落盘在
+/// `<data>/quality-probed.json`。不放进 `Track` 模型：曲目 JSON 是对外协议
+/// （键序 / 键数有字节级快照测试），内部状态单独存一份。
+fn probed_quality_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("quality-probed.json")
+}
+
+pub(crate) fn load_probed_quality_ids(data_dir: &Path) -> std::collections::HashSet<String> {
+    std::fs::read(probed_quality_file(data_dir))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
+        .map(|v| v.into_iter().collect())
+        .unwrap_or_default()
+}
+
+fn save_probed_quality_ids(
+    data_dir: &Path,
+    ids: &std::collections::HashSet<String>,
+    extra: &[String],
+) {
+    let mut all: Vec<String> = ids.iter().cloned().collect();
+    for id in extra {
+        if !ids.contains(id) {
+            all.push(id.clone());
+        }
+    }
+    all.sort();
+    all.dedup();
+    if let Ok(bytes) = serde_json::to_vec(&all) {
+        let path = probed_quality_file(data_dir);
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
 /// 启动时把老库里按「MP3 128kbps」登记的在线虚拟曲目升级成最高音质口径
 /// （FLAC 44.1kHz/16bit 999kbps）。在线层取链本来就优先无损，升级后飞牛 App
 /// 的歌曲信息/音质标签才会显示无损而不是 MP3 128kbps。幂等，返回改写条数。
-pub(crate) fn upgrade_virtual_track_quality(db: &Db) -> usize {
+/// `probed`：已经按真实取链结果回填过的曲目 id，这些不动（真实音质可能是
+/// mp3 320k，不能再被占位值覆盖）。
+pub(crate) fn upgrade_virtual_track_quality(
+    db: &Db,
+    probed: &std::collections::HashSet<String>,
+) -> usize {
     let mut n = 0usize;
     for t in db.tracks() {
-        if t.path.is_empty() && !t.online_id.trim().is_empty() {
+        if t.path.is_empty()
+            && !t.online_id.trim().is_empty()
+            && !probed.contains(&t.id)
+        {
             let mut nt = t.clone();
             if super::collections::fill_virtual_quality_meta(&mut nt) {
                 db.upsert_track(nt);
@@ -1779,6 +1824,125 @@ pub(crate) fn upgrade_virtual_track_quality(db: &Db) -> usize {
         db.save();
     }
     n
+}
+
+/// 把在线层取链结果（`Playable` JSON）折算成曲库要写的音质元数据：
+/// `(format, bitrate kbps, size)`。码率按「大小 × 8 / 时长（秒）」计算，
+/// 这是源站文件的真实平均码率；字段不够时返回 `None`（保留原值，下轮再试）。
+pub(crate) fn parse_probed_quality(t: &Track, v: &Value) -> Option<(String, i32, i64)> {
+    let s = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .map(|x| x.trim().to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    let quality = s("quality");
+    let ext = s("ext");
+    let size = v.get("size").and_then(|x| x.as_i64()).unwrap_or(0);
+    if quality.is_empty() && ext.is_empty() && size <= 0 {
+        return None;
+    }
+    let mut format = if !ext.is_empty() {
+        ext
+    } else if !quality.is_empty()
+        && !quality
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == 'k' || c == ' ')
+    {
+        quality
+    } else {
+        t.format.trim().to_ascii_lowercase()
+    };
+    if let Some((_, f)) = format.rsplit_once('/') {
+        format = f.to_string();
+    }
+    let format = format.trim_start_matches('.').to_string();
+    if format.is_empty() {
+        return None;
+    }
+    let dur = t.duration.max(0) as i64;
+    let bitrate = if dur > 0 && size > 0 {
+        let kbps = (size as f64 * 8.0 / dur as f64 / 1000.0).round() as i32;
+        if (1..=20_000).contains(&kbps) {
+            kbps
+        } else {
+            t.bitrate
+        }
+    } else {
+        t.bitrate
+    };
+    Some((format, bitrate, if size > 0 { size } else { t.size }))
+}
+
+/// 把虚拟曲目的占位音质元数据（FLAC / 999kbps）换成真实取链结果：逐首走在线层
+/// （显式 `lossless`，与飞牛客户端取流同口径），把返回的格式、文件大小和按
+/// 「大小 × 8 / 时长」折算的码率写回曲库。只处理还没探测过的虚拟曲目；
+/// 探测失败留待下一轮（不记入 `quality-probed.json`）。
+pub(crate) async fn probe_virtual_track_quality(st: &crate::state::AppState) -> usize {
+    let probed = load_probed_quality_ids(&st.cfg.data_dir);
+    let todo: Vec<Track> = st
+        .db
+        .tracks()
+        .into_iter()
+        .filter(|t| {
+            t.path.is_empty()
+                && !t.online_id.trim().is_empty()
+                && !probed.contains(&t.id)
+        })
+        .collect();
+    if todo.is_empty() {
+        return 0;
+    }
+    tracing::info!("[online] 探测 {} 首在线曲目的真实音质", todo.len());
+    let mut changed = 0usize;
+    let mut done: Vec<String> = Vec::new();
+    for t in todo {
+        let reference = if t.online_source.trim().is_empty() || t.online_id.contains(':') {
+            t.online_id.trim().to_string()
+        } else {
+            format!("{}:{}", t.online_source.trim(), t.online_id.trim())
+        };
+        let v = match st.online.url(&reference, "lossless").await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!("[online] 探测 {} 失败：{e}", t.id);
+                continue;
+            }
+        };
+        let Some((format, bitrate, size)) = parse_probed_quality(&t, &v) else {
+            continue;
+        };
+        // 重新读一遍：曲目可能在探测期间被删掉/替换，不能 upsert 把已删曲目写回去。
+        let Some(mut cur) = st.db.track(&t.id) else {
+            continue;
+        };
+        if cur.path.is_empty() && !cur.online_id.trim().is_empty() {
+            cur.format = format;
+            cur.bitrate = bitrate;
+            cur.size = size;
+            if cur.sample_rate <= 0 {
+                cur.sample_rate = 44100;
+            }
+            if cur.bits_per_sample <= 0 {
+                cur.bits_per_sample = 16;
+            }
+            if cur.channels <= 0 {
+                cur.channels = 2;
+            }
+            st.db.upsert_track(cur);
+            changed += 1;
+        }
+        // 探测成功就记下 id（哪怕算出来的值和原值一样），下一轮不再重复打上游。
+        done.push(t.id.clone());
+    }
+    if !done.is_empty() {
+        save_probed_quality_ids(&st.cfg.data_dir, &probed, &done);
+    }
+    if changed > 0 {
+        st.db.save();
+        tracing::info!("[online] 已按真实取链结果更新 {changed} 首在线曲目的音质元数据");
+    }
+    changed
 }
 
 /// 下载落地并被扫进曲库后，把在线曲目带的封面补到本地曲目上（只补 `online_cover`，
@@ -6313,7 +6477,8 @@ mod download_cover_tests {
             size: 200 * 16000,
             ..Default::default()
         });
-        assert_eq!(upgrade_virtual_track_quality(&db), 1);
+        let none: std::collections::HashSet<String> = std::collections::HashSet::new();
+        assert_eq!(upgrade_virtual_track_quality(&db, &none), 1);
         let t = db.track("on-old").unwrap();
         assert_eq!(t.format, "flac");
         assert_eq!(t.bitrate, 999);
@@ -6324,6 +6489,59 @@ mod download_cover_tests {
         assert_eq!(l.format, "mp3");
         assert_eq!(l.bitrate, 128);
         // 再跑一遍幂等
-        assert_eq!(upgrade_virtual_track_quality(&db), 0);
+        assert_eq!(upgrade_virtual_track_quality(&db, &none), 0);
+    }
+
+    #[test]
+    fn parse_probed_quality_uses_real_size_and_format() {
+        let t = Track {
+            duration: 231,
+            format: "flac".into(),
+            bitrate: 999,
+            ..Default::default()
+        };
+        // 无损 FLAC 27,980,588B / 231s ≈ 969kbps
+        let (fmt, br, size) = parse_probed_quality(
+            &t,
+            &json!({"quality": "flac", "ext": "flac", "size": 27_980_588}),
+        )
+        .unwrap();
+        assert_eq!(fmt, "flac");
+        assert_eq!(br, 969);
+        assert_eq!(size, 27_980_588);
+        // 源站没有无损 → mp3 320k
+        let (fmt, br, size) =
+            parse_probed_quality(&t, &json!({"quality": "320k", "ext": "mp3", "size": 9_247_391}))
+                .unwrap();
+        assert_eq!(fmt, "mp3");
+        assert_eq!(br, 320);
+        assert_eq!(size, 9_247_391);
+        // 空结果不写回
+        assert!(parse_probed_quality(&t, &json!({})).is_none());
+    }
+
+    #[test]
+    fn boot_upgrade_skips_probed_tracks() {
+        let dir = std::env::temp_dir().join(format!("tingyu-vq-probed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir).unwrap();
+        db.upsert_track(Track {
+            id: "on-probed".into(),
+            duration: 200,
+            format: "mp3".into(),
+            bitrate: 320,
+            size: 8_000_000,
+            online_source: "wy".into(),
+            online_id: "999".into(),
+            ..Default::default()
+        });
+        let mut probed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        probed.insert("on-probed".to_string());
+        assert_eq!(upgrade_virtual_track_quality(&db, &probed), 0);
+        let t = db.track("on-probed").unwrap();
+        assert_eq!(t.format, "mp3");
+        assert_eq!(t.bitrate, 320);
+        assert_eq!(t.size, 8_000_000);
     }
 }
