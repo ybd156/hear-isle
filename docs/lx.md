@@ -59,6 +59,12 @@ CWD 里根本没有这个目录，node 后端必然 `spawn` 失败。现在第 2
 
 `auto` 是默认值：先试内嵌，装载失败或脚本用到内嵌不支持的能力才降级到 node（§3）。
 
+> 社区新版聚合脚本（多接口并发 `lx.request` + `Promise`）在内嵌引擎里常见
+> `Error blocking on a promise resulted in a dead lock` / 超时；同一脚本切
+> `TINGYU_LX_BACKEND=node` 可正常返回。部署时（尤其 Docker 镜像自带 node）建议显式设 `node`。
+> 另外脚本返回的第三方直链会被直链白名单拒（「域名 X 不在直链白名单」），自建实例可设
+> `SY_ONLINE_DIRECT_ANY=1` 或 `SY_ONLINE_DIRECT_HOSTS=host1,host2` 放行（官方 `music.163.com` 已内置）。
+
 ---
 
 ## 3. 选后端

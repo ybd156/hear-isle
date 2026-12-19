@@ -239,6 +239,8 @@ pub fn router() -> Router<St> {
             get(online_api::lx_scripts).post(online_api::lx_scripts_save),
         )
         .route("/api/lx/scripts/:id", delete(online_api::lx_scripts_delete))
+        .route("/api/lx/scripts/export", get(online_api::lx_scripts_export))
+        .route("/api/lx/scripts/import", post(online_api::lx_scripts_import))
         .route("/api/lx/scripts/:id/enable", post(online_api::lx_scripts_enable))
         .route("/api/lx/scripts/:id/test", post(online_api::lx_scripts_test))
         .route("/api/lx/scripts/:id/update", post(online_api::lx_scripts_update))

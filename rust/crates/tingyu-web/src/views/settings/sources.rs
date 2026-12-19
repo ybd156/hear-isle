@@ -637,6 +637,8 @@ pub fn Sources() -> impl IntoView {
     // "auto" = 按内容自动识别（http(s):// → URL 添加，否则源码添加）；"url" / "code" 为手动指定。
     let add_mode = RwSignal::new("auto");
     let busy = RwSignal::new(false);
+    // 脚本包导入用的隐藏文件选择框（导出走 util::download_text_file）。
+    let import_input = NodeRef::<leptos::html::Input>::new();
     // 实时匹配面板：GET /api/lx/routing（auth）。config 的数值全部来自接口，不在前端写死。
     let routing = RwSignal::new(Option::<LxRouting>::None);
     let routing_err = RwSignal::new(String::new());
@@ -737,6 +739,71 @@ pub fn Sources() -> impl IntoView {
                 }
                 Err(e) => crate::state::toast_err(&e),
             }
+        });
+    };
+
+    // 一键启用/停用：把「声明了某平台」的所有脚本在该平台上的开关统一设成 on。
+    // `platform = None` 表示一次性处理所有平台；只对状态确实不同的（脚本, 平台）发请求。
+    let apply_all = move |platform: Option<&'static str>, on: bool| {
+        if busy.get_untracked() {
+            return;
+        }
+        let Some(list) = lx.get_untracked() else {
+            return;
+        };
+        let mut jobs: Vec<(String, String)> = Vec::new();
+        for sc in &list.scripts {
+            for src in sc.sources.keys() {
+                if let Some(p) = platform {
+                    if src != p {
+                        continue;
+                    }
+                }
+                let cur = sc.enabled.get(src).copied().unwrap_or(false);
+                if cur != on {
+                    jobs.push((sc.id.clone(), src.clone()));
+                }
+            }
+        }
+        if jobs.is_empty() {
+            crate::state::toast(if on {
+                "没有需要启用的：这些平台已经全部启用"
+            } else {
+                "没有需要停用的：这些平台已经全部停用"
+            });
+            return;
+        }
+        let scope = match platform {
+            Some(p) => crate::source::label(p),
+            None => "全部平台".to_string(),
+        };
+        busy.set(true);
+        spawn_local(async move {
+            let total = jobs.len();
+            let mut ok = 0usize;
+            let mut fail = 0usize;
+            for (id, src) in jobs {
+                match api::lx_enable(&id, &src, on).await {
+                    Ok(_) => ok += 1,
+                    Err(_) => fail += 1,
+                }
+            }
+            if fail == 0 {
+                crate::state::toast(&format!(
+                    "{scope}：已{} {ok} 个平台开关",
+                    if on { "启用" } else { "停用" }
+                ));
+            } else {
+                crate::state::toast_err(&format!(
+                    "{scope}：{total} 个开关中成功 {ok}、失败 {fail}"
+                ));
+            }
+            if let Ok(list) = api::lx_scripts().await {
+                lx.set(Some(list));
+            }
+            fetch_routing();
+            s.reload.update(|n| *n += 1);
+            busy.set(false);
         });
     };
 
@@ -1609,8 +1676,151 @@ pub fn Sources() -> impl IntoView {
                             <Icon name="i-swap" />
                             "全部更新"
                         </button>
+                        <button
+                            type="button"
+                            class="ty-btn small"
+                            disabled=move || busy.get()
+                            title="把已安装脚本（正文 + 来源地址 + 启用平台）导出成一份 JSON 文件；脚本只保存在这台机器上，仓库不带源"
+                            on:click=move |_| {
+                                if busy.get() {
+                                    return;
+                                }
+                                busy.set(true);
+                                spawn_local(async move {
+                                    match api::lx_export().await {
+                                        Ok(v) => match serde_json::to_string_pretty(&v) {
+                                            Ok(text) => {
+                                                let name = format!(
+                                                    "tingyu-lx-scripts-{}.json",
+                                                    crate::util::today_stamp()
+                                                );
+                                                crate::util::download_text_file(&name, &text);
+                                                let n = v.get("count").and_then(|x| x.as_u64()).unwrap_or(0);
+                                                crate::state::toast(&format!("已导出 {n} 个脚本"));
+                                            }
+                                            Err(e) => crate::state::toast_err(&format!("生成导出文件失败：{e}")),
+                                        },
+                                        Err(e) => crate::state::toast_err(&e),
+                                    }
+                                    busy.set(false);
+                                });
+                            }
+                        >
+                            <Icon name="i-download" />
+                            "导出脚本"
+                        </button>
+                        <button
+                            type="button"
+                            class="ty-btn small"
+                            disabled=move || busy.get()
+                            title="选择之前导出的 JSON 脚本包导入；同名脚本会更新正文，不会重复"
+                            on:click=move |_| {
+                                if let Some(el) = import_input.get() {
+                                    el.click();
+                                }
+                            }
+                        >
+                            <Icon name="i-download" />
+                            "导入脚本"
+                        </button>
+                        <input
+                            type="file"
+                            accept=".json,application/json"
+                            style="display:none"
+                            aria-hidden="true"
+                            node_ref=import_input
+                            on:change=move |_| {
+                                if busy.get_untracked() {
+                                    return;
+                                }
+                                let Some(el) = import_input.get() else {
+                                    return;
+                                };
+                                busy.set(true);
+                                spawn_local(async move {
+                                    let result = async {
+                                        let text = crate::util::read_input_file_text(&el).await?;
+                                        let _ = el.set_value("");
+                                        let pack: serde_json::Value = serde_json::from_str(&text)
+                                            .map_err(|e| format!("不是合法的 JSON 文件：{e}"))?;
+                                        api::lx_import(&pack).await
+                                    }
+                                    .await;
+                                    match result {
+                                        Ok(v) => {
+                                            let n = |k: &str| {
+                                                v.get(k).and_then(|x| x.as_u64()).unwrap_or(0)
+                                            };
+                                            let failed = v
+                                                .get("failed")
+                                                .and_then(|x| x.as_array())
+                                                .map(|a| a.len())
+                                                .unwrap_or(0);
+                                            let extra = if failed > 0 {
+                                                format!("，失败 {failed}")
+                                            } else {
+                                                String::new()
+                                            };
+                                            crate::state::toast(&format!(
+                                                "导入完成：新增 {}，更新 {}，跳过 {}{extra}",
+                                                n("imported"),
+                                                n("updated"),
+                                                n("skipped")
+                                            ));
+                                            if let Ok(list) = api::lx_scripts().await {
+                                                lx.set(Some(list));
+                                            }
+                                            fetch_routing();
+                                            s.reload.update(|n| *n += 1);
+                                        }
+                                        Err(e) => crate::state::toast_err(&e),
+                                    }
+                                    busy.set(false);
+                                });
+                            }
+                        />
                     </div>
                 </header>
+                <div class="lxs-quick" role="group" aria-label="一键启用平台">
+                    <span class="lxs-quick-label" title="一键把「声明了该平台」的所有脚本在这个平台上启用；平台内个别脚本仍可单独点开关">
+                        "一键启用平台"
+                    </span>
+                    {ROUTING_PLATFORMS
+                        .iter()
+                        .map(|(k, _)| {
+                            let key: &'static str = k;
+                            view! {
+                                <button
+                                    type="button"
+                                    class="ty-chip lxs-chip lxs-quick-btn"
+                                    disabled=move || busy.get()
+                                    title=format!("启用所有支持「{}」的脚本", crate::source::label(key))
+                                    on:click=move |_| apply_all(Some(key), true)
+                                >
+                                    {crate::source::label(key)}
+                                </button>
+                            }
+                        })
+                        .collect_view()}
+                    <button
+                        type="button"
+                        class="ty-btn small"
+                        disabled=move || busy.get()
+                        title="所有脚本、所有声明平台一次性启用"
+                        on:click=move |_| apply_all(None, true)
+                    >
+                        "全部启用"
+                    </button>
+                    <button
+                        type="button"
+                        class="ty-btn small"
+                        disabled=move || busy.get()
+                        title="所有脚本、所有声明平台一次性停用"
+                        on:click=move |_| apply_all(None, false)
+                    >
+                        "全部停用"
+                    </button>
+                </div>
                 <Show
                     when=move || lx.get().map(|v| !v.scripts.is_empty()).unwrap_or(false)
                     fallback=|| view! {

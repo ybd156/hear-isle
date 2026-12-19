@@ -16,6 +16,9 @@ pub const DIRECT_HOSTS: &[&str] = &[
     "dmhmusic.com",
     "taihe.com",
     "music.126.net",
+    // 网易云官方直链域名（LX 脚本常见返回 `music.163.com/song/media/outer/url?id=…`，
+    // 如屿溪-终章、K×H测试）；官方网页域，不是第三方代理。
+    "music.163.com",
     // QQ 音乐图床（榜单/专辑封面 `y.gtimg.cn`）与 `qq.com` 不同域：不单独放行时
     // `/api/proxy/image` 会 400，榜单卡片封面全裂（线上真机复现）。
     "gtimg.cn",

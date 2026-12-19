@@ -650,10 +650,16 @@ async function loadInstance({
         throw Object.assign(new Error('脚本未注册 lx.EVENT_NAMES.request 处理函数'), { stage: 'request' });
       }
 
-      const musicInfo = info && typeof info === 'object' ? info : {};
+      // Rust 侧（resolve.rs）按 LX 协议传的已经是包好的 `{ type, musicInfo }`；
+      // 旧调用方 / 测试也有直接传裸 MusicInfo 的。两种都接住：已经有 musicInfo 就剥一层，
+      // 否则把 info 自己当作 musicInfo。若原样再包一层，脚本读到的 musicInfo.hash /
+      // songmid / id 全是 undefined，所有源都会报「缺少歌曲ID」。
+      const raw = info && typeof info === 'object' ? info : {};
+      const musicInfo =
+        raw.musicInfo && typeof raw.musicInfo === 'object' ? raw.musicInfo : raw;
       const lxInfo =
         action === 'musicUrl'
-          ? { type: quality || musicInfo.type || null, musicInfo }
+          ? { type: quality || raw.type || null, musicInfo }
           : { musicInfo };
 
       const data = { source, action, info: lxInfo };

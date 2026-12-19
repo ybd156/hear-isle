@@ -1813,6 +1813,16 @@ pub async fn lx_update_all() -> Result<Value, String> {
     post_empty("/api/lx/scripts/update").await
 }
 
+/// 导出全部已安装脚本（正文 + 来源地址 + 启用平台）：GET /api/lx/scripts/export。
+pub async fn lx_export() -> Result<Value, String> {
+    get("/api/lx/scripts/export").await
+}
+
+/// 导入脚本包（导出文件内容原样回传）：POST /api/lx/scripts/import。
+pub async fn lx_import(pack: &Value) -> Result<Value, String> {
+    post("/api/lx/scripts/import", pack).await
+}
+
 // ---- 在线 ----
 
 pub async fn online_health() -> Result<Value, String> {

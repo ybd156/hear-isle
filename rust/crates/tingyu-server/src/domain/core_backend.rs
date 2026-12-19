@@ -361,6 +361,163 @@ impl CoreBackend {
         Ok(json!({ "ok": true, "script": entry }))
     }
 
+    /// `/api/lx/scripts/export`：把已安装的脚本（正文 + 来源地址 + 启用平台）打成 JSON 包。
+    ///
+    /// 脚本只存在用户的本地数据目录、不随仓库分发；这个包用于本地备份 / 迁机。
+    fn lx_export(&self) -> Result<Value, String> {
+        let engine = self.core.lx.as_ref();
+        let scripts = engine.store.list().map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(scripts.len());
+        let mut missing: Vec<Value> = Vec::new();
+        for s in scripts {
+            let path = engine.store.script_path(&s.id);
+            match std::fs::read_to_string(&path) {
+                Ok(code) => {
+                    let mut enabled = serde_json::Map::new();
+                    for key in s.sources.keys() {
+                        let on = s.enabled.get(key).copied().unwrap_or(false);
+                        enabled.insert(key.clone(), Value::Bool(on));
+                    }
+                    out.push(json!({
+                        "name": s.name,
+                        "url": s.url,
+                        "enabled": enabled,
+                        "script": code,
+                    }));
+                }
+                Err(e) => {
+                    missing.push(json!({ "id": s.id, "name": s.name, "error": e.to_string() }));
+                }
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "format": "tingyu-lx-scripts",
+            "version": 1,
+            "exportedAt": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+            "count": out.len(),
+            "scripts": out,
+            "missing": missing,
+        }))
+    }
+
+    /// `/api/lx/scripts/import`：导入导出包（`{scripts:[{name,url,script,enabled}]}` 或直接数组）。
+    ///
+    /// 同名脚本已存在 → 替换正文并重新探测声明；否则新增。`enabled` 只对脚本实际声明的源生效。
+    async fn lx_import(&self, req: &Value) -> Result<Value, String> {
+        let engine = self.core.lx.as_ref();
+        let items: Vec<Value> = match req.get("scripts").and_then(Value::as_array) {
+            Some(arr) => arr.clone(),
+            None => match req.as_array() {
+                Some(arr) => arr.clone(),
+                None => {
+                    return Err("缺少 scripts 列表（需要导入的脚本包）".to_string());
+                }
+            },
+        };
+        if items.is_empty() {
+            return Err("脚本包是空的，没有可导入的脚本".to_string());
+        }
+        let mut imported = 0usize;
+        let mut updated = 0usize;
+        let mut skipped = 0usize;
+        let mut failed: Vec<Value> = Vec::new();
+        for item in &items {
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let code = item.get("script").and_then(Value::as_str).unwrap_or("");
+            let url = item
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if code.trim().is_empty() && url.is_empty() {
+                skipped += 1;
+                continue;
+            }
+            let entry = if !code.trim().is_empty() {
+                let decl = engine.list_script(None, Some(code)).await.ok();
+                let old = if name.is_empty() {
+                    None
+                } else {
+                    engine.store.list().ok().and_then(|list| {
+                        list.into_iter().find(|e| e.name == name)
+                    })
+                };
+                match old {
+                    Some(old) => match engine.store.replace_body(&old.id, code, decl.as_ref()) {
+                        Ok((entry, _)) => {
+                            updated += 1;
+                            entry
+                        }
+                        Err(e) => {
+                            failed.push(json!({ "name": name, "error": e.to_string() }));
+                            continue;
+                        }
+                    },
+                    None => {
+                        let hint = if name.is_empty() {
+                            None
+                        } else {
+                            Some(name.as_str())
+                        };
+                        match engine
+                            .store
+                            .add_with_url(code, hint, decl.as_ref(), &url)
+                        {
+                            Ok(entry) => {
+                                imported += 1;
+                                entry
+                            }
+                            Err(e) => {
+                                failed.push(json!({ "name": name, "error": e.to_string() }));
+                                continue;
+                            }
+                        }
+                    }
+                }
+            } else {
+                match engine.add_from_url(&url).await {
+                    Ok(entry) => {
+                        imported += 1;
+                        entry
+                    }
+                    Err(e) => {
+                        failed.push(json!({ "name": name, "url": url, "error": e.to_string() }));
+                        continue;
+                    }
+                }
+            };
+            if let Some(map) = item.get("enabled").and_then(Value::as_object) {
+                for (raw_src, v) in map {
+                    let on = v.as_bool().unwrap_or(false);
+                    let Some(key) = tingyu_core::online::lx::source_key(raw_src) else {
+                        continue;
+                    };
+                    if !entry.sources.contains_key(key) {
+                        continue;
+                    }
+                    let _ = engine.store.set_enabled(&entry.id, key, on);
+                }
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "imported": imported,
+            "updated": updated,
+            "skipped": skipped,
+            "failed": failed,
+        }))
+    }
+
     /// `/api/lx/scripts/{id}/update`：用脚本存下的 url 重新拉取。
     ///
     /// 返回 `{script, changed}`；脚本不是从 URL 添加的时错误文案直出给前端。
@@ -3604,6 +3761,8 @@ impl OnlineBackend for CoreBackend {
                 "lx.scripts" => self.lx_scripts(),
                 "lx.routing" => self.lx_routing(),
                 "lx.scripts.save" => self.lx_save(req).await,
+                "lx.scripts.export" => self.lx_export(),
+                "lx.scripts.import" => self.lx_import(req).await,
                 "lx.scripts.delete" => {
                     let id = req.get("id").and_then(Value::as_str).unwrap_or("");
                     self.lx_delete(id)
@@ -4421,6 +4580,77 @@ mod import_tests {
             name: "歌".to_string(),
             ..Default::default()
         }
+    }
+
+    /// 脚本导入/导出包（`/api/lx/scripts/export|import`）：本地备份与迁机用。
+    #[tokio::test]
+    async fn lx_export_import_round_trip_restores_scripts_and_enabled_flags() {
+        let (be, dir, _db) = backend("lxexport", false).await;
+        let code = r#"/*!
+ * @name 备份测试脚本
+ * @version 1.0.0
+ * @author test
+ */
+const sources = {
+  wy: { name: '网易云音乐', actions: ['musicUrl'], qualitys: ['320k', 'flac'] },
+  kw: { name: '酷我音乐', actions: ['musicUrl'], qualitys: ['320k'] },
+};
+lx.on(lx.EVENT_NAMES.request, ({ action }) => {
+  if (action === 'musicUrl') return 'https://example.com/test.mp3';
+  return null;
+});
+lx.send(lx.EVENT_NAMES.inited, { status: true, sources });
+"#;
+        let store = &be.core.lx.store;
+        let entry = store
+            .add_with_url(code, Some("备份测试脚本"), None, "https://example.com/s.js")
+            .unwrap();
+        let decl = be
+            .core
+            .lx
+            .list_script(None, Some(code))
+            .await
+            .expect("测试脚本应能被宿主解析声明");
+        store.update_decl(&entry.id, &decl).unwrap();
+        store.set_enabled(&entry.id, "wy", true).unwrap();
+        store.set_enabled(&entry.id, "kw", false).unwrap();
+
+        let pack = be.call("lx.scripts.export", &json!({})).await.unwrap();
+        assert_eq!(pack["format"], "tingyu-lx-scripts");
+        assert_eq!(pack["count"], 1);
+        let scripts = pack["scripts"].as_array().unwrap();
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(scripts[0]["name"], "备份测试脚本");
+        assert_eq!(scripts[0]["url"], "https://example.com/s.js");
+        assert_eq!(scripts[0]["enabled"]["wy"], true);
+        assert_eq!(scripts[0]["enabled"]["kw"], false);
+        assert!(scripts[0]["script"].as_str().unwrap().contains("EVENT_NAMES"));
+
+        // 删掉本地脚本后导入导出包 → 脚本正文、来源地址、启用平台都回来
+        store.delete(&entry.id).unwrap();
+        assert!(store.list().unwrap().is_empty());
+        let imported = be.call("lx.scripts.import", &pack).await.unwrap();
+        assert_eq!(imported["imported"], 1);
+        assert_eq!(imported["updated"], 0);
+        assert_eq!(imported["failed"].as_array().unwrap().len(), 0);
+        let list = store.list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "备份测试脚本");
+        assert_eq!(list[0].url, "https://example.com/s.js");
+        assert!(list[0].is_enabled("wy"));
+        assert!(!list[0].is_enabled("kw"));
+        assert!(store.script_path(&list[0].id).exists());
+
+        // 同名脚本再次导入 → 替换正文而不是多出一份
+        let again = be.call("lx.scripts.import", &pack).await.unwrap();
+        assert_eq!(again["imported"], 0);
+        assert_eq!(again["updated"], 1);
+        assert_eq!(store.list().unwrap().len(), 1);
+
+        // 空包要报错，不能静默成功
+        let empty = be.call("lx.scripts.import", &json!({"scripts": []})).await;
+        assert!(empty.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6171,6 +6401,8 @@ mod dispatch_table_tests {
         "lx.scripts",
         "lx.routing",
         "lx.scripts.save",
+        "lx.scripts.export",
+        "lx.scripts.import",
         "lx.scripts.delete",
         "lx.scripts.enable",
         "lx.scripts.test",

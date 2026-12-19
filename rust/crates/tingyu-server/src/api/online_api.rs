@@ -1490,6 +1490,8 @@ pub async fn online_download_batch(
 }
 online_op!(lx_scripts, "lx.scripts", auth);
 online_op!(lx_scripts_save, "lx.scripts.save", admin);
+online_op!(lx_scripts_export, "lx.scripts.export", admin);
+online_op!(lx_scripts_import, "lx.scripts.import", admin);
 online_op!(lx_scripts_delete, "lx.scripts.delete", admin, id);
 online_op!(lx_scripts_enable, "lx.scripts.enable", admin, id);
 online_op!(lx_scripts_test, "lx.scripts.test", admin, id);
