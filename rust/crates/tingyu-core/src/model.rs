@@ -367,6 +367,11 @@ pub struct Settings {
     /// 默认开启。
     #[serde(rename = "fnosShowOnlineCharts", default = "default_true")]
     pub fnos_show_online_charts: bool,
+    /// 飞牛（fnOS）兼容层打开在线榜单时登记的虚拟曲目是否进入「歌曲库」列表
+    /// （兼容层 `track/list` 与网页端 `/api/tracks`）。默认开启（与旧行为一致）；
+    /// 关闭后榜单照常展示与播放，只是这些在线曲目不再出现在歌曲库里。
+    #[serde(rename = "fnosChartsInLibrary", default = "default_true")]
+    pub fnos_charts_in_library: bool,
     /// 飞牛（fnOS）兼容层是否在客户端播放在线歌曲时把音频文件缓存到服务器
     /// （`<data>/fnos-cache/`），缓存后回写歌曲的真实格式/码率/大小等信息。
     /// 默认关闭。
@@ -430,6 +435,7 @@ impl Default for Settings {
             fnos_version_code: String::new(),
             fnos_show_online_playlists: true,
             fnos_show_online_charts: true,
+            fnos_charts_in_library: true,
             fnos_cache_played: false,
         }
     }

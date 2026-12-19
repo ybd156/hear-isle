@@ -7,10 +7,7 @@
 //! 进入时的来源页 hash 存在 sessionStorage（`ty_now_from`），返回是一次性的：
 //! 取走即删，取不到就回首页。
 
-use std::cell::RefCell;
-
 use leptos::prelude::*;
-use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
 use crate::api::{OnlineItem, Track};
@@ -38,129 +35,9 @@ fn track_as_online_item(t: &Track) -> OnlineItem {
     }
 }
 
-// 搜相似候选的独立试听 `<audio>`：只服务面板里的「试听」，不进入播放队列，
-// 也不碰主播放器的状态（与 player.rs 的 `#audio` 完全分开）。
-thread_local! {
-    static SIM_AUDIO: RefCell<Option<web_sys::HtmlAudioElement>> = const { RefCell::new(None) };
-    static SIM_AUDIO_ENDED: RefCell<Option<Closure<dyn FnMut()>>> = const { RefCell::new(None) };
-    static SIM_AUDIO_ERROR: RefCell<Option<Closure<dyn FnMut()>>> = const { RefCell::new(None) };
-}
-
 /// 候选行的稳定标识（与 `<For>` 的 key 一致）。
 fn sim_key(it: &OnlineItem) -> String {
     format!("{}:{}", it.source.trim(), it.id.trim())
-}
-
-fn sim_audio() -> Option<web_sys::HtmlAudioElement> {
-    SIM_AUDIO.with(|c| {
-        if c.borrow().is_none() {
-            let a = crate::util::doc()
-                .create_element("audio")
-                .ok()?
-                .dyn_into::<web_sys::HtmlAudioElement>()
-                .ok()?;
-            let _ = a.set_attribute("data-role", "sim-preview");
-            let _ = a.set_attribute("preload", "auto");
-            let _ = a.set_attribute("playsinline", "");
-            if let Some(body) = crate::util::doc().body() {
-                let _ = body.append_child(&a);
-            }
-            *c.borrow_mut() = Some(a);
-        }
-        c.borrow().clone()
-    })
-}
-
-fn sim_audio_clear_listeners(a: &web_sys::HtmlAudioElement) {
-    SIM_AUDIO_ENDED.with(|c| {
-        if let Some(cb) = c.borrow_mut().take() {
-            let _ = a.remove_event_listener_with_callback("ended", cb.as_ref().unchecked_ref());
-        }
-    });
-    SIM_AUDIO_ERROR.with(|c| {
-        if let Some(cb) = c.borrow_mut().take() {
-            let _ = a.remove_event_listener_with_callback("error", cb.as_ref().unchecked_ref());
-        }
-    });
-}
-
-/// 停掉试听并释放 src（不触碰主播放器与播放队列）。
-fn sim_audio_stop() {
-    SIM_AUDIO.with(|c| {
-        if let Some(a) = c.borrow().as_ref() {
-            sim_audio_clear_listeners(a);
-            let _ = a.pause();
-            let _ = a.set_current_time(0.0);
-            a.set_src("");
-        }
-    });
-}
-
-/// 在独立音频元素上播放试听地址。失败（同步拒绝 / Promise 拒绝 / error 事件）
-/// 通过行内错误 + toast 反馈；切行或停止导致的 `play()` 中断按当前 key 过滤，不误报。
-fn sim_audio_start(
-    url: &str,
-    key: String,
-    sim_playing_key: RwSignal<Option<String>>,
-    sim_prev_err: RwSignal<String>,
-    s: crate::state::Store,
-    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> Result<(), String> {
-    let Some(a) = sim_audio() else {
-        return Err("浏览器不支持试听播放".to_string());
-    };
-    sim_audio_clear_listeners(&a);
-    let _ = a.pause();
-    let _ = a.set_current_time(0.0);
-
-    // 自然播完：按钮文案与行高亮收回「试听」。
-    let alive_end = alive.clone();
-    let on_ended = Closure::<dyn FnMut()>::new(move || {
-        if !alive_end.load(std::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        sim_playing_key.set(None);
-    });
-    let _ = a.add_event_listener_with_callback("ended", on_ended.as_ref().unchecked_ref());
-    SIM_AUDIO_ENDED.with(|c| *c.borrow_mut() = Some(on_ended));
-
-    // 加载/解码失败（网络、源不可用、代理 404…）。
-    let alive_err = alive.clone();
-    let key_err = key.clone();
-    let on_err = Closure::<dyn FnMut()>::new(move || {
-        if !alive_err.load(std::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        if sim_playing_key.get_untracked().as_deref() == Some(key_err.as_str()) {
-            sim_playing_key.set(None);
-            sim_prev_err.set("试听加载失败，换一条或稍后再试".to_string());
-            s.toast("试听加载失败");
-        }
-    });
-    let _ = a.add_event_listener_with_callback("error", on_err.as_ref().unchecked_ref());
-    SIM_AUDIO_ERROR.with(|c| *c.borrow_mut() = Some(on_err));
-
-    a.set_src(url);
-    match a.play() {
-        Ok(promise) => {
-            let key_play = key;
-            leptos::task::spawn_local(async move {
-                if wasm_bindgen_futures::JsFuture::from(promise).await.is_ok() {
-                    return;
-                }
-                if !alive.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
-                }
-                if sim_playing_key.get_untracked().as_deref() == Some(key_play.as_str()) {
-                    sim_playing_key.set(None);
-                    sim_prev_err.set("试听播放失败，可能被浏览器拦下，再点一次试试".to_string());
-                    s.toast("试听播放失败");
-                }
-            });
-            Ok(())
-        }
-        Err(_) => Err("试听播放失败，再点一次试试".to_string()),
-    }
 }
 
 /// 复制当前在线曲目的可播放链接：优先解析出的直链，解析未完成时退回复制
@@ -221,6 +98,12 @@ pub fn NowPage() -> impl IntoView {
         let _ = (s.queue.get(), s.qindex.get());
         s.current()
     };
+    // 当前曲目在搜相似列表里的 key（`source:id`），用于行高亮与试听按钮文案。
+    let cur_sim_key = move || {
+        cur()
+            .map(|t| format!("{}:{}", t.online_source.trim(), t.online_id.trim()))
+            .unwrap_or_default()
+    };
     let has = move || cur().is_some();
 
     let cover = move || cur().map(|t| track_cover(&t)).unwrap_or_default();
@@ -236,10 +119,6 @@ pub fn NowPage() -> impl IntoView {
     let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let alive_drop = alive.clone();
     on_cleanup(move || alive_drop.store(false, std::sync::atomic::Ordering::Relaxed));
-    // 试听回调持有的存活标记（StoredValue 是 Copy，闭包才能保持 Copy 进事件处理器）。
-    let alive_sv = StoredValue::new(alive.clone());
-    // 离开「正在播放」页：停掉独立试听元素。
-    on_cleanup(move || sim_audio_stop());
     Effect::new(move |_| {
         let src = cover();
         cover_fail.set(false);
@@ -319,9 +198,8 @@ pub fn NowPage() -> impl IntoView {
     let sim_loading = RwSignal::new(false);
     let sim_err = RwSignal::new(String::new());
     let sim_done = RwSignal::new(false);
-    // 试听状态：正在试听的候选 key（`source:id`），与搜索错误分开展示。
-    let sim_playing_key = RwSignal::new(Option::<String>::None);
-    let sim_prev_err = RwSignal::new(String::new());
+    // 试听/替换触发换歌时置真，让下面的「换歌 Effect」跳过清空重搜（下次真换歌再恢复跟随）。
+    let sim_suppress = RwSignal::new(false);
     // 上次同步到搜索框的曲目 id：只有当前曲目真的换了才覆盖输入框，手动输入不被抢。
     let sim_last_id = RwSignal::new(String::new());
     // 搜索请求代次：换歌/重新搜索后，迟到的旧响应一律丢弃。
@@ -357,19 +235,25 @@ pub fn NowPage() -> impl IntoView {
         });
     };
 
-    // 换歌后：搜索框跟随当前歌曲（歌名 歌手），清掉旧结果/错误/试听状态；
+    // 换歌后：搜索框跟随当前歌曲（歌名 歌手），清掉旧结果/错误；
     // 面板开着时自动按新歌名重搜。只有当前曲目 id 变化才覆盖，手动输入不受影响。
     Effect::new(move |_| {
         let _ = (s.queue.get(), s.qindex.get());
-        let Some(t) = s.current() else { return };
+        let cur_t = s.current();
+        // 面板里的试听/替换会切歌：不当作「用户换了歌」，保留面板与搜索结果。
+        if sim_suppress.get_untracked() {
+            sim_suppress.set(false);
+            if let Some(t) = cur_t {
+                sim_last_id.set(t.id);
+            }
+            return;
+        }
+        let Some(t) = cur_t else { return };
         let id = t.id.clone();
         if sim_last_id.get_untracked() == id {
             return;
         }
         sim_last_id.set(id);
-        sim_audio_stop();
-        sim_playing_key.set(None);
-        sim_prev_err.set(String::new());
         let q = format!("{} {}", t.title.trim(), t.artist.trim());
         let q = q.trim().to_string();
         sim_q.set(q.clone());
@@ -387,9 +271,6 @@ pub fn NowPage() -> impl IntoView {
         let opening = !sim_open.get_untracked();
         sim_open.set(opening);
         if !opening {
-            // 面板收起：停掉试听，避免后台继续出声。
-            sim_audio_stop();
-            sim_playing_key.set(None);
             return;
         }
         if sim_q.get_untracked().trim().is_empty() {
@@ -405,10 +286,9 @@ pub fn NowPage() -> impl IntoView {
         if source.is_empty() || oid.is_empty() {
             return;
         }
-        // 替换即换歌：先停试听、关面板，避免换歌 Effect 在面板仍开着时白搜一次。
-        sim_audio_stop();
-        sim_playing_key.set(None);
-        sim_prev_err.set(String::new());
+        // 替换前先记下原曲，供 swap_save 记住「原曲 → 替换版本」的映射。
+        let orig = s.current();
+        // 替换即换歌：关面板，避免换歌 Effect 在面板仍开着时白搜一次。
         sim_open.set(false);
         let dur = if it.duration > 0 {
             it.duration
@@ -428,34 +308,36 @@ pub fn NowPage() -> impl IntoView {
             online_cover: it.cover.clone(),
             ..Default::default()
         };
+        if let Some(o) = orig.as_ref() {
+            crate::util::swap_save(&o.id, &t);
+        }
+        sim_suppress.set(true);
         if !s.replace_current(t.clone()) {
             s.play_list(vec![t], 0);
         }
         s.toast(format!(
-            "已替换为 {} — {}（{}）",
+            "已替换为 {} — {}（{}），下次播放原曲自动使用",
             it.name,
             it.singer,
             crate::source::label(&source)
         ));
     };
 
-    // 试听一行候选：独立 `<audio>` 播放 `/api/online/preview`（与主播放同一套地址逻辑），
-    // 不改队列；再点停止；切行先停上一条；关闭面板/替换/换歌/离开页面都会停。
+    // 试听一行候选：走主播放器（同一时刻只有一路音频）。当前正是该候选时切换
+    // 暂停/继续；否则用它替换下方正在播放的曲目并立刻播放。
     let toggle_preview = move |it: OnlineItem| {
         let source = it.source.trim().to_string();
         let oid = it.id.trim().to_string();
         if source.is_empty() || oid.is_empty() {
-            sim_prev_err.set("这条结果缺少音源信息，换一条试试".to_string());
+            s.toast("这条结果缺少音源信息，换一条试试");
             return;
         }
-        let key = format!("{source}:{oid}");
-        if sim_playing_key.get_untracked().as_deref() == Some(key.as_str()) {
-            sim_audio_stop();
-            sim_playing_key.set(None);
-            return;
+        if let Some(cur_t) = s.current() {
+            if cur_t.online_source.trim() == source && cur_t.online_id.trim() == oid {
+                crate::player::toggle(s);
+                return;
+            }
         }
-        sim_audio_stop();
-        sim_prev_err.set(String::new());
         let dur = if it.duration > 0 {
             it.duration
         } else {
@@ -474,20 +356,9 @@ pub fn NowPage() -> impl IntoView {
             online_cover: it.cover.clone(),
             ..Default::default()
         };
-        let url = crate::util::play_src(&t);
-        sim_playing_key.set(Some(key.clone()));
-        if let Err(e) = sim_audio_start(
-            &url,
-            key,
-            sim_playing_key,
-            sim_prev_err,
-            s,
-            alive_sv.get_value(),
-        ) {
-            sim_audio_stop();
-            sim_playing_key.set(None);
-            sim_prev_err.set(e.clone());
-            s.toast(e);
+        sim_suppress.set(true);
+        if !s.replace_current(t.clone()) {
+            s.play_list(vec![t], 0);
         }
     };
 
@@ -676,9 +547,6 @@ pub fn NowPage() -> impl IntoView {
                                 <Show when=move || !sim_err.get().trim().is_empty()>
                                     <p class="wb-m-sim-msg err">{move || sim_err.get()}</p>
                                 </Show>
-                                <Show when=move || !sim_prev_err.get().trim().is_empty()>
-                                    <p class="wb-m-sim-msg err">{move || sim_prev_err.get()}</p>
-                                </Show>
                                 <Show when=move || sim_loading.get() && sim_items.get().is_empty()>
                                     <p class="wb-m-sim-msg">"正在各平台搜索…"</p>
                                 </Show>
@@ -703,10 +571,7 @@ pub fn NowPage() -> impl IntoView {
                                             view! {
                                                 <div
                                                     class="wb-m-sim-row"
-                                                    class:on=move || {
-                                                        sim_playing_key.get().as_deref()
-                                                            == Some(row_key_on.as_str())
-                                                    }
+                                                    class:on=move || cur_sim_key() == row_key_on
                                                 >
                                                     <div class="wb-m-sim-main">
                                                         <span class="wb-m-sim-name">
@@ -722,21 +587,16 @@ pub fn NowPage() -> impl IntoView {
                                                     <span class="wb-m-sim-q">{item.quality.clone()}</span>
                                                     <button
                                                         class="btn ghost small wb-m-sim-try"
-                                                        class:on=move || {
-                                                            sim_playing_key.get().as_deref()
-                                                                == Some(row_key_btn.as_str())
-                                                        }
-                                                        title="试听这条候选（不改变当前播放队列）"
+                                                        class:on=move || cur_sim_key() == row_key_btn
+                                                        title="用主播放器播放这条候选（替换当前正在播放的曲目）"
                                                         on:click={
                                                             let it = item.clone();
                                                             move |_| toggle_preview(it.clone())
                                                         }
                                                     >
                                                         {move || {
-                                                            if sim_playing_key.get().as_deref()
-                                                                == Some(row_key_txt.as_str())
-                                                            {
-                                                                "停止"
+                                                            if cur_sim_key() == row_key_txt {
+                                                                "暂停"
                                                             } else {
                                                                 "试听"
                                                             }
@@ -791,6 +651,61 @@ pub fn NowPage() -> impl IntoView {
                             </div>
                         </Show>
 
+                    </section>
+
+                    <section class="wb-m-now-lyr" aria-label="歌词">
+                        <div class="wb-m-now-lyr-head">
+                            <h2>"歌词"</h2>
+                            <p class="hint">"点某一句直接跳到那里；时间轴不准时用下面的偏移微调。"</p>
+                            <LyricSearchButton track_id=Signal::derive(move || s.lyric_for.get()) />
+                        </div>
+                        <div
+                            class="wb-m-now-lines"
+                            class:hidden=move || s.lyric_lines.get().is_empty()
+                            node_ref=lines_ref
+                        >
+                            {lines}
+                        </div>
+                        <div class="wb-m-now-plain" class:hidden=move || !plain_show()>
+                            {plain}
+                        </div>
+                        <div class="empty small wb-m-now-nolyr" class:hidden=move || !no_lyric()>
+                            "这首歌没有歌词"
+                        </div>
+                        <footer class="wb-m-now-lxfoot">
+                            <span class="wb-m-now-offset-label" aria-hidden="true">
+                                "歌词偏移"
+                            </span>
+                            <div class="wb-m-now-offset-ctl">
+                                <button
+                                    class="btn ghost small"
+                                    title="歌词延后 0.5 秒"
+                                    aria-label="歌词延后 0.5 秒"
+                                    on:click=move |_| lyrics::set_offset(s, -lyrics::OFFSET_STEP)
+                                >
+                                    "−0.5s"
+                                </button>
+                                <button
+                                    class="wb-m-now-off"
+                                    title="点此把偏移归零"
+                                    aria-label=off_aria
+                                    on:click=move |_| lyrics::reset_offset(s)
+                                >
+                                    {off_label}
+                                </button>
+                                <button
+                                    class="btn ghost small"
+                                    title="歌词提前 0.5 秒"
+                                    aria-label="歌词提前 0.5 秒"
+                                    on:click=move |_| lyrics::set_offset(s, lyrics::OFFSET_STEP)
+                                >
+                                    "+0.5s"
+                                </button>
+                            </div>
+                        </footer>
+                    </section>
+
+                    <div class="wb-m-now-ctl">
                         <div class="wb-m-now-seek">
                             <span class="t num">{move || fmt_dur(s.pos.get())}</span>
                             <input
@@ -883,59 +798,7 @@ pub fn NowPage() -> impl IntoView {
                                 />
                             </div>
                         </div>
-                    </section>
-
-                    <section class="wb-m-now-lyr" aria-label="歌词">
-                        <div class="wb-m-now-lyr-head">
-                            <h2>"歌词"</h2>
-                            <p class="hint">"点某一句直接跳到那里；时间轴不准时用下面的偏移微调。"</p>
-                            <LyricSearchButton track_id=Signal::derive(move || s.lyric_for.get()) />
-                        </div>
-                        <div
-                            class="wb-m-now-lines"
-                            class:hidden=move || s.lyric_lines.get().is_empty()
-                            node_ref=lines_ref
-                        >
-                            {lines}
-                        </div>
-                        <div class="wb-m-now-plain" class:hidden=move || !plain_show()>
-                            {plain}
-                        </div>
-                        <div class="empty small wb-m-now-nolyr" class:hidden=move || !no_lyric()>
-                            "这首歌没有歌词"
-                        </div>
-                        <footer class="wb-m-now-lxfoot">
-                            <span class="wb-m-now-offset-label" aria-hidden="true">
-                                "歌词偏移"
-                            </span>
-                            <div class="wb-m-now-offset-ctl">
-                                <button
-                                    class="btn ghost small"
-                                    title="歌词延后 0.5 秒"
-                                    aria-label="歌词延后 0.5 秒"
-                                    on:click=move |_| lyrics::set_offset(s, -lyrics::OFFSET_STEP)
-                                >
-                                    "−0.5s"
-                                </button>
-                                <button
-                                    class="wb-m-now-off"
-                                    title="点此把偏移归零"
-                                    aria-label=off_aria
-                                    on:click=move |_| lyrics::reset_offset(s)
-                                >
-                                    {off_label}
-                                </button>
-                                <button
-                                    class="btn ghost small"
-                                    title="歌词提前 0.5 秒"
-                                    aria-label="歌词提前 0.5 秒"
-                                    on:click=move |_| lyrics::set_offset(s, lyrics::OFFSET_STEP)
-                                >
-                                    "+0.5s"
-                                </button>
-                            </div>
-                        </footer>
-                    </section>
+                    </div>
                 </div>
             </Show>
         </div>

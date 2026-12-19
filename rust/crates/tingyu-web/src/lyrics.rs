@@ -1,7 +1,9 @@
 //! LRC 解析 + 滚动高亮。支持 `[mm:ss.xx]` / `[mm:ss:xx]` / 一行多时间标签。
 
 use leptos::prelude::*;
-use serde::Deserialize;
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use std::fmt;
 use wasm_bindgen::JsCast;
 
 use crate::api;
@@ -9,6 +11,13 @@ use crate::state::Store;
 
 /// 偏移量存这里；**正值 = 歌词提前**（现场常见「歌词慢半拍」用它救）。
 pub const OFFSET_KEY: &str = "ty_lyric_offset";
+/// 按曲目保存的歌词偏移：JSON map `{ track_id: 秒 }`。
+/// `ty_user_` 前缀让退出登录 / 换账号时 `clear_user_storage` 一并清掉。
+pub const OFFSET_MAP_KEY: &str = "ty_user_lyric_offset_v1";
+pub const OFFSET_CAP: usize = 500;
+/// 手动选择的歌词：JSON map `{ track_id: raw_lrc }`。
+pub const PICK_KEY: &str = "ty_user_lyric_pick_v1";
+pub const PICK_CAP: usize = 100;
 pub const OFFSET_STEP: f64 = 0.5;
 /// 最多 ±10s：再大就不是「校准」而是对错歌词了。
 pub const OFFSET_LIMIT: f64 = 10.0;
@@ -30,6 +39,163 @@ pub fn load_offset() -> f64 {
         .clamp(-OFFSET_LIMIT, OFFSET_LIMIT)
 }
 
+// ------------------------------------------------------------ JSON map 纯函数
+//
+// 存储结构是 `{ 曲目 id: 值 }` 的 JSON 对象。serde_json 默认的 Map 是 BTreeMap
+// （按键字典序），拿不到「插入顺序」，所以这里用自定义 Visitor 按原文顺序收集
+// 键值对，并在写回时保持该顺序 —— 超容量时才能按「最早插入」淘汰。
+
+/// 按原始 JSON 文本顺序保存的键值对列表。
+struct OrderedPairs(Vec<(String, serde_json::Value)>);
+
+impl<'de> Deserialize<'de> for OrderedPairs {
+    fn deserialize<D>(d: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct PairsVisitor;
+        impl<'de> Visitor<'de> for PairsVisitor {
+            type Value = OrderedPairs;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("一个 JSON 对象")
+            }
+            fn visit_map<A>(self, mut access: A) -> Result<OrderedPairs, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut pairs = Vec::new();
+                while let Some((k, v)) = access.next_entry::<String, serde_json::Value>()? {
+                    pairs.push((k, v));
+                }
+                Ok(OrderedPairs(pairs))
+            }
+        }
+        d.deserialize_map(PairsVisitor)
+    }
+}
+
+/// 解析 JSON 对象文本；非法 JSON、非对象、空串一律当作空 map（容错，不 panic）。
+fn parse_object(src: &str) -> Vec<(String, serde_json::Value)> {
+    serde_json::from_str::<OrderedPairs>(src)
+        .map(|m| m.0)
+        .unwrap_or_default()
+}
+
+/// 按原顺序序列化回 JSON 对象文本。
+fn dump_object(pairs: &[(String, serde_json::Value)]) -> String {
+    let mut out = String::from("{");
+    for (i, (k, v)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string()));
+        out.push(':');
+        out.push_str(&serde_json::to_string(v).unwrap_or_else(|_| "null".to_string()));
+    }
+    out.push('}');
+    out
+}
+
+/// 写入 / 更新一个键：已有键先移除再追加到末尾（视为最近写入），
+/// 超过 `cap` 时从头部丢弃最早写入的条目。空键不写入。
+fn ordered_put(
+    pairs: &mut Vec<(String, serde_json::Value)>,
+    key: &str,
+    val: serde_json::Value,
+    cap: usize,
+) {
+    if key.is_empty() {
+        return;
+    }
+    if cap == 0 {
+        pairs.clear();
+        return;
+    }
+    pairs.retain(|(k, _)| k != key);
+    pairs.push((key.to_string(), val));
+    if pairs.len() > cap {
+        let drop_n = pairs.len() - cap;
+        pairs.drain(0..drop_n);
+    }
+}
+
+/// 从 `{ key: string }` 里取字符串；缺键 / 类型不符 / 非法 JSON 返回 `None`。
+pub fn map_get_str(src: &str, key: &str) -> Option<String> {
+    if key.is_empty() {
+        return None;
+    }
+    parse_object(src)
+        .into_iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .and_then(|(_, v)| v.as_str().map(str::to_string))
+}
+
+/// 写入 `{ key: string }`，最多保留 `cap` 条（超限丢最早写入的）。
+pub fn map_put_str_capped(src: &str, key: &str, val: &str, cap: usize) -> String {
+    let mut pairs = parse_object(src);
+    ordered_put(
+        &mut pairs,
+        key,
+        serde_json::Value::String(val.to_string()),
+        cap,
+    );
+    dump_object(&pairs)
+}
+
+/// 从 `{ key: number }` 里取数值；缺键 / 非数值 / 非法 JSON 返回 `None`。
+pub fn map_get_f64(src: &str, key: &str) -> Option<f64> {
+    if key.is_empty() {
+        return None;
+    }
+    parse_object(src)
+        .into_iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .and_then(|(_, v)| v.as_f64())
+        .filter(|v| v.is_finite())
+}
+
+/// 写入 `{ key: number }`，最多保留 `cap` 条（超限丢最早写入的）。
+pub fn map_put_f64_capped(src: &str, key: &str, val: f64, cap: usize) -> String {
+    let mut pairs = parse_object(src);
+    if let Some(n) = serde_json::Number::from_f64(val) {
+        ordered_put(&mut pairs, key, serde_json::Value::Number(n), cap);
+    }
+    dump_object(&pairs)
+}
+
+/// 偏移取值规则（纯函数便于单测）：按曲目存了有限值就用它 clamp，
+/// 否则退回全局默认值（同样 clamp）。
+fn offset_or_default(saved: Option<f64>, default: f64) -> f64 {
+    let v = saved.filter(|v| v.is_finite()).unwrap_or(default);
+    if v.is_finite() {
+        v.clamp(-OFFSET_LIMIT, OFFSET_LIMIT)
+    } else {
+        0.0
+    }
+}
+
+/// 某曲目的歌词偏移（秒）：优先用按曲目保存的值（clamp 到 ±OFFSET_LIMIT），
+/// 没有记录则退回全局默认 `load_offset()`。
+pub fn offset_for(id: &str) -> f64 {
+    let saved = if id.trim().is_empty() {
+        None
+    } else {
+        crate::util::ls_get(OFFSET_MAP_KEY).and_then(|raw| map_get_f64(&raw, id))
+    };
+    offset_or_default(saved, load_offset())
+}
+
+/// 把某个曲目的偏移写进按曲目 map（id 为空则跳过）。
+fn save_offset_for(id: &str, v: f64) {
+    if id.trim().is_empty() {
+        return;
+    }
+    let cur = crate::util::ls_get(OFFSET_MAP_KEY).unwrap_or_default();
+    crate::util::ls_set(OFFSET_MAP_KEY, &map_put_f64_capped(&cur, id, v, OFFSET_CAP));
+}
+
 fn round_step(v: f64) -> f64 {
     (v / OFFSET_STEP).round() * OFFSET_STEP
 }
@@ -38,6 +204,8 @@ fn round_step(v: f64) -> f64 {
 pub fn set_offset(s: Store, delta: f64) {
     let v = round_step((s.lyric_offset.get_untracked() + delta).clamp(-OFFSET_LIMIT, OFFSET_LIMIT));
     s.lyric_offset.set(v);
+    // 按曲目记住；全局 OFFSET_KEY 仍作为没记录过的新曲默认值。
+    save_offset_for(&s.lyric_for.get_untracked(), v);
     crate::util::ls_set(OFFSET_KEY, &format!("{v:.2}"));
     s.lyric_idx.set(-2);
     tick(s);
@@ -45,6 +213,7 @@ pub fn set_offset(s: Store, delta: f64) {
 
 pub fn reset_offset(s: Store) {
     s.lyric_offset.set(0.0);
+    save_offset_for(&s.lyric_for.get_untracked(), 0.0);
     crate::util::ls_set(OFFSET_KEY, "0.00");
     s.lyric_idx.set(-2);
     tick(s);
@@ -342,6 +511,27 @@ pub(crate) fn online_lyric_path(
 /// 两条路都走现有 LRC 解析/渲染；切歌后旧请求的结果按 `lyric_for`（曲目 id）丢弃。
 pub fn load(s: Store, track: &crate::api::Track) {
     let id = track.id.clone();
+    // 先恢复该曲目自己的偏移；没有记录则用全局默认。
+    s.lyric_offset.set(offset_for(&id));
+    // 优先使用该曲目保存的手动歌词：同步直接落地，不再发网络请求。
+    if !id.trim().is_empty() {
+        if let Some(raw) = crate::util::ls_get(PICK_KEY).and_then(|m| map_get_str(&m, &id)) {
+            if !raw.trim().is_empty() {
+                let lines = parse_lrc(&raw);
+                let plain = if lines.is_empty() {
+                    raw.trim().to_string()
+                } else {
+                    String::new()
+                };
+                s.lyric_manual.set(true);
+                s.lyric_plain.set(plain);
+                s.lyric_lines.set(lines);
+                s.lyric_idx.set(-2);
+                tick(s);
+                return;
+            }
+        }
+    }
     let online = crate::util::is_online_track(track);
     let src = track.online_source.trim().to_string();
     let oid = track.online_id.trim().to_string();
@@ -401,6 +591,10 @@ pub fn reload_online(
     if s.lyric_for.get_untracked() != track_id {
         return;
     }
+    // 手动选择的歌词优先：已经手动换词就不再用换源结果覆盖。
+    if s.lyric_manual.get_untracked() {
+        return;
+    }
     let tid = track_id.to_string();
     let src = source.trim().to_string();
     let oid = id.trim().to_string();
@@ -453,6 +647,9 @@ pub fn apply_online_lyric(s: Store, track_id: &str, raw: &str) -> bool {
     s.lyric_plain.set(plain);
     s.lyric_lines.set(lines);
     s.lyric_idx.set(-2);
+    // 记住这次手动选择：下次播放同一首时 load 直接用它。
+    let cur = crate::util::ls_get(PICK_KEY).unwrap_or_default();
+    crate::util::ls_set(PICK_KEY, &map_put_str_capped(&cur, track_id, raw, PICK_CAP));
     tick(s);
     true
 }
@@ -623,5 +820,143 @@ mod tests {
         let wrong_song = vec![(10.0, "a".to_string()), (20.0, "b".to_string())];
         assert_eq!(lyric_scale_for("0.8x", 234.0, &wrong_song), 1.0); // 系数 11.7 超上限 = 错词
         assert_eq!(lyric_scale_for("0.8x", 234.0, &[]), 1.0);
+    }
+
+    // ------------------------------------------------ 歌词选择 / 偏移持久化
+
+    #[test]
+    fn user_lyric_keys_are_user_scoped() {
+        // 退出登录 / 换账号时 clear_user_storage 会按 `ty_user_` 前缀清掉
+        assert!(PICK_KEY.starts_with("ty_user_"));
+        assert!(OFFSET_MAP_KEY.starts_with("ty_user_"));
+        assert!(crate::util::is_user_scoped_ls_key(PICK_KEY));
+        assert!(crate::util::is_user_scoped_ls_key(OFFSET_MAP_KEY));
+        assert_ne!(PICK_KEY, OFFSET_MAP_KEY);
+    }
+
+    #[test]
+    fn str_map_roundtrip_and_missing_key() {
+        let raw = "[00:01.00]晴天\n[00:05.00]故事的小黄花";
+        let m = map_put_str_capped("", "t1", raw, PICK_CAP);
+        assert_eq!(map_get_str(&m, "t1").as_deref(), Some(raw));
+        // 缺键 → None
+        assert_eq!(map_get_str(&m, "t2"), None);
+        assert_eq!(map_get_str("{}", "t1"), None);
+        assert_eq!(map_get_str(&m, ""), None);
+        // 再写一条不影响已有键
+        let m = map_put_str_capped(&m, "t2", "[00:02.00]七里香", PICK_CAP);
+        assert_eq!(map_get_str(&m, "t1").as_deref(), Some(raw));
+        assert_eq!(map_get_str(&m, "t2").as_deref(), Some("[00:02.00]七里香"));
+        // 覆盖同一键只留一条
+        let m = map_put_str_capped(&m, "t1", "[00:03.00]新词", PICK_CAP);
+        assert_eq!(map_get_str(&m, "t1").as_deref(), Some("[00:03.00]新词"));
+        assert_eq!(map_get_str(&m, "t2").as_deref(), Some("[00:02.00]七里香"));
+        // 值里的引号 / 反斜杠 / 换行 / 中文都能往返
+        let tricky = "第一行 \"引号\" \\ 反斜杠\n第二行 🎵";
+        let m = map_put_str_capped(&m, "t3", tricky, PICK_CAP);
+        assert_eq!(map_get_str(&m, "t3").as_deref(), Some(tricky));
+        // 序列化结果是合法 JSON 对象
+        let v: serde_json::Value = serde_json::from_str(&m).expect("必须是合法 JSON");
+        assert!(v.is_object());
+    }
+
+    #[test]
+    fn str_map_tolerates_invalid_json_and_wrong_types() {
+        for bad in ["", "not json", "{", "[]", "\"x\"", "null", "123"] {
+            assert_eq!(map_get_str(bad, "t1"), None, "非法输入应返回 None: {bad:?}");
+            let m = map_put_str_capped(bad, "t1", "lrc", 10);
+            assert_eq!(map_get_str(&m, "t1").as_deref(), Some("lrc"));
+        }
+        // 值是数字 / null / 对象时不当作字符串
+        assert_eq!(map_get_str(r#"{"t1":123,"t2":null,"t3":{}}"#, "t1"), None);
+        assert_eq!(map_get_str(r#"{"t1":123,"t2":null,"t3":{}}"#, "t2"), None);
+        assert_eq!(map_get_str(r#"{"t1":123,"t2":null,"t3":{}}"#, "t3"), None);
+        // 空键不写入
+        assert_eq!(map_put_str_capped("", "", "x", 10), "{}");
+    }
+
+    #[test]
+    fn str_map_cap_evicts_earliest_inserted() {
+        let mut m = String::new();
+        for (i, k) in ["a", "b", "c"].iter().enumerate() {
+            m = map_put_str_capped(&m, k, &format!("v{i}"), 3);
+        }
+        assert_eq!(m, r#"{"a":"v0","b":"v1","c":"v2"}"#);
+        // 第 4 条挤掉最早插入的 a
+        m = map_put_str_capped(&m, "d", "v3", 3);
+        assert_eq!(map_get_str(&m, "a"), None);
+        assert_eq!(map_get_str(&m, "b").as_deref(), Some("v1"));
+        assert_eq!(map_get_str(&m, "c").as_deref(), Some("v2"));
+        assert_eq!(map_get_str(&m, "d").as_deref(), Some("v3"));
+        assert_eq!(m, r#"{"b":"v1","c":"v2","d":"v3"}"#);
+        // 更新已有键会刷新其顺序：更新 b 后再塞 e，淘汰的是 c 而不是 b
+        m = map_put_str_capped(&m, "b", "v1b", 3);
+        m = map_put_str_capped(&m, "e", "v4", 3);
+        assert_eq!(map_get_str(&m, "b").as_deref(), Some("v1b"));
+        assert_eq!(map_get_str(&m, "c"), None);
+        assert_eq!(map_get_str(&m, "d").as_deref(), Some("v3"));
+        assert_eq!(map_get_str(&m, "e").as_deref(), Some("v4"));
+        // 容量 0 → 空对象
+        assert_eq!(map_put_str_capped(r#"{"a":"1"}"#, "b", "2", 0), "{}");
+    }
+
+    #[test]
+    fn f64_map_roundtrip_missing_and_invalid() {
+        let m = map_put_f64_capped("", "t1", 1.5, OFFSET_CAP);
+        assert_eq!(map_get_f64(&m, "t1"), Some(1.5));
+        let m = map_put_f64_capped(&m, "t1", -2.5, OFFSET_CAP);
+        assert_eq!(map_get_f64(&m, "t1"), Some(-2.5));
+        let m = map_put_f64_capped(&m, "t2", 0.0, OFFSET_CAP);
+        assert_eq!(map_get_f64(&m, "t2"), Some(0.0));
+        assert_eq!(map_get_f64(&m, "missing"), None);
+        assert_eq!(map_get_f64(&m, ""), None);
+        // 非法 JSON / 非对象 / 类型不符 → 容错
+        for bad in ["", "oops", "[1,2]", "null"] {
+            assert_eq!(map_get_f64(bad, "t1"), None);
+            let m = map_put_f64_capped(bad, "t1", 1.0, 10);
+            assert_eq!(map_get_f64(&m, "t1"), Some(1.0));
+        }
+        assert_eq!(map_get_f64(r#"{"t1":"1.5","t2":null,"t3":[1]}"#, "t1"), None);
+        assert_eq!(map_get_f64(r#"{"t1":"1.5","t2":null,"t3":[1]}"#, "t2"), None);
+        assert_eq!(map_get_f64(r#"{"t1":"1.5","t2":null,"t3":[1]}"#, "t3"), None);
+        // 非有限数不写入
+        let m = map_put_f64_capped(r#"{"a":1}"#, "b", f64::NAN, 10);
+        assert_eq!(map_get_f64(&m, "b"), None);
+        assert_eq!(map_get_f64(&m, "a"), Some(1.0));
+        assert_eq!(map_put_f64_capped("", "", 1.0, 10), "{}");
+    }
+
+    #[test]
+    fn f64_map_cap_evicts_earliest_inserted() {
+        let mut m = String::new();
+        for i in 0..4 {
+            m = map_put_f64_capped(&m, &format!("k{i}"), i as f64, 3);
+        }
+        assert_eq!(map_get_f64(&m, "k0"), None);
+        assert_eq!(map_get_f64(&m, "k1"), Some(1.0));
+        assert_eq!(map_get_f64(&m, "k2"), Some(2.0));
+        assert_eq!(map_get_f64(&m, "k3"), Some(3.0));
+        assert_eq!(m, r#"{"k1":1.0,"k2":2.0,"k3":3.0}"#);
+        // 更新旧键刷新顺序后，再插入淘汰下一个最早键
+        m = map_put_f64_capped(&m, "k1", 10.0, 3);
+        m = map_put_f64_capped(&m, "k4", 4.0, 3);
+        assert_eq!(map_get_f64(&m, "k1"), Some(10.0));
+        assert_eq!(map_get_f64(&m, "k2"), None);
+        assert_eq!(map_get_f64(&m, "k3"), Some(3.0));
+        assert_eq!(map_get_f64(&m, "k4"), Some(4.0));
+        assert_eq!(map_put_f64_capped(r#"{"a":1}"#, "b", 2.0, 0), "{}");
+    }
+
+    #[test]
+    fn offset_choice_uses_track_value_clamped_or_global_default() {
+        // 有曲目值 → 用它，并 clamp 到 ±OFFSET_LIMIT
+        assert_eq!(offset_or_default(Some(3.0), 8.0), 3.0);
+        assert_eq!(offset_or_default(Some(99.0), 0.0), OFFSET_LIMIT);
+        assert_eq!(offset_or_default(Some(-99.0), 0.0), -OFFSET_LIMIT);
+        // 无曲目值 → 全局默认（同样 clamp）
+        assert_eq!(offset_or_default(None, 4.5), 4.5);
+        assert_eq!(offset_or_default(None, -50.0), -OFFSET_LIMIT);
+        assert_eq!(offset_or_default(Some(f64::NAN), 2.0), 2.0);
+        assert_eq!(offset_or_default(None, f64::INFINITY), 0.0);
     }
 }

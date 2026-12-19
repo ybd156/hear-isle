@@ -375,7 +375,7 @@ fn Pager(
                 <button
                     type="button"
                     class="oas-pg-btn oas-pg-nav"
-                    disabled=move || cur() >= pages()
+                    disabled=move || { cur() >= pages() }
                     on:click=move |_| page.set((cur() + 1).min(pages()))
                 >
                     "下一页"
@@ -1136,19 +1136,9 @@ pub fn Online() -> impl IntoView {
                         ds();
                     }
                 }
-                _ => {
-                    // 没有深链关键词：回填上次搜索上下文（只填输入框，不自动发请求）
-                    if kw.get_untracked().is_empty() {
-                        if let Some(prev) = crate::util::ss_get(SEARCH_Q_KEY)
-                            .map(|v| v.trim().to_string())
-                            .filter(|v| !v.is_empty())
-                        {
-                            kw.set(prev.clone());
-                            tab.set("search");
-                            let _ = restore(&prev);
-                        }
-                    }
-                }
+                // 没有深链关键词：保持搜索框空白，不再自动回填上次搜索词
+                // （从歌单详情「返回」会带 `?q=` 深链，那一路走上一个分支）。
+                _ => {}
             }
         });
     }

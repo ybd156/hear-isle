@@ -545,6 +545,30 @@ html[data-theme="dark"] .ty-shell .wb-m-now-bg::after {
     min-height: 0;
 }
 
+/* 播放控制整行：进度条 + 按钮独立于两列卡片，横跨整行并居中限宽 */
+.ty-shell .wb-m-now-ctl {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    width: 100%;
+    max-width: 760px;
+    min-width: 0;
+    margin: 0 auto;
+    box-sizing: border-box;
+}
+
+.ty-shell .wb-m-now-ctl .wb-m-now-seek,
+.ty-shell .wb-m-now-ctl .wb-m-now-btns {
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+}
+
+.ty-shell .wb-m-now-ctl .wb-m-now-btns {
+    justify-content: center;
+}
+
 /* 玻璃卡片基底（左播放卡 + 右歌词卡共用） */
 .ty-shell .wb-m-now-left,
 .ty-shell .wb-m-now-lyr {
@@ -1039,7 +1063,10 @@ html[data-theme="dark"] .ty-shell .wb-m-now-lyr {
 .ty-shell .wb-m-now-btns {
     display: flex;
     align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
     gap: 4px;
+    row-gap: 8px;
     min-height: 48px;
     padding-top: 2px;
 }
@@ -1132,7 +1159,7 @@ html[data-theme="dark"] .ty-shell .wb-m-now-lyr {
     flex: 1 1 86px;
     min-width: 0;
     max-width: 180px;
-    margin-left: auto;
+    margin-left: 8px;
     padding: 3px 10px 3px 3px;
     border: 1px solid var(--line);
     border: 1px solid color-mix(in srgb, var(--line) 62%, transparent);
@@ -3382,8 +3409,8 @@ html[data-theme="dark"] .ty-shell .wb-m-now-lyr {
 
     .ty-shell .wb-m-now-vol {
         flex: 1 1 100%;
-        max-width: none;
-        margin-left: 0;
+        max-width: 320px;
+        margin: 0 auto;
     }
 }
 

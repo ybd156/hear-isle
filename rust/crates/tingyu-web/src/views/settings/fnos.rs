@@ -519,6 +519,25 @@ pub fn Fnos() -> impl IntoView {
                         "关闭后，在线榜单不会出现在飞牛音乐 App 的榜单列表中（网页端不受影响）。"
                     </p>
                 </div>
+                <div class="ty-field">
+                    <label for="st-fnos-charts-in-library">"榜单曲目加入歌曲库"</label>
+                    <input id="st-fnos-charts-in-library"
+                        type="checkbox"
+                        prop:checked=move || s.settings.get().fnos_charts_in_library
+                        on:change=move |ev| {
+                            let on = event_target_checked(&ev);
+                            settings_logic::save_keyed_msg(
+                                s,
+                                "fnosChartsInLibrary",
+                                serde_json::json!({ "fnosChartsInLibrary": on }),
+                                "已保存，即时生效",
+                            );
+                        }
+                    />
+                    <p class="hint">
+                        "开启后，打开过的在线榜单里的曲目会出现在歌曲库列表里；关闭后榜单照常展示和播放，但不会写进歌曲库。"
+                    </p>
+                </div>
             </section>
 
             <section class="ty-card">

@@ -276,7 +276,11 @@ impl Store {
         if i < 0 {
             return None;
         }
-        q.get(i as usize).cloned()
+        let mut t = q.get(i as usize).cloned()?;
+        // 原曲若记有「替换版本」映射，这里统一换成替换版字段（id 保持原值），
+        // 让 load_current / restore_current / 歌词 / 在线信息 / media session 全都生效。
+        crate::util::swap_apply(&mut t);
+        Some(t)
     }
 
     pub fn is_fav(&self, id: &str) -> bool {

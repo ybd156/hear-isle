@@ -376,6 +376,7 @@ impl Ops {
                 "fnosCompat" => s.fnos_compat = truthy(val),
                 "fnosShowOnlinePlaylists" => s.fnos_show_online_playlists = truthy(val),
                 "fnosShowOnlineCharts" => s.fnos_show_online_charts = truthy(val),
+                "fnosChartsInLibrary" => s.fnos_charts_in_library = truthy(val),
                 "fnosCachePlayed" => s.fnos_cache_played = truthy(val),
                 "lxAutoUpdate" => s.lx_auto_update = truthy(val),
                 "lxOnly" => s.lx_only = truthy(val),

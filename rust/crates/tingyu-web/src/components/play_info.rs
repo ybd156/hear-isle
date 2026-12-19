@@ -54,6 +54,22 @@ pub fn LoadingHint(
             }
         });
     });
+    // 音源已经解析出来（`/api/online/resolve` 返回、NowInfo 不再是 pending）后，
+    // 剩下的等待是音频本身加载，不该再显示「正在解析音源…」。
+    let resolved = Signal::derive(move || {
+        let s = store();
+        let _ = (s.queue.get(), s.qindex.get());
+        let Some(t) = s.current() else {
+            return false;
+        };
+        if !crate::util::is_online_track(&t) {
+            return true;
+        }
+        match s.now_info.get() {
+            Some(ni) if ni.track_id == t.id => !ni.pending,
+            _ => false,
+        }
+    });
     view! {
         <span
             class="ty-loading-hint wb-m-loadhint"
@@ -62,7 +78,10 @@ pub fn LoadingHint(
             class:hidden=move || !active.get()
         >
             <span class="ty-loading-main">
-                {move || format!("正在解析音源… · 已等 {}s", secs.get())}
+                {move || {
+                    let head = if resolved.get() { "正在加载音频…" } else { "正在解析音源…" };
+                    format!("{head} · 已等 {}s", secs.get())
+                }}
             </span>
             <span class="ty-loading-sub" class:hidden=move || detail.get().is_empty()>
                 {move || detail.get()}

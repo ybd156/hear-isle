@@ -672,9 +672,11 @@ fn maybe_prefetch(s: Store, pos: f64) {
         return;
     }
     let Some(ni) = pick_next(s, true) else { return };
-    let Some(next) = s.queue.get_untracked().get(ni as usize).cloned() else {
+    let Some(mut next) = s.queue.get_untracked().get(ni as usize).cloned() else {
         return;
     };
+    // 下一首若记有替换版本，预取/播放地址必须按替换版本来（id 仍为原曲 id）
+    crate::util::swap_apply(&mut next);
     let Some(aux) = aux_audio(s) else { return };
     // 已经备过同一首（Blob 已在内存）：只记计划，不重复下载
     if AUX_TRACK.with(|c| c.borrow().as_str() == next.id.as_str()) && blob_ready(&next.id) {

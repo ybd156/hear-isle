@@ -44,6 +44,9 @@ pub struct TrackQuery {
     pub q: Option<String>,
     /// 是否包含 hidden（默认不包含）。
     pub include_hidden: bool,
+    /// 是否包含在线虚拟曲目（`onlineId` 非空；默认包含）。关闭后歌曲库列表
+    /// 只列本地文件曲目——榜单登记进来的在线曲目照常能播，只是不进歌曲库。
+    pub include_online: bool,
     /// 只看重复（同 dedupe_key）。
     pub dup_only: bool,
     /// default | title | recent | album | artist | duration
@@ -62,6 +65,7 @@ impl Default for TrackQuery {
             format: None,
             q: None,
             include_hidden: false,
+            include_online: true,
             dup_only: false,
             sort: "default".to_string(),
             limit: 500,
@@ -236,6 +240,9 @@ impl Library {
 
     fn matches_inner(&self, t: &Track, q: &TrackQuery, initials_mode: bool) -> bool {
         if !q.include_hidden && t.hidden {
+            return false;
+        }
+        if !q.include_online && !t.online_id.trim().is_empty() {
             return false;
         }
         if let Some(album) = &q.album_id {
@@ -1042,6 +1049,7 @@ mod tests {
                 format: self.format.clone(),
                 q: self.q.clone(),
                 include_hidden: self.include_hidden,
+                include_online: true,
                 dup_only: self.dup_only,
                 sort: self.sort.clone(),
                 limit: self.limit,

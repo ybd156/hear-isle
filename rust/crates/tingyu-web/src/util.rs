@@ -545,6 +545,12 @@ pub fn play_src(t: &crate::api::Track) -> String {
     // 用户看到的就是「在线歌曲根本播放不了」。服务端鉴权支持 `?token=`，
     // 这里把当前会话 token 一并带上（为空则保持原 URL，不加空参数）。
     let token = crate::api::token();
+    // 与服务端 `/api/online/resolve` 用同一音质档位：服务端取链记忆的 key 含 quality，
+    // 两边不一致（resolve=auto、preview 缺省 128k）会二次取链，播放要再等十几秒。
+    use leptos::prelude::GetUntracked as _;
+    let quality = crate::state::try_store()
+        .map(|s| s.settings.get_untracked().preview_quality.trim().to_string())
+        .unwrap_or_default();
     online_preview_url_meta(
         src,
         id,
@@ -552,6 +558,7 @@ pub fn play_src(t: &crate::api::Track) -> String {
         t.artist.trim(),
         t.album.trim(),
         t.duration,
+        &quality,
         token.as_deref(),
     )
 }
@@ -576,6 +583,7 @@ pub(crate) fn online_preview_url_meta(
     singer: &str,
     album: &str,
     duration: i64,
+    quality: &str,
     token: Option<&str>,
 ) -> String {
     let mut out = format!("/api/online/preview?source={}&id={}", enc(src), enc(id));
@@ -591,11 +599,340 @@ pub(crate) fn online_preview_url_meta(
     if duration > 0 {
         out.push_str(&format!("&duration={duration}"));
     }
+    if !quality.is_empty() {
+        out.push_str(&format!("&quality={}", enc(quality)));
+    }
     match token.map(str::trim).filter(|t| !t.is_empty()) {
         Some(t) => out.push_str(&format!("&token={}", enc(t))),
         None => {}
     }
     out
+}
+
+// ------------------------------------------------------------ 替换版本映射
+//
+// 「搜相似 → 替换」选中的线上版本记在原曲 id 之下：下次播放同一首原曲
+// （歌单/队列里仍是原曲 id）时自动换成替换版本出声。存储格式：
+// `{ orig_track_id: { source, id, title, artist, album, duration, format, cover } }`。
+
+/// 替换版本映射的 localStorage 键（`ty_user_` 前缀 → 换账号/退出登录自动清理）。
+pub const TRACK_SWAP_KEY: &str = "ty_user_track_swap_v1";
+/// 映射上限：超出后丢弃最早插入的一条。
+pub const TRACK_SWAP_CAP: usize = 300;
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Default, Debug, PartialEq)]
+#[serde(default)]
+pub struct TrackSwap {
+    pub source: String,
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration: i64,
+    pub format: String,
+    pub cover: String,
+}
+
+/// 保序的有序 map：serde_json 默认的 `Map` 是 BTreeMap（按键排序），
+/// 这里用自定义 Visitor 按文档顺序收集条目，从而在同一个 JSON 对象里
+/// 保住「插入先后」，用于容量淘汰最早的条目。
+struct SwapOrdered(Vec<(String, TrackSwap)>);
+
+impl<'de> serde::Deserialize<'de> for SwapOrdered {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct MapVisitor;
+        impl<'de> serde::de::Visitor<'de> for MapVisitor {
+            type Value = SwapOrdered;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object mapping track id to TrackSwap")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut out: Vec<(String, TrackSwap)> = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    let raw = map.next_value::<serde_json::Value>()?;
+                    // 单条坏条目跳过，不影响其余映射
+                    let Ok(entry) = serde_json::from_value::<TrackSwap>(raw) else {
+                        continue;
+                    };
+                    if let Some(pos) = out.iter().position(|(k, _)| k == &key) {
+                        out.remove(pos);
+                    }
+                    out.push((key, entry));
+                }
+                Ok(SwapOrdered(out))
+            }
+        }
+        deserializer.deserialize_map(MapVisitor)
+    }
+}
+
+impl serde::Serialize for SwapOrdered {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (k, v) in &self.0 {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
+}
+
+/// 解析映射串 → 按插入先后（最早在前）排列的条目；空串/坏 JSON/非对象均容错为空。
+pub fn swap_decode(raw: &str) -> Vec<(String, TrackSwap)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Vec::new();
+    }
+    serde_json::from_str::<SwapOrdered>(s)
+        .map(|o| o.0)
+        .unwrap_or_default()
+}
+
+/// 编码条目（最早在前）为 JSON map 字符串，保持插入顺序。
+pub fn swap_encode(entries: &[(String, TrackSwap)]) -> String {
+    serde_json::to_string(&SwapOrdered(entries.to_vec())).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// 纯字符串查表：缺键/坏 JSON 返回 None。
+pub fn swap_map_get(raw: &str, orig_id: &str) -> Option<TrackSwap> {
+    if orig_id.trim().is_empty() {
+        return None;
+    }
+    swap_decode(raw)
+        .into_iter()
+        .find(|(k, _)| k == orig_id)
+        .map(|(_, v)| v)
+}
+
+/// 纯字符串写入：同一个 orig_id 再次写入视为最新插入（移到末尾）；
+/// 超过 `cap` 条时丢弃最早插入的条目。
+pub fn swap_map_put(raw: &str, orig_id: &str, repl: &TrackSwap, cap: usize) -> String {
+    let mut entries = swap_decode(raw);
+    if orig_id.trim().is_empty() {
+        return swap_encode(&entries);
+    }
+    entries.retain(|(k, _)| k != orig_id);
+    entries.push((orig_id.to_string(), repl.clone()));
+    if cap > 0 {
+        while entries.len() > cap {
+            entries.remove(0);
+        }
+    }
+    swap_encode(&entries)
+}
+
+/// 纯字符串删除：删掉指定原曲 id 的映射。
+pub fn swap_map_remove(raw: &str, orig_id: &str) -> String {
+    let mut entries = swap_decode(raw);
+    entries.retain(|(k, _)| k != orig_id);
+    swap_encode(&entries)
+}
+
+/// 记住「原曲 id → 替换版本」。仅当 repl 是线上曲目且 online_source/online_id 非空时保存。
+pub fn swap_save(orig_id: &str, repl: &crate::api::Track) -> bool {
+    let orig = orig_id.trim();
+    if orig.is_empty() {
+        return false;
+    }
+    let src = repl.online_source.trim();
+    let oid = repl.online_id.trim();
+    if !is_online_track(repl) || src.is_empty() || oid.is_empty() {
+        return false;
+    }
+    let entry = TrackSwap {
+        source: src.to_string(),
+        id: oid.to_string(),
+        title: repl.title.clone(),
+        artist: repl.artist.clone(),
+        album: repl.album.clone(),
+        duration: repl.duration,
+        format: repl.format.clone(),
+        cover: repl.online_cover.clone(),
+    };
+    let raw = ls_get(TRACK_SWAP_KEY).unwrap_or_default();
+    let next = swap_map_put(&raw, orig, &entry, TRACK_SWAP_CAP);
+    ls_set(TRACK_SWAP_KEY, &next);
+    match ls_get(TRACK_SWAP_KEY) {
+        Some(saved) => saved == next,
+        None => false,
+    }
+}
+
+/// 查询原曲 id 对应的替换版本（缺键/坏 JSON 返回 None）。
+pub fn swap_lookup(orig_id: &str) -> Option<TrackSwap> {
+    let key = orig_id.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let raw = ls_get(TRACK_SWAP_KEY)?;
+    swap_map_get(&raw, key)
+}
+
+/// 把替换版本字段写进曲目（纯函数部分，便于 native 单测）：
+/// 覆盖在线播放字段与展示元数据，**`t.id` 保持原值**（队列身份/歌词 key 稳定）。
+fn swap_apply_fields(t: &mut crate::api::Track, s: &TrackSwap) {
+    t.online_source = s.source.clone();
+    t.online_id = s.id.clone();
+    t.title = s.title.clone();
+    t.artist = s.artist.clone();
+    t.album = s.album.clone();
+    t.duration = s.duration;
+    t.format = s.format.clone();
+    t.online_cover = s.cover.clone();
+}
+
+/// 对一棵线上曲目应用已记住的替换版本；本地曲目或未命中时不动。幂等。
+pub fn swap_apply(t: &mut crate::api::Track) {
+    if !is_online_track(t) {
+        return;
+    }
+    if let Some(s) = swap_lookup(&t.id) {
+        swap_apply_fields(t, &s);
+    }
+}
+
+/// 忘掉原曲 id 的替换映射。
+pub fn swap_forget(orig_id: &str) {
+    let key = orig_id.trim();
+    if key.is_empty() {
+        return;
+    }
+    let Some(raw) = ls_get(TRACK_SWAP_KEY) else { return };
+    let next = swap_map_remove(&raw, key);
+    if swap_decode(&next).is_empty() {
+        ls_del(TRACK_SWAP_KEY);
+    } else {
+        ls_set(TRACK_SWAP_KEY, &next);
+    }
+}
+
+#[cfg(test)]
+mod swap_tests {
+    use super::*;
+    use crate::api::Track;
+
+    fn entry(id: &str, title: &str) -> TrackSwap {
+        TrackSwap {
+            source: "kw".to_string(),
+            id: id.to_string(),
+            title: title.to_string(),
+            artist: "换版歌手".to_string(),
+            album: "换版专辑".to_string(),
+            duration: 240,
+            format: "mp3".to_string(),
+            cover: "https://example.test/c.jpg".to_string(),
+        }
+    }
+
+    #[test]
+    fn encode_decode_roundtrip_keeps_order() {
+        let entries = vec![
+            ("orig-b".to_string(), entry("rb", "B")),
+            ("orig-a".to_string(), entry("ra", "A")),
+        ];
+        let raw = swap_encode(&entries);
+        let back = swap_decode(&raw);
+        assert_eq!(back, entries);
+        assert_eq!(swap_map_get(&raw, "orig-b"), Some(entry("rb", "B")));
+        assert_eq!(swap_map_get(&raw, "orig-a"), Some(entry("ra", "A")));
+    }
+
+    #[test]
+    fn missing_key_returns_none() {
+        let raw = swap_map_put("", "orig-a", &entry("ra", "A"), TRACK_SWAP_CAP);
+        assert_eq!(swap_map_get(&raw, "nope"), None);
+        assert_eq!(swap_map_get("{}", "orig-a"), None);
+        assert_eq!(swap_map_get("", "orig-a"), None);
+    }
+
+    #[test]
+    fn bad_json_is_tolerated() {
+        assert!(swap_decode("not-json").is_empty());
+        assert!(swap_decode("[1,2,3]").is_empty());
+        assert!(swap_decode(" ").is_empty());
+        assert_eq!(swap_map_get("{", "orig-a"), None);
+        // 坏数据之后再写入能恢复
+        let repaired = swap_map_put("{broken", "orig-a", &entry("ra", "A"), TRACK_SWAP_CAP);
+        assert_eq!(swap_map_get(&repaired, "orig-a"), Some(entry("ra", "A")));
+        // 单条坏条目被跳过，其余保留
+        let mixed = r#"{"bad":123,"orig-a":{"source":"kw","id":"ra","title":"A","artist":"","album":"","duration":10,"format":"mp3","cover":""}}"#;
+        let got = swap_decode(mixed);
+        assert_eq!(got.len(), 1);
+        assert_eq!(swap_map_get(mixed, "orig-a").unwrap().id, "ra");
+        // 缺字段的条目按默认值补齐，不拖垮整张表
+        let partial = r#"{"orig-p":{"source":"wy","id":"rp"}}"#;
+        let p = swap_map_get(partial, "orig-p").unwrap();
+        assert_eq!(p.source, "wy");
+        assert_eq!(p.id, "rp");
+        assert_eq!(p.title, "");
+    }
+
+    #[test]
+    fn cap_evicts_oldest_insert() {
+        let mut raw = String::new();
+        for (i, key) in ["k1", "k2", "k3"].iter().enumerate() {
+            raw = swap_map_put(&raw, key, &entry(&format!("r{i}"), key), 3);
+        }
+        // 再次写入 k1：视为最新插入，k2 变成最早
+        raw = swap_map_put(&raw, "k1", &entry("r9", "k1"), 3);
+        raw = swap_map_put(&raw, "k4", &entry("r4", "k4"), 3);
+        assert!(swap_map_get(&raw, "k2").is_none(), "最早插入的 k2 应被淘汰");
+        assert!(swap_map_get(&raw, "k1").is_some(), "刷新过的 k1 应保留");
+        assert!(swap_map_get(&raw, "k3").is_some());
+        assert!(swap_map_get(&raw, "k4").is_some());
+        let keys: Vec<String> = swap_decode(&raw).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, vec!["k3", "k1", "k4"]);
+    }
+
+    #[test]
+    fn remove_drops_entry() {
+        let mut raw = swap_map_put("", "orig-a", &entry("ra", "A"), TRACK_SWAP_CAP);
+        raw = swap_map_put(&raw, "orig-b", &entry("rb", "B"), TRACK_SWAP_CAP);
+        let after = swap_map_remove(&raw, "orig-a");
+        assert!(swap_map_get(&after, "orig-a").is_none());
+        assert!(swap_map_get(&after, "orig-b").is_some());
+    }
+
+    #[test]
+    fn apply_fields_keeps_original_id_and_is_idempotent() {
+        let mut t = Track {
+            id: "orig-1".to_string(),
+            title: "原曲".to_string(),
+            artist: "原唱".to_string(),
+            album: "原专辑".to_string(),
+            duration: 200,
+            format: "flac".to_string(),
+            online_source: "wy".to_string(),
+            online_id: "100".to_string(),
+            online_cover: "https://example.test/old.jpg".to_string(),
+            ..Default::default()
+        };
+        let s = entry("200", "换版");
+        swap_apply_fields(&mut t, &s);
+        assert_eq!(t.id, "orig-1", "队列身份/歌词 key 必须保持原曲 id");
+        assert_eq!(t.online_source, "kw");
+        assert_eq!(t.online_id, "200");
+        assert_eq!(t.title, "换版");
+        assert_eq!(t.artist, "换版歌手");
+        assert_eq!(t.album, "换版专辑");
+        assert_eq!(t.duration, 240);
+        assert_eq!(t.format, "mp3");
+        assert_eq!(t.online_cover, "https://example.test/c.jpg");
+        let once = t.clone();
+        swap_apply_fields(&mut t, &s);
+        assert_eq!(t, once, "幂等");
+    }
 }
 
 #[cfg(test)]
@@ -651,6 +988,7 @@ mod play_src_tests {
             "吉泽树",
             "探故知",
             332,
+            "auto",
             Some("tk"),
         );
         assert!(u.starts_with("/api/online/preview?source=wy&id=2613724903"));
@@ -658,9 +996,10 @@ mod play_src_tests {
         assert!(u.contains("&singer=%E5%90%89%E6%B3%BD%E6%A0%91"));
         assert!(u.contains("&album=%E6%8E%A2%E6%95%85%E7%9F%A5"));
         assert!(u.contains("&duration=332"));
+        assert!(u.contains("&quality=auto"));
         assert!(u.ends_with("&token=tk"));
         // 空字段不追加
-        let bare = super::online_preview_url_meta("wy", "1", "", "", "", 0, None);
+        let bare = super::online_preview_url_meta("wy", "1", "", "", "", 0, "", None);
         assert_eq!(bare, "/api/online/preview?source=wy&id=1");
     }
 }

@@ -174,6 +174,7 @@ fn settings_whitelist(s: &Settings) -> Value {
         "fnosVersionCode": s.fnos_version_code,
         "fnosShowOnlinePlaylists": s.fnos_show_online_playlists,
         "fnosShowOnlineCharts": s.fnos_show_online_charts,
+        "fnosChartsInLibrary": s.fnos_charts_in_library,
         "fnosCachePlayed": s.fnos_cache_played,
     })
 }
@@ -416,7 +417,7 @@ fn apply_settings(g: &mut tingyu_core::store::Inner, incoming: &Value) {
         Ok(Value::Object(m)) => m,
         _ => return,
     };
-    let allowed: [&str; 33] = [
+    let allowed: [&str; 34] = [
         "scanInterval",
         "dedupe",
         "transcodeBitrate",
@@ -449,6 +450,7 @@ fn apply_settings(g: &mut tingyu_core::store::Inner, incoming: &Value) {
         "fnosVersionCode",
         "fnosShowOnlinePlaylists",
         "fnosShowOnlineCharts",
+        "fnosChartsInLibrary",
         "fnosCachePlayed",
     ];
     for k in allowed {
