@@ -141,7 +141,9 @@ Content-Type: application/json
 ```
 
 - `duration` 单位：**秒**。
-- `createdAt` / `updatedAt`：**毫秒**时间戳。
+- `createdAt` / `updatedAt`：**秒**级 Unix 时间戳（FnMusic 客户端用
+  `Instant.ofEpochSecond(createdAt)` 渲染「添加日期」；发毫秒会变成五万年后的
+  日期）。`duration` 与 `audioSpec.duration` 仍是毫秒，`audioSpec.bitrate` 是 bps。
 - `accessStatus == 3` 表示音频文件失效/已删除（歌单里显示为灰）。客户端还会兼容 `audioFileDeleted` / `isAudioFileDeleted` / `audio_file_deleted` 三个旧字段，服务端只需返回 `accessStatus`。
 - `hasLyric` 可为 `null`（未知）。
 

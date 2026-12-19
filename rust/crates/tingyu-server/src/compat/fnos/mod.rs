@@ -942,6 +942,20 @@ mod tests {
         let path = spec["path"].as_str().unwrap_or("");
         assert!(!path.is_empty() && !path.contains('/') && path.ends_with(".mp3"), "{spec}");
         assert_eq!(spec["codec"], "mp3", "{spec}");
+        // 时间戳是 Unix 秒（App 用 Instant.ofEpochSecond 渲染「添加日期」）；
+        // 虚拟曲目的技术参数要有合理默认，信息页才不是一片「—」。
+        assert!(
+            (1..10_000_000_000).contains(&t["createdAt"].as_i64().unwrap_or(0)),
+            "createdAt 应为秒级: {t}"
+        );
+        assert!(
+            (1..10_000_000_000).contains(&al["createdAt"].as_i64().unwrap_or(0)),
+            "album.createdAt 应为秒级: {al}"
+        );
+        assert_eq!(spec["bitrate"], 128_000, "{spec}");
+        assert_eq!(spec["sampleRate"], 44_100, "{spec}");
+        assert_eq!(spec["channels"], 2, "{spec}");
+        assert_eq!(spec["bitDepth"], 16, "{spec}");
         // 同一首曲目两次渲染 guid 稳定。
         let v2 = h
             .get(&format!("/music/api/v1/playlist/detail?guid={guid}"))

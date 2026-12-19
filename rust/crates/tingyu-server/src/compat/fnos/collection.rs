@@ -32,8 +32,8 @@ pub(super) fn playlist_json(st: &AppState, p: &Playlist) -> Value {
         "name": p.name,
         "coverId": cover_id("playlist", &p.id, has_cover),
         "trackCount": p.track_ids.len(),
-        "createdAt": p.created_at.saturating_mul(1000),
-        "updatedAt": p.updated_at.saturating_mul(1000),
+        "createdAt": p.created_at,
+        "updatedAt": p.updated_at,
     })
 }
 
@@ -68,13 +68,15 @@ pub async fn playlist_list(
     let list: Vec<Value> = slice
         .iter()
         .map(|s| {
+            // `PlaylistSummary.cover` 已经是 `cover_url` 口径（显式封面/首曲封面/
+            // 首曲在线封面），与 detail 的 coverId 判定一致；时间戳同 detail 用秒。
             json!({
                 "guid": s.id,
                 "name": s.name,
                 "coverId": cover_id("playlist", &s.id, !s.cover.trim().is_empty()),
                 "trackCount": s.track_count,
-                "createdAt": s.updated_at.saturating_mul(1000),
-                "updatedAt": s.updated_at.saturating_mul(1000),
+                "createdAt": s.created_at,
+                "updatedAt": s.updated_at,
             })
         })
         .collect();

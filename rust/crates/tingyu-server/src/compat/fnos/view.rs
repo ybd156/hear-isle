@@ -73,6 +73,31 @@ fn sha256_prefix(data: &[u8], n: usize) -> String {
 pub fn audio_spec(t: &Track) -> Value {
     let lossless = is_lossless_format(&t.format);
     let suffix = t.format.trim().trim_start_matches('.').to_ascii_lowercase();
+    let is_virtual = !t.online_id.trim().is_empty();
+    // 在线虚拟曲目是 mp3 流（`size = duration * 16000`，即 128 kbps / 44.1 kHz 立体声），
+    // 库里这些技术参数是 0；直接给 0 客户端信息页会全是「—」。按同一口径兜底，
+    // 让码率/采样率/声道数与文件大小自洽。
+    let bitrate_kbps = if t.bitrate > 0 {
+        t.bitrate
+    } else if is_virtual {
+        128
+    } else {
+        0
+    };
+    let sample_rate = if t.sample_rate > 0 {
+        t.sample_rate
+    } else if is_virtual {
+        44100
+    } else {
+        0
+    };
+    let channels = if t.channels > 0 {
+        t.channels
+    } else if is_virtual {
+        2
+    } else {
+        0
+    };
     // 有损格式的位深标签里通常不写（mp3 根本没有），但客户端信息页会留一格空白；
     // 按 16bit 展示与所有播放器一致，无损值缺失时不猜（Go `compat.go:852-855`）。
     let depth = if t.bits_per_sample > 0 {
@@ -104,10 +129,10 @@ pub fn audio_spec(t: &Track) -> Value {
         "container": codec,
         "path": path,
         "size": t.size,
-        "bitrate": t.bitrate.saturating_mul(1000),
-        "bitrateKbps": t.bitrate,
-        "sampleRate": t.sample_rate,
-        "channels": t.channels,
+        "bitrate": bitrate_kbps.saturating_mul(1000),
+        "bitrateKbps": bitrate_kbps,
+        "sampleRate": sample_rate,
+        "channels": channels,
         "bitsPerSample": depth,
         "bitDepth": depth,
         "duration": t.duration.saturating_mul(1000),
@@ -147,8 +172,11 @@ impl<'a> View<'a> {
     /// Track（含 `audioSpec`、`album`、`artists`、`genres`）。
     pub fn track(&self, t: &Track) -> Value {
         let is_virtual = !t.online_id.trim().is_empty();
-        let ts = t.added_at.saturating_mul(1000);
-        let updated_ms = if t.mtime > 0 { t.mtime.saturating_mul(1000) } else { ts };
+        // 飞牛协议的时间戳是 **秒**（Unix 秒）：FnMusic 客户端用
+        // `Instant.ofEpochSecond(createdAt)` 渲染「添加日期」，发毫秒会显示成
+        // 五万多年后的日期。只有 `audioSpec.duration` / `track.duration` 是毫秒。
+        let ts = t.added_at;
+        let updated_ms = if t.mtime > 0 { t.mtime } else { ts };
         let has_track_cover = (t.has_cover && !t.cover_key.is_empty())
             || (is_virtual && !t.online_cover.trim().is_empty());
         // 在线曲目歌单封面：track_<id> 由 static/cover 走 online_cover 代取。
@@ -297,7 +325,7 @@ impl<'a> View<'a> {
             "coverId": cover_id("album", &a.id, !a.cover_key.is_empty() || !a.cover.is_empty()),
             "releaseDate": a.year,
             "trackCount": track_count,
-            "createdAt": a.added_at.saturating_mul(1000),
+            "createdAt": a.added_at,
         })
     }
 

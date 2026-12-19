@@ -40,6 +40,8 @@ pub struct PlaylistSummary {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub comment: String,
     pub track_count: usize,
+    #[serde(default)]
+    pub created_at: i64,
     pub updated_at: i64,
     pub cover: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -109,6 +111,7 @@ impl Collections {
             name: p.name.clone(),
             comment: p.comment.clone(),
             track_count: p.track_ids.len(),
+            created_at: p.created_at,
             updated_at: p.updated_at,
             cover: self.cover_url(p),
             owner: p.owner.clone(),
@@ -396,6 +399,12 @@ impl Collections {
             album: v.album.trim().to_string(),
             duration: dur,
             format: "mp3".to_string(),
+            // 与 `size = duration * 16000`（128 kbps）自洽的默认技术参数，
+            // 飞牛 App 歌曲信息页需要码率/采样率/声道数非零。
+            bitrate: 128,
+            sample_rate: 44100,
+            channels: 2,
+            bits_per_sample: 16,
             size: (v.duration_s.max(0) * 16000) as i64,
             added_at: now,
             online_source: source,
