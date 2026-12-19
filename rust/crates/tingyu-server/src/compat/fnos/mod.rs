@@ -917,6 +917,37 @@ mod tests {
         assert_eq!(tracks[0]["title"], "在线曲");
         assert_eq!(tracks[0]["accessStatus"], 0);
         assert_eq!(tracks[0]["artists"][0]["name"], "歌手");
+        // 官方 App 解析严格（参考 fnos-music-ext #175）：guid 非空、时间戳整数、
+        // duration 毫秒、audioSpec 有虚拟文件名、artists 恒非空、album 字段齐全。
+        let t = &tracks[0];
+        assert_eq!(t["duration"], 200_000, "顶层 duration 应为毫秒: {t}");
+        assert_eq!(t["audioSpec"]["duration"], 200_000, "{t}");
+        assert!(t["createdAt"].as_u64().unwrap_or(0) > 0, "{t}");
+        assert!(t["updatedAt"].as_u64().unwrap_or(0) > 0, "{t}");
+        assert!(t["isFavorite"].is_boolean(), "{t}");
+        assert!(t["isCue"].is_boolean(), "{t}");
+        assert!(t["genres"].is_array(), "{t}");
+        assert_eq!(t["hasLyric"], true, "{t}");
+        let a = &t["artists"][0];
+        assert!(!a["guid"].as_str().unwrap_or("").is_empty(), "{a}");
+        assert!(a["createdAt"].as_u64().unwrap_or(0) > 0, "{a}");
+        assert!(a["updatedAt"].as_u64().unwrap_or(0) > 0, "{a}");
+        let al = &t["album"];
+        assert!(!al["guid"].as_str().unwrap_or("").is_empty(), "{al}");
+        assert!(al["createdAt"].as_u64().unwrap_or(0) > 0, "{al}");
+        assert!(al["updatedAt"].as_u64().unwrap_or(0) > 0, "{al}");
+        assert!(al.get("barcode").is_some(), "{al}");
+        assert!(al.get("releaseDate").is_some(), "{al}");
+        let spec = &t["audioSpec"];
+        let path = spec["path"].as_str().unwrap_or("");
+        assert!(!path.is_empty() && !path.contains('/') && path.ends_with(".mp3"), "{spec}");
+        assert_eq!(spec["codec"], "mp3", "{spec}");
+        // 同一首曲目两次渲染 guid 稳定。
+        let v2 = h
+            .get(&format!("/music/api/v1/playlist/detail?guid={guid}"))
+            .await;
+        assert_eq!(data(&v2)["tracks"][0]["artists"][0]["guid"], a["guid"]);
+        assert_eq!(data(&v2)["tracks"][0]["album"]["guid"], al["guid"]);
     }
 
     #[tokio::test]

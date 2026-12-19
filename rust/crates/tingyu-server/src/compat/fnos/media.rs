@@ -71,7 +71,27 @@ fn resolve_key(st: &AppState, cover_id: &str) -> Option<String> {
         .then(|| strip_cover_prefix(raw))
     {
         let t = st.db.track(rest)?;
-        return (!t.cover_key.trim().is_empty()).then(|| t.cover_key.clone());
+        if !t.cover_key.trim().is_empty() {
+            return Some(t.cover_key.clone());
+        }
+        // 在线虚拟曲目没有本地 cover_key：退到源站封面地址（服务端代取）。
+        let online = normalize_stored_cover(&t.online_cover);
+        if !online.is_empty() {
+            return Some(online);
+        }
+        // 再退到所属专辑封面。
+        if !t.album_id.trim().is_empty() {
+            if let Some(a) = st.lib.album(&t.album_id) {
+                if !a.cover_key.trim().is_empty() {
+                    return Some(normalize_stored_cover(&a.cover_key));
+                }
+                if !a.cover.trim().is_empty() {
+                    return Some(normalize_stored_cover(&a.cover));
+                }
+            }
+            return st.lib.album_online_cover(&t.album_id).map(|u| normalize_stored_cover(&u));
+        }
+        return None;
     }
     if lower.starts_with("playlist_") {
         let id = strip_cover_prefix(raw);

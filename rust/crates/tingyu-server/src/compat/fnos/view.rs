@@ -44,6 +44,22 @@ pub fn is_lossless_format(format: &str) -> bool {
     )
 }
 
+/// 虚拟实体的稳定 16-hex guid（与飞牛曲目的 guid 同形）。
+///
+/// 在线虚拟曲目的歌手/专辑没有本地索引 id；官方客户端模型会按 guid 分组、
+/// 反序列化。缺 id 或空串会让整张列表被丢弃（参考项目实测结论），所以用
+/// 种子 sha256 截 16 位给出稳定非空值。
+pub fn fake_guid(seed: &str) -> String {
+    sha256_prefix(seed.as_bytes(), 16)
+}
+
+fn sha256_prefix(data: &[u8], n: usize) -> String {
+    let mut h = crate::sha256::Sha256::new();
+    h.update(data);
+    let bytes = h.finish();
+    hex::encode(&bytes[..(n + 1) / 2]).chars().take(n).collect()
+}
+
 /// 技术参数块 —— Go `compatAudioSpec`（`compat.go:848-873`）的逐字段实现。
 ///
 /// **全层唯一一份**。Go 的注释（`compat.go:845-847`）就是这条规矩的出处：
@@ -56,6 +72,7 @@ pub fn is_lossless_format(format: &str) -> bool {
 /// 这个函数，谁也别再各拼一次。
 pub fn audio_spec(t: &Track) -> Value {
     let lossless = is_lossless_format(&t.format);
+    let suffix = t.format.trim().trim_start_matches('.').to_ascii_lowercase();
     // 有损格式的位深标签里通常不写（mp3 根本没有），但客户端信息页会留一格空白；
     // 按 16bit 展示与所有播放器一致，无损值缺失时不猜（Go `compat.go:852-855`）。
     let depth = if t.bits_per_sample > 0 {
@@ -71,10 +88,21 @@ pub fn audio_spec(t: &Track) -> Value {
         .parent()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_default();
+    // 在线虚拟曲目没有本地文件：给一个官方形态的虚拟文件名（无斜杠、保留格式
+    // 后缀），否则它父路径会被当成真实目录；path 非空也是客户端列表/播放所需。
+    let path = if t.online_id.trim().is_empty() {
+        t.rel_path.clone()
+    } else {
+        let ext = if suffix.is_empty() { "mp3" } else { suffix.as_str() };
+        format!("{}.{}", sha256_prefix(t.id.as_bytes(), 32), ext)
+    };
+    let codec = if suffix.is_empty() { "mp3".to_string() } else { suffix.clone() };
     json!({
         "format": t.format,
-        "suffix": t.format.trim().trim_start_matches('.').to_ascii_lowercase(),
-        "path": t.rel_path,
+        "suffix": suffix,
+        "codec": codec,
+        "container": codec,
+        "path": path,
         "size": t.size,
         "bitrate": t.bitrate.saturating_mul(1000),
         "bitrateKbps": t.bitrate,
@@ -118,31 +146,69 @@ impl<'a> View<'a> {
 
     /// Track（含 `audioSpec`、`album`、`artists`、`genres`）。
     pub fn track(&self, t: &Track) -> Value {
-        let album_cover = if t.album_id.is_empty() {
-            Value::Null
-        } else {
+        let is_virtual = !t.online_id.trim().is_empty();
+        let ts = t.added_at.saturating_mul(1000);
+        let updated_ms = if t.mtime > 0 { t.mtime.saturating_mul(1000) } else { ts };
+        let has_track_cover = (t.has_cover && !t.cover_key.is_empty())
+            || (is_virtual && !t.online_cover.trim().is_empty());
+        // 在线曲目歌单封面：track_<id> 由 static/cover 走 online_cover 代取。
+        let album_cover = if !t.album_id.trim().is_empty() {
             self.album_cover_value(&t.album_id, &t.cover_key)
-        };
-        let artists: Vec<Value> = if t.artist.trim().is_empty() {
-            Vec::new()
+        } else if has_track_cover {
+            json!(format!("track_{}", t.id))
         } else {
-            // 歌手/专辑的计数在派生索引里可能是 0，客户端会直接展示，现算一次。
-            let (track_count, album_count) = if t.artist_id.trim().is_empty() {
-                (0i32, 0i32)
-            } else {
-                let tracks = self.st.lib.artist_tracks(&t.artist_id);
-                let mut ids: Vec<&str> = tracks.iter().map(|x| x.album_id.as_str()).collect();
-                ids.sort_unstable();
-                ids.dedup();
-                (tracks.len() as i32, ids.len() as i32)
-            };
-            vec![json!({
-                "guid": t.artist_id,
-                "name": t.artist,
-                "coverId": cover_id("artist", &t.artist_id, self.artist_has_cover(&t.artist_id, &t.artist)),
-                "trackCount": track_count,
-                "albumCount": album_count,
-            })]
+            Value::Null
+        };
+        // 官方 App 的曲目模型解析严格：artists 非空、每项带整数时间戳和
+        // 非空 guid，album 带完整可空字段 —— 缺字段会被整列表丢弃。
+        let artist_name = if t.artist.trim().is_empty() {
+            "未知艺术家".to_string()
+        } else {
+            t.artist.trim().to_string()
+        };
+        let has_artist_id = !t.artist_id.trim().is_empty();
+        let artist_id = if has_artist_id {
+            t.artist_id.clone()
+        } else {
+            fake_guid(&format!("artist:{}:{}", t.id, artist_name))
+        };
+        let (track_count, album_count) = if has_artist_id {
+            let tracks = self.st.lib.artist_tracks(&t.artist_id);
+            let mut ids: Vec<&str> = tracks.iter().map(|x| x.album_id.as_str()).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            (tracks.len() as i32, ids.len() as i32)
+        } else {
+            (0i32, 0i32)
+        };
+        let artist_cover = if has_artist_id {
+            cover_id(
+                "artist",
+                &artist_id,
+                self.artist_has_cover(&artist_id, &t.artist),
+            )
+        } else {
+            Value::Null
+        };
+        let artists = vec![json!({
+            "guid": artist_id,
+            "name": artist_name,
+            "coverId": artist_cover,
+            "trackCount": track_count,
+            "albumCount": album_count,
+            "createdAt": ts,
+            "updatedAt": ts,
+        })];
+        let album_name = if t.album.trim().is_empty() {
+            "未知专辑".to_string()
+        } else {
+            t.album.trim().to_string()
+        };
+        let has_album_id = !t.album_id.trim().is_empty();
+        let album_id = if has_album_id {
+            t.album_id.clone()
+        } else {
+            fake_guid(&format!("album:{}:{}", t.id, album_name))
         };
         let genres: Vec<Value> = if t.genre.trim().is_empty() {
             Vec::new()
@@ -159,25 +225,27 @@ impl<'a> View<'a> {
         json!({
             "guid": t.id,
             "title": t.title,
-            "coverId": cover_id("track", &t.id, t.has_cover && !t.cover_key.is_empty()),
-            "year": t.year,
-            "discNo": t.disc_no,
-            "trackNo": t.track_no,
-            "duration": t.duration,
+            "coverId": cover_id("track", &t.id, has_track_cover),
+            "year": if t.year > 0 { json!(t.year) } else { Value::Null },
+            "discNo": if t.disc_no > 0 { json!(t.disc_no) } else { Value::Null },
+            "trackNo": if t.track_no > 0 { json!(t.track_no) } else { Value::Null },
+            "duration": t.duration.saturating_mul(1000),
             "isCue": false,
-            "createdAt": t.added_at.saturating_mul(1000),
-            "updatedAt": t.mtime.saturating_mul(1000),
+            "createdAt": ts,
+            "updatedAt": updated_ms,
             "album": {
-                "guid": t.album_id,
-                "name": if t.album.trim().is_empty() { "未知专辑" } else { t.album.trim() },
+                "guid": album_id,
+                "name": album_name,
                 "coverId": album_cover,
-                "releaseDate": t.year,
-                "trackCount": if t.album_id.trim().is_empty() { 0 } else { self.st.lib.album_tracks(&t.album_id).len() },
-                "createdAt": t.added_at.saturating_mul(1000),
+                "releaseDate": if t.year > 0 { json!(t.year) } else { Value::Null },
+                "barcode": Value::Null,
+                "trackCount": if has_album_id { self.st.lib.album_tracks(&t.album_id).len() } else { 0 },
+                "createdAt": ts,
+                "updatedAt": ts,
             },
             "artists": artists,
             "isFavorite": self.favorite(&t.id),
-            "hasLyric": !t.lyric_path.trim().is_empty(),
+            "hasLyric": !t.lyric_path.trim().is_empty() || is_virtual,
             "audioSpec": audio_spec(t),
             "isrc": Value::Null,
             "genres": genres,
