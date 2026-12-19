@@ -1,0 +1,224 @@
+/* 设置 · 飞牛（fnOS）页：兼容对接 / 客户端显示 / 听过的歌曲缓存管理。 */
+.ty-shell .fnos-set .ty-card {
+    gap: 10px;
+}
+.ty-shell .fnos-set .ty-field > .hint,
+.ty-shell .fnos-set .ty-field > .field-err {
+    grid-column: 2;
+    margin: 0;
+    font-size: 11.5px;
+    line-height: 1.55;
+}
+@media (max-width: 640px) {
+    .ty-shell .fnos-set .ty-field > .hint,
+    .ty-shell .fnos-set .ty-field > .field-err {
+        grid-column: 1;
+    }
+}
+.ty-shell .fnos-set .ty-warn {
+    margin: 0;
+    padding: 6px 10px;
+    border-radius: var(--r-sm);
+    background: var(--signal-wash);
+    color: var(--signal);
+    font-size: 11.5px;
+    line-height: 1.55;
+}
+
+/* 对接地址 */
+.ty-shell .fnos-set .fnos-set-urls {
+    margin: 0;
+    min-width: 0;
+}
+.ty-shell .fnos-set .fnos-set-urls .ty-row {
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+}
+.ty-shell .fnos-set .fnos-set-url {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-family: var(--font-num);
+    font-size: 11.5px;
+    color: var(--content);
+    overflow-wrap: anywhere;
+}
+
+/* 已缓存的歌曲：标题行 + 统计 + 批量操作 */
+.ty-shell .fnos-set .fnos-set-cache-head.ty-sec-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+    margin: 0;
+    padding: 0 0 8px;
+    border-bottom: 1px solid var(--line);
+}
+.ty-shell .fnos-set .fnos-set-cache-head h2 {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--content);
+}
+.ty-shell .fnos-set .fnos-set-total {
+    font-size: 11.5px;
+    color: var(--content-secondary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+.ty-shell .fnos-set .fnos-set-cache-ops.ty-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin: 0 0 0 auto;
+}
+
+/* 缓存列表 */
+.ty-shell .fnos-set .fnos-set-cache-list {
+    display: flex;
+    flex-direction: column;
+    margin: 0;
+    min-width: 0;
+}
+.ty-shell .fnos-set .fnos-set-row {
+    display: grid;
+    grid-template-columns: auto 38px minmax(0, 1fr) auto auto;
+    align-items: center;
+    column-gap: 10px;
+    padding: 7px 10px;
+    border-top: 1px solid var(--line);
+    min-width: 0;
+    transition: background-color .12s ease;
+}
+.ty-shell .fnos-set .fnos-set-row:first-child {
+    border-top: 0;
+}
+.ty-shell .fnos-set .fnos-set-row:hover {
+    background: var(--row-hover);
+}
+.ty-shell .fnos-set .fnos-set-row.on {
+    background: var(--accent-wash);
+}
+.ty-shell .fnos-set .fnos-set-check {
+    width: 15px;
+    height: 15px;
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+}
+.ty-shell .fnos-set .fnos-set-cover {
+    display: block;
+    width: 38px;
+    height: 38px;
+    border-radius: var(--r-sm);
+    object-fit: cover;
+    background: var(--surface-sunken);
+    border: 1px solid var(--line);
+}
+.ty-shell .fnos-set .fnos-set-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+.ty-shell .fnos-set .fnos-set-title {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--content);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.ty-shell .fnos-set .fnos-set-artist {
+    font-size: 11.5px;
+    color: var(--content-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.ty-shell .fnos-set .fnos-set-sub {
+    display: grid;
+    grid-template-columns: minmax(84px, 148px) 48px 72px;
+    column-gap: 10px;
+    align-items: center;
+    min-width: 0;
+}
+.ty-shell .fnos-set .fnos-set-format,
+.ty-shell .fnos-set .fnos-set-dur,
+.ty-shell .fnos-set .fnos-set-size {
+    font-family: var(--font-num);
+    font-size: 11.5px;
+    color: var(--content-secondary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+.ty-shell .fnos-set .fnos-set-format {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.ty-shell .fnos-set .fnos-set-dur,
+.ty-shell .fnos-set .fnos-set-size {
+    text-align: right;
+}
+.ty-shell .fnos-set .fnos-set-del.ty-btn {
+    height: 26px;
+    padding: 0 8px;
+    gap: 4px;
+    font-size: 11.5px;
+}
+.ty-shell .fnos-set .fnos-set-del.ty-btn .ico {
+    width: 13px;
+    height: 13px;
+}
+
+/* 窄屏：信息行折到标题下方，meta 独占一行 */
+@media (max-width: 720px) {
+    .ty-shell .fnos-set .fnos-set-row {
+        grid-template-columns: auto 34px minmax(0, 1fr) auto;
+        row-gap: 4px;
+        padding: 8px;
+        column-gap: 8px;
+    }
+    .ty-shell .fnos-set .fnos-set-check {
+        grid-column: 1;
+        grid-row: 1 / span 2;
+        align-self: center;
+    }
+    .ty-shell .fnos-set .fnos-set-cover {
+        width: 34px;
+        height: 34px;
+        grid-column: 2;
+        grid-row: 1 / span 2;
+        align-self: center;
+    }
+    .ty-shell .fnos-set .fnos-set-meta {
+        grid-column: 3;
+        grid-row: 1;
+    }
+    .ty-shell .fnos-set .fnos-set-del.ty-btn {
+        grid-column: 4;
+        grid-row: 1;
+        align-self: center;
+    }
+    .ty-shell .fnos-set .fnos-set-sub {
+        grid-column: 3 / span 2;
+        grid-row: 2;
+        display: flex;
+        flex-wrap: wrap;
+        column-gap: 10px;
+        row-gap: 2px;
+    }
+    .ty-shell .fnos-set .fnos-set-format,
+    .ty-shell .fnos-set .fnos-set-dur,
+    .ty-shell .fnos-set .fnos-set-size {
+        text-align: left;
+    }
+    .ty-shell .fnos-set .fnos-set-format {
+        flex: 1 1 auto;
+    }
+}

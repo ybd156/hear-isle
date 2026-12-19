@@ -103,9 +103,7 @@ pub async fn playlist_list(
                 .unwrap_or(true)
         });
     }
-    let total = items.len();
-    let slice = crate::domain::paginate(&items, limit, offset);
-    let list: Vec<Value> = slice
+    let mut list: Vec<Value> = items
         .iter()
         .map(|s| {
             // `PlaylistSummary.cover` 已经是 `cover_url` 口径（显式封面/首曲封面/
@@ -120,7 +118,16 @@ pub async fn playlist_list(
             })
         })
         .collect();
-    envelope::ok(json!({"list": list, "total": total}))
+    // 在线榜单伪装成只读歌单（飞牛协议里没有榜单接口）：开关打开时追加在用户歌单后面。
+    // 与用户歌单一起分页（客户端 playlist/list 默认 size=50）。
+    if st.settings().fnos_show_online_charts {
+        for c in super::charts::catalog(&st) {
+            list.push(super::charts::playlist_json(&c));
+        }
+    }
+    let total = list.len();
+    let page: Vec<Value> = crate::domain::paginate(&list, limit, offset).to_vec();
+    envelope::ok(json!({"list": page, "total": total}))
 }
 
 #[cfg(test)]
@@ -499,6 +506,40 @@ pub async fn playlist_detail(
     if id.is_empty() {
         return envelope::bad_param("guid required");
     }
+    // 在线榜单（fnchart-<source>-<id>）：伪装成只读歌单，曲目首次打开时登记为虚拟曲目。
+    if let Some((source, cid)) = super::charts::parse_chart_guid(id) {
+        if !st.settings().fnos_show_online_charts {
+            return envelope::fail(envelope::CODE_NOT_FOUND, "歌单不存在");
+        }
+        return match super::charts::load_chart_playlist(&st, &source, &cid).await {
+            Ok((name, cover, ids)) => {
+                let tracks = st.lib.tracks_by_ids(&ids);
+                let v = View::new(&st, &who.user);
+                let track_json: Vec<Value> = tracks.iter().map(|t| v.track(t)).collect();
+                let entry = super::charts::find_entry(&st, &source, &cid);
+                let now = crate::util::now_unix();
+                let (created, updated) = entry
+                    .as_ref()
+                    .map(|e| (e.updated_at, e.updated_at))
+                    .unwrap_or((now, now));
+                let cover_id = if cover.trim().is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(format!("playlist_{id}_v2"))
+                };
+                envelope::ok(json!({
+                    "guid": id,
+                    "name": name,
+                    "coverId": cover_id,
+                    "trackCount": track_json.len(),
+                    "createdAt": created,
+                    "updatedAt": updated,
+                    "tracks": track_json,
+                }))
+            }
+            Err(e) => envelope::fail(envelope::CODE_INTERNAL, format!("取不到这个榜单：{e}")),
+        };
+    }
     match st.coll.detail(id, &who.user, who.admin) {
         Ok(d) if hide_online_playlists(&st) && is_online_playlist(&st, &d.playlist) => {
             envelope::fail(envelope::CODE_NOT_FOUND, "歌单不存在")
@@ -538,6 +579,15 @@ pub async fn playlist_batch(
     let raw = crate::util::q_first(&q, &["guids", "playlistGUIDs", "ids"]);
     let mut list: Vec<Value> = Vec::new();
     for id in raw.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        // 在线榜单（只读歌单）：只在目录缓存里能查到且开关打开时返回。
+        if let Some((source, cid)) = super::charts::parse_chart_guid(id) {
+            if st.settings().fnos_show_online_charts {
+                if let Some(e) = super::charts::find_entry(&st, &source, &cid) {
+                    list.push(super::charts::playlist_json(&e));
+                }
+            }
+            continue;
+        }
         let Some(p) = st.db.playlist(id) else {
             continue;
         };

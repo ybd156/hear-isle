@@ -253,7 +253,16 @@ pub fn NowPage() -> impl IntoView {
     };
 
     view! {
-        <div class="ty-page wb-m-now">
+        <div class="ty-page wb-m-now" class:playing=move || s.playing.get()>
+            // 氛围背景：封面模糊放大 + 渐变遮罩（纯装饰，不参与交互）
+            <div class="wb-m-now-bg" aria-hidden="true">
+                <img
+                    class="wb-m-now-bgimg"
+                    src=cover
+                    alt=""
+                    class:hidden=move || !show_cover()
+                />
+            </div>
             <div class="wb-m-now-top">
                 <button
                     class="ty-btn ghost wb-m-now-back"
@@ -384,7 +393,12 @@ pub fn NowPage() -> impl IntoView {
                                     <Icon name="i-mode-shuffle" />
                                 </span>
                             </button>
-                            <button class="icon-btn" title="上一首" on:click=move |_| player::back(s)>
+                            <button
+                                class="icon-btn"
+                                title="上一首"
+                                aria-label="上一首"
+                                on:click=move |_| player::back(s)
+                            >
                                 <Icon name="i-prev" />
                             </button>
                             <button
@@ -403,6 +417,7 @@ pub fn NowPage() -> impl IntoView {
                             <button
                                 class="icon-btn"
                                 title="下一首"
+                                aria-label="下一首"
                                 on:click=move |_| player::advance(s, false)
                             >
                                 <Icon name="i-next" />
@@ -455,30 +470,35 @@ pub fn NowPage() -> impl IntoView {
                             "这首歌没有歌词"
                         </div>
                         <footer class="wb-m-now-lxfoot">
-                            <button
-                                class="btn ghost small"
-                                title="歌词延后 0.5 秒"
-                                aria-label="歌词延后 0.5 秒"
-                                on:click=move |_| lyrics::set_offset(s, -lyrics::OFFSET_STEP)
-                            >
-                                "−0.5s"
-                            </button>
-                            <button
-                                class="wb-m-now-off"
-                                title="点此把偏移归零"
-                                aria-label=off_aria
-                                on:click=move |_| lyrics::reset_offset(s)
-                            >
-                                {off_label}
-                            </button>
-                            <button
-                                class="btn ghost small"
-                                title="歌词提前 0.5 秒"
-                                aria-label="歌词提前 0.5 秒"
-                                on:click=move |_| lyrics::set_offset(s, lyrics::OFFSET_STEP)
-                            >
-                                "+0.5s"
-                            </button>
+                            <span class="wb-m-now-offset-label" aria-hidden="true">
+                                "歌词偏移"
+                            </span>
+                            <div class="wb-m-now-offset-ctl">
+                                <button
+                                    class="btn ghost small"
+                                    title="歌词延后 0.5 秒"
+                                    aria-label="歌词延后 0.5 秒"
+                                    on:click=move |_| lyrics::set_offset(s, -lyrics::OFFSET_STEP)
+                                >
+                                    "−0.5s"
+                                </button>
+                                <button
+                                    class="wb-m-now-off"
+                                    title="点此把偏移归零"
+                                    aria-label=off_aria
+                                    on:click=move |_| lyrics::reset_offset(s)
+                                >
+                                    {off_label}
+                                </button>
+                                <button
+                                    class="btn ghost small"
+                                    title="歌词提前 0.5 秒"
+                                    aria-label="歌词提前 0.5 秒"
+                                    on:click=move |_| lyrics::set_offset(s, lyrics::OFFSET_STEP)
+                                >
+                                    "+0.5s"
+                                </button>
+                            </div>
                         </footer>
                     </section>
                 </div>

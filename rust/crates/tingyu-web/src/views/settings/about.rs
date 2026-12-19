@@ -97,6 +97,22 @@ pub fn About() -> impl IntoView {
                         }}
                     </span>
                 </div>
+                <div class="ty-row">
+                    <span class="name">"飞牛（fnOS）兼容"</span>
+                    <span class="dim">
+                        {move || {
+                            resp.get()
+                                .map(|r| {
+                                    if r.fnos_compat_effective {
+                                        "已启用 · /music/api/v1/*".to_string()
+                                    } else {
+                                        "已关闭".to_string()
+                                    }
+                                })
+                                .unwrap_or_default()
+                        }}
+                    </span>
+                </div>
             </section>
 
             <section class="ty-card">
@@ -245,6 +261,54 @@ pub fn About() -> impl IntoView {
                     </button>
                 </div>
                 <p class="dim small">"日志里带请求路径与耗时，排查白屏、接口 500 先看这里。"</p>
+            </section>
+
+            <section class="ty-card">
+                <h2>"项目与文档"</h2>
+                <p class="dim small">
+                    "听屿 · 自托管音乐库与在线音源聚合，兼容飞牛音乐（fnOS）客户端。"
+                </p>
+                <div class="ty-actions">
+                    <a
+                        class="ty-btn ghost"
+                        href="https://github.com/ybd156/hear-isle"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                    >
+                        <Icon name="i-info" />
+                        "GitHub 仓库"
+                    </a>
+                    <a
+                        class="ty-btn ghost"
+                        href="https://github.com/ybd156/hear-isle#readme"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                    >
+                        <Icon name="i-cloud" />
+                        "部署与使用文档"
+                    </a>
+                    <a
+                        class="ty-btn ghost"
+                        href="https://github.com/ybd156/hear-isle/issues"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                    >
+                        <Icon name="i-share" />
+                        "问题反馈"
+                    </a>
+                    <a
+                        class="ty-btn ghost"
+                        href="https://github.com/ybd156/hear-isle/blob/main/LICENSE"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                    >
+                        <Icon name="i-info" />
+                        "许可协议"
+                    </a>
+                </div>
+                <p class="dim small">
+                    "代码采用 PolyForm Noncommercial License 1.0.0（非商业用途）；第三方组件许可见仓库 THIRD-PARTY.md。"
+                </p>
             </section>
         </div>
     }

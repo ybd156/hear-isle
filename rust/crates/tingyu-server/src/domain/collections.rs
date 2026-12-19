@@ -402,6 +402,43 @@ impl Collections {
     /// 999 kbps），源站没有无损时才降级到 320k/128k。虚拟曲目没有本地文件，技术参数
     /// 按这一口径填，飞牛 App 的歌曲信息页/音质标签才不会把它标成 MP3 128kbps。
     pub fn register_virtual_track(&self, v: &VirtualTrack) -> Option<String> {
+        let (id, t) = Self::virtual_track_row(v, crate::util::now_unix())?;
+        if self.db.track(&id).is_some() {
+            return Some(id);
+        }
+        self.db.upsert_track(t);
+        self.db.reindex_and_save();
+        Some(id)
+    }
+
+    /// 批量登记在线虚拟曲目（榜单一次 50–100 首）：只建一次索引、只存一次盘。
+    /// 返回与入参同序的曲目 id（无效项跳过）。
+    pub fn register_virtual_tracks(&self, vs: &[VirtualTrack]) -> Vec<String> {
+        let now = crate::util::now_unix();
+        let mut ids: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut changed = false;
+        for v in vs {
+            let Some((id, t)) = Self::virtual_track_row(v, now) else {
+                continue;
+            };
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            if self.db.track(&id).is_none() {
+                self.db.upsert_track(t);
+                changed = true;
+            }
+            ids.push(id);
+        }
+        if changed {
+            self.db.reindex_and_save();
+        }
+        ids
+    }
+
+    /// 虚拟曲目的 id 与记录本身（`source:id` 的 sha1 前 14 位加 `on` 前缀）。
+    fn virtual_track_row(v: &VirtualTrack, now: i64) -> Option<(String, Track)> {
         let source = v.source.trim().to_lowercase();
         let oid = v.id.trim();
         if source.is_empty() || oid.is_empty() {
@@ -412,11 +449,7 @@ impl Collections {
         hasher.update(format!("{source}:{oid}").as_bytes());
         let digest = hex::encode(hasher.finalize());
         let id = format!("on{}", &digest[..14]);
-        if self.db.track(&id).is_some() {
-            return Some(id);
-        }
         let dur = v.duration_s.max(0) as i32;
-        let now = crate::util::now_unix();
         let mut t = Track {
             id: id.clone(),
             path: String::new(),
@@ -437,9 +470,7 @@ impl Collections {
             ..Default::default()
         };
         fill_virtual_quality_meta(&mut t);
-        self.db.upsert_track(t);
-        self.db.reindex_and_save();
-        Some(id)
+        Some((id, t))
     }
 
     /// 按 id 批量取曲目（保留入参顺序，跳过不存在的）。

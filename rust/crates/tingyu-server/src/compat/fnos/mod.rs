@@ -24,7 +24,9 @@
 //!   `settings/server`、`user/{me,logout,check-password}`、`check-update`）
 
 mod auth;
+pub(crate) mod cache;
 mod catalog;
+mod charts;
 mod collection;
 mod credentials;
 // 信封形状（`{code,msg,data}`）在 `/api/v1/visit/*` 这类「Go 也走 compatOK」的
@@ -51,6 +53,14 @@ use axum::routing::{any, get, post};
 use axum::Router;
 
 use crate::state::AppState;
+
+/// 启动预热：预先拉一次在线榜单目录，供飞牛端「在线榜单」只读歌单注入使用。
+/// 后台任务，不阻塞启动；设置里关了在线榜单注入时不拉。
+pub(crate) fn warm_charts(st: &Arc<AppState>) {
+    if st.settings().fnos_show_online_charts {
+        let _ = charts::catalog(st);
+    }
+}
 
 /// 挂在主路由上的 FNOS 树。`main.rs` 通过 `compat::router()` 间接拿到它。
 pub fn router() -> Router<Arc<AppState>> {
@@ -1031,6 +1041,145 @@ mod tests {
             .expect("保存设置");
         let list = h.get("/music/api/v1/playlist/list?size=-1").await;
         assert_eq!(data(&list)["total"], 2, "{list}");
+    }
+
+    /// 假在线后端：只实现 `chart`（按 source+id 返回固定榜单曲目），其余操作不可用。
+    struct FakeChartBackend;
+
+    impl crate::domain::online::OnlineBackend for FakeChartBackend {
+        fn name(&self) -> &'static str {
+            "fake-charts"
+        }
+        fn call<'a>(
+            &'a self,
+            op: &'a str,
+            req: &'a serde_json::Value,
+        ) -> crate::domain::online::BackendFuture<'a> {
+            let op = op.to_string();
+            let source = req
+                .get("source")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let id = req
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            Box::pin(async move {
+                if op != "chart" {
+                    return Err("未配置".to_string());
+                }
+                if source != "wy" || id != "3778678" {
+                    return Err("榜单不存在".to_string());
+                }
+                Ok(serde_json::json!({
+                    "name": "热歌榜",
+                    "cover": "https://p1.music.126.net/chart.jpg",
+                    "items": [
+                        {"source":"wy","id":"1001","name":"晴天","singer":"周杰伦","album":"叶惠美","duration":269},
+                        {"source":"wy","id":"1002","name":"七里香","singer":"周杰伦","duration":299}
+                    ]
+                }))
+            })
+        }
+    }
+
+    /// 在线榜单注入：开关打开时 `playlist/list` 里出现只读歌单 `fnchart-…`，
+    /// `detail` / `batch-detail` / `track/playlist-detail/list` 都把它当普通歌单解析，
+    /// 曲目首次打开时登记成虚拟曲目；开关关掉后全部不可见。
+    #[tokio::test]
+    async fn online_charts_are_injected_as_readonly_playlists() {
+        let cfg = tmp_cfg("charts-inject");
+        let dir = cfg.data_dir.clone();
+        let now = crate::util::now_unix();
+        std::fs::write(
+            dir.join("fnos-charts-cache.json"),
+            serde_json::json!({
+                "fetched_at": now,
+                "entries": [{
+                    "source": "wy",
+                    "id": "3778678",
+                    "name": "热歌榜",
+                    "cover": "https://p1.music.126.net/chart.jpg",
+                    "count": 2,
+                    "updated_at": now
+                }]
+            })
+            .to_string(),
+        )
+        .expect("写榜单目录缓存");
+        let mut state = crate::state::AppState::boot(cfg).await.expect("boot 应成功");
+        state.online.install(Arc::new(FakeChartBackend));
+        let st = Arc::new(state);
+        let token = crate::util::random_hex(16);
+        st.put_token(&token, "admin", 0);
+        let h = H {
+            app: router_with_gate(st.clone()).with_state(st.clone()),
+            st,
+            dir,
+            cookie: format!("music-token={token}"),
+        };
+
+        let list = h.get("/music/api/v1/playlist/list?size=-1").await;
+        assert_eq!(code(&list), envelope::CODE_OK, "{list}");
+        assert_eq!(data(&list)["total"], 1, "{list}");
+        let item = &data(&list)["list"][0];
+        assert_eq!(item["guid"], "fnchart-wy-3778678", "{list}");
+        assert_eq!(item["name"], "热歌榜");
+        assert_eq!(item["trackCount"], 2);
+        assert_eq!(item["coverId"], "playlist_fnchart-wy-3778678_v2");
+        assert!(item["createdAt"].as_i64().unwrap_or(0) > 0, "{item}");
+
+        let d = h
+            .get("/music/api/v1/playlist/detail?guid=fnchart-wy-3778678")
+            .await;
+        assert_eq!(code(&d), envelope::CODE_OK, "{d}");
+        let tracks = data(&d)["tracks"].as_array().expect("tracks 数组");
+        assert_eq!(tracks.len(), 2, "{d}");
+        assert_eq!(tracks[0]["title"], "晴天");
+        assert_eq!(tracks[0]["artists"][0]["name"], "周杰伦");
+        assert_eq!(tracks[0]["audioSpec"]["format"], "flac");
+        let first_guid = tracks[0]["guid"].as_str().expect("guid").to_string();
+
+        let pl = h
+            .get("/music/api/v1/track/playlist-detail/list?playlistGUID=fnchart-wy-3778678&page=1&size=-1")
+            .await;
+        assert_eq!(code(&pl), envelope::CODE_OK, "{pl}");
+        assert_eq!(data(&pl)["total"], 2, "{pl}");
+        assert_eq!(data(&pl)["list"][0]["guid"], first_guid.as_str(), "{pl}");
+
+        let b = h
+            .get("/music/api/v1/playlist/batch-detail?guids=fnchart-wy-3778678")
+            .await;
+        assert_eq!(code(&b), envelope::CODE_OK, "{b}");
+        let bl = data(&b)["list"].as_array().expect("list 数组");
+        assert_eq!(bl.len(), 1, "{b}");
+        assert_eq!(bl[0]["guid"], "fnchart-wy-3778678");
+        assert_eq!(bl[0]["trackCount"], 2);
+
+        // 关掉开关：榜单歌单从列表里消失，detail 回 404，batch 不含它。
+        h.st.ops
+            .update_settings(
+                serde_json::json!({"fnosShowOnlineCharts": false})
+                    .as_object()
+                    .expect("object"),
+            )
+            .expect("保存设置");
+        let list = h.get("/music/api/v1/playlist/list?size=-1").await;
+        assert_eq!(data(&list)["total"], 0, "{list}");
+        let d = h
+            .get("/music/api/v1/playlist/detail?guid=fnchart-wy-3778678")
+            .await;
+        assert_eq!(code(&d), envelope::CODE_NOT_FOUND, "{d}");
+        let b = h
+            .get("/music/api/v1/playlist/batch-detail?guids=fnchart-wy-3778678")
+            .await;
+        assert_eq!(
+            data(&b)["list"].as_array().map(|a| a.len()),
+            Some(0),
+            "{b}"
+        );
     }
 
     #[tokio::test]

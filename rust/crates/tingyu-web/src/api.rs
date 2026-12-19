@@ -404,6 +404,12 @@ pub struct Settings {
     /// 飞牛（fnOS）兼容层是否把在线歌单（含在线曲目的歌单）展示给客户端。
     #[serde(rename = "fnosShowOnlinePlaylists")]
     pub fnos_show_online_playlists: bool,
+    /// 飞牛（fnOS）兼容层是否把在线榜单展示给客户端。
+    #[serde(rename = "fnosShowOnlineCharts")]
+    pub fnos_show_online_charts: bool,
+    /// 是否在服务端缓存飞牛 App 播放过的在线歌曲真实音频。
+    #[serde(rename = "fnosCachePlayed")]
+    pub fnos_cache_played: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -869,6 +875,47 @@ pub struct CacheCover {
     pub bytes_txt: String,
     pub oldest: String,
     pub newest: String,
+}
+
+/// 飞牛（fnOS）听过的歌曲缓存：单条记录。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct FnosCacheItem {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub format: String,
+    #[serde(rename = "bitrateKbps")]
+    pub bitrate_kbps: i64,
+    pub size: u64,
+    #[serde(rename = "sizeTxt")]
+    pub size_txt: String,
+    pub duration: i64,
+    pub cover: String,
+    #[serde(rename = "cachedAt")]
+    pub cached_at: i64,
+    #[serde(rename = "fileName")]
+    pub file_name: String,
+}
+
+/// 飞牛（fnOS）听过的歌曲缓存：汇总。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct FnosCacheTotal {
+    pub files: u64,
+    pub bytes: u64,
+    #[serde(rename = "bytesTxt")]
+    pub bytes_txt: String,
+}
+
+/// 飞牛（fnOS）听过的歌曲缓存：列表响应。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct FnosCacheList {
+    pub enabled: bool,
+    pub total: FnosCacheTotal,
+    pub items: Vec<FnosCacheItem>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1647,6 +1694,18 @@ pub async fn cache_prune(max_mb: i64, min_age_min: i64) -> Result<Value, String>
 
 pub async fn cache_tee_clean(older_min: i64) -> Result<Value, String> {
     post("/api/cache/tee/clean", &json!({ "older_min": older_min })).await
+}
+
+pub async fn fnos_cache_list() -> Result<FnosCacheList, String> {
+    get("/api/fnos/cache/list").await
+}
+
+pub async fn fnos_cache_delete(ids: &[String]) -> Result<Value, String> {
+    post("/api/fnos/cache/delete", &json!({ "ids": ids })).await
+}
+
+pub async fn fnos_cache_clear() -> Result<Value, String> {
+    post("/api/fnos/cache/clear", &json!({})).await
 }
 
 pub async fn users() -> Result<List<UserItem>, String> {

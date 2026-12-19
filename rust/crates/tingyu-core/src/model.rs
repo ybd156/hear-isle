@@ -355,6 +355,16 @@ pub struct Settings {
     /// 默认开启；关闭后兼容层的 playlist/list、batch-detail、detail 都会隐藏这些歌单。
     #[serde(rename = "fnosShowOnlinePlaylists", default = "default_true")]
     pub fnos_show_online_playlists: bool,
+    /// 飞牛（fnOS）兼容层是否把在线榜单（各平台热歌榜/新歌榜等）以只读歌单的形式
+    /// 注入 `playlist/list`、`playlist/detail`、`track/playlist-detail/list` 等接口。
+    /// 默认开启。
+    #[serde(rename = "fnosShowOnlineCharts", default = "default_true")]
+    pub fnos_show_online_charts: bool,
+    /// 飞牛（fnOS）兼容层是否在客户端播放在线歌曲时把音频文件缓存到服务器
+    /// （`<data>/fnos-cache/`），缓存后回写歌曲的真实格式/码率/大小等信息。
+    /// 默认关闭。
+    #[serde(rename = "fnosCachePlayed", default)]
+    pub fnos_cache_played: bool,
 }
 
 /// Go 侧 `applySettingsDefaults` 对缺失的 `preferFormat` 补的是 `"flac"`。
@@ -412,6 +422,8 @@ impl Default for Settings {
             fnos_system_version: String::new(),
             fnos_version_code: String::new(),
             fnos_show_online_playlists: true,
+            fnos_show_online_charts: true,
+            fnos_cache_played: false,
         }
     }
 }

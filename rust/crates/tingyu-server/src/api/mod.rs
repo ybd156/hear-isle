@@ -6,6 +6,7 @@
 pub mod assets;
 pub mod auth_api;
 pub mod collections_api;
+pub mod fnos_cache_api;
 pub mod library_api;
 pub mod library_io;
 pub mod media_api;
@@ -276,6 +277,10 @@ pub fn router() -> Router<St> {
         .route("/api/cache/stats", get(system_api::cache_stats))
         .route("/api/cache/prune", post(system_api::cache_prune))
         .route("/api/cache/tee/clean", post(system_api::cache_clean_tee))
+        // 飞牛客户端「听过的歌曲」缓存管理（Web 设置 → 飞牛）。
+        .route("/api/fnos/cache/list", get(fnos_cache_api::list))
+        .route("/api/fnos/cache/delete", post(fnos_cache_api::delete))
+        .route("/api/fnos/cache/clear", post(fnos_cache_api::clear))
         .route("/api/users/:name/admin", post(system_api::set_user_admin))
         // ── 客户端启动必查的静态资源清单（`compat.go:85-86`，两条路径同一 handler）──
         .route(

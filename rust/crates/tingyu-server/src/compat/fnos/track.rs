@@ -168,6 +168,22 @@ pub async fn playlist_detail_list(
     if id.trim().is_empty() {
         return envelope::paged(Vec::new(), 0, "");
     }
+    // 在线榜单（只读歌单 `fnchart-<source>-<id>`）。
+    if let Some((source, cid)) = super::charts::parse_chart_guid(id.trim()) {
+        if !st.settings().fnos_show_online_charts {
+            return envelope::fail(envelope::CODE_NOT_FOUND, "歌单不存在");
+        }
+        return match super::charts::load_chart_playlist(&st, &source, &cid).await {
+            Ok((_name, _cover, ids)) => {
+                let mut tracks = st.lib.tracks_by_ids(&ids);
+                tracks.retain(|t| !t.hidden);
+                let total = tracks.len();
+                let slice = crate::domain::paginate(&tracks, limit, offset);
+                tracks_response(&st, &who.user, crate::domain::Page::new(total, slice), "")
+            }
+            Err(e) => envelope::fail(envelope::CODE_INTERNAL, format!("取不到这个榜单：{e}")),
+        };
+    }
     let Some(p) = st.db.playlist(id.trim()) else {
         return envelope::fail(envelope::CODE_NOT_FOUND, "歌单不存在");
     };
@@ -324,30 +340,6 @@ pub async fn stream(
         return envelope::fail(envelope::CODE_NOT_FOUND, "track not found");
     };
 
-    // 在线曲目（无本地文件）：交给在线层取链，302 过去。
-    if st.play.local_path(&track).is_none() && !track.online_id.trim().is_empty() {
-        // 飞牛客户端默认不带 quality（「原始音质」）：显式请求无损，源站没有无损时
-        // 在线层按 Lossless → 320k → 128k 逐档降级，始终拿到源站能给的最高音质。
-        let requested = crate::util::q_first(&q, &["quality", "level"]);
-        let quality = if requested.trim().is_empty() {
-            "lossless"
-        } else {
-            requested.trim()
-        };
-        let reference = online_reference(&track.online_source, &track.online_id);
-        match st.online.url(&reference, quality).await {
-            Ok(v) => {
-                if let Some(url) = v.get("url").and_then(|x| x.as_str()) {
-                    if !url.trim().is_empty() {
-                        return axum::response::Redirect::temporary(url).into_response();
-                    }
-                }
-                return envelope::fail(envelope::CODE_INTERNAL, "online url unavailable");
-            }
-            Err(e) => return envelope::fail(envelope::CODE_INTERNAL, e),
-        }
-    }
-
     let opts = StreamOpts {
         format: crate::util::q_first(&q, &["format", "codec"]),
         bitrate: crate::util::q_first(&q, &["bitrate"]),
@@ -364,6 +356,58 @@ pub async fn stream(
             .to_string(),
         head_only: false,
     };
+
+    // 在线曲目（无本地文件）：缓存命中走本地文件，否则交给在线层取链，302 过去。
+    if st.play.local_path(&track).is_none() && !track.online_id.trim().is_empty() {
+        // 1) 「缓存飞牛听过的音乐」已经缓存的曲目：把 path 指到缓存文件走 Range/206。
+        if let (Some(entry), Some(path)) = (
+            super::cache::entry_for(&st, &track.id),
+            super::cache::cached_path(&st, &track.id),
+        ) {
+            let mut local = track.clone();
+            local.path = path.to_string_lossy().to_string();
+            if !entry.format.trim().is_empty() {
+                local.format = entry.format.clone();
+            }
+            if entry.bitrate_kbps > 0 {
+                local.bitrate = entry.bitrate_kbps as i32;
+            }
+            if entry.size > 0 {
+                local.size = entry.size as i64;
+            }
+            if entry.duration > 0 {
+                local.duration = entry.duration as i32;
+            }
+            return match st.play.stream(&local, &opts).await {
+                Ok(resp) => envelope::no_sniff(resp),
+                Err(e) => stream_error(e),
+            };
+        }
+        // 飞牛客户端默认不带 quality（「原始音质」）：显式请求无损，源站没有无损时
+        // 在线层按 Lossless → 320k → 128k 逐档降级，始终拿到源站能给的最高音质。
+        let requested = crate::util::q_first(&q, &["quality", "level"]);
+        let quality = if requested.trim().is_empty() {
+            "lossless"
+        } else {
+            requested.trim()
+        };
+        let reference = online_reference(&track.online_source, &track.online_id);
+        match st.online.url(&reference, quality).await {
+            Ok(v) => {
+                if let Some(url) = v.get("url").and_then(|x| x.as_str()) {
+                    let url = url.trim();
+                    if !url.is_empty() {
+                        // 开关打开时后台缓存音频并回写真实技术信息（不阻塞 302）。
+                        super::cache::spawn_cache(&st, &track, url.to_string());
+                        return axum::response::Redirect::temporary(url).into_response();
+                    }
+                }
+                return envelope::fail(envelope::CODE_INTERNAL, "online url unavailable");
+            }
+            Err(e) => return envelope::fail(envelope::CODE_INTERNAL, e),
+        }
+    }
+
     match st.play.stream(&track, &opts).await {
         // 音频流也是原始字节：兼容层以前没有任何 `X-Content-Type-Options`，
         // 浏览器/壳子会把「被声明成音频的文件」按内容再嗅一遍（t98）。

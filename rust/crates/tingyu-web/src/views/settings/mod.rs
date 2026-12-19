@@ -5,6 +5,7 @@
 
 pub mod about;
 pub mod appearance;
+pub mod fnos;
 pub mod general;
 pub mod network;
 pub mod playback;
@@ -26,6 +27,7 @@ pub const GROUPS: &[(&str, &str, &str)] = &[
     ("general", "i-settings", "通用"),
     ("storage", "i-folder", "曲库与存储"),
     ("sources", "i-cloud", "在线源"),
+    ("fnos", "i-music", "飞牛"),
     ("playback", "i-play", "播放"),
     ("appearance", "i-theme-auto", "界面"),
     ("network", "i-share", "网络"),
@@ -38,6 +40,7 @@ pub const TAB_NOTES: &[(&str, &str)] = &[
     ("general", "账号、扫描、删除策略与自动补全。改动即时保存，下一次操作就生效。"),
     ("storage", "曲库根目录、回收站、备份、缓存与导出导入。即时生效；增删根目录会立刻触发扫描。"),
     ("sources", "在线源脚本与跨源策略。启用/停用/删除即时生效，不需要重启。"),
+    ("fnos", "飞牛（fnOS）兼容对接、客户端显示开关与听过的歌曲缓存管理。全部即时生效，无需重启。"),
     ("playback", "播放器行为与记忆范围。即时生效，下一次播放就用新值。"),
     ("appearance", "主题、强调色、字号与首页卡片。即时生效，切换后立刻可见。"),
     ("network", "监听地址、开机自启与依赖自检。标「需重启」的项保存后要重启服务才生效，其余即时生效。"),
@@ -49,7 +52,7 @@ pub const TAB_NOTES: &[(&str, &str)] = &[
 ///
 /// 桌面偏好设置式布局：左 176px 分组导航，右内容面板。
 pub const NAV_GROUPS: &[(&str, &[&str])] = &[
-    ("资料库", &["general", "storage", "sources"]),
+    ("资料库", &["general", "storage", "sources", "fnos"]),
     ("播放与界面", &["playback", "appearance"]),
     ("系统", &["network", "users", "about"]),
 ];
@@ -183,6 +186,7 @@ pub fn SettingsPage(#[prop(into, default = String::new())] group: String) -> imp
                     <div class="wb-m-set-body">
                         {move || match g_sv.get_value().as_str() {
                             "storage" => view! { <storage::Storage /> }.into_any(),
+                            "fnos" => view! { <fnos::Fnos /> }.into_any(),
                             "playback" => view! { <playback::Playback /> }.into_any(),
                             "appearance" => view! { <appearance::Appearance /> }.into_any(),
                             "sources" => view! { <sources::Sources /> }.into_any(),

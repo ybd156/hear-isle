@@ -211,6 +211,10 @@ async fn main() {
 
     spawn_maintenance(state.clone());
 
+    // 飞牛端「在线榜单」注入依赖榜单目录缓存：启动后在后台预热一次，
+    // App 打开时不用等第一次刷新。
+    crate::compat::fnos::warm_charts(&state);
+
     let app = build_router(state.clone());
     let addr = cfg.listen_addr();
     let listener = match tokio::net::TcpListener::bind(&addr).await {

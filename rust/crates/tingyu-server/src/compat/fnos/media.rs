@@ -153,6 +153,11 @@ fn resolve_key(st: &AppState, cover_id: &str) -> Option<String> {
         let id = strip_cover_prefix(raw);
         // 兼容带 `_v2` 版本后缀的歌单封面 id（collection::playlist_cover_id 生成）。
         let id = id.strip_suffix("_v2").unwrap_or(id);
+        // 在线榜单伪装成的只读歌单（`fnchart-...`）：封面来自榜单目录缓存。
+        if super::charts::parse_chart_guid(id).is_some() {
+            let c = normalize_stored_cover(&super::charts::cover_of(st, id));
+            return (!c.is_empty()).then_some(c);
+        }
         let p = st.db.playlist(id)?;
         // 与 Web 歌单列表同一口径：显式封面 → 首曲 cover_key → 首曲在线封面。
         let c = normalize_stored_cover(&st.coll.cover_url(&p));
