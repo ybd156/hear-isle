@@ -158,10 +158,10 @@ jobs:
             head -c 2000 /tmp/webcheck/server.log || true
             exit 1
           fi
-          grep -q "tingyu-web.js" /tmp/webcheck/index.html || {
-            echo "::error::返回的 HTML 没有引用 tingyu-web.js，可能服务的是空壳"; exit 1
+          grep -qE "tingyu-web(-[0-9a-f]+)?\.js" /tmp/webcheck/index.html || {
+            echo "::error::返回的 HTML 没有引用 tingyu-web*.js，可能服务的是空壳"; exit 1
           }
-          echo "内嵌前端 OK：$(wc -c < /tmp/webcheck/index.html) 字节 index.html，引用 tingyu-web.js"
+          echo "内嵌前端 OK：$(wc -c < /tmp/webcheck/index.html) 字节 index.html，引用 $(grep -oE 'tingyu-web(-[0-9a-f]+)?\.js' /tmp/webcheck/index.html | head -n1)"
 
       # 产物改名 + 放进镜像构建上下文：与 Go 版命令行完全一致（docker/tingyu-linux-amd64）。
       - name: stage binary
