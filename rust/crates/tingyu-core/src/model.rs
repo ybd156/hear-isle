@@ -351,6 +351,10 @@ pub struct Settings {
     /// 留空 = 回退环境变量 `SY_COMPAT_VERSION_CODE` / 默认 `999999999`。
     #[serde(rename = "fnosVersionCode", default)]
     pub fnos_version_code: String,
+    /// 飞牛（fnOS）兼容层是否把「在线歌单」（含在线虚拟曲目的歌单）展示给客户端。
+    /// 默认开启；关闭后兼容层的 playlist/list、batch-detail、detail 都会隐藏这些歌单。
+    #[serde(rename = "fnosShowOnlinePlaylists", default = "default_true")]
+    pub fnos_show_online_playlists: bool,
 }
 
 /// Go 侧 `applySettingsDefaults` 对缺失的 `preferFormat` 补的是 `"flac"`。
@@ -407,6 +411,7 @@ impl Default for Settings {
             fnos_media_version: String::new(),
             fnos_system_version: String::new(),
             fnos_version_code: String::new(),
+            fnos_show_online_playlists: true,
         }
     }
 }

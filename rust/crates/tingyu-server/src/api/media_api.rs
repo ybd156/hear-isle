@@ -713,13 +713,28 @@ pub async fn proxy_image(
     // ③ 缓存优先；未命中再钉住刚解析出的 IP 回源。
     // reqwest 会自己再解析一次，DNS 可以在两步之间换答案（rebinding），所以必须 pin。
     let cache_dir = remote_cache_dir(&st.cfg.data_dir);
-    let (status, mime, bytes) = proxy_fetch_cached(
-        &url,
-        Some((host, SocketAddr::new(ips[0], port))),
-        &cache_dir,
-    )
-    .await?;
+    let pins = pin_candidates(&ips, port);
+    let (status, mime, bytes) = proxy_fetch_cached_multi(&url, &host, &pins, &cache_dir).await?;
     Ok(proxy_response(status, &mime, bytes))
+}
+
+/// 从 DNS 解析结果里挑出要尝试的钉住地址：IPv4 优先、去重、最多 3 个。
+/// 同一域名常解析出多个 CDN 边缘 IP，其中个别 IP 在香港/跨境网络下连不上或超时；
+/// 只试第一个会让封面偶发 502 或卡满超时。
+fn pin_candidates(ips: &[IpAddr], port: u16) -> Vec<SocketAddr> {
+    let mut v4: Vec<IpAddr> = Vec::new();
+    let mut v6: Vec<IpAddr> = Vec::new();
+    for ip in ips {
+        let bucket = if ip.is_ipv4() { &mut v4 } else { &mut v6 };
+        if !bucket.contains(ip) {
+            bucket.push(*ip);
+        }
+    }
+    v4.into_iter()
+        .chain(v6)
+        .take(3)
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect()
 }
 
 /// 给兼容层（飞牛封面接口）复用：按与 `/api/proxy/image` 相同的白名单 +
@@ -748,7 +763,8 @@ pub(crate) async fn fetch_remote_image(
         ));
     }
     let cache_dir = remote_cache_dir(&st.cfg.data_dir);
-    fetch_remote_image_cached(&cache_dir, url, &host, SocketAddr::new(ips[0], port)).await
+    let pins = pin_candidates(&ips, port);
+    fetch_remote_image_cached(&cache_dir, url, &host, &pins).await
 }
 
 /// 带服务端缓存的远程封面拉取：命中直接读盘，未命中回源，成功才落盘。
@@ -756,12 +772,26 @@ async fn fetch_remote_image_cached(
     cache_dir: &FsPath,
     url: &str,
     host: &str,
-    addr: SocketAddr,
+    addrs: &[SocketAddr],
 ) -> Result<(Vec<u8>, String), ApiError> {
     if let Some((bytes, mime)) = remote_cache_get_in(cache_dir, url, crate::util::now_unix()) {
         return Ok((bytes, mime.to_string()));
     }
-    let (bytes, mime) = fetch_remote_image_pinned(url, host, addr).await?;
+    let mut last_err = ApiError::new(StatusCode::BAD_GATEWAY, "上游不可用");
+    let mut got: Option<(Vec<u8>, String)> = None;
+    for addr in addrs {
+        match fetch_remote_image_pinned(url, host, *addr).await {
+            Ok(r) => {
+                got = Some(r);
+                break;
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    let (bytes, mime) = match got {
+        Some(r) => r,
+        None => return Err(last_err),
+    };
     if !bytes.is_empty() {
         remote_cache_put(cache_dir, url, &mime, &bytes, crate::util::now_unix());
     }
@@ -937,6 +967,31 @@ async fn proxy_fetch_cached(
         remote_cache_put(cache_dir, url, &mime, &bytes, crate::util::now_unix());
     }
     Ok((status, mime, bytes))
+}
+
+/// 多地址版本的 `/api/proxy/image` 带缓存拉取：按序尝试钉住的公网地址，
+/// 连接失败/超时/5xx 时换下一个；4xx 是源站的明确答复，直接返回不再重试。
+/// 全部失败时返回最后一次错误；成功 200 才写缓存。
+async fn proxy_fetch_cached_multi(
+    url: &str,
+    host: &str,
+    addrs: &[SocketAddr],
+    cache_dir: &FsPath,
+) -> Result<(StatusCode, String, Bytes), ApiError> {
+    let mut last_err: Option<ApiError> = None;
+    for addr in addrs {
+        match proxy_fetch_cached(url, Some((host.to_string(), *addr)), cache_dir).await {
+            Ok((status, mime, bytes)) => {
+                if status.is_server_error() && Some(addr) != addrs.last() {
+                    last_err = Some(ApiError::new(status, "上游不可用"));
+                    continue;
+                }
+                return Ok((status, mime, bytes));
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "上游不可用")))
 }
 
 // ── 上传 ─────────────────────────────────────────────────────────────────
@@ -2234,10 +2289,10 @@ mod tests {
         .await;
         let addr = srv.addr();
         let url = format!("{}/cover.jpg", srv.base());
-        let (b1, m1) = fetch_remote_image_cached(&dir, &url, "127.0.0.1", addr)
+        let (b1, m1) = fetch_remote_image_cached(&dir, &url, "127.0.0.1", &[addr])
             .await
             .expect("首次回源");
-        let (b2, m2) = fetch_remote_image_cached(&dir, &url, "127.0.0.1", addr)
+        let (b2, m2) = fetch_remote_image_cached(&dir, &url, "127.0.0.1", &[addr])
             .await
             .expect("二次命中缓存");
         assert_eq!(b1, jpeg);

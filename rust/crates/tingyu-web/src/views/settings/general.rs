@@ -307,6 +307,25 @@ pub fn General() -> impl IntoView {
                     "开启后提供飞牛 fnOS 音乐 App 的兼容接口（/music/api/v1/*、/trimcon、/api/v1/check-update 等），供飞牛 NAS 上的听鱼客户端直接连接；关闭后这些接口统一返回 404，Subsonic 与网页端不受影响。改动即时生效，无需重启；若服务以 -no-compat 启动，则此处保持关闭。"
                 </p>
                 <div class="ty-field">
+                    <label for="st-general-fnos-online-pls">"在飞牛客户端显示在线歌单"</label>
+                    <input id="st-general-fnos-online-pls"
+                        type="checkbox"
+                        prop:checked=move || s.settings.get().fnos_show_online_playlists
+                        on:change=move |ev| {
+                            let on = event_target_checked(&ev);
+                            settings_logic::save_keyed_msg(
+                                s,
+                                "fnosShowOnlinePlaylists",
+                                serde_json::json!({ "fnosShowOnlinePlaylists": on }),
+                                "已保存，即时生效",
+                            );
+                        }
+                    />
+                    <p class="hint">
+                        "关闭后，含在线曲目的歌单不会出现在飞牛音乐 App 的歌单列表里（网页端与本地歌单不受影响）。"
+                    </p>
+                </div>
+                <div class="ty-field">
                     <label for="st-general-fnos-code">"访问码（可选）"</label>
                     <input id="st-general-fnos-code"
                         type="text"

@@ -1863,6 +1863,12 @@ pub(crate) fn parse_probed_quality(t: &Track, v: &Value) -> Option<(String, i32,
     let dur = t.duration.max(0) as i64;
     let bitrate = if dur > 0 && size > 0 {
         let kbps = (size as f64 * 8.0 / dur as f64 / 1000.0).round() as i32;
+        // 试听片段 / 预告：源站对无版权或需要付费的曲目只回一段几十秒的节选
+        // （例如 20kbps 的 m4a），拿它回写会把整首歌的元数据写成假的低码率，
+        // 而且该曲目会被记成「已探测」不再重试。低于 48kbps 视为节选，不登记。
+        if kbps < 48 {
+            return None;
+        }
         if (1..=20_000).contains(&kbps) {
             kbps
         } else {
@@ -6518,6 +6524,12 @@ mod download_cover_tests {
         assert_eq!(size, 9_247_391);
         // 空结果不写回
         assert!(parse_probed_quality(&t, &json!({})).is_none());
+        // 源站只回了试听节选（20kbps m4a）→ 不登记，留待以后重探
+        assert!(parse_probed_quality(
+            &t,
+            &json!({"quality": "128k", "ext": "m4a", "size": 825_227})
+        )
+        .is_none());
     }
 
     #[test]

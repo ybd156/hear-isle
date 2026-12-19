@@ -172,6 +172,7 @@ fn settings_whitelist(s: &Settings) -> Value {
         "fnosMediaVersion": s.fnos_media_version,
         "fnosSystemVersion": s.fnos_system_version,
         "fnosVersionCode": s.fnos_version_code,
+        "fnosShowOnlinePlaylists": s.fnos_show_online_playlists,
     })
 }
 
@@ -413,7 +414,7 @@ fn apply_settings(g: &mut tingyu_core::store::Inner, incoming: &Value) {
         Ok(Value::Object(m)) => m,
         _ => return,
     };
-    let allowed: [&str; 30] = [
+    let allowed: [&str; 31] = [
         "scanInterval",
         "dedupe",
         "transcodeBitrate",
@@ -444,6 +445,7 @@ fn apply_settings(g: &mut tingyu_core::store::Inner, incoming: &Value) {
         "fnosMediaVersion",
         "fnosSystemVersion",
         "fnosVersionCode",
+        "fnosShowOnlinePlaylists",
     ];
     for k in allowed {
         if let Some(v) = obj.get(k) {

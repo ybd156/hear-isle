@@ -13,7 +13,7 @@ use axum::response::Response;
 use serde_json::{json, Value};
 use tingyu_core::Playlist;
 
-use super::view::{cover_id, View};
+use super::view::View;
 use super::{envelope, require};
 use crate::domain::collections::VirtualTrack;
 use crate::state::AppState;
@@ -30,11 +30,43 @@ pub(super) fn playlist_json(st: &AppState, p: &Playlist) -> Value {
     json!({
         "guid": p.id,
         "name": p.name,
-        "coverId": cover_id("playlist", &p.id, has_cover),
+        "coverId": playlist_cover_id(&p.id, has_cover),
         "trackCount": p.track_ids.len(),
         "createdAt": p.created_at,
         "updatedAt": p.updated_at,
     })
+}
+
+/// 歌单封面 id 带版本后缀：飞牛 App 会按 URL 长期缓存封面，早期返回过错误响应的
+/// `playlist_<guid>` 已被客户端记成坏图；换一个 URL（`..._v2`）强制客户端重新拉取，
+/// 服务端在 `static/cover` 解析时会剥掉这个后缀。
+pub(super) fn playlist_cover_id(id: &str, has_cover: bool) -> Value {
+    if has_cover {
+        Value::String(format!("playlist_{id}_v2"))
+    } else {
+        Value::Null
+    }
+}
+
+/// 歌单里是否含在线虚拟曲目（`path` 为空、`online_id` 非空的曲目）——即「在线歌单」。
+fn is_online_playlist(st: &AppState, p: &Playlist) -> bool {
+    p.track_ids.iter().any(|id| {
+        st.db
+            .track(id)
+            .map(|t| t.path.trim().is_empty() && !t.online_id.trim().is_empty())
+            .unwrap_or(false)
+    })
+}
+
+/// 设置 `fnosShowOnlinePlaylists=false` 时，飞牛兼容层隐藏在线歌单。
+fn hide_online_playlists(st: &AppState) -> bool {
+    !st.settings().fnos_show_online_playlists
+}
+
+/// 客户端回传的 `coverId` → 存储用的封面 key（剥前缀与 `_v2` 版本后缀）。
+fn playlist_cover_key(raw: &str) -> &str {
+    let s = super::view::strip_cover_prefix(raw);
+    s.strip_suffix("_v2").unwrap_or(s)
 }
 
 fn guids_of(v: &Value, key: &str) -> Vec<String> {
@@ -62,7 +94,15 @@ pub async fn playlist_list(
         return envelope::unauthorized();
     };
     let (limit, offset) = crate::util::page_params_1based(&q, DEF_SIZE);
-    let items = st.coll.playlists_for(&who.user, who.admin);
+    let mut items = st.coll.playlists_for(&who.user, who.admin);
+    if hide_online_playlists(&st) {
+        items.retain(|s| {
+            st.db
+                .playlist(&s.id)
+                .map(|p| !is_online_playlist(&st, &p))
+                .unwrap_or(true)
+        });
+    }
     let total = items.len();
     let slice = crate::domain::paginate(&items, limit, offset);
     let list: Vec<Value> = slice
@@ -73,7 +113,7 @@ pub async fn playlist_list(
             json!({
                 "guid": s.id,
                 "name": s.name,
-                "coverId": cover_id("playlist", &s.id, !s.cover.trim().is_empty()),
+                "coverId": playlist_cover_id(&s.id, !s.cover.trim().is_empty()),
                 "trackCount": s.track_count,
                 "createdAt": s.created_at,
                 "updatedAt": s.updated_at,
@@ -81,6 +121,24 @@ pub async fn playlist_list(
         })
         .collect();
     envelope::ok(json!({"list": list, "total": total}))
+}
+
+#[cfg(test)]
+mod cover_id_tests {
+    use super::*;
+
+    #[test]
+    fn playlist_cover_id_versions_and_round_trips() {
+        assert_eq!(
+            playlist_cover_id("plabc", true),
+            Value::String("playlist_plabc_v2".to_string())
+        );
+        assert_eq!(playlist_cover_id("plabc", false), Value::Null);
+        // 客户端回传 coverId 时要剥回存储 key
+        assert_eq!(playlist_cover_key("playlist_plabc_v2"), "plabc");
+        assert_eq!(playlist_cover_key("playlist_plabc"), "plabc");
+        assert_eq!(playlist_cover_key("rawkey"), "rawkey");
+    }
 }
 
 /// `POST /playlist/create`：`{name, coverId?}`。
@@ -101,7 +159,7 @@ pub async fn playlist_create(
         Err(e) => return envelope::bad_param(e),
     };
     if let Some(cid) = v.get("coverId").and_then(|x| x.as_str()) {
-        let key = super::view::strip_cover_prefix(cid);
+        let key = playlist_cover_key(cid);
         if !key.is_empty() {
             st.coll.set_cover(&p.id, key);
         }
@@ -155,7 +213,7 @@ pub async fn playlist_edit(
     let name = v.get("name").and_then(|x| x.as_str());
     st.coll.update(guid, name, None);
     if let Some(cid) = v.get("coverId").and_then(|x| x.as_str()) {
-        let key = super::view::strip_cover_prefix(cid);
+        let key = playlist_cover_key(cid);
         if !key.is_empty() {
             st.coll.set_cover(guid, key);
         }
@@ -442,6 +500,9 @@ pub async fn playlist_detail(
         return envelope::bad_param("guid required");
     }
     match st.coll.detail(id, &who.user, who.admin) {
+        Ok(d) if hide_online_playlists(&st) && is_online_playlist(&st, &d.playlist) => {
+            envelope::fail(envelope::CODE_NOT_FOUND, "歌单不存在")
+        }
         Ok(d) => {
             // 真实 fnOS 的 `playlist/detail` 返回的歌单对象带 `tracks`（docs/fnos.md:657）。
             // 飞牛音乐 1.1.3 的客户端直接从详情里的 `tracks` 渲染歌单曲目，
@@ -481,6 +542,9 @@ pub async fn playlist_batch(
             continue;
         };
         if !st.coll.can_view(&p, &who.user, who.admin) {
+            continue;
+        }
+        if hide_online_playlists(&st) && is_online_playlist(&st, &p) {
             continue;
         }
         list.push(playlist_json(&st, &p));

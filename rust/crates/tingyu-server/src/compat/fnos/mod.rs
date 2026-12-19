@@ -969,6 +969,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn online_playlist_hidden_when_setting_off() {
+        let h = harness("plhide").await;
+        let local = h
+            .post("/music/api/v1/playlist/create", r#"{"name":"本地歌单"}"#)
+            .await;
+        let local_guid = data(&local)["guid"].as_str().expect("guid").to_string();
+        let created = h
+            .post("/music/api/v1/playlist/create", r#"{"name":"在线歌单"}"#)
+            .await;
+        let guid = data(&created)["guid"].as_str().expect("guid").to_string();
+        // 新建且还没有封面的歌单 coverId 为 null
+        assert!(data(&created)["coverId"].is_null(), "{created}");
+        let added = h
+            .post(
+                "/music/api/v1/playlist/add-track",
+                &format!(
+                    r#"{{"guid":"{guid}","tracks":[{{"source":"netease","id":"12345","name":"在线曲","singer":"歌手","durationS":200}}]}}"#
+                ),
+            )
+            .await;
+        assert_eq!(code(&added), envelope::CODE_OK, "{added}");
+
+        // 默认：两个歌单都在列表里
+        let list = h.get("/music/api/v1/playlist/list?size=-1").await;
+        assert_eq!(data(&list)["total"], 2, "{list}");
+
+        // 关闭「在飞牛客户端显示在线歌单」
+        let patch = serde_json::json!({"fnosShowOnlinePlaylists": false});
+        let saved = h
+            .st
+            .ops
+            .update_settings(patch.as_object().expect("object"))
+            .expect("保存设置");
+        assert!(!saved.fnos_show_online_playlists);
+
+        let list = h.get("/music/api/v1/playlist/list?size=-1").await;
+        let arr = data(&list)["list"].as_array().expect("list").clone();
+        assert_eq!(arr.len(), 1, "{list}");
+        assert_eq!(arr[0]["guid"], local_guid.as_str(), "{list}");
+
+        let d = h
+            .get(&format!("/music/api/v1/playlist/detail?guid={guid}"))
+            .await;
+        assert_eq!(code(&d), envelope::CODE_NOT_FOUND, "{d}");
+        let b = h
+            .get(&format!(
+                "/music/api/v1/playlist/batch-detail?guids={guid},{local_guid}"
+            ))
+            .await;
+        assert_eq!(
+            data(&b)["list"].as_array().map(|a| a.len()),
+            Some(1),
+            "{b}"
+        );
+
+        // 改回开启：在线歌单恢复
+        let patch = serde_json::json!({"fnosShowOnlinePlaylists": true});
+        h.st.ops
+            .update_settings(patch.as_object().expect("object"))
+            .expect("保存设置");
+        let list = h.get("/music/api/v1/playlist/list?size=-1").await;
+        assert_eq!(data(&list)["total"], 2, "{list}");
+    }
+
+    #[tokio::test]
     async fn search_suggest_has_singular_keys() {
         let h = harness("suggest").await;
         let v = h.get("/music/api/v1/search/suggest?q=love").await;

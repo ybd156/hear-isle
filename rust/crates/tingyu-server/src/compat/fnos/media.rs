@@ -151,6 +151,8 @@ fn resolve_key(st: &AppState, cover_id: &str) -> Option<String> {
     }
     if lower.starts_with("playlist_") {
         let id = strip_cover_prefix(raw);
+        // 兼容带 `_v2` 版本后缀的歌单封面 id（collection::playlist_cover_id 生成）。
+        let id = id.strip_suffix("_v2").unwrap_or(id);
         let p = st.db.playlist(id)?;
         // 与 Web 歌单列表同一口径：显式封面 → 首曲 cover_key → 首曲在线封面。
         let c = normalize_stored_cover(&st.coll.cover_url(&p));

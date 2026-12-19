@@ -374,6 +374,7 @@ impl Ops {
                     s.download_rate_kbps = v as i32;
                 }
                 "fnosCompat" => s.fnos_compat = truthy(val),
+                "fnosShowOnlinePlaylists" => s.fnos_show_online_playlists = truthy(val),
                 "lxAutoUpdate" => s.lx_auto_update = truthy(val),
                 "lxOnly" => s.lx_only = truthy(val),
                 "lxFirst" => s.lx_first = truthy(val),

@@ -401,6 +401,9 @@ pub struct Settings {
     /// 飞牛（fnOS）兼容层上报的整型版本码：留空 = 环境变量 / 默认 999999999。
     #[serde(rename = "fnosVersionCode")]
     pub fnos_version_code: String,
+    /// 飞牛（fnOS）兼容层是否把在线歌单（含在线曲目的歌单）展示给客户端。
+    #[serde(rename = "fnosShowOnlinePlaylists")]
+    pub fnos_show_online_playlists: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

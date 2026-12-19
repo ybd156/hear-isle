@@ -45,9 +45,7 @@ pub fn ChartsPage() -> impl IntoView {
     let err = RwSignal::new(String::new());
     let reload = RwSignal::new(0u32);
 
-    Effect::new(move |_| {
-        let _ = reload.get();
-        let _ = s.reload.get();
+    let load = move || {
         loading.set(true);
         err.set(String::new());
         spawn_local(async move {
@@ -60,6 +58,19 @@ pub fn ChartsPage() -> impl IntoView {
             }
             loading.set(false);
         });
+    };
+    // 首次加载直接发起，不依赖 Effect 的首轮调度：从榜单详情按浏览器「后退」回本页时
+    // 曾出现 Effect 未触发、页面永久停在「正在拉取榜单…」且不发请求的情况。
+    load();
+    let first_effect = StoredValue::new(true);
+    Effect::new(move |_| {
+        let _ = reload.get();
+        let _ = s.reload.get();
+        if first_effect.get_value() {
+            first_effect.set_value(false);
+            return;
+        }
+        load();
     });
 
     let groups = move || {
