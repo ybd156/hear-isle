@@ -1121,44 +1121,44 @@ pub fn NowPage() -> impl IntoView {
                             >
                                 <Icon name="i-next" />
                             </button>
-                            <div class="wb-m-now-vol">
+                            <div class="wb-m-now-tail">
+                                <div class="wb-m-now-vol">
+                                    <button
+                                        class="icon-btn"
+                                        title=move || if muted() { "取消静音" } else { "静音" }
+                                        aria-label=move || if muted() { "取消静音" } else { "静音" }
+                                        on:click=move |_| player::toggle_mute(s)
+                                    >
+                                        <span class="ico" class:hidden=muted>
+                                            <Icon name="i-volume" />
+                                        </span>
+                                        <span class="ico" class:hidden=move || !muted()>
+                                            <Icon name="i-volume-off" />
+                                        </span>
+                                    </button>
+                                    <input
+                                        class="range"
+                                        type="range"
+                                        min="0"
+                                        max="100"
+                                        step="1"
+                                        aria-label="音量"
+                                        prop:value=move || format!("{:.0}", vol_pct())
+                                        style=move || format!("--fill:{:.4}", vol_pct() / 100.0)
+                                        on:input=vol
+                                    />
+                                </div>
+                                <span class="wb-m-now-ctl-sep" aria-hidden="true"></span>
                                 <button
+                                    type="button"
                                     class="icon-btn"
-                                    title=move || if muted() { "取消静音" } else { "静音" }
-                                    aria-label=move || if muted() { "取消静音" } else { "静音" }
-                                    on:click=move |_| player::toggle_mute(s)
+                                    title="音源 / 音质搜索（按平台/音质换源）"
+                                    aria-label="音源 / 音质搜索（按平台/音质换源）"
+                                    on:click=toggle_sim
                                 >
-                                    <span class="ico" class:hidden=muted>
-                                        <Icon name="i-volume" />
-                                    </span>
-                                    <span class="ico" class:hidden=move || !muted()>
-                                        <Icon name="i-volume-off" />
-                                    </span>
+                                    <Icon name="i-search" />
                                 </button>
-                                <input
-                                    class="range"
-                                    type="range"
-                                    min="0"
-                                    max="100"
-                                    step="1"
-                                    aria-label="音量"
-                                    prop:value=move || format!("{:.0}", vol_pct())
-                                    style=move || format!("--fill:{:.4}", vol_pct() / 100.0)
-                                    on:input=vol
-                                />
                             </div>
-                        </div>
-
-                        <div class="wb-m-now-ctl-extra">
-                            <button
-                                type="button"
-                                class="btn ghost small wb-m-now-ctl-srcbtn"
-                                title="按音源与音质搜索其他版本，替换当前曲目"
-                                on:click=toggle_sim
-                            >
-                                <span class="ico"><Icon name="i-search" /></span>
-                                <span>"音源 / 音质搜索"</span>
-                            </button>
                         </div>
                     </div>
 

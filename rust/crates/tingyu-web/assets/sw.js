@@ -20,7 +20,7 @@
  * index/wasm 是新的）。bump 一次，让这些浏览器自动换新。 */
 /* ty-v3 → ty-v4：静态产物改为内容哈希文件名（filehash=true），缓存策略切到
  * index/导航网络优先 + 哈希 js/wasm 缓存优先，旧缓存整批清理。 */
-const VERSION = 'ty-v4';
+const VERSION = 'ty-v5';
 const CACHE = `tingyu-${VERSION}`;
 
 /* 预缓存：只放「离线降级也需要」和「没有 SRI 的小文件」 */
@@ -39,6 +39,13 @@ const SHELL = [
   '/css/responsive.css',
   '/css/app.css',
   '/css/ios.css',
+  '/css/lx-sources.css',
+  '/css/online-page.css',
+  '/css/workbench.css',
+  '/css/wb-home.css',
+  '/css/wb-library.css',
+  '/css/wb-misc.css',
+  '/css/fnos-settings.css',
 ];
 
 /* 网络优先、失败回落缓存的入口文件（文件名无哈希，每次构建都可能变） */
@@ -139,19 +146,20 @@ self.addEventListener('fetch', (ev) => {
     return;
   }
 
-  // 5) 静态小件：缓存优先 + 后台刷新
+  // 5) 静态小件（CSS / 图标）：网络优先，失败回落缓存。
+  //    CSS 文件名无哈希，之前用「缓存优先 + 后台刷新」会让用户先看到旧样式，
+  //    刷新一两次才收敛；改成网络优先后改版即时生效，离线仍可从缓存读。
   if (isShellAsset(url)) {
     ev.respondWith(
-      caches.match(req).then((hit) => {
-        const net = fetch(req)
-          .then((res) => {
+      fetch(req)
+        .then((res) => {
+          if (res && res.ok) {
             const copy = res.clone();
             caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
-            return res;
-          })
-          .catch(() => hit);
-        return hit || net;
-      }),
+          }
+          return res;
+        })
+        .catch(() => caches.match(req).then((r) => r || Response.error())),
     );
   }
 });

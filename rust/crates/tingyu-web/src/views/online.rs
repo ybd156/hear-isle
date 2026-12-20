@@ -1127,6 +1127,17 @@ pub fn Online() -> impl IntoView {
             };
             match hash_q {
                 Some(term) if !term.is_empty() => {
+                    // 深链消费完立刻把地址栏还原成 `#/online`：否则 `?q=` 一直留在 hash 里，
+                    // 刷新 / 再次进入 / 切走再回来都会重新自动填入同一个词并自动搜索
+                    // （用户反馈「老是会自动填入同花顺」）。hash 路由下 replaceState 不触发
+                    // hashchange，也不影响下面 kw/tab 的已设置状态。
+                    if let Ok(history) = crate::util::win().history() {
+                        let _ = history.replace_state_with_url(
+                            &wasm_bindgen::JsValue::NULL,
+                            "",
+                            Some("#/online"),
+                        );
+                    }
                     if kw.get_untracked() == term {
                         return;
                     }
@@ -1780,6 +1791,9 @@ pub fn Online() -> impl IntoView {
                     <Icon name="i-search" />
                     <input
                         type="search"
+                        autocomplete="off"
+                        autocapitalize="off"
+                        spellcheck="false"
                         aria-label=move || match tab.get() {
                             "pls" => "搜索在线歌单",
                             "user" => "搜索在线用户",

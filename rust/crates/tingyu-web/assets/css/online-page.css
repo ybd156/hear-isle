@@ -15,23 +15,34 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
 }
 
+/* 输入容器：40px 高、圆角与页面卡片一致（--r-md）；外层负责底色 / 边框 / 焦点环 */
 .oas .oas-inputwrap {
   flex: 1 1 280px;
+  min-width: 0;
   display: flex;
   align-items: center;
-  gap: 8px;
-  height: 34px;
-  padding: 0 10px;
-  border: 1px solid var(--line-strong);
-  border-radius: var(--r-sm);
+  gap: 10px;
+  height: 40px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-sunken);
+  transition: border-color var(--dur-2) var(--ease), box-shadow var(--dur-2) var(--ease),
+    background-color var(--dur-2) var(--ease);
+}
+
+.oas .oas-inputwrap:hover {
+  border-color: var(--line-strong);
   background: var(--surface-raised);
 }
 
 .oas .oas-inputwrap:focus-within {
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px var(--accent-ring);
+  background: var(--surface-raised);
+  box-shadow: 0 0 0 3px var(--accent-wash);
 }
 
 .oas .oas-inputwrap > svg {
@@ -39,31 +50,95 @@
   height: 16px;
   flex: 0 0 auto;
   color: var(--content-secondary);
+  transition: color var(--dur-2) var(--ease);
 }
 
-.oas .oas-inputwrap input {
+.oas .oas-inputwrap:focus-within > svg {
+  color: var(--accent);
+}
+
+/* 内层 input 纯打字：权重压过 workbench.css（后加载）的通用 `.ty-shell input:not(...)`
+   规则（含 :focus 的 2px outline），彻底去掉内层边框与焦点描边，避免双层框。 */
+.ty-shell .oas .oas-inputwrap input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]),
+.ty-shell .oas .oas-inputwrap input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]):focus,
+.ty-shell .oas .oas-inputwrap input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]):focus-visible {
   flex: 1 1 auto;
   min-width: 0;
   height: 100%;
+  min-height: 0;
   padding: 0;
   border: 0;
-  outline: 0;
+  border-radius: 0;
   background: transparent;
   color: var(--content);
+  caret-color: var(--accent);
   font: inherit;
-  font-size: 13.5px;
+  font-size: 14px;
+  line-height: 1;
+  outline: none;
+  outline-offset: 0;
+  box-shadow: none;
+  -webkit-appearance: none;
+  appearance: none;
 }
 
 .oas .oas-inputwrap input::placeholder {
   color: var(--content-secondary);
-  opacity: 0.8;
+  opacity: 0.82;
 }
 
+/* type=search 原生清除按钮：统一成细线 × */
+.oas .oas-inputwrap input::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.oas .oas-inputwrap input::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-right: 0;
+  background: currentColor;
+  color: var(--content-secondary);
+  opacity: 0.7;
+  cursor: pointer;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4.5 4.5l7 7M11.5 4.5l-7 7' stroke='%23000' stroke-width='1.4' stroke-linecap='round'/%3E%3C/svg%3E") center / 12px 12px no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4.5 4.5l7 7M11.5 4.5l-7 7' stroke='%23000' stroke-width='1.4' stroke-linecap='round'/%3E%3C/svg%3E") center / 12px 12px no-repeat;
+}
+
+.oas .oas-inputwrap input::-webkit-search-cancel-button:hover {
+  opacity: 1;
+  color: var(--content);
+}
+
+/* 「搜索」按钮与输入容器同高成组 */
 .oas .ty-btn.oas-go {
-  height: 34px;
-  min-width: 86px;
-  padding: 0 14px;
+  flex: 0 0 auto;
+  height: 40px;
+  min-height: 40px;
+  min-width: 92px;
+  padding: 0 16px;
   justify-content: center;
+  gap: 6px;
+  border-radius: var(--r-md);
+}
+
+.oas .ty-btn.oas-go .ico {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 15px;
+}
+
+/* 窄屏：输入容器独占一行，按钮换行占满，不横向溢出 */
+@media (max-width: 640px) {
+  .oas .oas-inputwrap {
+    flex: 1 1 100%;
+  }
+
+  .oas .ty-btn.oas-go {
+    flex: 1 1 auto;
+  }
 }
 
 .oas .oas-live {

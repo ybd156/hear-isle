@@ -5,6 +5,7 @@ use leptos::task::spawn_local;
 
 use crate::api::{self, BackupItem, CacheStats, RootItem, TrashItem};
 use crate::components::icons::Icon;
+use crate::logic::settings as settings_logic;
 use crate::state::store;
 use crate::views::{Empty, ErrLine, Spinner};
 
@@ -313,6 +314,29 @@ pub fn Storage() -> impl IntoView {
                         <Icon name="i-sparkle" />
                         "强制重扫"
                     </button>
+                </div>
+            </section>
+
+            <section class="ty-card">
+                <h2>"歌曲库显示"</h2>
+                <div class="ty-field">
+                    <label for="st-charts-in-library">"歌曲库收录榜单曲目"</label>
+                    <input id="st-charts-in-library"
+                        type="checkbox"
+                        prop:checked=move || s.settings.get().charts_in_library
+                        on:change=move |ev| {
+                            let on = event_target_checked(&ev);
+                            settings_logic::save_keyed_msg(
+                                s,
+                                "chartsInLibrary",
+                                serde_json::json!({ "chartsInLibrary": on }),
+                                "已保存，即时生效",
+                            );
+                        }
+                    />
+                    <p class="hint">
+                        "开启后，打开过的在线榜单曲目会出现在网页端歌曲库里；关闭后榜单照常展示和播放，只是不再写进歌曲库。飞牛音乐 App 的歌曲库由「设置 → 飞牛」中的对应开关单独控制。"
+                    </p>
                 </div>
             </section>
 

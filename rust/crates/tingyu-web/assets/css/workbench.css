@@ -313,7 +313,8 @@
     display: none;
 }
 
-/* 搜索框 */
+/* 搜索框：外层胶囊负责底色 / 边框 / 焦点环，内层 input 只负责打字（零边框零 outline）。
+   高度 34px、柔和胶囊圆角；hover 抬底色，focus 换 accent 边框 + 柔和外环。 */
 .ty-shell .ty-search {
     display: flex;
     align-items: center;
@@ -322,20 +323,21 @@
     width: 280px;
     min-width: 0;
     max-width: 100%;
-    height: 30px;
-    min-height: 30px;
-    padding: 0 10px;
+    height: 34px;
+    min-height: 34px;
+    padding: 0 10px 0 12px;
     border: 1px solid var(--line);
-    border-radius: var(--r-sm);
-    background: var(--surface-raised);
+    border-radius: var(--r-pill);
+    background: var(--surface-sunken);
     box-shadow: none;
     color: var(--content-secondary);
-    transition: border-color var(--dur-1) var(--ease), box-shadow var(--dur-1) var(--ease),
-        background-color var(--dur-1) var(--ease);
+    transition: border-color var(--dur-2) var(--ease), box-shadow var(--dur-2) var(--ease),
+        background-color var(--dur-2) var(--ease);
 }
 
 .ty-shell .ty-search:hover {
     border-color: var(--line-strong);
+    background: var(--surface-raised);
 }
 
 .ty-shell .ty-search:focus-within {
@@ -349,7 +351,7 @@
     height: 15px;
     flex: 0 0 15px;
     color: var(--content-secondary);
-    transition: color var(--dur-1) var(--ease);
+    transition: color var(--dur-2) var(--ease);
 }
 
 .ty-shell .ty-search:focus-within .ico {
@@ -359,33 +361,24 @@
 .ty-shell .ty-search input {
     flex: 1 1 auto;
     min-width: 0;
-    height: 26px;
-    min-height: 26px;
+    height: 100%;
+    min-height: 0;
     padding: 0;
     border: 0;
     border-radius: 0;
     background: transparent;
     box-shadow: none;
     color: var(--content);
+    caret-color: var(--accent);
     font-family: var(--font-ui);
     font-size: 13px;
-    line-height: 26px;
+    line-height: 1;
     -webkit-appearance: none;
     appearance: none;
 }
 
-/* 内层 input 只负责打字：焦点环由外层 .ty-search:focus-within 统一画，
-   压过 components.css 的 `input:not(...):focus { outline: 2px solid accent }`，
-   否则框里会再套一圈矩形描边（看起来像双层边框）。 */
-.ty-shell .ty-search input:focus,
-.ty-shell .ty-search input:focus-visible,
-.ty-shell .ty-search input:not([type="range"]):not([type="checkbox"]):focus,
-.ty-shell .ty-search input:not([type="range"]):not([type="checkbox"]):focus-visible {
-    border: 0;
-    outline: none;
-    outline-offset: 0;
-    box-shadow: none;
-}
+/* 内层 input 的边框 / outline 清零放在第 4 节通用输入规则之后（同权重、更靠后），
+   否则 `.ty-shell input:not(...)` 会给框里再套一层边框 + 焦点 outline（双层框）。 */
 
 .ty-shell .ty-search input::placeholder {
     color: var(--content-secondary);
@@ -856,6 +849,28 @@
     border-color: var(--accent);
     box-shadow: none;
     outline: 2px solid var(--accent-ring);
+    outline-offset: 0;
+}
+
+/* 搜索框内层 input 只负责打字：用与上面通用规则相同的权重并放在其后，
+   把边框 / 内边距 / outline / box-shadow 全部清掉，焦点环只由外层容器画
+   （彻底消除输入框里再套一层框的「双层框」）。 */
+.ty-shell .ty-search input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]),
+.ty-shell .ty-search input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]):focus,
+.ty-shell .ty-search input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]):focus-visible {
+    height: 100%;
+    min-height: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    color: var(--content);
+    caret-color: var(--accent);
+    font-family: var(--font-ui);
+    font-size: 13px;
+    line-height: 1;
+    box-shadow: none;
+    outline: none;
     outline-offset: 0;
 }
 
@@ -2963,17 +2978,29 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
     flex: 0 1 280px;
     width: 280px;
     max-width: 280px;
-    height: 28px;
-    min-height: 28px;
-    padding: 0 8px;
+    height: 34px;
+    min-height: 34px;
+    padding: 0 12px;
     margin: 0;
 }
 
 .ty-shell .ty-top .ty-search input {
-    height: 24px;
-    min-height: 24px;
+    height: 100%;
+    min-height: 0;
     font-size: 13px;
-    line-height: 24px;
+    line-height: 1;
+}
+
+/* 窄屏顶栏搜索框：让出固定 280px，吃掉面包屑与用户区之间的剩余宽度（不溢出）。 */
+@media (max-width: 640px) {
+    .ty-shell .ty-top .ty-search {
+        flex: 1 1 auto;
+        width: auto;
+        max-width: none;
+        height: 32px;
+        min-height: 32px;
+        padding: 0 8px 0 10px;
+    }
 }
 
 .ty-shell .ty-top-right {
