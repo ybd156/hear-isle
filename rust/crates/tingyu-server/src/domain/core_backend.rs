@@ -909,6 +909,28 @@ impl CoreBackend {
             return Err("缺少榜单 id".to_string());
         }
         let fresh = wants_fresh(req);
+        // 目录榜单统一走榜单真取数（与 `/api/online/charts` 同源同缓存），
+        // 不再先绕歌单接口：否则列表 count 与详情曲目数会来自两条不同路径
+        // （如网易云热歌榜列表 100、详情 200）。
+        let norm = tingyu_sources::normalize_source(source).unwrap_or(source);
+        if let Some(c) = charts::find(norm, id) {
+            let d = chart_data::get(&self.core.ctx, norm, id, fresh).await;
+            if d.items.is_empty() {
+                let why = d
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "榜单接口没取到曲目".to_string());
+                return Err(format!("取不到这个榜单的曲目：{why}"));
+            }
+            return Ok(json!({
+                "name": c.name,
+                "cover": chart_cover(&d),
+                "source": source,
+                "id": id,
+                "items": chart_items(&d),
+                "note": "",
+            }));
+        }
         // 先走歌单接口（老路径）；它取不到（如 QQ 榜单没有可播歌单、或源站
         // 限流）或返回空曲目时，退回榜单真取数，并注明这次用了哪条路。
         let mut note = String::new();
@@ -1078,6 +1100,20 @@ impl CoreBackend {
             tingyu_core::online::PLAYLIST_TRACKS_MAX_LIMIT,
         );
         let offset = req_offset(req, "offset");
+        // 目录榜单与列表同源：直接对 chart_data 的完整曲目做分页，
+        // 保证 `/api/online/charts` 的 count、`/api/online/chart` 的 items 与本接口
+        // 的 total / 实际可翻页曲目数完全一致。
+        if let Some(c) = charts::find(&source, &id) {
+            let fresh = wants_fresh(req);
+            let d = chart_data::get(&self.core.ctx, &source, &id, fresh).await;
+            if d.items.is_empty() {
+                let why = d
+                    .error
+                    .unwrap_or_else(|| "榜单接口没取到曲目".to_string());
+                return Err(format!("取不到这个榜单的曲目：{why}"));
+            }
+            return Ok(chart_playlist_page(c, &source, &id, &d, limit, offset));
+        }
         let page =
             tingyu_core::online::playlist_tracks_page(&self.core, &source, &id, limit, offset)
                 .await
@@ -1381,16 +1417,16 @@ impl CoreBackend {
             source.trim().to_ascii_lowercase()
         };
         let budget = Budget::new(Duration::from_secs(20));
-        let text = self
+        let got = self
             .core
             .resolver
-            .lyric(&key, name, singer, &budget)
+            .lyric_full(&key, name, singer, &budget)
             .await
             .map_err(|e| e.to_string())?;
-        let has_lyric = !text.trim().is_empty();
+        let has_lyric = !got.lyric.trim().is_empty();
         Ok(json!({
-            "lyric": text,
-            "trans": "",
+            "lyric": got.lyric,
+            "trans": got.trans,
             "source": key,
             "name": name,
             "singer": singer,
@@ -3696,7 +3732,21 @@ fn search_sources() -> Vec<&'static str> {
 /// `count` 是**本次真实取到的曲目数**（不是 0），`cover` 取源站榜单封面，
 /// `tracks` 给前 3 首做首屏预览；`error` 只在这次没取到时出现。
 fn chart_value(c: &charts::Chart, d: &chart_data::ChartData) -> Value {
-    let cover = if d.cover.trim().is_empty() {
+    json!({
+        "source": c.source,
+        "id": c.id,
+        "name": c.name,
+        "kind": c.kind.as_str(),
+        "cover": chart_cover(d),
+        "count": d.items.len(),
+        "tracks": chart_items(d).into_iter().take(3).collect::<Vec<_>>(),
+        "error": d.error.clone().unwrap_or_default(),
+    })
+}
+
+/// 榜单封面：优先 `ChartData.cover`，空则取第一首有封面的曲目。
+fn chart_cover(d: &chart_data::ChartData) -> String {
+    if d.cover.trim().is_empty() {
         d.items
             .iter()
             .map(|t| t.cover.trim())
@@ -3705,40 +3755,57 @@ fn chart_value(c: &charts::Chart, d: &chart_data::ChartData) -> Value {
             .to_string()
     } else {
         d.cover.clone()
-    };
+    }
+}
+
+/// 榜单里的一首曲目 → 前端 `OnlineItem`。
+fn chart_item_value(t: &chart_data::ChartItem) -> Value {
     json!({
-        "source": c.source,
-        "id": c.id,
-        "name": c.name,
-        "kind": c.kind.as_str(),
-        "cover": cover,
-        "count": d.items.len(),
-        "tracks": chart_items(d).into_iter().take(3).collect::<Vec<_>>(),
-        "error": d.error.clone().unwrap_or_default(),
+        "source": t.source,
+        "id": t.id,
+        "token": "",
+        "name": t.name,
+        "singer": t.singer,
+        "album": t.album,
+        "cover": t.cover,
+        "ext": "",
+        "duration": t.duration,
+        "duration_s": t.duration as f64,
+        "quality": "",
+        "songmid": "",
     })
 }
 
 /// 榜单曲目 → 前端 `OnlineItem`（与 [`playlist_tracks`] 同一形状，少 `token` 之外一致）。
 fn chart_items(d: &chart_data::ChartData) -> Vec<Value> {
-    d.items
-        .iter()
-        .map(|t| {
-            json!({
-                "source": t.source,
-                "id": t.id,
-                "token": "",
-                "name": t.name,
-                "singer": t.singer,
-                "album": t.album,
-                "cover": t.cover,
-                "ext": "",
-                "duration": t.duration,
-                "duration_s": t.duration as f64,
-                "quality": "",
-                "songmid": "",
-            })
-        })
-        .collect()
+    d.items.iter().map(chart_item_value).collect()
+}
+
+/// 目录榜单的分页页体（形状同 `tingyu_sources::PlaylistTracksPage`）。
+fn chart_playlist_page(
+    c: &charts::Chart,
+    source: &str,
+    id: &str,
+    d: &chart_data::ChartData,
+    limit: usize,
+    offset: usize,
+) -> Value {
+    let limit = limit.clamp(1, tingyu_core::online::PLAYLIST_TRACKS_MAX_LIMIT);
+    let total = d.items.len();
+    let start = offset.min(total);
+    let end = start.saturating_add(limit).min(total);
+    let items: Vec<Value> = d.items[start..end].iter().map(chart_item_value).collect();
+    json!({
+        "source": source,
+        "id": id,
+        "name": c.name,
+        "cover": chart_cover(d),
+        "items": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": end < total,
+    })
 }
 
 /// 歌单曲目 → 前端 `OnlineItem`（与 `playlist_body` 同一形状）。
@@ -5260,6 +5327,52 @@ mod tests_charts {
         }
         assert_eq!(items[0]["duration"], json!(269));
         assert_eq!(items[0]["duration_s"], json!(269.0));
+    }
+
+    #[test]
+    fn catalog_chart_page_total_matches_list_count_and_paginates() {
+        let c = catalog_chart("wy", "3778678");
+        let mut d = chart_data::ChartData {
+            source: "wy".to_string(),
+            id: "3778678".to_string(),
+            name: "热歌榜".to_string(),
+            cover: "https://p1.music.126.net/cover.jpg".to_string(),
+            ..Default::default()
+        };
+        for i in 1..=200 {
+            d.items.push(chart_data::ChartItem {
+                source: "wy".to_string(),
+                id: format!("{i}"),
+                name: format!("歌{i}"),
+                singer: "歌手".to_string(),
+                album: "专辑".to_string(),
+                cover: String::new(),
+                duration: 200,
+                rank: i,
+            });
+        }
+        // 列表卡片 count 与详情页 total 必须同数（主诉：列表 100 / 详情 200）。
+        assert_eq!(chart_value(c, &d)["count"], json!(200));
+
+        let p0 = chart_playlist_page(c, "wy", "3778678", &d, 50, 0);
+        assert_eq!(p0["name"], json!(c.name));
+        assert_eq!(p0["total"], json!(200));
+        assert_eq!(p0["items"].as_array().unwrap().len(), 50);
+        assert_eq!(p0["items"][0]["id"], json!("1"));
+        assert_eq!(p0["items"][0]["duration"], json!(200));
+        assert_eq!(p0["has_more"], json!(true));
+
+        let p3 = chart_playlist_page(c, "wy", "3778678", &d, 50, 150);
+        assert_eq!(p3["total"], json!(200));
+        assert_eq!(p3["items"].as_array().unwrap().len(), 50);
+        assert_eq!(p3["items"][0]["id"], json!("151"));
+        assert_eq!(p3["has_more"], json!(false));
+
+        // 越界页：total 不变、空页、无更多，不会出现「显示 2036 首却翻不到」。
+        let p9 = chart_playlist_page(c, "wy", "3778678", &d, 50, 999);
+        assert_eq!(p9["total"], json!(200));
+        assert_eq!(p9["items"].as_array().unwrap().len(), 0);
+        assert_eq!(p9["has_more"], json!(false));
     }
 }
 

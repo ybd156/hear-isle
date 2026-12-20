@@ -318,29 +318,34 @@ pub async fn lyric(
     // 取词总预算：按 id 精确取词与按歌名兜底共用这一份额度（`lyric_by_id`
     // 内部在剩余预算内回退），避免上游慢时把前端拖到几十秒。
     let budget = tingyu_core::online::Budget::new(std::time::Duration::from_secs(12));
-    let text = if song_id.is_empty() {
+    let got = if song_id.is_empty() {
         core.resolver
-            .lyric(&source, &name, &singer, &budget)
+            .lyric_full(&source, &name, &singer, &budget)
             .await
     } else {
         core.resolver
-            .lyric_by_id(&source, &song_id, &name, &singer, &budget)
+            .lyric_full_by_id(&source, &song_id, &name, &singer, &budget)
             .await
     }
     .map_err(lyric_err)?;
-    if text.trim().is_empty() {
+    if got.lyric.trim().is_empty() {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "该版本没有歌词".to_string(),
         ));
     }
-    Ok(ok(json!({
-        "lyric": text,
-        // 源层歌词接口目前只给原文；译文由前端按需再查，这里留空占位。
-        "trans": "",
+    Ok(ok(lyric_body(&got.lyric, &got.trans, &source)))
+}
+
+/// `/api/online/lyric` 的响应体：保留 `lyric`/`trans`/`source`/`has_lyric`。
+/// `trans` 为源返回的翻译 LRC（没有翻译时为空串）。
+fn lyric_body(lyric: &str, trans: &str, source: &str) -> Value {
+    json!({
+        "lyric": lyric,
+        "trans": trans,
         "source": source,
-        "has_lyric": true,
-    })))
+        "has_lyric": !lyric.trim().is_empty(),
+    })
 }
 
 /// 取词错误映射：超时用 504 + 可操作文案；「源没有歌词能力 / 查不到词」
@@ -3065,6 +3070,123 @@ mod tests {
         let got = clip_url(&long);
         assert!(got.ends_with('…'), "超长要截断并加省略号");
         assert_eq!(got.chars().count(), 121, "120 字符 + 省略号");
+    }
+
+    /// 源返回的翻译要原样透传到 `/api/online/lyric` 的 `trans` 字段，
+    /// 同时保留 `lyric`/`source`/`has_lyric` 兼容字段。
+    #[tokio::test]
+    async fn online_lyric_returns_trans_from_source() {
+        use tingyu_sources::{
+            BoxFut, Ctx, LyricText, Registry, ResolveRequest, Result as SrcResult, Song, Source,
+            SourceError,
+        };
+
+        struct FakeTransSource;
+        impl Source for FakeTransSource {
+            fn key(&self) -> &'static str {
+                tingyu_sources::KEY_WY
+            }
+            fn label(&self) -> &'static str {
+                "假翻译源"
+            }
+            fn search<'a>(
+                &'a self,
+                _ctx: &'a Ctx,
+                _keyword: &'a str,
+                _limit: usize,
+            ) -> BoxFut<'a, SrcResult<Vec<Song>>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn resolve<'a>(
+                &'a self,
+                _ctx: &'a Ctx,
+                _req: ResolveRequest<'a>,
+            ) -> BoxFut<'a, SrcResult<Song>> {
+                Box::pin(async { Err(SourceError::unsupported("fake resolve")) })
+            }
+            fn lyric_full<'a>(
+                &'a self,
+                _ctx: &'a Ctx,
+                _name: &'a str,
+                _singer: &'a str,
+            ) -> BoxFut<'a, SrcResult<LyricText>> {
+                Box::pin(async {
+                    Ok(LyricText {
+                        lyric: "[00:01.00]안녕하세요".to_string(),
+                        trans: "[00:01.00]你好".to_string(),
+                    })
+                })
+            }
+            fn lyric_by_id_full<'a>(
+                &'a self,
+                _ctx: &'a Ctx,
+                _id: &'a str,
+            ) -> BoxFut<'a, SrcResult<LyricText>> {
+                Box::pin(async {
+                    Ok(LyricText {
+                        lyric: "[00:01.00]안녕하세요".to_string(),
+                        trans: "[00:01.00]你好".to_string(),
+                    })
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tingyu-online-lyric-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(4)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时数据目录");
+        let mut cfg = crate::config::Config::default();
+        cfg.data_dir = dir.clone();
+        cfg.admin_name = "admin".to_string();
+        cfg.admin_pass = "admin12345".to_string();
+        let mut st = crate::state::AppState::boot(cfg).await.expect("boot 应成功");
+        let mut core = tingyu_core::online::Online::new(
+            tingyu_core::online::OnlineConfig::default().with_data_dir(dir.join("online-test")),
+        )
+        .await
+        .expect("在线体系初始化应成功");
+        let ctx = core.ctx.clone();
+        let src: std::sync::Arc<dyn Source> = std::sync::Arc::new(FakeTransSource);
+        core.resolver = std::sync::Arc::new(tingyu_core::online::Resolver::new(
+            ctx,
+            std::sync::Arc::new(Registry::with_sources(vec![src])),
+        ));
+        st.core_online = Some(std::sync::Arc::new(core));
+        st.put_token("tk-lyric-trans", "admin", 0);
+        let st = std::sync::Arc::new(st);
+
+        let mut q = HashMap::new();
+        q.insert("source".to_string(), "wy".to_string());
+        q.insert("name".to_string(), "测试".to_string());
+        q.insert("id".to_string(), "42".to_string());
+        q.insert("token".to_string(), "tk-lyric-trans".to_string());
+        let resp = lyric(State(st.clone()), HeaderMap::new(), Method::GET, Query(q))
+            .await
+            .expect("取词应成功");
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .expect("读响应体");
+        let v: Value = serde_json::from_slice(&bytes).expect("响应应为 JSON");
+        assert_eq!(v["data"]["lyric"], "[00:01.00]안녕하세요", "{v}");
+        assert_eq!(v["data"]["trans"], "[00:01.00]你好", "{v}");
+        assert_eq!(v["data"]["source"], "wy", "{v}");
+        assert_eq!(v["data"]["has_lyric"], true, "{v}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lyric_body_keeps_legacy_fields_with_trans() {
+        let v = lyric_body("[00:01.00]원문", "[00:01.00]译文", "wy");
+        assert_eq!(v["lyric"], "[00:01.00]원문");
+        assert_eq!(v["trans"], "[00:01.00]译文");
+        assert_eq!(v["source"], "wy");
+        assert_eq!(v["has_lyric"], true);
+        let empty = lyric_body("", "", "wy");
+        assert_eq!(empty["trans"], "");
+        assert_eq!(empty["has_lyric"], false);
     }
 
 }

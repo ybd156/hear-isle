@@ -43,6 +43,11 @@ const KG_ALBUM_BUDGET: Duration = Duration::from_millis(2500);
 const KG_ALBUM_MAX: usize = 24;
 
 pub const NETEASE_DETAIL_API: &str = "https://music.163.com/api/v6/playlist/detail";
+/// 网易云歌曲详情接口：`v6/playlist/detail` 只内联前 100 首，
+/// 其余曲目要按 `playlist.trackIds` 批量补（单批最多 100 个 id）。
+pub const NETEASE_SONG_DETAIL_API: &str = "https://music.163.com/api/song/detail";
+/// 单批 `song/detail` 的 id 数（与 `netease.rs::SONG_DETAIL_BATCH` 一致）。
+pub const NETEASE_SONG_DETAIL_BATCH: usize = 100;
 pub const NETEASE_REFERER: &str = "https://music.163.com/";
 /// 网易云榜单接口缺这三个 cookie 会回空 `tracks`（Go 原样照抄）。
 pub const NETEASE_CHART_COOKIE: &str = "appver=8.9.70; os=pc; NMTID=00O1234567890abcdef";
@@ -306,14 +311,135 @@ async fn fetch_netease(ctx: &Ctx, id: &str) -> ChartData {
             }
         }
     };
-    match body {
-        Ok(v) => parse_netease(&v, id),
-        Err(e) => ChartData {
+    let v = match body {
+        Ok(v) => v,
+        Err(e) => {
+            return ChartData {
             source: "wy".to_string(),
             id: id.to_string(),
             error: Some(format!("榜单返回不是 JSON：{e}")),
             ..Default::default()
-        },
+            }
+        }
+    };
+    let mut out = parse_netease(&v, id);
+    // `v6/playlist/detail` 的 `tracks` 只给前 100 首；完整体在 `trackIds`，
+    // 缺的按 `song/detail` 补齐，榜单曲目数才与源站一致（如热歌榜 200 首）。
+    let have: HashSet<String> = out.items.iter().map(|t| t.id.clone()).collect();
+    let missing = netease_missing_ids(&v, &have);
+    if missing.is_empty() {
+        return out;
+    }
+    let mut extra = Vec::new();
+    for chunk in missing.chunks(NETEASE_SONG_DETAIL_BATCH) {
+        let api = format!(
+            "{NETEASE_SONG_DETAIL_API}?ids={}",
+            netease_ids_json(chunk)
+        );
+        let resp = ctx
+            .http
+            .get(&api)
+            .header(reqwest::header::USER_AGENT, PREVIEW_UA)
+            .header(reqwest::header::REFERER, NETEASE_REFERER)
+            .header(reqwest::header::COOKIE, NETEASE_CHART_COOKIE)
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await;
+        let Ok(resp) = resp else { continue };
+        let Ok(detail) = resp.json::<Value>().await else { continue };
+        extra.extend(parse_netease_song_detail(&detail, &out.cover));
+    }
+    merge_netease_items(&v, &mut out, extra);
+    out
+}
+
+/// 网易云 `trackIds` 里还没出现在 `have` 中的歌曲 id（保持原顺序、去重）。
+pub fn netease_missing_ids(v: &Value, have: &HashSet<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let Some(ids) = v
+        .get("playlist")
+        .and_then(|p| p.get("trackIds"))
+        .and_then(Value::as_array)
+    else {
+        return out;
+    };
+    for it in ids {
+        let tid = match it.get("id") {
+            Some(x) => json_id(Some(x)),
+            None => json_id(Some(it)),
+        };
+        if tid.is_empty() || have.contains(&tid) || !seen.insert(tid.clone()) {
+            continue;
+        }
+        out.push(tid);
+    }
+    out
+}
+
+/// 解析 `song/detail` 响应的 `songs[]`（补齐缺的曲目用）。
+pub fn parse_netease_song_detail(v: &Value, fallback_cover: &str) -> Vec<ChartItem> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    if let Some(songs) = v.get("songs").and_then(Value::as_array) {
+        for s in songs {
+            let Some(item) = netease_song_item(s, fallback_cover) else {
+                continue;
+            };
+            if seen.insert(item.id.clone()) {
+                out.push(item);
+            }
+        }
+    }
+    out
+}
+
+/// 把补齐的曲目按 `playlist.trackIds` 顺序合回 `out`，并从 1 重排名次。
+pub fn merge_netease_items(v: &Value, out: &mut ChartData, extra: Vec<ChartItem>) {
+    if extra.is_empty() {
+        return;
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut by_id: HashMap<String, ChartItem> = HashMap::new();
+    for it in out.items.drain(..).chain(extra) {
+        if !by_id.contains_key(&it.id) {
+            order.push(it.id.clone());
+        }
+        by_id.insert(it.id.clone(), it);
+    }
+    let mut ordered = Vec::new();
+    let mut used = HashSet::new();
+    if let Some(ids) = v
+        .get("playlist")
+        .and_then(|p| p.get("trackIds"))
+        .and_then(Value::as_array)
+    {
+        for it in ids {
+            let tid = match it.get("id") {
+                Some(x) => json_id(Some(x)),
+                None => json_id(Some(it)),
+            };
+            if tid.is_empty() || !used.insert(tid.clone()) {
+                continue;
+            }
+            if let Some(item) = by_id.get(&tid) {
+                ordered.push(item.clone());
+            }
+        }
+    }
+    for id in &order {
+        if used.insert(id.clone()) {
+            if let Some(item) = by_id.get(id) {
+                ordered.push(item.clone());
+            }
+        }
+    }
+    for (i, item) in ordered.iter_mut().enumerate() {
+        item.rank = (i + 1) as i64;
+    }
+    out.items = ordered;
+    if !out.items.is_empty() {
+        out.error = None;
     }
 }
 
@@ -335,60 +461,93 @@ pub fn parse_netease(v: &Value, id: &str) -> ChartData {
     if out.cover.is_empty() {
         out.cover = https_cover(pl.get("coverImgUrl").and_then(Value::as_str).unwrap_or(""));
     }
-    let (mut rank, mut seen) = (0i64, HashSet::new());
+    let mut seen = HashSet::new();
     if let Some(tracks) = pl.get("tracks").and_then(Value::as_array) {
         for t in tracks {
-            let tid = json_id(t.get("id"));
-            if tid.is_empty() || !seen.insert(tid.clone()) {
+            let Some(item) = netease_song_item(t, &out.cover) else {
+                continue;
+            };
+            if !seen.insert(item.id.clone()) {
                 continue;
             }
-            let name = t.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
-            if name.is_empty() {
-                continue;
-            }
-            let singer = t
-                .get("ar")
-                .and_then(Value::as_array)
-                .map(|ars| {
-                    ars.iter()
-                        .filter_map(|a| a.get("name").and_then(Value::as_str))
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("/")
-                })
-                .unwrap_or_default();
-            let album = t
-                .get("al")
-                .and_then(|a| a.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let cover = t
-                .get("al")
-                .and_then(|a| a.get("picUrl"))
-                .and_then(Value::as_str)
-                .map(https_cover)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| out.cover.clone());
-            rank += 1;
-            out.items.push(ChartItem {
-                source: "wy".to_string(),
-                id: tid,
-                name,
-                singer,
-                album,
-                cover,
-                duration: t.get("dt").and_then(Value::as_i64).unwrap_or(0) / 1000,
-                rank,
-            });
+            out.items.push(item);
         }
+    }
+    for (i, item) in out.items.iter_mut().enumerate() {
+        item.rank = (i + 1) as i64;
     }
     if out.items.is_empty() {
         out.error = Some("榜单这次没取到曲目（接口限流或缺 cookie）".to_string());
     }
     out
+}
+
+/// 一首网易云歌曲（`tracks[]` 内联或 `song/detail` 的 `songs[]`）→ `ChartItem`。
+fn netease_song_item(t: &Value, fallback_cover: &str) -> Option<ChartItem> {
+    let tid = json_id(t.get("id"));
+    if tid.is_empty() {
+        return None;
+    }
+    let name = t
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let ar = t
+        .get("ar")
+        .or_else(|| t.get("artists"))
+        .and_then(Value::as_array);
+    let singer = ar
+        .map(|ars| {
+            ars.iter()
+                .filter_map(|a| a.get("name").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .unwrap_or_default();
+    let al = t.get("al").or_else(|| t.get("album"));
+    let album = al
+        .and_then(|a| a.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let cover = al
+        .and_then(|a| a.get("picUrl"))
+        .and_then(Value::as_str)
+        .map(https_cover)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_cover.to_string());
+    let dt_ms = t
+        .get("dt")
+        .and_then(Value::as_u64)
+        .or_else(|| t.get("duration").and_then(Value::as_u64))
+        .unwrap_or(0);
+    Some(ChartItem {
+        source: "wy".to_string(),
+        id: tid,
+        name,
+        singer,
+        album,
+        cover,
+        duration: (dt_ms / 1000) as i64,
+        rank: 0,
+    })
+}
+
+fn netease_ids_json(ids: &[String]) -> String {
+    let joined = ids
+        .iter()
+        .map(|s| format!("\"{s}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("[{joined}]")
 }
 
 // --------------------------------------------------------------------------
@@ -1136,6 +1295,47 @@ mod tests {
         assert!(d.error.unwrap().contains("没取到曲目"));
         let d = parse_netease(&json!({"code": 503}), "1");
         assert!(d.error.unwrap().contains("没有 playlist"));
+    }
+
+    #[test]
+    fn netease_track_ids_are_padded_via_song_detail_in_rank_order() {
+        // v6/playlist/detail 只内联前 1 首，trackIds 却给出全部 3 首。
+        let v = json!({
+            "playlist": {
+                "name": "热歌榜",
+                "coverImgUrl": "http://p1.music.126.net/cover.jpg",
+                "tracks": [
+                    {"id": 111, "name": "晴天", "dt": 269000, "ar": [{"name": "周杰伦"}], "al": {"name": "叶惠美"}}
+                ],
+                "trackIds": [{"id": 111}, {"id": 222}, {"id": 333}]
+            }
+        });
+        let mut d = parse_netease(&v, "3778678");
+        assert_eq!(d.items.len(), 1);
+        let have: HashSet<String> = d.items.iter().map(|t| t.id.clone()).collect();
+        let missing = netease_missing_ids(&v, &have);
+        assert_eq!(missing, vec!["222".to_string(), "333".to_string()]);
+
+        let detail = json!({
+            "songs": [
+                {"id": 333, "name": "稻香", "duration": 223000, "artists": [{"name": "周杰伦"}], "album": {"name": "魔杰座"}},
+                {"id": 222, "name": "七里香", "dt": 299000, "ar": [{"name": "周杰伦"}], "al": {"name": "七里香"}}
+            ]
+        });
+        let extra = parse_netease_song_detail(&detail, &d.cover);
+        assert_eq!(extra.len(), 2);
+        merge_netease_items(&v, &mut d, extra);
+        assert!(d.ok(), "error={:?}", d.error);
+        assert_eq!(d.items.len(), 3);
+        let ids: Vec<&str> = d.items.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["111", "222", "333"]);
+        assert_eq!(d.items[1].name, "七里香");
+        assert_eq!(d.items[1].duration, 299);
+        assert_eq!(d.items[2].name, "稻香");
+        assert_eq!(d.items[2].singer, "周杰伦");
+        assert_eq!(d.items[2].cover, d.cover);
+        let ranks: Vec<i64> = d.items.iter().map(|t| t.rank).collect();
+        assert_eq!(ranks, vec![1, 2, 3]);
     }
 
     #[test]

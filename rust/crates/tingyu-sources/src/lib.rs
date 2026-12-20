@@ -65,6 +65,13 @@ pub const KEY_TX: &str = "tx";
 pub const KEY_MG: &str = "mg";
 pub const KEY_LOCAL: &str = "local";
 
+/// 歌词 + 可选翻译（`trans` 为空表示该源没有翻译）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LyricText {
+    pub lyric: String,
+    pub trans: String,
+}
+
 /// 真正实现了的源。
 pub const SUPPORTED_KEYS: &[&str] = &[KEY_WY, KEY_KG, KEY_KW, KEY_MG];
 
@@ -902,6 +909,35 @@ pub trait Source: Send + Sync {
     /// 默认返回空串，表示该源没有按 id 取词的能力，由调用方回退到 `lyric(name, singer)`。
     fn lyric_by_id<'a>(&'a self, _ctx: &'a Ctx, _id: &'a str) -> BoxFut<'a, Result<String>> {
         Box::pin(async move { Ok(String::new()) })
+    }
+
+    /// 带翻译的歌词（按歌名 + 歌手）。默认回落到 [`Source::lyric`]，翻译为空。
+    fn lyric_full<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        name: &'a str,
+        singer: &'a str,
+    ) -> BoxFut<'a, Result<LyricText>> {
+        Box::pin(async move {
+            Ok(LyricText {
+                lyric: self.lyric(ctx, name, singer).await?,
+                trans: String::new(),
+            })
+        })
+    }
+
+    /// 带翻译的歌词（按源内 id）。默认回落到 [`Source::lyric_by_id`]，翻译为空。
+    fn lyric_by_id_full<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        id: &'a str,
+    ) -> BoxFut<'a, Result<LyricText>> {
+        Box::pin(async move {
+            Ok(LyricText {
+                lyric: self.lyric_by_id(ctx, id).await?,
+                trans: String::new(),
+            })
+        })
     }
 
     fn cover<'a>(

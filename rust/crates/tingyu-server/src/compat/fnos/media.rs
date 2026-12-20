@@ -27,7 +27,10 @@ const ONLINE_LYRIC_BUDGET: Duration = Duration::from_secs(20);
 
 /// 在线曲目取词：只对带在线源标记的曲目生效；任何失败都退化成「没有歌词」，
 /// 不影响 `lyric/list` 的正常信封响应。
-async fn online_lyric(st: &AppState, track: &tingyu_core::model::Track) -> Option<String> {
+async fn online_lyric(
+    st: &AppState,
+    track: &tingyu_core::model::Track,
+) -> Option<tingyu_core::online::LyricText> {
     let source = track.online_source.trim();
     if source.is_empty() {
         return None;
@@ -57,16 +60,16 @@ async fn online_lyric(st: &AppState, track: &tingyu_core::model::Track) -> Optio
     let budget = tingyu_core::online::Budget::new(ONLINE_LYRIC_BUDGET);
     let result = if id.is_empty() {
         // 没有源内 id：直接按歌名 + 歌手搜。
-        core.resolver.lyric(&source, &name, &singer, &budget).await
+        core.resolver.lyric_full(&source, &name, &singer, &budget).await
     } else {
-        // `Resolver::lyric_by_id` 内部已含兜底：按 id 取不到（报错或空串）会
-        // 自己回退到 `lyric(source, name, singer, budget)`。
+        // `Resolver::lyric_full_by_id` 内部已含兜底：按 id 取不到（报错或空串）会
+        // 自己回退到 `lyric_full(source, name, singer, budget)`。
         core.resolver
-            .lyric_by_id(&source, &id, &name, &singer, &budget)
+            .lyric_full_by_id(&source, &id, &name, &singer, &budget)
             .await
     };
     match result {
-        Ok(text) if !text.trim().is_empty() => Some(text),
+        Ok(got) if !got.lyric.trim().is_empty() => Some(got),
         Ok(_) => None,
         Err(e) => {
             tracing::debug!(%source, %id, error = %e, "飞牛歌词：在线取词失败，返回空歌词");
@@ -79,9 +82,10 @@ async fn online_lyric(st: &AppState, track: &tingyu_core::model::Track) -> Optio
 async fn lyric_docs(st: &AppState, track: &tingyu_core::model::Track) -> Vec<LyricDoc> {
     let mut docs = st.play.lyric_list(track).await;
     if docs.is_empty() {
-        if let Some(text) = online_lyric(st, track).await {
+        if let Some(got) = online_lyric(st, track).await {
             docs.push(LyricDoc {
-                lyric: text,
+                lyric: got.lyric,
+                trans: got.trans,
                 preferred: true,
                 source: "online".to_string(),
             });
@@ -116,7 +120,7 @@ pub async fn lyric_list(
         if preferred.is_empty() && d.preferred {
             preferred = guid.clone();
         }
-        list.push(v.lyric(&guid, &d.lyric));
+        list.push(v.lyric(&guid, &d.lyric, &d.trans));
     }
     if preferred.is_empty() && !list.is_empty() {
         preferred = list[0]

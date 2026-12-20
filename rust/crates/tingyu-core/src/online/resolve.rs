@@ -1068,8 +1068,56 @@ impl Resolver {
         })
     }
 
-    /// 取歌词：已知所播曲目的源内 id 时，先按 id 精确取（得到与这一版音频对齐的时间轴）；
+    /// 取歌词（含翻译）：已知所播曲目的源内 id 时，先按 id 精确取（得到与这一版音频对齐的时间轴）；
     /// 源没有按 id 取词能力或取不到时，再按歌名 + 歌手搜索兜底。
+    pub async fn lyric_full_by_id(
+        &self,
+        source: &str,
+        id: &str,
+        name: &str,
+        singer: &str,
+        budget: &Budget,
+    ) -> OnlineResult<tingyu_sources::LyricText> {
+        let id = id.trim();
+        if !id.is_empty() {
+            if let Some(src) = self.registry.get(source) {
+                let label = format!("lyric:{source}:id");
+                // 子预算与父预算共享 deadline / 取消旗标，最多再花 `LYRIC_ID_PHASE_CAP`：
+                // 按 id 查词慢或挂起时，剩余时间仍够按歌名兜底一次。
+                let id_budget = budget.shrink(LYRIC_ID_PHASE_CAP);
+                if let Ok(got) =
+                    within_budget(&id_budget, &label, src.lyric_by_id_full(&self.ctx, id)).await
+                {
+                    if !got.lyric.trim().is_empty() {
+                        return Ok(got);
+                    }
+                }
+            }
+        }
+        self.lyric_full(source, name, singer, budget).await
+    }
+
+    /// 取歌词（含翻译）：按源走，失败由调用方决定要不要换源。
+    pub async fn lyric_full(
+        &self,
+        source: &str,
+        name: &str,
+        singer: &str,
+        budget: &Budget,
+    ) -> OnlineResult<tingyu_sources::LyricText> {
+        let src = self
+            .registry
+            .get(source)
+            .ok_or_else(|| OnlineError::not_found(format!("未知在线音源：{source}")))?;
+        let label = format!("lyric:{source}");
+        let got = within_budget(budget, &label, src.lyric_full(&self.ctx, name, singer)).await?;
+        if got.lyric.trim().is_empty() {
+            return Err(OnlineError::not_found("该版本没有歌词"));
+        }
+        Ok(got)
+    }
+
+    /// 取歌词（仅原文）：已知所播曲目的源内 id 时先按 id 精确取，否则按歌名 + 歌手兜底。
     pub async fn lyric_by_id(
         &self,
         source: &str,
@@ -1078,26 +1126,13 @@ impl Resolver {
         singer: &str,
         budget: &Budget,
     ) -> OnlineResult<String> {
-        let id = id.trim();
-        if !id.is_empty() {
-            if let Some(src) = self.registry.get(source) {
-                let label = format!("lyric:{source}:id");
-                // 子预算与父预算共享 deadline / 取消旗标，最多再花 `LYRIC_ID_PHASE_CAP`：
-                // 按 id 查词慢或挂起时，剩余时间仍够按歌名兜底一次。
-                let id_budget = budget.shrink(LYRIC_ID_PHASE_CAP);
-                if let Ok(text) =
-                    within_budget(&id_budget, &label, src.lyric_by_id(&self.ctx, id)).await
-                {
-                    if !text.trim().is_empty() {
-                        return Ok(text);
-                    }
-                }
-            }
-        }
-        self.lyric(source, name, singer, budget).await
+        Ok(self
+            .lyric_full_by_id(source, id, name, singer, budget)
+            .await?
+            .lyric)
     }
 
-    /// 取歌词：按源走，失败由调用方决定要不要换源。
+    /// 取歌词（仅原文）：按源走，失败由调用方决定要不要换源。
     pub async fn lyric(
         &self,
         source: &str,
@@ -1105,16 +1140,10 @@ impl Resolver {
         singer: &str,
         budget: &Budget,
     ) -> OnlineResult<String> {
-        let src = self
-            .registry
-            .get(source)
-            .ok_or_else(|| OnlineError::not_found(format!("未知在线音源：{source}")))?;
-        let label = format!("lyric:{source}");
-        let text = within_budget(budget, &label, src.lyric(&self.ctx, name, singer)).await?;
-        if text.trim().is_empty() {
-            return Err(OnlineError::not_found("该版本没有歌词"));
-        }
-        Ok(text)
+        Ok(self
+            .lyric_full(source, name, singer, budget)
+            .await?
+            .lyric)
     }
 }
 

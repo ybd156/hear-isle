@@ -21,6 +21,17 @@ pub const PICK_CAP: usize = 100;
 pub const OFFSET_STEP: f64 = 0.5;
 /// 最多 ±10s：再大就不是「校准」而是对错歌词了。
 pub const OFFSET_LIMIT: f64 = 10.0;
+/// 手动歌词速度倍率（按曲目保存）：JSON map `{ track_id: 倍率 }`。
+/// `ty_user_` 前缀让退出登录 / 换账号时 `clear_user_storage` 一并清掉。
+pub const RATE_KEY: &str = "ty_user_lyric_rate_v1";
+pub const RATE_CAP: usize = 500;
+pub const RATE_DEFAULT: f64 = 1.0;
+/// 倍率范围 0.5~2.0：再大就不是「校准快慢」而是另一首歌了。
+pub const RATE_MIN: f64 = 0.5;
+pub const RATE_MAX: f64 = 2.0;
+pub const RATE_STEP: f64 = 0.01;
+/// 双语歌词对齐容差：翻译行与主歌词行时间戳相差 ≤ 0.3s 视为同一句。
+pub const TRANS_TOLERANCE: f64 = 0.3;
 /// 自适应时间轴缩放的触发阈值：歌词末时间戳与歌曲时长偏差超过 8% 才缩放。
 /// 低于此值视为正常尾奏留白，保持原时间轴（避免把正常歌曲越修越偏）。
 pub const SCALE_TOLERANCE: f64 = 0.08;
@@ -219,6 +230,74 @@ pub fn reset_offset(s: Store) {
     tick(s);
 }
 
+// ------------------------------------------------------------ 歌词速度倍率
+
+/// 把任意输入编码成可持久化 / 可直接参与计算的倍率：
+/// 非有限值回落到 1.0；clamp 到 [RATE_MIN, RATE_MAX]；按 0.01 四舍五入。
+pub fn encode_rate(v: f64) -> f64 {
+    if !v.is_finite() {
+        return RATE_DEFAULT;
+    }
+    let v = v.clamp(RATE_MIN, RATE_MAX);
+    let rounded = (v * 100.0).round() / 100.0;
+    rounded.clamp(RATE_MIN, RATE_MAX)
+}
+
+/// 从按曲目保存的值解码倍率：缺省 / 非有限值回退 1.0，其余走 `encode_rate`。
+pub fn decode_rate(saved: Option<f64>) -> f64 {
+    match saved {
+        Some(v) if v.is_finite() => encode_rate(v),
+        _ => RATE_DEFAULT,
+    }
+}
+
+/// 某曲目的歌词速度倍率：按曲目保存的值优先，没有记录则 1.0。
+pub fn rate_for(id: &str) -> f64 {
+    let saved = if id.trim().is_empty() {
+        None
+    } else {
+        crate::util::ls_get(RATE_KEY).and_then(|raw| map_get_f64(&raw, id))
+    };
+    decode_rate(saved)
+}
+
+/// 实际生效的时间轴缩放 = 自动缩放（`lyric_scale_for`） × 手动倍率。
+/// 自动缩放非法时按 1.0 处理；倍率统一走 `encode_rate` 保证范围与精度。
+pub fn effective_scale(auto: f64, rate: f64) -> f64 {
+    let auto = if auto.is_finite() && auto > 0.0 {
+        auto
+    } else {
+        1.0
+    };
+    auto * encode_rate(rate)
+}
+
+/// 把某个曲目的倍率写进按曲目 map（id 为空则跳过）。
+fn save_rate_for(id: &str, v: f64) {
+    if id.trim().is_empty() {
+        return;
+    }
+    let cur = crate::util::ls_get(RATE_KEY).unwrap_or_default();
+    crate::util::ls_set(RATE_KEY, &map_put_f64_capped(&cur, id, v, RATE_CAP));
+}
+
+/// 调整手动倍率（步进 0.01）并立刻重算高亮与滚动位置。
+pub fn set_rate(s: Store, delta: f64) {
+    let v = encode_rate(s.lyric_rate.get_untracked() + delta);
+    s.lyric_rate.set(v);
+    save_rate_for(&s.lyric_for.get_untracked(), v);
+    s.lyric_idx.set(-2);
+    tick(s);
+}
+
+/// 把当前曲目的手动倍率重置为 1.00x。
+pub fn reset_rate(s: Store) {
+    s.lyric_rate.set(RATE_DEFAULT);
+    save_rate_for(&s.lyric_for.get_untracked(), RATE_DEFAULT);
+    s.lyric_idx.set(-2);
+    tick(s);
+}
+
 /// 歌词时间轴跨度（最后一条时间戳，秒）。
 pub fn timeline_end(lines: &[(f64, String)]) -> f64 {
     lines
@@ -389,7 +468,10 @@ pub fn lyric_pos(playhead: f64, scale: f64, offset: f64) -> f64 {
 /// 点某一行 = 把播放头挪到这一行**真正响起**的时刻（要抵消偏移）。
 pub fn seek_line(s: Store, t: f64) {
     let lines = s.lyric_lines.get_untracked();
-    let scale = lyric_scale_for(&current_speed_text(s), s.dur.get_untracked(), &lines);
+    let scale = effective_scale(
+        lyric_scale_for(&current_speed_text(s), s.dur.get_untracked(), &lines),
+        s.lyric_rate.get_untracked(),
+    );
     let at = ((t - s.lyric_offset.get_untracked()) / scale).max(0.0);
     crate::player::seek(s, at);
 }
@@ -406,6 +488,8 @@ struct LyricResp {
     translated: String,
     #[serde(default)]
     tlyric: String,
+    #[serde(default)]
+    trans: String,
 }
 
 fn parse_ts(tag: &str) -> Option<f64> {
@@ -479,6 +563,49 @@ pub(crate) fn pick_online_lyric(v: &serde_json::Value) -> String {
     pick("lrc")
 }
 
+/// 从 `/api/online/lyric` 的响应里挑出翻译歌词文本（`trans` 优先，兼容其它键名）。
+pub(crate) fn pick_online_trans(v: &serde_json::Value) -> String {
+    ["trans", "tlyric", "translated"]
+        .into_iter()
+        .map(|k| {
+            v.get(k)
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        })
+        .find(|s| !s.is_empty())
+        .unwrap_or_default()
+}
+
+/// 翻译歌词原文 → 按时间升序的 `(秒, 翻译)`；空文本直接返回空表。
+fn parse_trans(raw: &str) -> Vec<(f64, String)> {
+    if raw.trim().is_empty() {
+        Vec::new()
+    } else {
+        parse_lrc(raw)
+    }
+}
+
+/// 双语对齐（纯函数）：给主歌词时间戳 `t` 找最近的翻译行，
+/// 要求同一时间戳或相差 ≤ `TRANS_TOLERANCE`；没有命中返回 `None`。
+pub fn trans_at(trans: &[(f64, String)], t: f64) -> Option<String> {
+    if !t.is_finite() || trans.is_empty() {
+        return None;
+    }
+    let mut best: Option<(f64, &str)> = None;
+    for (tt, text) in trans {
+        if !tt.is_finite() || text.trim().is_empty() {
+            continue;
+        }
+        let d = (tt - t).abs();
+        if d <= TRANS_TOLERANCE && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+            best = Some((d, text.as_str()));
+        }
+    }
+    best.map(|(_, s)| s.to_string())
+}
+
 /// 在线曲目歌词地址（纯函数便于单测）：有 token 就带上，Cookie 丢了也能取。
 /// `id` 是曲目在源内的歌曲 id：带上它服务端就能按 id 精确取这一版的歌词
 /// （例如「燕无歇 (DJ版)」不会拿到原版歌词导致时间轴对不上）。
@@ -513,6 +640,10 @@ pub fn load(s: Store, track: &crate::api::Track) {
     let id = track.id.clone();
     // 先恢复该曲目自己的偏移；没有记录则用全局默认。
     s.lyric_offset.set(offset_for(&id));
+    // 再恢复该曲目自己的手动速度倍率（没有记录为 1.00x）。
+    s.lyric_rate.set(rate_for(&id));
+    // 上一首的翻译歌词不应跟着新歌词显示。
+    s.lyric_trans.set(Vec::new());
     // 优先使用该曲目保存的手动歌词：同步直接落地，不再发网络请求。
     if !id.trim().is_empty() {
         if let Some(raw) = crate::util::ls_get(PICK_KEY).and_then(|m| map_get_str(&m, &id)) {
@@ -541,15 +672,21 @@ pub fn load(s: Store, track: &crate::api::Track) {
     s.lyric_manual.set(false);
     leptos::task::spawn_local(async move {
         let mut raw = String::new();
+        let mut trans_raw = String::new();
         if online {
             let token = api::token();
             let path = online_lyric_path(&src, &oid, &name, &singer, token.as_deref());
             if let Ok(v) = api::get::<serde_json::Value>(&path).await {
                 raw = pick_online_lyric(&v);
+                trans_raw = pick_online_trans(&v);
             }
         } else {
             let path = format!("/api/lyric/{}", crate::util::enc(&id));
             if let Ok(r) = api::get_json::<LyricResp>(&path).await {
+                trans_raw = [r.trans, r.tlyric.clone(), r.translated.clone()]
+                    .into_iter()
+                    .find(|x| !x.trim().is_empty())
+                    .unwrap_or_default();
                 raw = [r.lyric, r.lrc, r.text]
                     .into_iter()
                     .find(|x| !x.trim().is_empty())
@@ -574,6 +711,7 @@ pub fn load(s: Store, track: &crate::api::Track) {
         };
         s.lyric_plain.set(plain);
         s.lyric_lines.set(lines);
+        s.lyric_trans.set(parse_trans(&trans_raw));
         s.lyric_idx.set(-1);
     });
 }
@@ -605,8 +743,10 @@ pub fn reload_online(
         let token = api::token();
         let path = online_lyric_path(&src, &oid, &nm, &sg, token.as_deref());
         let mut raw = String::new();
+        let mut trans_raw = String::new();
         if let Ok(v) = api::get::<serde_json::Value>(&path).await {
             raw = pick_online_lyric(&v);
+            trans_raw = pick_online_trans(&v);
         }
         if raw.trim().is_empty()
             || s.lyric_for.get_untracked() != tid
@@ -622,6 +762,7 @@ pub fn reload_online(
         };
         s.lyric_plain.set(plain);
         s.lyric_lines.set(lines);
+        s.lyric_trans.set(parse_trans(&trans_raw));
         s.lyric_idx.set(-1);
         s.lyric_manual.set(false);
     });
@@ -646,6 +787,8 @@ pub fn apply_online_lyric(s: Store, track_id: &str, raw: &str) -> bool {
     s.lyric_manual.set(true);
     s.lyric_plain.set(plain);
     s.lyric_lines.set(lines);
+    // 手动换词整体替换歌词，手上没有对应的翻译文本，清掉旧翻译避免错配。
+    s.lyric_trans.set(Vec::new());
     s.lyric_idx.set(-2);
     // 记住这次手动选择：下次播放同一首时 load 直接用它。
     let cur = crate::util::ls_get(PICK_KEY).unwrap_or_default();
@@ -660,7 +803,10 @@ pub fn tick(s: Store) {
     if lines.is_empty() {
         return;
     }
-    let scale = lyric_scale_for(&current_speed_text(s), s.dur.get_untracked(), &lines);
+    let scale = effective_scale(
+        lyric_scale_for(&current_speed_text(s), s.dur.get_untracked(), &lines),
+        s.lyric_rate.get_untracked(),
+    );
     let pos = lyric_pos(
         s.pos.get_untracked() + 0.18,
         scale,
@@ -958,5 +1104,152 @@ mod tests {
         assert_eq!(offset_or_default(None, -50.0), -OFFSET_LIMIT);
         assert_eq!(offset_or_default(Some(f64::NAN), 2.0), 2.0);
         assert_eq!(offset_or_default(None, f64::INFINITY), 0.0);
+    }
+
+    // ------------------------------------------------ 歌词速度倍率（快慢速）
+
+    #[test]
+    fn rate_key_is_user_scoped() {
+        assert_eq!(RATE_KEY, "ty_user_lyric_rate_v1");
+        assert!(RATE_KEY.starts_with("ty_user_"));
+        assert!(crate::util::is_user_scoped_ls_key(RATE_KEY));
+        assert_ne!(RATE_KEY, PICK_KEY);
+        assert_ne!(RATE_KEY, OFFSET_MAP_KEY);
+    }
+
+    #[test]
+    fn rate_encode_decode_clamps_and_rounds() {
+        // 原速与正常范围
+        assert_eq!(encode_rate(RATE_DEFAULT), 1.0);
+        assert_eq!(encode_rate(0.8), 0.8);
+        assert_eq!(encode_rate(1.25), 1.25);
+        // 范围 clamp 到 0.5~2.0
+        assert_eq!(encode_rate(0.1), RATE_MIN);
+        assert_eq!(encode_rate(RATE_MIN - 0.01), RATE_MIN);
+        assert_eq!(encode_rate(9.0), RATE_MAX);
+        assert_eq!(encode_rate(RATE_MAX + 0.01), RATE_MAX);
+        // 步进 0.01 四舍五入
+        assert_eq!(encode_rate(1.004), 1.0);
+        assert_eq!(encode_rate(1.006), 1.01);
+        assert_eq!(encode_rate(0.994), 0.99);
+        // 非有限值回落 1.0
+        assert_eq!(encode_rate(f64::NAN), 1.0);
+        assert_eq!(encode_rate(f64::INFINITY), 1.0);
+        assert_eq!(encode_rate(f64::NEG_INFINITY), 1.0);
+        // decode：None / 非法 → 1.0，有值 → 同 encode
+        assert_eq!(decode_rate(None), 1.0);
+        assert_eq!(decode_rate(Some(f64::NAN)), 1.0);
+        assert_eq!(decode_rate(Some(0.75)), 0.75);
+        assert_eq!(decode_rate(Some(5.0)), RATE_MAX);
+        assert_eq!(decode_rate(Some(-1.0)), RATE_MIN);
+        assert_eq!(RATE_STEP, 0.01);
+    }
+
+    #[test]
+    fn effective_scale_multiplies_auto_by_rate() {
+        assert_eq!(effective_scale(1.0, 1.0), 1.0);
+        assert!((effective_scale(1.282, 0.8) - 1.282 * 0.8).abs() < 1e-9);
+        assert!((effective_scale(1.0, 1.25) - 1.25).abs() < 1e-9);
+        // 自动缩放非法按 1.0；倍率一律走 encode_rate
+        assert_eq!(effective_scale(f64::NAN, 1.0), 1.0);
+        assert_eq!(effective_scale(0.0, 1.25), 1.25);
+        assert_eq!(effective_scale(-2.0, 0.75), 0.75);
+        assert_eq!(effective_scale(1.0, 99.0), RATE_MAX);
+        assert_eq!(effective_scale(1.0, f64::NAN), 1.0);
+    }
+
+    #[test]
+    fn rate_map_roundtrip_missing_invalid_and_cap() {
+        let mut m = map_put_f64_capped("", "t1", 0.8, RATE_CAP);
+        assert_eq!(map_get_f64(&m, "t1"), Some(0.8));
+        m = map_put_f64_capped(&m, "t1", 1.25, RATE_CAP);
+        assert_eq!(map_get_f64(&m, "t1"), Some(1.25));
+        assert_eq!(map_get_f64(&m, "missing"), None);
+        // 非法 JSON 容错：读取 None，写入重建合法 map
+        for bad in ["", "oops", "{", "[]", "null"] {
+            assert_eq!(map_get_f64(bad, "t1"), None);
+            let rebuilt = map_put_f64_capped(bad, "t1", 1.5, RATE_CAP);
+            assert_eq!(map_get_f64(&rebuilt, "t1"), Some(1.5));
+        }
+        // 非数值类型不误读
+        assert_eq!(map_get_f64(r#"{"t1":"0.8","t2":true}"#, "t1"), None);
+        assert_eq!(map_get_f64(r#"{"t1":"0.8","t2":true}"#, "t2"), None);
+        // 超过容量淘汰最早插入
+        let mut capped = String::new();
+        for i in 0..RATE_CAP + 2 {
+            capped = map_put_f64_capped(&capped, &format!("k{i}"), 1.0, RATE_CAP);
+        }
+        assert_eq!(map_get_f64(&capped, "k0"), None);
+        assert_eq!(map_get_f64(&capped, "k1"), None);
+        assert_eq!(map_get_f64(&capped, "k2"), Some(1.0));
+        assert_eq!(map_get_f64(&capped, &format!("k{}", RATE_CAP + 1)), Some(1.0));
+    }
+
+    #[test]
+    fn rate_scales_position_and_seek_inverse() {
+        // 最终缩放 = 自动缩放 × 手动倍率；点行 seek 是 tick 的逆运算
+        let auto = 1.25;
+        let rate = 0.8;
+        let scale = effective_scale(auto, rate);
+        assert!((scale - 1.0).abs() < 1e-9);
+        let off = 1.5;
+        let t = 42.0;
+        let playhead = (t - off) / scale;
+        assert!((lyric_pos(playhead, scale, off) - t).abs() < 1e-9);
+        // 倍率 > 1 时歌词更快：相同播放头映射到更靠后的歌词位置
+        let fast = lyric_pos(10.0, effective_scale(1.0, 1.5), 0.0);
+        let slow = lyric_pos(10.0, effective_scale(1.0, 0.5), 0.0);
+        assert!((fast - 15.0).abs() < 1e-9);
+        assert!((slow - 5.0).abs() < 1e-9);
+    }
+
+    // ------------------------------------------------ 双语歌词
+
+    #[test]
+    fn picks_online_trans_from_supported_keys() {
+        let v = json!({"lyric": "[00:01.00]晴天", "trans": "[00:01.00]Sunny"});
+        assert_eq!(pick_online_trans(&v), "[00:01.00]Sunny");
+        // trans 为空时兼容 tlyric / translated
+        let v = json!({"trans": "", "tlyric": "[00:01.00]T", "translated": "[00:01.00]X"});
+        assert_eq!(pick_online_trans(&v), "[00:01.00]T");
+        let v = json!({"translated": "[00:01.00]X"});
+        assert_eq!(pick_online_trans(&v), "[00:01.00]X");
+        assert_eq!(pick_online_trans(&json!({"lyric": "x"})), "");
+        assert_eq!(pick_online_trans(&json!({"trans": "   "})), "");
+        // 翻译不抢占主歌词：主歌词为空时旧逻辑仍兜底 trans（保持兼容）
+        let v = json!({"lyric": "", "trans": "[00:01.00]Sunny"});
+        assert_eq!(pick_online_lyric(&v), "[00:01.00]Sunny");
+    }
+
+    #[test]
+    fn parses_trans_lrc_and_aligns_within_tolerance() {
+        let trans = parse_trans("[00:01.00]Sunny\n[00:05.00]Little yellow flower\n");
+        assert_eq!(trans.len(), 2);
+        assert_eq!(trans[0], (1.0, "Sunny".to_string()));
+        // 同一时间戳
+        assert_eq!(trans_at(&trans, 1.0).as_deref(), Some("Sunny"));
+        // 最近且在 ±0.3s 内
+        assert_eq!(trans_at(&trans, 1.25).as_deref(), Some("Sunny"));
+        assert_eq!(trans_at(&trans, 4.75).as_deref(), Some("Little yellow flower"));
+        assert_eq!(trans_at(&trans, 5.3).as_deref(), Some("Little yellow flower"));
+        // 超出 ±0.3s → 不显示
+        assert_eq!(trans_at(&trans, 1.31), None);
+        assert_eq!(trans_at(&trans, 5.31), None);
+        assert_eq!(trans_at(&trans, 3.0), None);
+        // 多条都在容差内时取最近的一条
+        let dense = vec![
+            (1.0, "near".to_string()),
+            (1.2, "nearer".to_string()),
+            (1.3, "" .to_string()),
+        ];
+        assert_eq!(trans_at(&dense, 1.19).as_deref(), Some("nearer"));
+        // 空翻译 / 空文本 / 非有限时间不 panic、不命中
+        assert_eq!(trans_at(&[], 1.0), None);
+        assert_eq!(trans_at(&trans, f64::NAN), None);
+        let blank = vec![(1.0, "   ".to_string()), (f64::NAN, "x".to_string())];
+        assert_eq!(trans_at(&blank, 1.0), None);
+        // 空文本解析为空表
+        assert!(parse_trans("").is_empty());
+        assert!(parse_trans("   \n ").is_empty());
     }
 }

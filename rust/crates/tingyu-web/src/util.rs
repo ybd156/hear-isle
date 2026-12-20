@@ -631,6 +631,9 @@ pub struct TrackSwap {
     pub duration: i64,
     pub format: String,
     pub cover: String,
+    /// 被替换的原曲展示信息（提示「已从《原曲 - 歌手》替换」用）。
+    pub orig_title: String,
+    pub orig_artist: String,
 }
 
 /// 保序的有序 map：serde_json 默认的 `Map` 是 BTreeMap（按键排序），
@@ -739,6 +742,155 @@ pub fn swap_map_remove(raw: &str, orig_id: &str) -> String {
     swap_encode(&entries)
 }
 
+/// 替换映射的身份键：在线曲目按「规范源短码:在线 id」归一，本地/缺字段回落到 t.id。
+/// 这样从「搜相似」播放的 `online:wy:123` 与从歌单/曲库进入的 fnOS guid
+/// 只要指向同一在线曲目，就命中同一条映射。
+pub fn swap_key(t: &crate::api::Track) -> String {
+    let src = crate::source::canonical_key(&t.online_source);
+    let oid = t.online_id.trim();
+    if !src.is_empty() && !oid.is_empty() {
+        format!("{src}:{oid}")
+    } else {
+        t.id.trim().to_string()
+    }
+}
+
+/// 查找候选键（按优先级、去重）：新身份键 → 旧 `online:source:id` 键 → t.id。
+/// 后两者兼容 t3 及更早写入的数据（当时按原曲 id 存档）。
+pub fn swap_lookup_keys(t: &crate::api::Track) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut push = |k: String| {
+        let k = k.trim().to_string();
+        if !k.is_empty() && !keys.contains(&k) {
+            keys.push(k);
+        }
+    };
+    let raw_src = t.online_source.trim().to_ascii_lowercase();
+    let src = crate::source::canonical_key(&t.online_source);
+    let oid = t.online_id.trim();
+    if !src.is_empty() && !oid.is_empty() {
+        push(format!("{src}:{oid}"));
+        push(format!("online:{src}:{oid}"));
+        if !raw_src.is_empty() && raw_src != src {
+            push(format!("online:{raw_src}:{oid}"));
+        }
+    }
+    push(t.id.clone());
+    keys
+}
+
+/// 纯字符串查表（曲目版）：先按在线身份键查，再兼容旧键。
+pub fn swap_lookup_track_in(raw: &str, t: &crate::api::Track) -> Option<TrackSwap> {
+    for key in swap_lookup_keys(t) {
+        if let Some(s) = swap_map_get(raw, &key) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// 查当前曲目命中的替换版本（用于展示「已从《原曲》替换」与恢复原曲）。
+pub fn swap_lookup_track(t: &crate::api::Track) -> Option<TrackSwap> {
+    let raw = ls_get(TRACK_SWAP_KEY)?;
+    swap_lookup_track_in(&raw, t)
+}
+
+fn swap_entry_for_repl(
+    repl: &crate::api::Track,
+    orig_title: &str,
+    orig_artist: &str,
+) -> Option<TrackSwap> {
+    let src = repl.online_source.trim();
+    let oid = repl.online_id.trim();
+    if !is_online_track(repl) || src.is_empty() || oid.is_empty() {
+        return None;
+    }
+    Some(TrackSwap {
+        source: src.to_string(),
+        id: oid.to_string(),
+        title: repl.title.clone(),
+        artist: repl.artist.clone(),
+        album: repl.album.clone(),
+        duration: repl.duration,
+        format: repl.format.clone(),
+        cover: repl.online_cover.clone(),
+        orig_title: orig_title.to_string(),
+        orig_artist: orig_artist.to_string(),
+    })
+}
+
+/// 纯字符串保存（曲目版）：按 `swap_key(orig)` 写入，记录原曲 title/artist，
+/// 并清理同一首曲目的旧键（旧 id 键 / 旧 `online:source:id` 键）。
+/// 未通过校验（orig 身份为空 / repl 非线上曲目或缺 online_source/id）返回 None。
+pub fn swap_save_track_in(
+    raw: &str,
+    orig: &crate::api::Track,
+    repl: &crate::api::Track,
+    cap: usize,
+) -> Option<String> {
+    let key = swap_key(orig);
+    if key.is_empty() {
+        return None;
+    }
+    // 同一原曲再替换一次：沿用旧映射里记下的原曲名/歌手，避免把已替换的展示名当原曲。
+    let old = swap_map_get(raw, &key);
+    let prev_title = old
+        .as_ref()
+        .map(|s| s.orig_title.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let prev_artist = old
+        .as_ref()
+        .map(|s| s.orig_artist.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let orig_title = prev_title.unwrap_or_else(|| orig.title.clone());
+    let orig_artist = prev_artist.unwrap_or_else(|| orig.artist.clone());
+    let entry = swap_entry_for_repl(repl, &orig_title, &orig_artist)?;
+    let mut next = swap_map_put(raw, &key, &entry, cap);
+    for k in swap_lookup_keys(orig) {
+        if k != key {
+            next = swap_map_remove(&next, &k);
+        }
+    }
+    Some(next)
+}
+
+/// 记住「原曲身份 → 替换版本」。orig 应传队列里的**原始曲目**（不要先 swap_apply）。
+pub fn swap_save_track(orig: &crate::api::Track, repl: &crate::api::Track) -> bool {
+    let raw = ls_get(TRACK_SWAP_KEY).unwrap_or_default();
+    let Some(next) = swap_save_track_in(&raw, orig, repl, TRACK_SWAP_CAP) else {
+        return false;
+    };
+    ls_set(TRACK_SWAP_KEY, &next);
+    match ls_get(TRACK_SWAP_KEY) {
+        Some(saved) => saved == next,
+        None => false,
+    }
+}
+
+/// 纯字符串删除（曲目版）：同时清掉该曲目的新身份键与所有旧兼容键。
+pub fn swap_forget_track_in(raw: &str, t: &crate::api::Track) -> String {
+    let keys = swap_lookup_keys(t);
+    let mut entries = swap_decode(raw);
+    entries.retain(|(k, _)| !keys.iter().any(|x| x == k));
+    swap_encode(&entries)
+}
+
+/// 「恢复原曲」：忘掉当前曲目的替换映射（新键 + 旧兼容键都删）。
+/// 传队列里的原始曲目（`Store::current_raw()`）。
+pub fn swap_forget_track(t: &crate::api::Track) {
+    let Some(raw) = ls_get(TRACK_SWAP_KEY) else {
+        return;
+    };
+    let next = swap_forget_track_in(&raw, t);
+    if swap_decode(&next).is_empty() {
+        ls_del(TRACK_SWAP_KEY);
+    } else {
+        ls_set(TRACK_SWAP_KEY, &next);
+    }
+}
+
 /// 记住「原曲 id → 替换版本」。仅当 repl 是线上曲目且 online_source/online_id 非空时保存。
 pub fn swap_save(orig_id: &str, repl: &crate::api::Track) -> bool {
     let orig = orig_id.trim();
@@ -759,6 +911,8 @@ pub fn swap_save(orig_id: &str, repl: &crate::api::Track) -> bool {
         duration: repl.duration,
         format: repl.format.clone(),
         cover: repl.online_cover.clone(),
+        orig_title: String::new(),
+        orig_artist: String::new(),
     };
     let raw = ls_get(TRACK_SWAP_KEY).unwrap_or_default();
     let next = swap_map_put(&raw, orig, &entry, TRACK_SWAP_CAP);
@@ -797,7 +951,7 @@ pub fn swap_apply(t: &mut crate::api::Track) {
     if !is_online_track(t) {
         return;
     }
-    if let Some(s) = swap_lookup(&t.id) {
+    if let Some(s) = swap_lookup_track(t) {
         swap_apply_fields(t, &s);
     }
 }
@@ -832,7 +986,162 @@ mod swap_tests {
             duration: 240,
             format: "mp3".to_string(),
             cover: "https://example.test/c.jpg".to_string(),
+            orig_title: "原曲".to_string(),
+            orig_artist: "原唱".to_string(),
         }
+    }
+
+    fn online_track(id: &str, source: &str, online_id: &str, title: &str) -> Track {
+        Track {
+            id: id.to_string(),
+            title: title.to_string(),
+            artist: "原唱".to_string(),
+            online_source: source.to_string(),
+            online_id: online_id.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn repl_track(source: &str, online_id: &str, title: &str) -> Track {
+        Track {
+            id: format!("online:{source}:{online_id}"),
+            title: title.to_string(),
+            artist: "换版歌手".to_string(),
+            album: "换版专辑".to_string(),
+            duration: 240,
+            format: "mp3".to_string(),
+            online_source: source.to_string(),
+            online_id: online_id.to_string(),
+            online_cover: "https://example.test/c.jpg".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn swap_key_normalizes_online_identity() {
+        let a = online_track("on-guid", "netease", "123", "原曲");
+        let b = online_track("online:wy:123", "wy", "123", "原曲");
+        let c = online_track("x", "WY", "123", "原曲");
+        assert_eq!(swap_key(&a), "wy:123");
+        assert_eq!(swap_key(&b), "wy:123");
+        assert_eq!(swap_key(&c), "wy:123");
+        // 本地曲目没有在线身份 → 回落 t.id
+        let local = Track {
+            id: "local-1".to_string(),
+            path: "/music/a.flac".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(swap_key(&local), "local-1");
+    }
+
+    #[test]
+    fn playlist_guid_track_hits_mapping_saved_from_search_track() {
+        // 搜相似入口：id=online:wy:123，online_source=netease
+        let orig_search = online_track("online:netease:123", "netease", "123", "原曲");
+        let repl = repl_track("kw", "200", "换版");
+        let raw = swap_save_track_in(
+            "",
+            &orig_search,
+            &repl,
+            TRACK_SWAP_CAP,
+        )
+        .expect("应保存成功");
+        // 歌单/曲库入口：id 是 fnOS guid，但 online_source/id 指向同一首
+        let from_playlist = online_track("on-guid-abc", "wy", "123", "原曲");
+        let hit = swap_lookup_track_in(&raw, &from_playlist).expect("歌单入口应命中");
+        assert_eq!(hit.source, "kw");
+        assert_eq!(hit.id, "200");
+        assert_eq!(hit.orig_title, "原曲");
+        assert_eq!(hit.orig_artist, "原唱");
+        // 旧 `online:source:id` 键已清理，只留新身份键
+        let keys: Vec<String> = swap_decode(&raw).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, vec!["wy:123"]);
+        // 应用替换后 id 保持歌单 guid 不变
+        let mut applied = from_playlist.clone();
+        swap_apply_fields(&mut applied, &hit);
+        assert_eq!(applied.id, "on-guid-abc");
+        assert_eq!(applied.online_source, "kw");
+        assert_eq!(applied.online_id, "200");
+        assert_eq!(applied.title, "换版");
+    }
+
+    #[test]
+    fn legacy_keys_still_work() {
+        // 旧数据：按 t3 的曲目 id 存
+        let legacy_id = "online:wy:123";
+        let raw_legacy_id = swap_map_put(
+            "",
+            legacy_id,
+            &entry("200", "换版"),
+            TRACK_SWAP_CAP,
+        );
+        let search_track = online_track("online:wy:123", "wy", "123", "原曲");
+        assert!(swap_lookup_track_in(&raw_legacy_id, &search_track).is_some());
+        // 歌单 guid 条目
+        let raw_guid = swap_map_put("", "on-guid-1", &entry("200", "换版"), TRACK_SWAP_CAP);
+        let playlist_track = online_track("on-guid-1", "wy", "123", "原曲");
+        assert!(swap_lookup_track_in(&raw_guid, &playlist_track).is_some());
+        // 旧数据按 `online:wy:123` 存，歌单 guid 进口也能靠在线身份兼容命中
+        let raw_online_key = swap_map_put(
+            "",
+            "online:wy:123",
+            &entry("200", "换版"),
+            TRACK_SWAP_CAP,
+        );
+        assert!(swap_lookup_track_in(&raw_online_key, &playlist_track).is_some());
+    }
+
+    #[test]
+    fn save_track_preserves_orig_fields_and_replaces_cleanly() {
+        let mut orig = online_track("on-guid-2", "netease", "123", "晴天");
+        orig.artist = "周杰伦".to_string();
+        let repl1 = repl_track("kw", "200", "晴天 翻唱");
+        let raw = swap_save_track_in("", &orig, &repl1, TRACK_SWAP_CAP).unwrap();
+        let hit = swap_lookup_track_in(&raw, &orig).unwrap();
+        assert_eq!(hit.orig_title, "晴天");
+        assert_eq!(hit.orig_artist, "周杰伦");
+        // 再替换一次（即使调用方误传了已替换的曲目字段，旧 orig 字段仍保留）
+        let repl2 = repl_track("tx", "300", "晴天 另一版");
+        let raw2 = swap_save_track_in(&raw, &orig, &repl2, TRACK_SWAP_CAP).unwrap();
+        let hit2 = swap_lookup_track_in(&raw2, &orig).unwrap();
+        assert_eq!(hit2.source, "tx");
+        assert_eq!(hit2.id, "300");
+        assert_eq!(hit2.orig_title, "晴天");
+        assert_eq!(hit2.orig_artist, "周杰伦");
+        assert_eq!(swap_decode(&raw2).len(), 1);
+    }
+
+    #[test]
+    fn save_rejects_invalid_replacement_and_empty_orig() {
+        let orig = online_track("on-guid-3", "wy", "123", "原曲");
+        let local_repl = Track {
+            id: "local".to_string(),
+            path: "/a.flac".to_string(),
+            title: "本地".to_string(),
+            ..Default::default()
+        };
+        assert!(swap_save_track_in("", &orig, &local_repl, TRACK_SWAP_CAP).is_none());
+        let mut empty_orig = orig.clone();
+        empty_orig.online_source = String::new();
+        empty_orig.online_id = String::new();
+        empty_orig.id = String::new();
+        let repl = repl_track("kw", "200", "换版");
+        assert!(swap_save_track_in("", &empty_orig, &repl, TRACK_SWAP_CAP).is_none());
+    }
+
+    #[test]
+    fn forget_track_removes_new_and_legacy_keys() {
+        let orig = online_track("on-guid-4", "wy", "123", "原曲");
+        let repl = repl_track("kw", "200", "换版");
+        let raw = swap_save_track_in("", &orig, &repl, TRACK_SWAP_CAP).unwrap();
+        let raw = swap_map_put(&raw, "on-guid-4", &entry("200", "换版"), TRACK_SWAP_CAP);
+        let raw = swap_map_put(&raw, "online:wy:123", &entry("200", "换版"), TRACK_SWAP_CAP);
+        let raw = swap_map_put(&raw, "other", &entry("999", "别的"), TRACK_SWAP_CAP);
+        let after = swap_forget_track_in(&raw, &orig);
+        assert!(swap_lookup_track_in(&after, &orig).is_none());
+        assert!(swap_map_get(&after, "other").is_some());
+        let keys: Vec<String> = swap_decode(&after).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, vec!["other"]);
     }
 
     #[test]

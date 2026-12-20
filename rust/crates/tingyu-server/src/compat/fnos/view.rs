@@ -374,11 +374,12 @@ impl<'a> View<'a> {
         })
     }
 
-    /// Lyric：`{guid,content,isLRC,offset}`。
-    pub fn lyric(&self, guid: &str, content: &str) -> Value {
+    /// Lyric：`{guid,content,trans,isLRC,offset}`。
+    pub fn lyric(&self, guid: &str, content: &str, trans: &str) -> Value {
         json!({
             "guid": guid,
             "content": content,
+            "trans": trans,
             "isLRC": content.contains('[') && content.contains(']'),
             "offset": 0,
         })

@@ -181,10 +181,14 @@ pub struct Store {
     pub lyrics_open: RwSignal<bool>,
     pub queue_open: RwSignal<bool>,
     pub lyric_lines: RwSignal<Vec<(f64, String)>>,
+    /// 翻译歌词行（双语显示）：与 `lyric_lines` 同时间轴，按时间对齐后渲染在主文下方。
+    pub lyric_trans: RwSignal<Vec<(f64, String)>>,
     pub lyric_idx: RwSignal<i32>,
     pub lyric_for: RwSignal<String>,
     /// 歌词偏移（秒）：正值 = 歌词提前。全局共用，存 `localStorage`。
     pub lyric_offset: RwSignal<f64>,
+    /// 当前曲目的手动歌词速度倍率（0.5~2.0，默认 1.0）：最终缩放 = 自动缩放 × 倍率。
+    pub lyric_rate: RwSignal<f64>,
     /// 没有时间轴时的兜底纯文本（解析失败不退化成「没有歌词」）。
     pub lyric_plain: RwSignal<String>,
     /// 当前曲目是否用了手动换词（歌词搜索面板「用这个歌词」）。
@@ -243,9 +247,11 @@ impl Store {
             lyrics_open: RwSignal::new(false),
             queue_open: RwSignal::new(false),
             lyric_lines: RwSignal::new(Vec::new()),
+            lyric_trans: RwSignal::new(Vec::new()),
             lyric_idx: RwSignal::new(-1),
             lyric_for: RwSignal::new(String::new()),
             lyric_offset: RwSignal::new(crate::lyrics::load_offset()),
+            lyric_rate: RwSignal::new(crate::lyrics::RATE_DEFAULT),
             lyric_plain: RwSignal::new(String::new()),
             lyric_manual: RwSignal::new(false),
             autosave: RwSignal::new(true),
@@ -283,7 +289,10 @@ impl Store {
         });
     }
 
-    pub fn current(&self) -> Option<Track> {
+    /// 队列里当前曲目的原始快照（不应用替换映射）。
+    /// 保存/恢复替换映射时必须拿它：替换版的 online_source/id 已被改写，
+    /// 用它算身份键会写到替换版头上，原曲标题也会被替换版覆盖。
+    pub fn current_raw(&self) -> Option<Track> {
         // 快照读取：本方法在事件处理器/异步任务里被调用（非反应式上下文），
         // 用 get() 会触发 "read outside a reactive context" 警告。需要跟随
         // 响应式更新的消费方应显式读 queue / qindex（见 player_bar / tracklist）。
@@ -292,7 +301,11 @@ impl Store {
         if i < 0 {
             return None;
         }
-        let mut t = q.get(i as usize).cloned()?;
+        q.get(i as usize).cloned()
+    }
+
+    pub fn current(&self) -> Option<Track> {
+        let mut t = self.current_raw()?;
         // 原曲若记有「替换版本」映射，这里统一换成替换版字段（id 保持原值），
         // 让 load_current / restore_current / 歌词 / 在线信息 / media session 全都生效。
         crate::util::swap_apply(&mut t);

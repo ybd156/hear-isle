@@ -143,6 +143,53 @@ pub fn NowPage() -> impl IntoView {
             .unwrap_or_default()
     };
     let has = move || cur().is_some();
+    // 当前队列原始曲目（未应用替换映射）；保存/恢复替换映射时用于拿原曲身份与原名。
+    let cur_raw = move || {
+        let _ = (s.queue.get(), s.qindex.get());
+        s.current_raw()
+    };
+    // 当前曲目命中替换映射时：原始曲目 + 映射条目（含原曲名/歌手）。
+    let swap_info = move || {
+        let raw = cur_raw()?;
+        if !crate::util::is_online_track(&raw) {
+            return None;
+        }
+        let sw = crate::util::swap_lookup_track(&raw)?;
+        Some((raw, sw))
+    };
+    let swap_text = move || {
+        let Some((raw, sw)) = swap_info() else {
+            return String::new();
+        };
+        let title = if !sw.orig_title.trim().is_empty() {
+            sw.orig_title.trim().to_string()
+        } else if !raw.title.trim().is_empty() {
+            raw.title.trim().to_string()
+        } else {
+            "未知歌曲".to_string()
+        };
+        let artist = if !sw.orig_artist.trim().is_empty() {
+            sw.orig_artist.trim().to_string()
+        } else {
+            raw.artist.trim().to_string()
+        };
+        if artist.is_empty() {
+            format!("已从《{title}》替换")
+        } else {
+            format!("已从《{title} - {artist}》替换")
+        }
+    };
+    // 恢复原曲：删掉映射 → 重载当前曲目（原曲身份重新解析音源、歌词与在线信息）。
+    let restore_original = move |_| {
+        let Some(raw) = s.current_raw() else { return };
+        crate::util::swap_forget_track(&raw);
+        // 重置 queue 信号以触发依赖 queue/qindex 的视图（标题、提示、底栏）重算；
+        // `set` 无条件通知订阅者，即使 Vec 内容相同。
+        let q = s.queue.get_untracked();
+        s.queue.set(q);
+        crate::player::load_current(s);
+        s.toast("已恢复原曲");
+    };
 
     let cover = move || cur().map(|t| track_cover(&t)).unwrap_or_default();
     // 封面可能为空串（没封面）或 404（在线源挂了）：两种都回落占位图，
@@ -410,8 +457,9 @@ pub fn NowPage() -> impl IntoView {
         if source.is_empty() || oid.is_empty() {
             return;
         }
-        // 替换前先记下原曲，供 swap_save 记住「原曲 → 替换版本」的映射。
-        let orig = s.current();
+        // 替换前先记下原曲原始快照（不是已应用替换的 current()），
+        // 按在线身份写入「原曲 → 替换版本」映射。
+        let orig = s.current_raw();
         // 替换即换歌：关面板，避免换歌 Effect 在面板仍开着时白搜一次。
         sim_open.set(false);
         let dur = if it.duration > 0 {
@@ -433,7 +481,7 @@ pub fn NowPage() -> impl IntoView {
             ..Default::default()
         };
         if let Some(o) = orig.as_ref() {
-            crate::util::swap_save(&o.id, &t);
+            crate::util::swap_save_track(o, &t);
         }
         sim_suppress.set(true);
         if !s.replace_current(t.clone()) {
@@ -502,6 +550,7 @@ pub fn NowPage() -> impl IntoView {
     Effect::new(move |_| {
         let _ = s.lyric_lines.get();
         let _ = s.lyric_offset.get();
+        let _ = s.lyric_rate.get();
         let _ = s.pos.get();
         // 时长元数据晚到时，歌词时间轴缩放（0.8x/1.2x 变速版）要跟着重算。
         let _ = s.dur.get();
@@ -530,12 +579,15 @@ pub fn NowPage() -> impl IntoView {
     });
 
     let lines = move || {
+        // 双语：翻译行按时间戳与主歌词对齐（同时间戳或最近 ±0.3s），无翻译不渲染。
+        let trans = s.lyric_trans.get();
         s.lyric_lines
             .get()
             .into_iter()
             .enumerate()
             .map(|(i, (t, text))| {
                 let idx = i as i32;
+                let tr = lyrics::trans_at(&trans, t);
                 view! {
                     <p
                         class="wb-m-now-line"
@@ -544,7 +596,8 @@ pub fn NowPage() -> impl IntoView {
                         title="点击跳到这一句"
                         on:click=move |_| lyrics::seek_line(s, t)
                     >
-                        {text}
+                        <span class="wb-m-now-line-main">{text}</span>
+                        {tr.map(|tr| view! { <span class="wb-m-now-line-trans">{tr}</span> })}
                     </p>
                 }
             })
@@ -560,6 +613,13 @@ pub fn NowPage() -> impl IntoView {
         format!(
             "歌词偏移 {:.1} 秒（正数表示歌词提前，负数表示歌词延后）",
             s.lyric_offset.get()
+        )
+    };
+    let rate_label = move || format!("{:.2}x", s.lyric_rate.get());
+    let rate_aria = move || {
+        format!(
+            "歌词速度 {:.2} 倍（1.00 为原速，数值越大歌词越快）",
+            s.lyric_rate.get()
         )
     };
 
@@ -624,6 +684,21 @@ pub fn NowPage() -> impl IntoView {
                                 {sub}
                             </p>
                         </div>
+                        // 当前曲目用了替换版本：说明是从哪首原曲替换来的，并可一键恢复原曲
+                        <Show when=move || swap_info().is_some() fallback=|| ()>
+                            <div class="wb-m-now-swap" role="status">
+                                <span class="wb-m-now-swap-text" title=swap_text>
+                                    {swap_text}
+                                </span>
+                                <button
+                                    class="btn ghost small wb-m-now-swap-restore"
+                                    title="不再使用替换版本，恢复播放原曲"
+                                    on:click=restore_original
+                                >
+                                    <span>"恢复原曲"</span>
+                                </button>
+                            </div>
+                        </Show>
 
                         // 加载反馈：正在解析音源时显示计时 + 当前平台/曲名，不让人干等
                         <LoadingHint
@@ -700,34 +775,67 @@ pub fn NowPage() -> impl IntoView {
                             "这首歌没有歌词"
                         </div>
                         <footer class="wb-m-now-lxfoot">
-                            <span class="wb-m-now-offset-label" aria-hidden="true">
-                                "歌词偏移"
-                            </span>
-                            <div class="wb-m-now-offset-ctl">
-                                <button
-                                    class="btn ghost small"
-                                    title="歌词延后 0.5 秒"
-                                    aria-label="歌词延后 0.5 秒"
-                                    on:click=move |_| lyrics::set_offset(s, -lyrics::OFFSET_STEP)
-                                >
-                                    "−0.5s"
-                                </button>
-                                <button
-                                    class="wb-m-now-off"
-                                    title="点此把偏移归零"
-                                    aria-label=off_aria
-                                    on:click=move |_| lyrics::reset_offset(s)
-                                >
-                                    {off_label}
-                                </button>
-                                <button
-                                    class="btn ghost small"
-                                    title="歌词提前 0.5 秒"
-                                    aria-label="歌词提前 0.5 秒"
-                                    on:click=move |_| lyrics::set_offset(s, lyrics::OFFSET_STEP)
-                                >
-                                    "+0.5s"
-                                </button>
+                            <div class="wb-m-now-lxrow">
+                                <span class="wb-m-now-offset-label" aria-hidden="true">
+                                    "歌词偏移"
+                                </span>
+                                <div class="wb-m-now-offset-ctl">
+                                    <button
+                                        class="btn ghost small"
+                                        title="歌词延后 0.5 秒"
+                                        aria-label="歌词延后 0.5 秒"
+                                        on:click=move |_| lyrics::set_offset(s, -lyrics::OFFSET_STEP)
+                                    >
+                                        "−0.5s"
+                                    </button>
+                                    <button
+                                        class="wb-m-now-off"
+                                        title="点此把偏移归零"
+                                        aria-label=off_aria
+                                        on:click=move |_| lyrics::reset_offset(s)
+                                    >
+                                        {off_label}
+                                    </button>
+                                    <button
+                                        class="btn ghost small"
+                                        title="歌词提前 0.5 秒"
+                                        aria-label="歌词提前 0.5 秒"
+                                        on:click=move |_| lyrics::set_offset(s, lyrics::OFFSET_STEP)
+                                    >
+                                        "+0.5s"
+                                    </button>
+                                </div>
+                            </div>
+                            <div class="wb-m-now-lxrow">
+                                <span class="wb-m-now-offset-label" aria-hidden="true">
+                                    "歌词速度"
+                                </span>
+                                <div class="wb-m-now-offset-ctl wb-m-now-rate-ctl">
+                                    <button
+                                        class="btn ghost small"
+                                        title="歌词变慢 0.01x"
+                                        aria-label="歌词变慢 0.01 倍"
+                                        on:click=move |_| lyrics::set_rate(s, -lyrics::RATE_STEP)
+                                    >
+                                        "慢"
+                                    </button>
+                                    <button
+                                        class="wb-m-now-off"
+                                        title="点此把歌词速度重置为 1.00x"
+                                        aria-label=rate_aria
+                                        on:click=move |_| lyrics::reset_rate(s)
+                                    >
+                                        {rate_label}
+                                    </button>
+                                    <button
+                                        class="btn ghost small"
+                                        title="歌词变快 0.01x"
+                                        aria-label="歌词变快 0.01 倍"
+                                        on:click=move |_| lyrics::set_rate(s, lyrics::RATE_STEP)
+                                    >
+                                        "快"
+                                    </button>
+                                </div>
                             </div>
                         </footer>
                     </section>

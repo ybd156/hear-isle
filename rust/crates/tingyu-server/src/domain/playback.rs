@@ -407,6 +407,7 @@ impl Playback {
                 if !text.trim().is_empty() {
                     return LyricDoc {
                         lyric: text,
+                        trans: String::new(),
                         preferred: true,
                         source: "local".to_string(),
                     };
@@ -474,6 +475,9 @@ impl Playback {
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct LyricDoc {
     pub lyric: String,
+    /// 翻译 LRC（来源给出时才有，本地歌词恒为空）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub trans: String,
     #[serde(default)]
     pub preferred: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]

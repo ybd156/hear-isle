@@ -13,6 +13,21 @@ pub fn is_local(src: &str) -> bool {
     s.is_empty() || s.eq_ignore_ascii_case("local") || s.eq_ignore_ascii_case("library")
 }
 
+/// 源 key 的规范短码：用于跨入口（搜索/歌单/曲库/队列）识别同一首在线曲目。
+/// 只用于生成替换映射的身份键，不改写实际播放时传给服务端的 source。
+pub fn canonical_key(src: &str) -> String {
+    let key = src.trim().to_ascii_lowercase();
+    match key.as_str() {
+        "netease" | "wy" => "wy".to_string(),
+        "kugou" | "kg" => "kg".to_string(),
+        "migu" | "mg" => "mg".to_string(),
+        "kuwo" | "kw" => "kw".to_string(),
+        "qq" | "tencent" | "tx" => "tx".to_string(),
+        "bilibili" | "bili" => "bili".to_string(),
+        _ => key,
+    }
+}
+
 /// 源 key → 中文名。未知 key 原样返回，宁可露出 key 也不隐藏信息。
 pub fn label(src: &str) -> String {
     let raw = src.trim();
@@ -58,7 +73,19 @@ pub fn label(src: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::label;
+    use super::{canonical_key, label};
+
+    #[test]
+    fn canonical_key_normalizes_aliases() {
+        assert_eq!(canonical_key(" NetEase "), "wy");
+        assert_eq!(canonical_key("wy"), "wy");
+        assert_eq!(canonical_key("WY"), "wy");
+        assert_eq!(canonical_key("kugou"), "kg");
+        assert_eq!(canonical_key("Tencent"), "tx");
+        assert_eq!(canonical_key("bilibili"), "bili");
+        assert_eq!(canonical_key("lx_foo"), "lx_foo");
+        assert_eq!(canonical_key(""), "");
+    }
 
     #[test]
     fn known_keys_are_chinese() {

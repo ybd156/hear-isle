@@ -76,6 +76,7 @@ pub use netease_user::{
 pub use pending::{PendingRequest, Target};
 pub use resolve::{LxPolicy, PlayRequest, Playable, Resolver, RESOLVE_HARD_LIMIT};
 pub use tingyu_sources::search::SearchOptions;
+pub use tingyu_sources::LyricText;
 pub use stream::{LinkMeta, StreamClient};
 pub use warm::{WarmKey, WarmPolicy, Warmed};
 

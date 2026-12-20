@@ -725,13 +725,13 @@ impl Netease {
             .unwrap_or_default())
     }
 
-    /// 按网易云歌曲 id 直接取 LRC（`/api/song/lyric`）。
+    /// 按网易云歌曲 id 直接取原文 + 翻译（`/api/song/lyric`）。
     /// 按 id 取到的歌词时间轴对应的是**这一版**歌曲，不会像按歌名搜索那样
     /// 把原版/DJ 版/翻唱版的歌词张冠李戴。
-    pub async fn lyric_by_sid(&self, sid: &str) -> Result<String> {
+    pub async fn lyric_pair_by_sid(&self, sid: &str) -> Result<crate::LyricText> {
         let sid = sid.trim();
         if sid.is_empty() {
-            return Ok(String::new());
+            return Ok(crate::LyricText::default());
         }
         let resp = self
             .client
@@ -747,12 +747,12 @@ impl Netease {
             .send()
             .await?;
         let data: Value = resp.json().await.unwrap_or(Value::Null);
-        Ok(data
-            .get("lrc")
-            .and_then(|l| l.get("lyric"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string())
+        Ok(parse_lyric_response(&data))
+    }
+
+    /// 按网易云歌曲 id 直接取 LRC（仅原文，兼容旧调用）。
+    pub async fn lyric_by_sid(&self, sid: &str) -> Result<String> {
+        Ok(self.lyric_pair_by_sid(sid).await?.lyric)
     }
 
 /// 按 id 批量补曲目详情（`_netease_songs_by_ids`），单批失败跳过。
@@ -963,6 +963,26 @@ impl Source for Netease {
 
     fn lyric_by_id<'a>(&'a self, _ctx: &'a Ctx, id: &'a str) -> crate::BoxFut<'a, Result<String>> {
         Box::pin(async move { self.lyric_by_sid(id).await })
+    }
+
+    fn lyric_full<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        name: &'a str,
+        singer: &'a str,
+    ) -> crate::BoxFut<'a, Result<crate::LyricText>> {
+        Box::pin(async move {
+            let sid = self.song_id(ctx, name, singer).await?;
+            self.lyric_pair_by_sid(&sid).await
+        })
+    }
+
+    fn lyric_by_id_full<'a>(
+        &'a self,
+        _ctx: &'a Ctx,
+        id: &'a str,
+    ) -> crate::BoxFut<'a, Result<crate::LyricText>> {
+        Box::pin(async move { self.lyric_pair_by_sid(id).await })
     }
 
     fn cover<'a>(
@@ -1424,9 +1444,52 @@ pub fn kw_for(name: &str, singer: &str) -> String {
     squeeze_ws(&format!("{} {}", clean_field(name), clean_field(singer)))
 }
 
+/// 解析 `/api/song/lyric` 响应：`lrc.lyric` 原文 + `tlyric.lyric` 翻译。
+/// 翻译缺失（无 `tlyric` / 空串 / 非字符串）时 `trans` 为空串。
+pub fn parse_lyric_response(data: &Value) -> crate::LyricText {
+    let field = |key: &str| {
+        data.get(key)
+            .and_then(|l| l.get("lyric"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    crate::LyricText {
+        lyric: field("lrc"),
+        trans: field("tlyric"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_lyric_response_reads_lrc_and_tlyric() {
+        let data = serde_json::json!({
+            "lrc": {"lyric": "[00:01.00]안녕하세요\n[00:02.00]사랑해"},
+            "tlyric": {"lyric": "[00:01.00]你好\n[00:02.00]我爱你"}
+        });
+        let got = parse_lyric_response(&data);
+        assert_eq!(got.lyric, "[00:01.00]안녕하세요\n[00:02.00]사랑해");
+        assert_eq!(got.trans, "[00:01.00]你好\n[00:02.00]我爱你");
+    }
+
+    #[test]
+    fn parse_lyric_response_without_tlyric_keeps_trans_empty() {
+        let data = serde_json::json!({
+            "lrc": {"lyric": "[00:01.00]晴天"},
+            "tlyric": {"lyric": ""}
+        });
+        let got = parse_lyric_response(&data);
+        assert_eq!(got.lyric, "[00:01.00]晴天");
+        assert!(got.trans.is_empty());
+
+        let only_lrc = serde_json::json!({"lrc": {"lyric": "[00:01.00]晴天"}});
+        let got = parse_lyric_response(&only_lrc);
+        assert_eq!(got.lyric, "[00:01.00]晴天");
+        assert!(got.trans.is_empty());
+    }
 
     #[test]
     fn cookie_parsing() {
