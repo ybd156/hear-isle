@@ -470,65 +470,6 @@
   white-space: nowrap;
 }
 
-/* ---- 分页条（搜索结果 / 在线歌单详情） ---- */
-.oas .oas-pager {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 12px;
-  padding: 10px 2px 2px;
-  font-size: 12.5px;
-  color: var(--content-secondary);
-}
-
-.oas .oas-pager-total {
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
-
-.oas .oas-pager-btns {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.oas .oas-pg-btn {
-  min-width: 28px;
-  height: 28px;
-  padding: 0 8px;
-  border: 1px solid var(--line);
-  border-radius: var(--r-sm);
-  background: var(--surface-raised);
-  color: var(--content);
-  font: inherit;
-  font-variant-numeric: tabular-nums;
-  cursor: pointer;
-}
-
-.oas .oas-pg-btn:hover:not(:disabled) {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-
-.oas .oas-pg-btn.on {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-ink);
-  font-weight: 600;
-}
-
-.oas .oas-pg-btn:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-.oas .oas-pager-pos {
-  margin-left: auto;
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
-
 .oas .oas-plname {
   margin: 0;
   font-size: 15px;
@@ -784,6 +725,12 @@
   object-fit: cover;
 }
 
+.oas .oas-row-play img.oas-row-cover-ph {
+  padding: 5px;
+  object-fit: contain;
+  opacity: 0.7;
+}
+
 .oas .oas-row-play-ico {
   position: absolute;
   inset: 0;
@@ -890,23 +837,7 @@
   color: var(--content-secondary);
 }
 
-/* 来源 */
-.oas .oas-src-tag {
-  display: inline-flex;
-  align-items: center;
-  max-width: 100%;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: var(--r-xs);
-  background: var(--accent-wash);
-  color: var(--accent);
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
+/* 来源徽标：统一使用 components.css 的 .ty-badge */
 
 /* 操作 */
 .oas .oas-row-acts {
@@ -1166,6 +1097,60 @@
   font-size: 12px;
   color: var(--content-secondary);
   font-variant-numeric: tabular-nums;
+}
+
+/* 歌单创建者：头像 + 昵称；缺头像时显示占位图标（不用歌单封面顶替） */
+.online-pl-page .oas-plcreator {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 0 0;
+  max-width: 100%;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--content-secondary);
+  min-width: 0;
+}
+
+.online-pl-page .oas-plcreator-ava {
+  flex: 0 0 20px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: var(--surface-sunken);
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.online-pl-page .oas-plcreator-ava img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.online-pl-page .oas-plcreator-ph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  color: var(--content-secondary);
+}
+
+.online-pl-page .oas-plcreator-ph svg {
+  width: 13px;
+  height: 13px;
+}
+
+.online-pl-page .oas-plcreator-nick {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .online-pl-page .oas-plhead-acts {
@@ -1474,8 +1459,4 @@
   line-height: 1.35;
   color: var(--content-secondary);
   font-variant-numeric: tabular-nums;
-}
-
-.oas .oas-user-pager {
-  padding-top: 2px;
 }

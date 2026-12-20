@@ -56,7 +56,7 @@ pub fn Playback() -> impl IntoView {
             .collect()
     };
     let page_opts = move || -> Vec<(String, String)> {
-        [20usize, 30, 50, 100]
+        [10usize, 20, 30, 50, 100]
             .into_iter()
             .map(|v| (v.to_string(), format!("{v} 条")))
             .collect()

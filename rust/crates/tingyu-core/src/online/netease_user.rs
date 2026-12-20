@@ -154,6 +154,9 @@ pub fn slice_playlist(
         limit,
         offset,
         has_more,
+        creator_nickname: pl.creator_nickname,
+        creator_avatar: pl.creator_avatar,
+        creator_id: pl.creator_id,
     }
 }
 
@@ -230,12 +233,18 @@ mod tests {
             count: tracks.len(),
             tracks,
             total: Some(25),
+            creator_nickname: "创建者".into(),
+            creator_avatar: "https://a.jpg".into(),
+            creator_id: "42".into(),
         };
         let p1 = slice_playlist("kw", "9", pl.clone(), 10, 0);
         assert_eq!(p1.items.len(), 10);
         assert_eq!(p1.items[0].id, "1");
         assert_eq!(p1.total, 25);
         assert!(p1.has_more);
+        assert_eq!(p1.creator_nickname, "创建者");
+        assert_eq!(p1.creator_avatar, "https://a.jpg");
+        assert_eq!(p1.creator_id, "42");
         let p3 = slice_playlist("kw", "9", pl, 10, 20);
         assert_eq!(p3.items.len(), 5);
         assert_eq!(p3.items[4].id, "25");

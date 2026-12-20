@@ -20,6 +20,7 @@
 pub mod budget;
 pub mod charts;
 pub mod cache;
+pub mod comments;
 pub mod download;
 pub mod enrich;
 pub mod error;
@@ -506,6 +507,15 @@ pub struct Playlist {
     pub tracks: Vec<PlaylistTrack>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<u64>,
+    /// 创建者昵称（源站有则给，没有留空）。
+    #[serde(default)]
+    pub creator_nickname: String,
+    /// 创建者头像（源站有则给，没有留空；严禁用歌曲封面冒充）。
+    #[serde(default)]
+    pub creator_avatar: String,
+    /// 创建者用户 id（源站有则给，没有留空）。
+    #[serde(default)]
+    pub creator_id: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -588,6 +598,15 @@ pub struct PlaylistTracksPage {
     pub limit: usize,
     pub offset: usize,
     pub has_more: bool,
+    /// 创建者昵称（源站有则给，没有留空）。
+    #[serde(default)]
+    pub creator_nickname: String,
+    /// 创建者头像（源站有则给，没有留空；严禁用歌曲封面冒充）。
+    #[serde(default)]
+    pub creator_avatar: String,
+    /// 创建者用户 id（源站有则给，没有留空）。
+    #[serde(default)]
+    pub creator_id: String,
 }
 
 // --------------------------------------------------------------------------
@@ -940,7 +959,11 @@ pub trait Source: Send + Sync {
         })
     }
 
-    /// 只读评论（按源内歌曲 id）。默认不支持；目前仅网易云实现。
+    /// 只读评论（按源内歌曲 id）。
+    ///
+    /// 统一收口在 `comments::fetch_comments`（网易云 / QQ 音乐 / 酷我 / 酷狗），
+    /// 各源的实现只做委托；咪咕等没有公开评论能力的源沿用这里的默认实现——
+    /// 返回空结果且不报错。
     fn comments<'a>(
         &'a self,
         _ctx: &'a Ctx,
@@ -948,7 +971,7 @@ pub trait Source: Send + Sync {
         _limit: usize,
         _offset: usize,
     ) -> BoxFut<'a, Result<(Vec<netease::CommentItem>, bool)>> {
-        Box::pin(async move { Err(SourceError::unsupported("该音源暂不支持评论")) })
+        Box::pin(async move { Ok((Vec::new(), false)) })
     }
 
     fn cover<'a>(

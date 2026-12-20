@@ -20,7 +20,7 @@
  * index/wasm 是新的）。bump 一次，让这些浏览器自动换新。 */
 /* ty-v3 → ty-v4：静态产物改为内容哈希文件名（filehash=true），缓存策略切到
  * index/导航网络优先 + 哈希 js/wasm 缓存优先，旧缓存整批清理。 */
-const VERSION = 'ty-v5';
+const VERSION = 'ty-v6';
 const CACHE = `tingyu-${VERSION}`;
 
 /* 预缓存：只放「离线降级也需要」和「没有 SRI 的小文件」 */

@@ -1082,6 +1082,18 @@ impl Source for Kuwo {
         Box::pin(async move { self.lyric_by_rid(id).await })
     }
 
+    fn comments<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        id: &'a str,
+        limit: usize,
+        offset: usize,
+    ) -> crate::BoxFut<'a, Result<(Vec<crate::comments::CommentItem>, bool)>> {
+        Box::pin(async move {
+            crate::comments::fetch_comments(ctx, crate::KEY_KW, id, limit, offset).await
+        })
+    }
+
     fn cover<'a>(
         &'a self,
         ctx: &'a Ctx,
@@ -1195,6 +1207,9 @@ impl Source for Kuwo {
             let mut title = String::new();
             let mut pl_cover = String::new();
             let mut total = 0u64;
+            let mut creator_nickname = String::new();
+            let mut creator_avatar = String::new();
+            let mut creator_id = String::new();
 
             let deadline = Instant::now() + crate::source_timeout(ctx).saturating_mul(2);
             for pn in 0..20 {
@@ -1248,6 +1263,12 @@ impl Source for Kuwo {
                         .unwrap_or_default();
                     pl_cover = data.get("pic").map(clean_text).unwrap_or_default();
                     total = data.get("total").map(|v| kuwo_int(v, 0)).unwrap_or(0) as u64;
+                    if let Some(obj) = data.as_object() {
+                        let (nick, avatar, uid) = playlist_creator_of(obj);
+                        creator_nickname = nick;
+                        creator_avatar = avatar;
+                        creator_id = uid;
+                    }
                 }
                 let before = tracks.len();
                 for m in data
@@ -1298,9 +1319,24 @@ impl Source for Kuwo {
                 count: tracks.len(),
                 tracks,
                 total: Some(total),
+                creator_nickname,
+                creator_avatar,
+                creator_id,
             })
         })
     }
+}
+
+/// 从酷我歌单详情对象取创建者 `(nickname, avatar, uid)`：
+/// 有则取、没有就留空（绝不用歌单封面/首曲封面冒充），头像 `http://` → `https://`。
+pub fn playlist_creator_of(obj: &serde_json::Map<String, Value>) -> (String, String, String) {
+    let nickname = get_str(obj, &["nickname", "userName", "uname", "creator", "username"]);
+    let avatar = crate::comments::https_url(&get_str(
+        obj,
+        &["userpic", "userPic", "avatar", "headimg", "creator_avatar"],
+    ));
+    let id = get_str(obj, &["uid", "userid", "userId", "creator_id"]);
+    (nickname, avatar, id)
 }
 
 /// 探测结果构造（供 `/probe` 与下载前校验复用，纯逻辑，便于单测）。
@@ -1536,5 +1572,36 @@ mod tests {
         let lrc = kuwo_lrclist_to_lrc(&v);
         assert_eq!(lrc, "[00:01.70]第一句\n[01:05.50]第二句\n");
         assert_eq!(kuwo_lrclist_to_lrc(&serde_json::json!({})), "");
+    }
+
+    #[test]
+    fn playlist_creator_of_reads_fields_and_upgrades_avatar() {
+        let data = serde_json::json!({
+            "title": "我的歌单",
+            "pic": "http://p1.kuwo.cn/cover.jpg",
+            "nickname": "酷我创建者",
+            "userpic": "http://img4.kuwo.cn/star/userhead/1.jpg",
+            "uid": "8848"
+        });
+        let obj = data.as_object().unwrap();
+        let (nick, avatar, id) = playlist_creator_of(obj);
+        assert_eq!(nick, "酷我创建者");
+        assert_eq!(avatar, "https://img4.kuwo.cn/star/userhead/1.jpg");
+        assert_eq!(id, "8848");
+    }
+
+    #[test]
+    fn playlist_creator_of_leaves_empty_without_creator_fields() {
+        let data = serde_json::json!({
+            "title": "无创建者",
+            "pic": "http://p1.kuwo.cn/cover.jpg",
+            "musiclist": [{ "id": "1", "pic": "http://p1.kuwo.cn/song.jpg" }]
+        });
+        let obj = data.as_object().unwrap();
+        let (nick, avatar, id) = playlist_creator_of(obj);
+        assert!(nick.is_empty());
+        assert!(avatar.is_empty());
+        assert!(id.is_empty());
+        assert!(!avatar.contains("cover") && !avatar.contains("song"));
     }
 }

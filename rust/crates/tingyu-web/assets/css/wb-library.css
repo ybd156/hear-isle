@@ -733,58 +733,7 @@
     color: var(--content-secondary);
 }
 
-/* ---------- 7. search.rs：歌单命中表 ---------- */
-
-.ty-shell .wb-l-tablewrap {
-    overflow-x: auto;
-    border: 1px solid var(--line);
-    border-radius: var(--r-md);
-    background: var(--surface-raised);
-}
-
-.ty-shell .wb-l-table {
-    width: 100%;
-    border-collapse: collapse;
-    table-layout: fixed;
-    font-size: 13px;
-}
-
-.ty-shell .wb-l-table th {
-    height: 32px;
-    padding: 0 10px;
-    border-bottom: 1px solid var(--line-strong);
-    background: var(--surface-sunken);
-    color: var(--content-secondary);
-    font-family: var(--font-ui);
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    text-align: left;
-    white-space: nowrap;
-}
-
-.ty-shell .wb-l-table td {
-    height: 36px;
-    padding: 0 10px;
-    border-top: 1px solid var(--line);
-    color: var(--content-secondary);
-    font-size: 13px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-}
-
-.ty-shell .wb-l-table tbody tr:first-child td {
-    border-top: 0;
-}
-
-.ty-shell .wb-l-table tbody tr {
-    transition: background-color var(--dur-1) var(--ease);
-}
-
-.ty-shell .wb-l-table tbody tr:hover {
-    background: var(--row-hover);
-}
+/* ---------- 7. search.rs：歌单命中表（基础表格规则在 components.css 的 .ty-table/.wb-l-table） ---------- */
 
 .ty-shell .wb-l-table th.wb-l-cell-main,
 .ty-shell .wb-l-table td.wb-l-cell-main {
@@ -1001,23 +950,7 @@
     color: var(--content-secondary);
 }
 
-/* ---------- 9. 分页条 ---------- */
-
-.ty-shell .wb-l-pager {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 10px;
-    padding: 4px 0;
-}
-
-.ty-shell .wb-l-pager .hint {
-    font-family: var(--font-num);
-    font-size: 12px;
-    font-variant-numeric: tabular-nums;
-    color: var(--content-secondary);
-    white-space: nowrap;
-}
+/* ---------- 9. 分页条：统一使用 components.css 的 .pgbar（components/pager.rs） ---------- */
 
 /* ---------- 10. 响应式 ---------- */
 

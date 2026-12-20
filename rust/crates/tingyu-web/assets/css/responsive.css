@@ -487,3 +487,122 @@
   .scr-row { grid-template-columns: 24px minmax(0, 1fr) minmax(72px, max-content); }
   .scr-row .scr-ar, .scr-row .scr-al { display: none; }
 }
+
+
+/* ============================================================================
+   20. 播放条布局重构（反馈批 2 · 第 4 问截图红圈）
+   ----------------------------------------------------------------------------
+   - 右边缘收短到与中间内容右边缘齐平：>1280 让出右侧「正在播放」检查器列
+     （var(--inspector-w) + 22px，22px = .ty-main 右侧 padding）；981–1280 检查器
+     隐藏，右侧只剩 .ty-main 的 22px；861–980 单列布局，右侧 16px。
+   - 条体加高加厚：861+ 高度 68 → 88px，封面 48 → 56px，主播放键 36 → 40px；
+     flex 三栏：左信息 flex:1、中控带进度 flex:2.2、右工具按内容自适应，
+     进度条随中栏可用宽度伸缩，控件不溢出。
+   - 覆盖 workbench.css 中后加载的 .ty-shell .player 网格规则：用
+     `.ty-shell > footer.player`（0,2,1）压过 `.ty-shell .player`（0,2,0）。
+   - ≤640 两行堆叠的播放条放不下音质控件，隐藏底栏音质选择（全屏播放页仍有）；
+     641–860 只保留下拉、省略「音质」文字。
+   ============================================================================ */
+
+@media (min-width: 861px) {
+  :root, html[data-theme="light"], html.dark, html[data-theme="dark"] { --player-h: 88px; }
+
+  .ty-shell > footer.player {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    height: var(--player-h);
+    margin: 0;
+    padding: 0 18px 0 14px;
+  }
+
+  .ty-shell > footer.player .pl-left {
+    flex: 1 1 150px;
+    min-width: 0;
+    gap: 12px;
+  }
+
+  .ty-shell > footer.player .pl-cover {
+    width: 56px;
+    height: 56px;
+    flex: 0 0 56px;
+  }
+
+  .ty-shell > footer.player .pl-center {
+    flex: 2 1 280px;
+    min-width: 0;
+    width: auto;
+    max-width: 640px;
+    gap: 4px;
+  }
+
+  .ty-shell > footer.player .pl-btns {
+    height: auto;
+    gap: 6px;
+  }
+
+  .ty-shell > footer.player .pl-btns .icon-btn {
+    width: 34px;
+    height: 34px;
+    min-width: 34px;
+    min-height: 34px;
+  }
+
+  .ty-shell > footer.player .pl-btns .icon-btn.play {
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+    min-height: 40px;
+  }
+
+  .ty-shell > footer.player .pl-right {
+    flex: 0 1 auto;
+    min-width: 0;
+    gap: 6px;
+    flex-wrap: nowrap;
+  }
+
+  .ty-shell > footer.player .pl-right .pl-vol {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
+  .ty-shell > footer.player .pl-right .vol {
+    width: 76px;
+    flex: 0 1 76px;
+    min-width: 32px;
+  }
+}
+
+/* 右边缘 = 中间内容右边缘；左侧 = 侧栏（browse 列）右边缘 */
+@media (min-width: 1281px) {
+  .ty-shell > footer.player {
+    left: calc(var(--browse-w) + 16px);
+    right: calc(var(--inspector-w) + 22px);
+  }
+}
+
+@media (min-width: 981px) and (max-width: 1280px) {
+  .ty-shell > footer.player {
+    left: calc(var(--browse-w) + 16px);
+    right: 22px;
+  }
+}
+
+@media (min-width: 861px) and (max-width: 980px) {
+  .ty-shell > footer.player {
+    left: 16px;
+    right: 16px;
+  }
+}
+
+/* ≤640 两行堆叠的播放条没有音质控件的位置（全屏播放页提供音质选择） */
+@media (max-width: 640px) {
+  .ty-shell > footer.player .pl-quality { display: none; }
+}
+
+/* 641–1439：只显示下拉，省掉「音质」文字（中等宽度下右栏要给进度条与曲目信息让位） */
+@media (min-width: 641px) and (max-width: 1439px) {
+  .ty-shell > footer.player .pl-q-label { display: none; }
+  .ty-shell > footer.player .pl-quality { padding: 0 4px 0 6px; }
+}

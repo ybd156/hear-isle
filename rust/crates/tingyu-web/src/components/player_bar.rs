@@ -102,6 +102,21 @@ pub fn PlayerBar() -> impl IntoView {
     };
     let is_fav = move || cur().map(|t| s.is_fav(&t.id)).unwrap_or(false);
     let muted = move || s.muted.get() || s.volume.get() <= 0.001;
+    // 换源面板：底部播放条对任何在线曲目都给出主动入口（不依赖解析失败）
+    let can_swap = move || cur().map(|t| crate::util::is_online_track(&t)).unwrap_or(false);
+    let swap_open = crate::views::now::swap_open();
+    let quality = move || {
+        let q = s.settings.get().preview_quality;
+        if q.trim().is_empty() {
+            "auto".to_string()
+        } else {
+            q
+        }
+    };
+    let set_quality = move |ev: web_sys::Event| {
+        let q = event_target_value(&ev);
+        player::set_preview_quality(s, &q);
+    };
 
     view! {
         <footer class="player" aria-label="播放控制">
@@ -194,6 +209,17 @@ pub fn PlayerBar() -> impl IntoView {
                     >
                         <Icon name="i-queue" />
                     </button>
+                    <Show when=can_swap>
+                        <button
+                            class="icon-btn pl-swap"
+                            title="换源 / 其他版本"
+                            aria-label="换源 / 其他版本"
+                            class:on=move || swap_open.get()
+                            on:click=move |_| crate::views::now::toggle_swap_panel()
+                        >
+                            <Icon name="i-swap" />
+                        </button>
+                    </Show>
                 </div>
                 <div class="pl-seek">
                     <span class="t num pl-cur">{move || fmt_dur(s.pos.get())}</span>
@@ -270,6 +296,25 @@ pub fn PlayerBar() -> impl IntoView {
                 >
                     <Icon name="i-lyrics" />
                 </button>
+                <label class="pl-quality" title="试听音质（在线曲目）">
+                    <span class="pl-q-label">"音质"</span>
+                    <select class="pl-q-sel" aria-label="试听音质" on:change=set_quality>
+                        <For
+                            each={move || player::PREVIEW_QUALITIES.iter().copied().collect::<Vec<_>>()}
+                            key={|(v, _)| *v}
+                            children={move |(value, label)| {
+                                view! {
+                                    <option
+                                        value=value
+                                        selected=move || quality() == value
+                                    >
+                                        {label}
+                                    </option>
+                                }
+                            }}
+                        />
+                    </select>
+                </label>
                 <span class="pl-vol">
                     <button class="icon-btn" title="静音" on:click=move |_| player::toggle_mute(s)>
                         <span class="ico" class:hidden=muted><Icon name="i-volume" /></span>

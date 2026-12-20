@@ -232,11 +232,6 @@ fn on(a: &HtmlAudioElement, ev: &str, f: impl FnMut() + 'static) {
     cb.forget();
 }
 
-thread_local! {
-    /// 连续加载失败计数：整条队列都播不了时停下来解释，而不是无限静默跳歌。
-    static FAILS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 pub fn init(s: Store) {
     let Some(a) = audio() else { return };
     a.set_volume(s.volume.get_untracked());
@@ -338,7 +333,6 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
                 return;
             }
             s.end_loading();
-            FAILS.with(|c| c.set(0));
             // 兜底：个别浏览器 play 事件与 playing 事件顺序不同，这里再确保 rAF 已启动。
             start_lyric_raf(s);
         });
@@ -373,41 +367,40 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
                 return;
             }
             me.end_loading();
-            // 不静默跳歌：说清是哪个源的直链坏了；连续全坏就停下并解释。
-            let n = FAILS.with(|c| {
-                let n = c.get() + 1;
-                c.set(n);
-                n
-            });
-            let len = me.queue.get_untracked().len();
-            let src = me
-                .current()
+            // 失败不自动切歌（只有自然播完 ended 才自动下一首）：停在当前曲目并暂停，
+            // 把选择权交给用户。在线曲目直接在当前曲目上打开「换源 / 其他版本」面板；
+            // 面板侧按曲目身份去重，与 resolve 失败路径共用同一次提示。
+            clear_prefetch();
+            let cur = me.current();
+            let src = cur
+                .as_ref()
                 .map(|t| crate::source::label(&t.online_source))
                 .unwrap_or_else(|| "本地库".to_string());
             // 在线曲目：`<audio>` 的 error 事件拿不到 HTTP 状态码，403/404 时
             // 服务端的 `message`（如「解析结果里没有可播直链」「缺少 id 或 url」）
             // 才是用户真正需要的原因。这里补一次同 URL 的探测，把原话带上。
-            let online_url = me
-                .current()
-                .filter(crate::util::is_online_track)
-                .map(|t| play_src(&t));
-            clear_prefetch();
-            if len <= 1 || n >= len {
-                FAILS.with(|c| c.set(0));
+            let online_url = cur
+                .as_ref()
+                .filter(|t| crate::util::is_online_track(t))
+                .map(play_src);
+            let _ = a2.pause();
+            me.playing.set(false);
+            if let Some(t) = cur.as_ref().filter(|t| crate::util::is_online_track(t)) {
+                crate::views::now::prompt_swap_failure(
+                    t,
+                    "当前音源的直链不可播，已暂停播放；请选择其他版本或来源",
+                );
                 fail_toast(
                     me,
-                    format!("该歌曲在当前网络环境下不可用（{src} 直链不可播），歌曲已保留在队列中"),
+                    format!("{src} 直链不可用，已暂停并保留当前歌曲，可在换源面板选择其他版本"),
                     online_url,
                 );
-                let _ = a2.pause();
-                me.playing.set(false);
             } else {
                 fail_toast(
                     me,
-                    format!("{src} 直链不可用，已跳到下一首（歌曲保留在队列中）"),
-                    online_url,
+                    format!("{src} 音频无法播放，已暂停并保留当前歌曲（歌曲仍在队列中）"),
+                    None,
                 );
-                advance(me, true);
             }
         });
     }
@@ -1127,13 +1120,86 @@ pub fn cycle_mode(s: Store) {
     s.toast(m.label());
 }
 
+/// 与设置页「试听音质」一致的档位（`value` 写入 `settings.preview_quality`）。
+pub const PREVIEW_QUALITIES: &[(&str, &str)] = &[
+    ("auto", "自动"),
+    ("flac24bit", "Hi-Res"),
+    ("flac", "FLAC"),
+    ("320k", "320k"),
+    ("128k", "128k"),
+];
+
+/// 当前已保存音质的短标签（未知值原样展示，避免丢信息）。
+pub fn preview_quality_label(q: &str) -> String {
+    let q = q.trim();
+    PREVIEW_QUALITIES
+        .iter()
+        .find(|(v, _)| *v == q)
+        .map(|(_, l)| (*l).to_string())
+        .unwrap_or_else(|| if q.is_empty() { "自动".to_string() } else { q.to_string() })
+}
+
+/// 切换「试听音质」：立即写 `settings.preview_quality`，保存到服务端（失败回滚），
+/// 并让当前在线曲目按新音质重新解析 / 重载；重载期间走正常的加载反馈。
+pub fn set_preview_quality(s: Store, quality: &str) {
+    let q = quality.trim().to_string();
+    if q.is_empty() {
+        return;
+    }
+    let prev = s.settings.get_untracked().preview_quality.clone();
+    if prev.trim() == q {
+        return;
+    }
+    // 1) 本地立即生效：play_src / online_info::load 下一次读取就是新档位
+    s.settings.update(|st| st.preview_quality = q.clone());
+    let label = preview_quality_label(&q);
+    // 2) 持久化：与设置页同一个接口和字段；失败回滚，避免本地与服务端不一致
+    let q2 = q.clone();
+    let prev2 = prev.clone();
+    leptos::task::spawn_local(async move {
+        let body = serde_json::json!({ "previewQuality": q2 });
+        match api::update_settings(body).await {
+            Ok(_) => {
+                s.settings_err.set(None);
+            }
+            Err(e) => {
+                s.settings.update(|st| {
+                    if st.preview_quality == q2 {
+                        st.preview_quality = prev2.clone();
+                    }
+                });
+                s.settings_err
+                    .set(Some(("previewQuality".to_string(), e.clone())));
+                s.toast(format!("试听音质保存失败，已恢复为 {}：{e}", preview_quality_label(&prev2)));
+            }
+        }
+    });
+    // 3) 重新解析 / 重载当前在线曲目
+    let Some(t) = s.current() else {
+        s.toast(format!("试听音质已切换为 {label}"));
+        return;
+    };
+    if !crate::util::is_online_track(&t) {
+        s.toast(format!("试听音质已切换为 {label}（在线曲目生效）"));
+        return;
+    }
+    let was_playing = s.playing.get_untracked();
+    let pos = s.pos.get_untracked();
+    if was_playing {
+        // 播放中：走 load_current，LoadingHint / NowInfo「解析中」会直接给出加载反馈
+        load_current(s);
+        s.toast(format!("试听音质已切换为 {label}，正在重新加载…"));
+    } else {
+        // 暂停中：重新解析并换上新音质的 src，但保持暂停与原进度
+        discard_prefetch();
+        restore_current(s, pos);
+        s.toast(format!("试听音质已切换为 {label}，正在重新解析…"));
+    }
+}
+
 pub fn back(s: Store) {
     let n = s.queue.get_untracked().len() as i32;
     if n == 0 {
-        return;
-    }
-    if s.pos.get_untracked() > 4.0 {
-        seek(s, 0.0);
         return;
     }
     let i = s.qindex.get_untracked();

@@ -219,6 +219,7 @@ mod tests {
                 })
                 .collect(),
             total: None,
+            ..Default::default()
         };
         let capped = cap_tracks(playlist, 3);
         assert_eq!(capped.tracks.len(), 3);

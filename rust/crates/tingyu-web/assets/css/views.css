@@ -428,12 +428,8 @@
 .pl-head .btn { flex: none; }
 
 
-/* 曲目表：分页条贴住表格，页码读数给足对比 */
+/* 曲目表：分页条样式统一在 components.css 的 .pgbar */
 #plTracks { margin-top: var(--sp-1); }
-
-#plTracks .pager { padding-top: var(--sp-3); }
-
-#plTracks .pager span { color: var(--content); font-weight: 600; }
 
 
 /* -------------------------------------------------------------- 11. 设置 */
@@ -2849,7 +2845,7 @@ html[data-density="cozy"] .set-card { padding: var(--sp-5); }
 .ty-state-error .ty-state-ico { color: var(--signal); }
 
 /* ---- 数字对齐：页面专属选择器（通用 .num 在 base.css） ---- */
-.stat b, .ly-bar span, .kv b, .row .k, .pager span { font-variant-numeric: tabular-nums; }
+.stat b, .ly-bar span, .kv b, .row .k, .pgbar span { font-variant-numeric: tabular-nums; }
 
 /* ── 下载页（#/downloads，views-downloads.js） ───────────────────────────
    四张数字卡 + 三张表（正在下载 / 已完成 / 失败）。进度条只用现有

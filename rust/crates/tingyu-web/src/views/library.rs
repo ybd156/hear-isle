@@ -12,6 +12,7 @@ use crate::components::pager::Pager;
 use crate::components::state_view::{self, StateView};
 use crate::components::tracklist::{PickCtl, TrackTable};
 use crate::logic::library;
+use crate::prefs;
 use crate::state::store;
 use crate::util::{enc, navigate};
 use crate::views::PageHead;
@@ -436,6 +437,9 @@ pub fn Tracks() -> impl IntoView {
     // 服务端 /api/tracks 支持 sort=default|title|recent|album|artist|duration。
     let sort = RwSignal::new("default".to_string());
     let page = RwSignal::new(1usize);
+    // 分页默认 30 条/页（跟随设置），分页条内可在 10/30/50 之间切换。
+    let page_size = RwSignal::new(prefs::page_size().max(1));
+    let req_gen = RwSignal::new(0u64);
     let tracks = RwSignal::new(Vec::<Track>::new());
     // t112：「共 N 条」取服务端 total（/api/tracks → {items,total}）
     let srv_total = RwSignal::new(0i64);
@@ -446,9 +450,18 @@ pub fn Tracks() -> impl IntoView {
         let _ = s.reload.get();
         let kw = q.get();
         let sort_v = sort.get();
+        let my = req_gen.get_untracked().wrapping_add(1);
+        req_gen.set(my);
         loading.set(true);
         err.set(String::new());
         spawn_local(async move {
+            // 搜索框连续输入时合并请求：150ms 内的后一次输入会取代前一次。
+            if !kw.trim().is_empty() {
+                gloo_timers::future::TimeoutFuture::new(150).await;
+            }
+            if req_gen.get_untracked() != my {
+                return;
+            }
             let mut parts: Vec<String> = Vec::new();
             let kw = kw.trim();
             if !kw.is_empty() {
@@ -460,10 +473,18 @@ pub fn Tracks() -> impl IntoView {
             let query = parts.join("&");
             match api::tracks(&query).await {
                 Ok(l) => {
+                    if req_gen.get_untracked() != my {
+                        return;
+                    }
                     srv_total.set(l.total);
                     tracks.set(l.items);
                 }
-                Err(e) => err.set(e),
+                Err(e) => {
+                    if req_gen.get_untracked() != my {
+                        return;
+                    }
+                    err.set(e);
+                }
             }
             loading.set(false);
         });
@@ -472,7 +493,7 @@ pub fn Tracks() -> impl IntoView {
     let shown = RwSignal::new(Vec::<Track>::new());
     Effect::new(move |_| {
         let all = tracks.get();
-        let per = 100usize;
+        let per = page_size.get().max(1);
         let pages = ((all.len() + per - 1) / per).max(1);
         let p = page.get().clamp(1, pages);
         let start = (p - 1) * per;
@@ -650,7 +671,7 @@ pub fn Tracks() -> impl IntoView {
                     pick=Some(pick_ctl)
                     empty_hint="曲库还是空的：到「设置」里添加曲库目录，再回来点「重新扫描」"
                 />
-                <Pager page=page total=total per=100 />
+                <Pager page=page total=total per=page_size />
             </Show>
         </div>
     }

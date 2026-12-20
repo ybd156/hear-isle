@@ -285,8 +285,8 @@ pub fn SearchPage(#[prop(into, default = String::new())] q: String) -> impl Into
                                 <h2>"歌单"</h2>
                                 <span class="wb-l-count">{move || format!("{} 个", n_playlists.get())}</span>
                             </div>
-                            <div class="wb-l-tablewrap">
-                                <table class="wb-l-table">
+                            <div class="ty-tablewrap wb-l-tablewrap">
+                                <table class="ty-table wb-l-table">
                                     <thead>
                                         <tr>
                                             <th class="wb-l-cell-main">"歌单"</th>

@@ -678,6 +678,18 @@ impl Source for Kugou {
         })
     }
 
+    fn comments<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        id: &'a str,
+        limit: usize,
+        offset: usize,
+    ) -> crate::BoxFut<'a, Result<(Vec<crate::comments::CommentItem>, bool)>> {
+        Box::pin(async move {
+            crate::comments::fetch_comments(ctx, crate::KEY_KG, id, limit, offset).await
+        })
+    }
+
     fn cover<'a>(
         &'a self,
         _ctx: &'a Ctx,
@@ -803,6 +815,9 @@ impl Source for Kugou {
             let mut tracks: Vec<PlaylistTrack> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
             let mut total: u64 = 0;
+            let mut creator_nickname = String::new();
+            let mut creator_avatar = String::new();
+            let mut creator_id = String::new();
             let deadline = Instant::now() + self.timeout(ctx).saturating_mul(2);
             for page in 1..=PLAYLIST_MAX_PAGES {
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -853,6 +868,12 @@ impl Source for Kugou {
                 let body = data.get("data").cloned().unwrap_or(Value::Null);
                 if page == 1 {
                     total = int_of(body.get("total"));
+                    if let Some(obj) = body.as_object() {
+                        let (nick, avatar, uid) = playlist_creator_of(obj);
+                        creator_nickname = nick;
+                        creator_avatar = avatar;
+                        creator_id = uid;
+                    }
                 }
                 let before = tracks.len();
                 for m in body
@@ -910,9 +931,43 @@ impl Source for Kugou {
                 count: tracks.len(),
                 tracks,
                 total: Some(total),
+                creator_nickname,
+                creator_avatar,
+                creator_id,
             })
         })
     }
+}
+
+/// 从酷狗歌单详情 `data` 对象取创建者 `(nickname, avatar, uid)`：
+/// 有则取、没有就留空（绝不用歌单封面/首曲封面冒充），头像 `http://` → `https://`。
+pub fn playlist_creator_of(obj: &serde_json::Map<String, Value>) -> (String, String, String) {
+    let nickname = {
+        let a = str_of(obj.get("nickname"));
+        if a.is_empty() {
+            str_of(obj.get("username"))
+        } else {
+            a
+        }
+    };
+    let avatar = {
+        let a = str_of(obj.get("user_pic"));
+        if a.is_empty() {
+            str_of(obj.get("avatar"))
+        } else {
+            a
+        }
+    };
+    let avatar = crate::comments::https_url(&avatar);
+    let id = {
+        let a = str_of(obj.get("userid"));
+        if a.is_empty() {
+            str_of(obj.get("uid"))
+        } else {
+            a
+        }
+    };
+    (nickname, avatar, id)
 }
 
 /// 歌词正文 base64 解码（Python `b64decode(content).decode("utf-8","ignore")`）。
@@ -1120,5 +1175,34 @@ mod tests {
         // 原版是 f"{name} {singer}".strip()：只去首尾空白，中间保留一个空格。
         assert_eq!(kw_for(" 晴天 ", " 周杰伦 "), "晴天 周杰伦");
         assert_eq!(kw_for("", ""), "");
+    }
+
+    #[test]
+    fn playlist_creator_of_reads_fields_and_upgrades_avatar() {
+        let data = serde_json::json!({
+            "total": 3,
+            "nickname": "酷狗创建者",
+            "user_pic": "http://imge.kugou.com/creator.jpg",
+            "userid": "10086"
+        });
+        let obj = data.as_object().unwrap();
+        let (nick, avatar, id) = playlist_creator_of(obj);
+        assert_eq!(nick, "酷狗创建者");
+        assert_eq!(avatar, "https://imge.kugou.com/creator.jpg");
+        assert_eq!(id, "10086");
+    }
+
+    #[test]
+    fn playlist_creator_of_leaves_empty_without_creator_fields() {
+        let data = serde_json::json!({
+            "total": 3,
+            "info": [{ "hash": "abc", "filename": "晴天 - 周杰伦" }]
+        });
+        let obj = data.as_object().unwrap();
+        let (nick, avatar, id) = playlist_creator_of(obj);
+        assert!(nick.is_empty());
+        assert!(avatar.is_empty());
+        assert!(id.is_empty());
+        assert!(!avatar.contains("info"));
     }
 }
