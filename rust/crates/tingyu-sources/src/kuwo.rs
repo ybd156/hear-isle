@@ -33,6 +33,8 @@ pub const PLAYLIST_DETAIL: &str = "http://nplserver.kuwo.cn/pl.svc";
 pub const HOME: &str = "http://www.kuwo.cn/";
 /// 歌曲搜索单页上限（www 接口 `rn` 与老接口 `rn` 实测均可到 100）。
 pub const SEARCH_MAX_LIMIT: usize = 100;
+/// 酷我移动端歌词接口：`?musicId=<rid>` 直接回 `data.lrclist`（lineLyric + time 秒）。
+pub const LYRIC_MOBILE_API: &str = "https://m.kuwo.cn/newh5/singles/songinfoandlrc";
 
 /// 搜索命中行（Python 的 row dict）。
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -674,6 +676,28 @@ impl Kuwo {
         Ok(rows)
     }
 
+    /// 按酷我 rid 取歌词：移动端 `songinfoandlrc` → 转成标准 LRC 文本。
+    async fn lyric_by_rid(&self, rid: &str) -> Result<String> {
+        let rid = rid.trim().trim_start_matches("MUSIC_").trim();
+        if rid.is_empty() {
+            return Ok(String::new());
+        }
+        let resp = self
+            .client
+            .get(LYRIC_MOBILE_API)
+            .query(&[("musicId", rid)])
+            .headers(headers_to_map(&headers()))
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await;
+        let Ok(resp) = resp else { return Ok(String::new()) };
+        if !resp.status().is_success() {
+            return Ok(String::new());
+        }
+        let data: Value = resp.json().await.unwrap_or(Value::Null);
+        Ok(kuwo_lrclist_to_lrc(&data))
+    }
+
     /// `_kuwo_www_search`：先拿 `kw_token` cookie，再带 `csrf` 头请求。
     async fn www_search(
         &self,
@@ -856,6 +880,45 @@ fn headers_to_map(pairs: &[(String, String)]) -> reqwest::header::HeaderMap {
     map
 }
 
+/// 把酷我 `songinfoandlrc` 的 `data.lrclist` 转成标准 LRC 文本。
+pub fn kuwo_lrclist_to_lrc(v: &Value) -> String {
+    let Some(list) = v
+        .get("data")
+        .and_then(|d| d.get("lrclist"))
+        .and_then(Value::as_array)
+    else {
+        return String::new();
+    };
+    let mut rows: Vec<(f64, String)> = Vec::new();
+    for it in list {
+        let text = it
+            .get("lineLyric")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let sec = it
+            .get("time")
+            .map(|t| match t {
+                Value::String(s) => s.trim().parse::<f64>().unwrap_or(-1.0),
+                Value::Number(n) => n.as_f64().unwrap_or(-1.0),
+                _ => -1.0,
+            })
+            .unwrap_or(-1.0);
+        if sec >= 0.0 && sec.is_finite() && !text.is_empty() {
+            rows.push((sec, text));
+        }
+    }
+    rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut out = String::new();
+    for (sec, text) in rows {
+        let m = (sec / 60.0).floor() as i64;
+        let s = sec - (m as f64) * 60.0;
+        out.push_str(&format!("[{:02}:{:05.2}]{}\n", m, s, text));
+    }
+    out
+}
+
 impl Source for Kuwo {
     fn key(&self) -> &'static str {
         crate::KEY_KW
@@ -994,12 +1057,29 @@ impl Source for Kuwo {
 
     fn lyric<'a>(
         &'a self,
-        _ctx: &'a Ctx,
-        _name: &'a str,
-        _singer: &'a str,
+        ctx: &'a Ctx,
+        name: &'a str,
+        singer: &'a str,
     ) -> crate::BoxFut<'a, Result<String>> {
-        // 酷我没有公开歌词接口：Python 版也只在 enrich 里用酷狗/网易云取词。
-        Box::pin(async move { Err(SourceError::not_found("kuwo: no lyric api".to_string())) })
+        Box::pin(async move {
+            let kw = squeeze_ws(&format!("{} {}", name.trim(), singer.trim()));
+            if kw.is_empty() {
+                return Ok(String::new());
+            }
+            let rows = self.old_search(ctx, &kw, 1, 0).await.unwrap_or_default();
+            let Some(row) = rows.first() else {
+                return Ok(String::new());
+            };
+            self.lyric_by_rid(&row.rid).await
+        })
+    }
+
+    fn lyric_by_id<'a>(
+        &'a self,
+        _ctx: &'a Ctx,
+        id: &'a str,
+    ) -> crate::BoxFut<'a, Result<String>> {
+        Box::pin(async move { self.lyric_by_rid(id).await })
     }
 
     fn cover<'a>(
@@ -1440,5 +1520,21 @@ mod tests {
         let second = list[1].as_object().unwrap();
         assert_eq!(get_str(second, &["pic", "albumpic", "musicPic"]), "http://b.jpg");
         assert_eq!(get_int(second, &["duration"]), 0);
+    }
+
+    #[test]
+    fn kuwo_lrclist_converts_to_lrc_lines() {
+        let v = serde_json::json!({
+            "status": 200,
+            "data": { "lrclist": [
+                {"lineLyric": "第二句", "time": "65.5"},
+                {"lineLyric": "第一句", "time": "1.7"},
+                {"lineLyric": "", "time": "2.0"},
+                {"lineLyric": "坏时间", "time": "abc"}
+            ]}
+        });
+        let lrc = kuwo_lrclist_to_lrc(&v);
+        assert_eq!(lrc, "[00:01.70]第一句\n[01:05.50]第二句\n");
+        assert_eq!(kuwo_lrclist_to_lrc(&serde_json::json!({})), "");
     }
 }

@@ -574,16 +574,18 @@ html[data-theme="dark"] .ty-shell .wb-m-now-bg::after {
     justify-content: center;
 }
 
-/* 控制条右侧组合（音量胶囊 + 细分隔线 + 音源/音质搜索图标按钮）：
+/* 控制条右侧组合（音量胶囊 + 细分隔线 + 带文字的「音源 / 音质」搜索按钮）：
    与播放按钮同一行；窄屏时整体换行居中，不单独占一行 */
 .ty-shell .wb-m-now-btns .wb-m-now-tail {
     display: flex;
     align-items: center;
     justify-content: center;
+    flex-wrap: wrap;
     gap: 2px;
-    flex: 1 1 86px;
+    row-gap: 8px;
+    flex: 1 1 280px;
     min-width: 0;
-    max-width: 240px;
+    max-width: 340px;
     margin-left: 8px;
 }
 
@@ -595,6 +597,49 @@ html[data-theme="dark"] .ty-shell .wb-m-now-bg::after {
     background: var(--line);
     background: color-mix(in srgb, var(--line) 85%, transparent);
     border-radius: 1px;
+}
+
+/* 音源 / 音质搜索：带文字说明的胶囊按钮，与 38px 图标按钮同高 */
+.ty-shell .wb-m-now-btns .btn.wb-m-now-srcbtn {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 38px;
+    min-height: 38px;
+    padding: 0 14px 0 12px;
+    border: 1px solid var(--line);
+    border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+    border-radius: var(--r-pill);
+    border-radius: 999px;
+    background: var(--surface-sunken);
+    background: color-mix(in srgb, var(--surface-sunken) 52%, transparent);
+    color: var(--content-secondary);
+    font-size: 12.5px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    max-width: 100%;
+    transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease),
+        border-color var(--dur-1) var(--ease), transform var(--dur-2) var(--ease);
+}
+
+.ty-shell .wb-m-now-btns .btn.wb-m-now-srcbtn .ico {
+    width: 16px;
+    height: 16px;
+    flex: none;
+}
+
+.ty-shell .wb-m-now-btns .btn.wb-m-now-srcbtn:hover {
+    background: var(--row-hover);
+    border-color: var(--line-strong);
+    color: var(--content);
+}
+
+.ty-shell .wb-m-now-btns .btn.wb-m-now-srcbtn:active {
+    background: var(--row-active);
+    transform: scale(.96);
 }
 
 /* 玻璃卡片基底（左播放卡 + 右歌词卡 + 播放控制条共用） */
@@ -1278,12 +1323,220 @@ html[data-theme="dark"] .ty-shell .wb-m-now-ctl {
     border-width: 2px;
 }
 
-/* ---- 右：歌词卡 ---- */
+/* ---- 右：歌词卡（左侧歌词 + 右侧只读评论区两栏） ---- */
 .ty-shell .wb-m-now-lyr {
-    display: flex;
-    flex-direction: column;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(272px, 304px);
     min-height: 420px;
     overflow: hidden;
+}
+
+.ty-shell .wb-m-now-lyr-main {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+}
+
+/* 只读评论侧栏：与歌词卡同高，列表内部滚动 */
+.ty-shell .wb-m-now-cmt {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    border-left: 1px solid var(--line);
+    border-left-color: color-mix(in srgb, var(--line) 62%, transparent);
+    background: var(--surface-sunken);
+    background: color-mix(in srgb, var(--surface-sunken) 30%, transparent);
+}
+
+.ty-shell .wb-m-now-cmt-head {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 14px 16px 11px;
+    border-bottom: 1px solid var(--line);
+    border-bottom-color: color-mix(in srgb, var(--line) 62%, transparent);
+}
+
+.ty-shell .wb-m-now-cmt-head h2 {
+    margin: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13.5px;
+    font-weight: 700;
+    letter-spacing: .06em;
+    color: var(--content);
+}
+
+.ty-shell .wb-m-now-cmt-head h2::before {
+    content: "";
+    width: 4px;
+    height: 14px;
+    border-radius: var(--r-pill);
+    background: var(--accent);
+    background: linear-gradient(180deg, var(--accent), color-mix(in srgb, var(--accent) 35%, transparent));
+}
+
+.ty-shell .wb-m-now-cmt-count {
+    min-width: 0;
+    font-size: 11px;
+    color: var(--content-secondary);
+    opacity: .85;
+    white-space: nowrap;
+}
+
+.ty-shell .wb-m-now-cmt-ro {
+    margin-left: auto;
+    padding: 2px 8px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-pill);
+    background: var(--surface-raised);
+    background: color-mix(in srgb, var(--surface-raised) 55%, transparent);
+    color: var(--content-secondary);
+    font-size: 10.5px;
+    letter-spacing: .06em;
+    white-space: nowrap;
+}
+
+.ty-shell .wb-m-now-cmt-list {
+    flex: 1 1 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 12px 14px 16px;
+    scrollbar-width: thin;
+    scrollbar-color: var(--line-strong) transparent;
+}
+
+.ty-shell .wb-m-now-cmt-list::-webkit-scrollbar {
+    width: 6px;
+}
+
+.ty-shell .wb-m-now-cmt-list::-webkit-scrollbar-thumb {
+    border-radius: var(--r-pill);
+    background: var(--line-strong);
+}
+
+.ty-shell .wb-m-now-cmt-list::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+.ty-shell .wb-m-now-cmt-state {
+    padding: 22px 10px;
+    text-align: center;
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--content-secondary);
+    overflow-wrap: anywhere;
+}
+
+.ty-shell .wb-m-now-cmt-err {
+    color: var(--signal);
+}
+
+.ty-shell .wb-m-now-cmt-item {
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr);
+    gap: 8px;
+    align-items: start;
+    min-width: 0;
+}
+
+.ty-shell .wb-m-now-cmt-ava {
+    position: relative;
+    display: inline-grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-color: color-mix(in srgb, var(--line) 70%, transparent);
+    background: var(--accent-wash-strong);
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 700;
+    line-height: 1;
+}
+
+.ty-shell .wb-m-now-cmt-initial {
+    display: block;
+    line-height: 1;
+}
+
+.ty-shell .wb-m-now-cmt-img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+.ty-shell .wb-m-now-cmt-body {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+}
+
+.ty-shell .wb-m-now-cmt-meta {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+}
+
+.ty-shell .wb-m-now-cmt-user {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--content);
+}
+
+.ty-shell .wb-m-now-cmt-time {
+    flex: none;
+    font-size: 10.5px;
+    color: var(--muted);
+    white-space: nowrap;
+}
+
+.ty-shell .wb-m-now-cmt-text {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.6;
+    color: var(--content-secondary);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+
+.ty-shell .wb-m-now-cmt-foot {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.ty-shell .wb-m-now-cmt-like {
+    font-size: 11px;
+    color: var(--content-secondary);
+    opacity: .85;
+    white-space: nowrap;
+}
+
+html.dark .ty-shell .wb-m-now-cmt,
+html[data-theme="dark"] .ty-shell .wb-m-now-cmt {
+    background: color-mix(in srgb, var(--surface-sunken) 44%, transparent);
+    border-left-color: color-mix(in srgb, var(--line) 75%, transparent);
 }
 
 .ty-shell .wb-m-now-lyr-head {
@@ -1488,8 +1741,9 @@ html[data-theme="dark"] .ty-shell .wb-m-now-ctl {
 
 .ty-shell .wb-m-now-lxrow {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 10px;
+    gap: 6px 10px;
     min-width: 0;
 }
 
@@ -1512,6 +1766,57 @@ html[data-theme="dark"] .ty-shell .wb-m-now-ctl {
     border-radius: var(--r-pill);
     background: var(--surface-sunken);
     background: color-mix(in srgb, var(--surface-sunken) 55%, transparent);
+}
+
+/* 作用范围切换（本曲 | 全部）：小型分段控件，当前选中高亮 */
+.ty-shell .wb-m-now-scope {
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    flex: none;
+    padding: 2px;
+    border: 1px solid var(--line);
+    border: 1px solid color-mix(in srgb, var(--line) 72%, transparent);
+    border-radius: var(--r-pill);
+    background: var(--surface-sunken);
+    background: color-mix(in srgb, var(--surface-sunken) 55%, transparent);
+}
+
+.ty-shell .wb-m-now-scope-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 24px;
+    min-height: 24px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: var(--r-pill);
+    background: transparent;
+    color: var(--content-secondary);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: .02em;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+
+.ty-shell .wb-m-now-scope-btn:hover {
+    background: var(--row-hover);
+    color: var(--content);
+}
+
+.ty-shell .wb-m-now-scope-btn.on {
+    background: var(--accent-fill);
+    color: var(--accent-ink);
+    box-shadow: 0 2px 6px -2px var(--accent-ring);
+}
+
+.ty-shell .wb-m-now-scope-btn.on:hover {
+    background: var(--accent-fill);
+    color: var(--accent-ink);
+    filter: brightness(1.05);
 }
 
 .ty-shell .wb-m-now-lxfoot .btn {
@@ -3530,6 +3835,17 @@ html[data-theme="dark"] .ty-shell .wb-m-now-ctl {
    10. 响应式
    ========================================================================== */
 
+/* 窄屏：评论侧栏隐藏，歌词恢复单栏占满整卡 */
+@media (max-width: 1100px) {
+    .ty-shell .wb-m-now-lyr {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .ty-shell .wb-m-now-cmt {
+        display: none;
+    }
+}
+
 /* 中等宽度：Now 两列收窄，音量换到第二行；刮削保持两列直到 860 */
 @media (max-width: 1080px) {
     .ty-shell .wb-m-now-body {
@@ -3544,7 +3860,7 @@ html[data-theme="dark"] .ty-shell .wb-m-now-ctl {
 
     .ty-shell .wb-m-now-btns .wb-m-now-tail {
         flex: 1 1 100%;
-        max-width: 320px;
+        max-width: 420px;
         margin: 0 auto;
     }
 
@@ -3792,6 +4108,11 @@ html[data-theme="dark"] .ty-shell .wb-m-now-ctl {
         margin: 0;
     }
 
+    .ty-shell .wb-m-now-btns .btn.wb-m-now-srcbtn {
+        padding: 0 12px 0 10px;
+        font-size: 12px;
+    }
+
     .ty-shell .wb-m-now-vol {
         flex: 1 1 auto;
         max-width: none;
@@ -3849,6 +4170,11 @@ html[data-theme="dark"] .ty-shell .wb-m-now-ctl {
         width: 42px;
         height: 42px;
         min-width: 42px;
+        min-height: 42px;
+    }
+
+    .ty-shell .wb-m-now-btns .btn.wb-m-now-srcbtn {
+        height: 42px;
         min-height: 42px;
     }
 

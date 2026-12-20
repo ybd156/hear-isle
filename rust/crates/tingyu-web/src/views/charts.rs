@@ -2,7 +2,7 @@
 //!
 //! 数据来自 `/api/online/charts`（在线页已去掉榜单 tab，侧栏「榜单」是唯一入口）。
 //! 这里按来源分组展示，封面走服务端缓存代理（`img_src` → `/api/proxy/image`），
-//! 点卡片进榜单详情 `#/online/pl/<id>?source=<source>`。
+//! 点卡片进榜单详情 `#/online/pl/<id>?source=<source>&from=charts`（详情页据此返回榜单）。
 //! 榜单目录有前端缓存：进入先立即渲染缓存，再后台静默刷新；内容相同不重绘。
 
 use leptos::prelude::*;
@@ -167,7 +167,7 @@ pub fn ChartsPage() -> impl IntoView {
                     .into_iter()
                     .map(|(i, c)| {
                         let href = format!(
-                            "#/online/pl/{}?source={}",
+                            "#/online/pl/{}?source={}&from=charts",
                             enc(&c.id),
                             enc(&c.source)
                         );

@@ -364,6 +364,60 @@ fn lyric_err(e: tingyu_core::online::OnlineError) -> ApiError {
     }
 }
 
+/// `GET /api/online/comments?source=&id=&name=&singer=&limit=&offset=`
+///
+/// 只读评论区：网易云歌曲评论（热门在前、最新在后）。`limit` 默认 20、上限 50，
+/// `offset` 默认 0。`source` 为 wy/netease 且 `id` 非空时直接按 id 取；否则按
+/// `name + singer` 搜索网易云第一首匹配歌曲再取。
+pub async fn online_comments(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let Some(core) = st.core_online.clone() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::domain::online::NOT_CONFIGURED.to_string(),
+        ));
+    };
+    let source = crate::util::q_trim(&q, "source").to_string();
+    let id = crate::util::q_first(&q, &["id", "songId", "songmid"]);
+    let name = crate::util::q_first(&q, &["name", "title"]);
+    let singer = crate::util::q_trim(&q, "singer").to_string();
+    if id.is_empty() && name.is_empty() {
+        return Err(ApiError::bad_request("缺少 id 或 name"));
+    }
+    let limit = crate::util::q_int_opt(&q, "limit")
+        .unwrap_or(20)
+        .clamp(1, 50) as i64;
+    let offset = crate::util::q_int_opt(&q, "offset").unwrap_or(0).max(0) as i64;
+    let budget = tingyu_core::online::Budget::new(std::time::Duration::from_secs(12));
+    let (items, has_more) = core
+        .resolver
+        .comments(&source, &id, &name, &singer, limit, offset, &budget)
+        .await
+        .map_err(comments_err)?;
+    Ok(ok(json!({
+        "items": items,
+        "hasMore": has_more,
+    })))
+}
+
+/// 取评论错误映射：预算用尽 504；查不到 404；参数/源不支持 400；上游故障 502。
+fn comments_err(e: tingyu_core::online::OnlineError) -> ApiError {
+    use tingyu_core::online::ErrKind;
+    let status = match e.kind() {
+        ErrKind::Budget | ErrKind::Cancelled => StatusCode::GATEWAY_TIMEOUT,
+        ErrKind::NotFound => StatusCode::NOT_FOUND,
+        ErrKind::Http4xx | ErrKind::Validation | ErrKind::Unsupported => StatusCode::BAD_REQUEST,
+        ErrKind::Config => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::BAD_GATEWAY,
+    };
+    ApiError::new(status, e.to_string())
+}
+
 pub async fn charts(
     State(st): State<St>,
     headers: HeaderMap,

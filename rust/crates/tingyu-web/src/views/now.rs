@@ -10,14 +10,16 @@
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::api::{OnlineItem, Track};
+use crate::api::{OnlineComment, OnlineItem, Track};
 use crate::components::icons::Icon;
 use crate::components::lyric_search::LyricSearchButton;
 use crate::components::play_info::{LoadingHint, NowInfoView};
 use crate::lyrics;
 use crate::player;
 use crate::state::{store, PlayMode};
-use crate::util::{current_hash, fmt_dur, navigate, track_cover, ss_del, ss_get, ss_set};
+use crate::util::{
+    current_hash, fmt_dur, fmt_stamp, navigate, ss_del, ss_get, ss_set, track_cover,
+};
 
 /// 搜相似歌曲弹窗每页显示的候选数。
 const SIM_PAGE_SIZE: usize = 8;
@@ -233,6 +235,20 @@ pub fn leave() {
         .unwrap_or_else(|| "#/home".to_string());
     ss_del(FROM_KEY);
     navigate(&target);
+}
+
+/// 评论区失败提示压成一行短文案（过长截断，避免撑破侧栏）。
+fn short_cmt_err(e: &str) -> String {
+    let t = e.trim();
+    if t.is_empty() {
+        return "请稍后再试".to_string();
+    }
+    if t.chars().count() > 60 {
+        let cut: String = t.chars().take(60).collect();
+        format!("{cut}…")
+    } else {
+        t.to_string()
+    }
 }
 
 #[component]
@@ -779,6 +795,9 @@ pub fn NowPage() -> impl IntoView {
             s.lyric_rate.get()
         )
     };
+    // 歌词偏移 / 速度的作用范围：默认「本曲」，可切到「全部」写全局默认。
+    let off_scope = RwSignal::new(lyrics::LyricScope::Track);
+    let rate_scope = RwSignal::new(lyrics::LyricScope::Track);
     // 歌词速度倍率支持点开直接输入：点击中间的 1.00x 胶囊切换为输入框。
     let rate_edit = RwSignal::new(false);
     let rate_draft = RwSignal::new(String::new());
@@ -797,7 +816,7 @@ pub fn NowPage() -> impl IntoView {
             if v.is_finite() {
                 let target = v.clamp(lyrics::RATE_MIN, lyrics::RATE_MAX);
                 let cur = s.lyric_rate.get_untracked();
-                lyrics::set_rate(s, target - cur);
+                lyrics::set_rate_scoped(s, target - cur, rate_scope.get_untracked());
             }
         }
         rate_edit.set(false);
@@ -813,6 +832,55 @@ pub fn NowPage() -> impl IntoView {
                 let _ = input.select();
             }
         }
+    });
+
+    // ---------------------------------------------------------------- 评论区（只读）
+    // 监听当前曲目：在线曲目带 source/id 精确取评论；本地曲目传空 source/id，
+    // 由后端按「歌名 + 歌手」去网易云搜。请求代次 token 丢弃过期响应。
+    let cmt_items = RwSignal::new(Vec::<OnlineComment>::new());
+    let cmt_loading = RwSignal::new(false);
+    let cmt_err = RwSignal::new(String::new());
+    let cmt_key = RwSignal::new(String::new());
+    let cmt_gen = RwSignal::new(0u32);
+    Effect::new(move |_| {
+        let _ = (s.queue.get(), s.qindex.get());
+        let Some(t) = s.current() else {
+            cmt_key.set(String::new());
+            cmt_gen.set(cmt_gen.get_untracked().wrapping_add(1));
+            cmt_items.set(Vec::new());
+            cmt_err.set(String::new());
+            cmt_loading.set(false);
+            return;
+        };
+        let source = t.online_source.trim().to_string();
+        let id = t.online_id.trim().to_string();
+        let name = t.title.trim().to_string();
+        let singer = t.artist.trim().to_string();
+        let key = format!("{source}\u{1}{id}\u{1}{name}\u{1}{singer}");
+        if cmt_key.get_untracked() == key {
+            return;
+        }
+        cmt_key.set(key);
+        let gen = cmt_gen.get_untracked().wrapping_add(1);
+        cmt_gen.set(gen);
+        cmt_items.set(Vec::new());
+        cmt_err.set(String::new());
+        if name.is_empty() && id.is_empty() {
+            cmt_loading.set(false);
+            return;
+        }
+        cmt_loading.set(true);
+        leptos::task::spawn_local(async move {
+            let res = crate::api::online_comments(&source, &id, &name, &singer, 20, 0).await;
+            if cmt_gen.get_untracked() != gen {
+                return;
+            }
+            cmt_loading.set(false);
+            match res {
+                Ok(r) => cmt_items.set(r.items),
+                Err(e) => cmt_err.set(e),
+            }
+        });
     });
 
     view! {
@@ -937,7 +1005,8 @@ pub fn NowPage() -> impl IntoView {
 
                     </section>
 
-                    <section class="wb-m-now-lyr" aria-label="歌词">
+                    <section class="wb-m-now-lyr" aria-label="歌词与评论">
+                        <div class="wb-m-now-lyr-main">
                         <div class="wb-m-now-lyr-head">
                             <h2>"歌词"</h2>
                             <p class="hint">"点某一句直接跳到那里；时间轴不准时用下面的偏移微调。"</p>
@@ -961,12 +1030,40 @@ pub fn NowPage() -> impl IntoView {
                                 <span class="wb-m-now-offset-label" aria-hidden="true">
                                     "歌词偏移"
                                 </span>
+                                <div class="wb-m-now-scope" role="group" aria-label="歌词偏移作用范围">
+                                    <button
+                                        type="button"
+                                        class="wb-m-now-scope-btn"
+                                        class:on=move || off_scope.get() == lyrics::LyricScope::Track
+                                        title="只对当前歌曲生效"
+                                        aria-pressed=move || off_scope.get() == lyrics::LyricScope::Track
+                                        on:click=move |_| off_scope.set(lyrics::LyricScope::Track)
+                                    >
+                                        "本曲"
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="wb-m-now-scope-btn"
+                                        class:on=move || off_scope.get() == lyrics::LyricScope::All
+                                        title="对所有歌曲生效（保存为全局默认）"
+                                        aria-pressed=move || off_scope.get() == lyrics::LyricScope::All
+                                        on:click=move |_| off_scope.set(lyrics::LyricScope::All)
+                                    >
+                                        "全部"
+                                    </button>
+                                </div>
                                 <div class="wb-m-now-offset-ctl">
                                     <button
                                         class="btn ghost small"
                                         title="歌词延后 0.5 秒"
                                         aria-label="歌词延后 0.5 秒"
-                                        on:click=move |_| lyrics::set_offset(s, -lyrics::OFFSET_STEP)
+                                        on:click=move |_| {
+                                            lyrics::set_offset_scoped(
+                                                s,
+                                                -lyrics::OFFSET_STEP,
+                                                off_scope.get_untracked(),
+                                            )
+                                        }
                                     >
                                         "−0.5s"
                                     </button>
@@ -974,7 +1071,9 @@ pub fn NowPage() -> impl IntoView {
                                         class="wb-m-now-off"
                                         title="点此把偏移归零"
                                         aria-label=off_aria
-                                        on:click=move |_| lyrics::reset_offset(s)
+                                        on:click=move |_| {
+                                            lyrics::reset_offset_scoped(s, off_scope.get_untracked())
+                                        }
                                     >
                                         {off_label}
                                     </button>
@@ -982,7 +1081,13 @@ pub fn NowPage() -> impl IntoView {
                                         class="btn ghost small"
                                         title="歌词提前 0.5 秒"
                                         aria-label="歌词提前 0.5 秒"
-                                        on:click=move |_| lyrics::set_offset(s, lyrics::OFFSET_STEP)
+                                        on:click=move |_| {
+                                            lyrics::set_offset_scoped(
+                                                s,
+                                                lyrics::OFFSET_STEP,
+                                                off_scope.get_untracked(),
+                                            )
+                                        }
                                     >
                                         "+0.5s"
                                     </button>
@@ -992,12 +1097,40 @@ pub fn NowPage() -> impl IntoView {
                                 <span class="wb-m-now-offset-label" aria-hidden="true">
                                     "歌词速度"
                                 </span>
+                                <div class="wb-m-now-scope" role="group" aria-label="歌词速度作用范围">
+                                    <button
+                                        type="button"
+                                        class="wb-m-now-scope-btn"
+                                        class:on=move || rate_scope.get() == lyrics::LyricScope::Track
+                                        title="只对当前歌曲生效"
+                                        aria-pressed=move || rate_scope.get() == lyrics::LyricScope::Track
+                                        on:click=move |_| rate_scope.set(lyrics::LyricScope::Track)
+                                    >
+                                        "本曲"
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="wb-m-now-scope-btn"
+                                        class:on=move || rate_scope.get() == lyrics::LyricScope::All
+                                        title="对所有歌曲生效（保存为全局默认）"
+                                        aria-pressed=move || rate_scope.get() == lyrics::LyricScope::All
+                                        on:click=move |_| rate_scope.set(lyrics::LyricScope::All)
+                                    >
+                                        "全部"
+                                    </button>
+                                </div>
                                 <div class="wb-m-now-offset-ctl wb-m-now-rate-ctl">
                                     <button
                                         class="btn ghost small"
                                         title="歌词变慢 0.01x"
                                         aria-label="歌词变慢 0.01 倍"
-                                        on:click=move |_| lyrics::set_rate(s, -lyrics::RATE_STEP)
+                                        on:click=move |_| {
+                                            lyrics::set_rate_scoped(
+                                                s,
+                                                -lyrics::RATE_STEP,
+                                                rate_scope.get_untracked(),
+                                            )
+                                        }
                                     >
                                         "慢"
                                     </button>
@@ -1046,13 +1179,121 @@ pub fn NowPage() -> impl IntoView {
                                         class="btn ghost small"
                                         title="歌词变快 0.01x"
                                         aria-label="歌词变快 0.01 倍"
-                                        on:click=move |_| lyrics::set_rate(s, lyrics::RATE_STEP)
+                                        on:click=move |_| {
+                                            lyrics::set_rate_scoped(
+                                                s,
+                                                lyrics::RATE_STEP,
+                                                rate_scope.get_untracked(),
+                                            )
+                                        }
                                     >
                                         "快"
                                     </button>
                                 </div>
                             </div>
                         </footer>
+                        </div>
+                        <aside class="wb-m-now-cmt" aria-label="评论区（只读）">
+                            <div class="wb-m-now-cmt-head">
+                                <h2>"评论"</h2>
+                                <span class="wb-m-now-cmt-count">
+                                    {move || {
+                                        if cmt_loading.get() {
+                                            "加载中…".to_string()
+                                        } else {
+                                            let n = cmt_items.get().len();
+                                            if n > 0 { format!("{n} 条") } else { String::new() }
+                                        }
+                                    }}
+                                </span>
+                                <span class="wb-m-now-cmt-ro" title="只展示网易云热门评论，不支持发言或点赞">
+                                    "只读"
+                                </span>
+                            </div>
+                            <div class="wb-m-now-cmt-list" role="list">
+                                <Show when=move || cmt_loading.get()>
+                                    <div class="wb-m-now-cmt-state">"评论加载中…"</div>
+                                </Show>
+                                <Show when=move || !cmt_err.get().is_empty()>
+                                    <div class="wb-m-now-cmt-state wb-m-now-cmt-err">
+                                        {move || format!("评论加载失败：{}", short_cmt_err(&cmt_err.get()))}
+                                    </div>
+                                </Show>
+                                <Show when=move || {
+                                    !cmt_loading.get()
+                                        && cmt_err.get().is_empty()
+                                        && cmt_items.get().is_empty()
+                                }>
+                                    <div class="wb-m-now-cmt-state">"暂无评论"</div>
+                                </Show>
+                                {move || {
+                                    cmt_items
+                                        .get()
+                                        .into_iter()
+                                        .map(|c| {
+                                            let user = if c.user.trim().is_empty() {
+                                                "匿名用户".to_string()
+                                            } else {
+                                                c.user.trim().to_string()
+                                            };
+                                            let initial = user
+                                                .chars()
+                                                .next()
+                                                .and_then(|ch| ch.to_uppercase().next())
+                                                .unwrap_or('♪')
+                                                .to_string();
+                                            let avatar = c.avatar.trim().to_string();
+                                            let has_avatar = !avatar.is_empty();
+                                            let user_title = user.clone();
+                                            let time = if c.time > 0 {
+                                                fmt_stamp(c.time)
+                                            } else {
+                                                String::new()
+                                            };
+                                            let liked = c.liked.max(0);
+                                            view! {
+                                                <div class="wb-m-now-cmt-item" role="listitem">
+                                                    <span class="wb-m-now-cmt-ava" aria-hidden="true">
+                                                        <span class="wb-m-now-cmt-initial">{initial}</span>
+                                                        <Show when=move || has_avatar>
+                                                            <img
+                                                                class="wb-m-now-cmt-img"
+                                                                src=avatar.clone()
+                                                                alt=""
+                                                                loading="lazy"
+                                                                referrerpolicy="no-referrer"
+                                                                on:error=move |ev: web_sys::ErrorEvent| {
+                                                                    if let Some(el) = ev
+                                                                        .target()
+                                                                        .and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok())
+                                                                    {
+                                                                        let _ = el.style().set_property("display", "none");
+                                                                    }
+                                                                }
+                                                            />
+                                                        </Show>
+                                                    </span>
+                                                    <div class="wb-m-now-cmt-body">
+                                                        <div class="wb-m-now-cmt-meta">
+                                                            <span class="wb-m-now-cmt-user" title=user_title>
+                                                                {user}
+                                                            </span>
+                                                            <span class="wb-m-now-cmt-time">{time}</span>
+                                                        </div>
+                                                        <p class="wb-m-now-cmt-text">{c.content}</p>
+                                                        <div class="wb-m-now-cmt-foot">
+                                                            <span class="wb-m-now-cmt-like" title="点赞数">
+                                                                {format!("♡ {liked}")}
+                                                            </span>
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            }
+                                        })
+                                        .collect_view()
+                                }}
+                            </div>
+                        </aside>
                     </section>
 
                     <div class="wb-m-now-ctl">
@@ -1151,12 +1392,13 @@ pub fn NowPage() -> impl IntoView {
                                 <span class="wb-m-now-ctl-sep" aria-hidden="true"></span>
                                 <button
                                     type="button"
-                                    class="icon-btn"
+                                    class="btn ghost small wb-m-now-srcbtn"
                                     title="音源 / 音质搜索（按平台/音质换源）"
                                     aria-label="音源 / 音质搜索（按平台/音质换源）"
                                     on:click=toggle_sim
                                 >
                                     <Icon name="i-search" />
+                                    <span>"音源 / 音质"</span>
                                 </button>
                             </div>
                         </div>
@@ -1405,7 +1647,7 @@ pub fn NowPage() -> impl IntoView {
                                             <button
                                                 type="button"
                                                 class="wb-sim-pg-btn"
-                                                disabled=move || sim_cur_page() >= sim_total()
+                                                disabled=move || (sim_cur_page() >= sim_total())
                                                 on:click=move |_| {
                                                     let total =
                                                         sim_total_pages(sim_items.get_untracked().len());

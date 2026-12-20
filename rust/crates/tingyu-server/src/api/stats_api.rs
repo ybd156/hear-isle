@@ -69,8 +69,9 @@ fn window_span(window: &str) -> Option<i64> {
 
 /// 一条统计 → 前端要的 item 形状。
 ///
-/// 字段名与任务书逐字对齐（`lastPlayedAt` 驼峰，其余全小写）；前端 `api::StatItem`
-/// 就这 7 个字段，接口形状不许动。
+/// 字段名与任务书逐字对齐（`lastPlayedAt` / `onlineSource` 驼峰，其余全小写）；
+/// 前端 `api::StatItem` 就这 11 个字段。`format` / `bitrate` / `onlineSource` /
+/// `duration` 是首页统计行渲染副信息标签（与「继续听」同一套 chip）用的。
 fn item(t: &Track, last_played_at: i64, plays: i64) -> Value {
     let cover = if !t.cover_key.trim().is_empty() {
         format!("/api/cover/{}", t.cover_key.trim())
@@ -91,6 +92,10 @@ fn item(t: &Track, last_played_at: i64, plays: i64) -> Value {
         "cover": cover,
         "lastPlayedAt": last_played_at,
         "plays": plays,
+        "format": t.format,
+        "bitrate": t.bitrate,
+        "onlineSource": t.online_source,
+        "duration": t.duration,
     })
 }
 
@@ -272,7 +277,7 @@ mod tests {
         move |id: &str| all.iter().find(|t| t.id == id).cloned()
     }
 
-    /// item 形状就是前端契约：7 个键，一个不多一个不少。
+    /// item 形状就是前端契约：11 个键，一个不多一个不少。
     #[test]
     fn item_shape_matches_contract() {
         let mut t = Track::default();
@@ -281,16 +286,36 @@ mod tests {
         t.artist = "艺人".into();
         t.album = "专辑".into();
         t.cover_key = "v3abc".into();
+        t.format = "flac".into();
+        t.bitrate = 1411;
+        t.online_source = "kugou".into();
+        t.duration = 245;
         let v = item(&t, 100, 3);
         assert_eq!(v["cover"], "/api/cover/v3abc", "本地封面走 /api/cover/<key>");
         assert_eq!(v["lastPlayedAt"], 100);
         assert_eq!(v["plays"], 3);
+        assert_eq!(v["format"], "flac");
+        assert_eq!(v["bitrate"], 1411);
+        assert_eq!(v["onlineSource"], "kugou");
+        assert_eq!(v["duration"], 245);
         let obj = v.as_object().expect("item 应是对象");
         let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
         keys.sort_unstable();
         assert_eq!(
             keys,
-            vec!["album", "artist", "cover", "id", "lastPlayedAt", "plays", "title"],
+            vec![
+                "album",
+                "artist",
+                "bitrate",
+                "cover",
+                "duration",
+                "format",
+                "id",
+                "lastPlayedAt",
+                "onlineSource",
+                "plays",
+                "title"
+            ],
             "字段集合必须与任务书一致"
         );
 
@@ -303,6 +328,10 @@ mod tests {
         // 两者都没有 → 空串（前端自己画占位图，不要回 null 让它崩）。
         let t3 = Track::default();
         assert_eq!(item(&t3, 1, 1)["cover"], "");
+        assert_eq!(item(&t3, 1, 1)["format"], "");
+        assert_eq!(item(&t3, 1, 1)["bitrate"], 0);
+        assert_eq!(item(&t3, 1, 1)["onlineSource"], "");
+        assert_eq!(item(&t3, 1, 1)["duration"], 0);
     }
 
     /// 最近播放：按历史倒序去重（同一首只出现一次，取最新那次）+ 未播过的不出现。

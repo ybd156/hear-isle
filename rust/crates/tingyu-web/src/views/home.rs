@@ -47,7 +47,7 @@ fn play_stat(it: StatItem, s: crate::state::Store) {
     });
 }
 
-/// 统计表格的一行：28px 小封面（可选）+ 曲名 / 歌手 / 专辑 / 播放次数，整行点击即播。
+/// 统计表格的一行：28px 小封面（可选）+ 曲名（下方格式 / 码率 / 来源标签）/ 歌手 / 专辑 / 播放次数，整行点击即播。
 fn stat_row(it: StatItem, s: crate::state::Store) -> impl IntoView {
     let title = if it.title.is_empty() {
         "未知歌曲".to_string()
@@ -69,6 +69,37 @@ fn stat_row(it: StatItem, s: crate::state::Store) -> impl IntoView {
     let cover = it.cover.clone();
     let has_cover = !cover.is_empty();
     let plays = it.plays;
+    // 副信息标签：格式 / 码率 / 在线平台来源（与「继续听」同一套 chip，本地曲目没有来源标签）
+    let mut chips: Vec<(String, String)> = Vec::new();
+    let fmt = it.format.trim().to_ascii_uppercase();
+    if !fmt.is_empty() {
+        chips.push(("wb-h-chip fmt".to_string(), fmt));
+    }
+    if it.bitrate > 0 {
+        // 扫描器写入的是 kbps，旧数据可能是 bps，做一次归一（与检查器一致）
+        let kbps = if it.bitrate >= 10_000 {
+            (it.bitrate as f64 / 1000.0).round() as i64
+        } else {
+            it.bitrate as i64
+        };
+        if kbps > 0 {
+            chips.push(("wb-h-chip br".to_string(), format!("{kbps}kbps")));
+        }
+    }
+    let src = it.online_source.trim().to_string();
+    if !src.is_empty() {
+        chips.push(("wb-h-chip src".to_string(), crate::source::label(&src)));
+    }
+    let meta = (!chips.is_empty()).then(|| {
+        view! {
+            <span class="wb-h-meta">
+                {chips
+                    .into_iter()
+                    .map(|(cls, txt)| view! { <span class=cls>{txt}</span> })
+                    .collect_view()}
+            </span>
+        }
+    });
     let tip = format!("{title} · 播放 {plays} 次");
     let it_click = it.clone();
     let it_key = it;
@@ -94,6 +125,7 @@ fn stat_row(it: StatItem, s: crate::state::Store) -> impl IntoView {
                     </Show>
                     <span class="tt-txt">
                         <span class="tt-name">{title.clone()}</span>
+                        {meta}
                     </span>
                 </div>
             </td>

@@ -2015,7 +2015,7 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
     background: var(--surface-raised);
     color: var(--content);
     border: 1px solid var(--line);
-    border-radius: var(--r-pill);
+    border-radius: 18px;
     box-shadow: var(--shadow-3);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
@@ -2342,7 +2342,7 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
         right: 10px;
         bottom: var(--player-inset);
         border: 1px solid var(--line);
-        border-radius: 26px;
+        border-radius: 16px;
         box-shadow: var(--shadow-2);
     }
 
@@ -2362,7 +2362,7 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
 /* 手机两行胶囊（几何在 ios.css ≤640，这里只把外轮廓从 26px 收到 24px） */
 @media (max-width: 640px) {
     .ty-shell .player {
-        border-radius: 24px;
+        border-radius: 14px;
     }
 
     /* 手机上行三格抢宽度：时间列收窄、间距收紧，避免进度条被挤出胶囊 */

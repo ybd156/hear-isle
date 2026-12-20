@@ -11,13 +11,17 @@ use crate::util::{enc, fmt_dur, img_src};
 use crate::components::state_view::{self, StateView, ViewState};
 use crate::views::{Empty, ErrLine, PageHead, Spinner};
 
-/// 在线搜索上下文（sessionStorage）：歌单详情页返回时用它拼 `#/online?q=…`，
-/// 回到在线页能把上次的关键词填回输入框并恢复搜索。
+/// 在线搜索上下文（sessionStorage）：记录上次搜索关键词。
+/// 歌单详情页返回已改为 `#/online`（不带 `?q=`），避免自动回填旧关键词。
 const SEARCH_Q_KEY: &str = "ty_online_q";
 /// 搜索历史（localStorage，最多 8 条）。
 const SEARCH_HIST_KEY: &str = "ty_online_hist";
 /// 歌单搜索历史（localStorage，最多 8 条）：和曲目搜索分开记，互不污染。
 const PL_HIST_KEY: &str = "ty_online_pl_hist";
+/// 用户搜索历史（localStorage，最多 8 条）。
+const USER_HIST_KEY: &str = "ty_online_user_hist";
+/// 歌单链接解析历史（localStorage，最多 8 条）。
+const LINK_HIST_KEY: &str = "ty_online_link_hist";
 const SEARCH_HIST_MAX: usize = 8;
 /// 搜索结果每页条数。
 const SEARCH_PAGE_SIZE: usize = 30;
@@ -813,6 +817,7 @@ pub fn Online() -> impl IntoView {
     let pl_searched = RwSignal::new(false);
     let pl_err = RwSignal::new(String::new());
     let pl_hist = RwSignal::new(hist_load_key(&history_key(PL_HIST_KEY)));
+    let link_hist = RwSignal::new(hist_load_key(&history_key(LINK_HIST_KEY)));
     // 在线「搜用户」：搜网易云用户 → 点进用户看他的歌单 → 点歌单进详情页。
     let user_hits = RwSignal::new(Vec::<api::OnlineUserProfile>::new());
     let user_total = RwSignal::new(0i64);
@@ -821,6 +826,7 @@ pub fn Online() -> impl IntoView {
     let user_busy = RwSignal::new(false);
     let user_searched = RwSignal::new(false);
     let user_err = RwSignal::new(String::new());
+    let user_hist = RwSignal::new(hist_load_key(&history_key(USER_HIST_KEY)));
     // 当前选中的用户（None = 正在看用户搜索结果）
     let user_picked = RwSignal::new(Option::<api::OnlineUserProfile>::None);
     let user_pls = RwSignal::new(Vec::<api::OnlineUserPlaylist>::new());
@@ -874,7 +880,7 @@ pub fn Online() -> impl IntoView {
             if term.is_empty() {
                 return;
             }
-            // 记下搜索上下文：歌单详情页的「返回在线搜索」会带回去。
+            // 记下上次搜索关键词（详情页「返回」已不再用它拼 `?q=`，避免自动回填旧词）。
             crate::util::ss_set(SEARCH_Q_KEY, &term);
             hist_record(&term);
             hist.set(hist_load());
@@ -1148,7 +1154,7 @@ pub fn Online() -> impl IntoView {
                     }
                 }
                 // 没有深链关键词：保持搜索框空白，不再自动回填上次搜索词
-                // （从歌单详情「返回」会带 `?q=` 深链，那一路走上一个分支）。
+                // （歌单详情「返回」现在回到不带 `?q=` 的 `#/online`）。
                 _ => {}
             }
         });
@@ -1363,6 +1369,11 @@ pub fn Online() -> impl IntoView {
             return;
         }
         let off = if append { user_off.get_untracked() } else { 0 };
+        if !append {
+            let hkey = history_key(USER_HIST_KEY);
+            hist_record_key(&hkey, &term);
+            user_hist.set(hist_load_key(&hkey));
+        }
         let my = user_gen.get_untracked().wrapping_add(1);
         user_gen.set(my);
         user_busy.set(true);
@@ -1761,6 +1772,12 @@ pub fn Online() -> impl IntoView {
         };
         match parse_playlist_link_target(&input, &fallback) {
             Ok((src, id)) => {
+                let raw = input.trim().to_string();
+                if !raw.is_empty() {
+                    let hkey = history_key(LINK_HIST_KEY);
+                    hist_record_key(&hkey, &raw);
+                    link_hist.set(hist_load_key(&hkey));
+                }
                 err.set(String::new());
                 crate::util::navigate(&format!("#/online/pl/{}?source={}", enc(&id), enc(&src)));
             }
@@ -1962,7 +1979,11 @@ pub fn Online() -> impl IntoView {
             // 搜索历史：曲目与歌单各记一份存储，但统一合并展示（切换 tab 依然在，
             // 不再出现「切到歌单就看不到最近搜索」）；点一条按当前 tab 直接重搜。
             {move || {
-                let in_pls = tab.get() == "pls";
+                let cur_tab = tab.get();
+                if cur_tab == "user" || cur_tab == "link" {
+                    return ().into_any();
+                }
+                let in_pls = cur_tab == "pls";
                 if !loading.get() && !(in_pls && pl_busy.get()) {
                     let mut list: Vec<String> = Vec::new();
                     let (first, second) = if in_pls {
@@ -2278,6 +2299,50 @@ pub fn Online() -> impl IntoView {
 
             <Show when=move || tab.get() == "user" fallback=|| ()>
                 <div class="oas-stage">
+                    {move || {
+                        let list = user_hist.get();
+                        if list.is_empty() || user_busy.get() {
+                            return ().into_any();
+                        }
+                        view! {
+                            <div class="oas-strip">
+                                <span class="oas-strip-label">"最近搜索"</span>
+                                <div class="ty-chips oas-hchips">
+                                    {list
+                                        .into_iter()
+                                        .map(|h| {
+                                            let term = h.clone();
+                                            let hint = h.clone();
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class="ty-chip oas-hchip"
+                                                    title=hint
+                                                    on:click=move |_| {
+                                                        kw.set(term.clone());
+                                                        do_user_search(false);
+                                                    }
+                                                >
+                                                    {h}
+                                                </button>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </div>
+                                <button
+                                    type="button"
+                                    class="ty-link-btn oas-clear"
+                                    on:click=move |_| {
+                                        crate::util::ls_del(&history_key(USER_HIST_KEY));
+                                        user_hist.set(Vec::new());
+                                    }
+                                >
+                                    "清空"
+                                </button>
+                            </div>
+                        }
+                            .into_any()
+                    }}
                     <ErrLine err=user_err />
                     <Show when=move || user_busy.get() fallback=|| ()>
                         <Spinner />
@@ -2456,6 +2521,50 @@ pub fn Online() -> impl IntoView {
 
             <Show when=move || tab.get() == "link" fallback=|| ()>
                 <div class="oas-stage">
+                    {move || {
+                        let list = link_hist.get();
+                        if list.is_empty() {
+                            return ().into_any();
+                        }
+                        view! {
+                            <div class="oas-strip">
+                                <span class="oas-strip-label">"最近解析"</span>
+                                <div class="ty-chips oas-hchips">
+                                    {list
+                                        .into_iter()
+                                        .map(|h| {
+                                            let raw = h.clone();
+                                            let hint = h.clone();
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class="ty-chip oas-hchip"
+                                                    title=hint
+                                                    on:click=move |_| {
+                                                        pl_url.set(raw.clone());
+                                                        go_link();
+                                                    }
+                                                >
+                                                    {h}
+                                                </button>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </div>
+                                <button
+                                    type="button"
+                                    class="ty-link-btn oas-clear"
+                                    on:click=move |_| {
+                                        crate::util::ls_del(&history_key(LINK_HIST_KEY));
+                                        link_hist.set(Vec::new());
+                                    }
+                                >
+                                    "清空"
+                                </button>
+                            </div>
+                        }
+                            .into_any()
+                    }}
                     <div class="oas-linkpanel ty-card">
                         <div class="oas-linkrow">
                             <div class="oas-linkinput">
@@ -2492,7 +2601,21 @@ pub fn Online() -> impl IntoView {
     }
 }
 
-/// 在线歌单/榜单详情页（`#/online/pl/<id>?source=<source>`）
+/// 从 hash 的 query 里取某个参数的原始值（`#/path?a=b&c=d`）。
+fn hash_query_value<'a>(hash: &'a str, key: &str) -> Option<&'a str> {
+    let (_, q) = hash.split_once('?')?;
+    q.split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v)
+}
+
+/// 是否从榜单页进入详情（榜单卡片 href 带 `from=charts`）。
+fn is_from_charts(hash: &str) -> bool {
+    hash_query_value(hash, "from") == Some("charts")
+}
+
+/// 在线歌单/榜单详情页（`#/online/pl/<id>?source=<source>[&from=charts]`）
 #[component]
 pub fn OnlinePlaylistPage(
     #[prop(into, default = String::new())] source: String,
@@ -2883,15 +3006,13 @@ pub fn OnlinePlaylistPage(
             then(res);
         });
     };
-    // 返回在线搜索：有上次搜索关键词就带 `?q=` 回去，没有就回在线页默认面板。
-    let back_href = move || {
-        match crate::util::ss_get(SEARCH_Q_KEY)
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-        {
-            Some(q) => format!("#/online?q={}", enc(&q)),
-            None => "#/online".to_string(),
-        }
+    // 返回去向按来源判定：榜单卡片带 `from=charts` 进来就回榜单；
+    // 其它（在线搜索进入 / 直接打开）回在线页，且不带 `?q=`，避免自动填回上次关键词。
+    let from_charts = is_from_charts(&crate::util::current_hash());
+    let (back_href, back_title) = if from_charts {
+        ("#/charts", "返回榜单")
+    } else {
+        ("#/online", "返回在线搜索")
     };
 
     view! {
@@ -2905,8 +3026,8 @@ pub fn OnlinePlaylistPage(
                         <a
                             class="ty-btn ghost small oas-back"
                             href=back_href
-                            title="返回在线搜索"
-                            aria-label="返回在线搜索"
+                            title=back_title
+                            aria-label=back_title
                         >
                             <Icon name="i-arrow-left" />
                             <span>"返回"</span>
@@ -3207,5 +3328,17 @@ mod tests {
         );
         assert!(parse_playlist_link_target("123456", "").is_err());
         assert!(parse_playlist_link_target("https://example.com/abc", "netease").is_err());
+    }
+
+    #[test]
+    fn hash_from_charts_detects_origin() {
+        assert!(is_from_charts("#/online/pl/123?source=kg&from=charts"));
+        assert!(is_from_charts("#/online/pl/123?from=charts&source=kg"));
+        assert!(!is_from_charts("#/online/pl/123?source=kg"));
+        assert!(!is_from_charts("#/online/pl/123?source=kg&from=online"));
+        assert!(!is_from_charts("#/online"));
+        assert!(!is_from_charts(""));
+        assert_eq!(hash_query_value("#/x?a=1&b=2", "b"), Some("2"));
+        assert_eq!(hash_query_value("#/x", "b"), None);
     }
 }

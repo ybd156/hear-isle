@@ -24,6 +24,8 @@ pub const OFFSET_LIMIT: f64 = 10.0;
 /// 手动歌词速度倍率（按曲目保存）：JSON map `{ track_id: 倍率 }`。
 /// `ty_user_` 前缀让退出登录 / 换账号时 `clear_user_storage` 一并清掉。
 pub const RATE_KEY: &str = "ty_user_lyric_rate_v1";
+/// 全局歌词速度倍率（对所有未单独设置的歌曲生效，存 localStorage）。
+pub const GLOBAL_RATE_KEY: &str = "ty_lyric_rate_global";
 pub const RATE_CAP: usize = 500;
 pub const RATE_DEFAULT: f64 = 1.0;
 /// 倍率范围 0.5~2.0：再大就不是「校准快慢」而是另一首歌了。
@@ -183,6 +185,16 @@ pub fn map_put_f64_capped(src: &str, key: &str, val: f64, cap: usize) -> String 
     dump_object(&pairs)
 }
 
+/// 从 `{ key: number }` 中删除指定键，保持其余键原有顺序（非法 JSON 视为空 map）。
+pub fn map_remove_f64(src: &str, key: &str) -> String {
+    if key.is_empty() {
+        return src.to_string();
+    }
+    let mut pairs = parse_object(src);
+    pairs.retain(|(k, _)| k != key);
+    dump_object(&pairs)
+}
+
 /// 偏移取值规则（纯函数便于单测）：按曲目存了有限值就用它 clamp，
 /// 否则退回全局默认值（同样 clamp）。
 fn offset_or_default(saved: Option<f64>, default: f64) -> f64 {
@@ -205,34 +217,92 @@ pub fn offset_for(id: &str) -> f64 {
     offset_or_default(saved, load_offset())
 }
 
-/// 把某个曲目的偏移写进按曲目 map（id 为空则跳过）。
-fn save_offset_for(id: &str, v: f64) {
-    if id.trim().is_empty() {
-        return;
-    }
-    let cur = crate::util::ls_get(OFFSET_MAP_KEY).unwrap_or_default();
-    crate::util::ls_set(OFFSET_MAP_KEY, &map_put_f64_capped(&cur, id, v, OFFSET_CAP));
-}
-
 fn round_step(v: f64) -> f64 {
     (v / OFFSET_STEP).round() * OFFSET_STEP
 }
 
+/// 歌词偏移 / 速度的作用范围：
+/// - `Track`：只对当前曲目生效（写入按曲目 map，不动全局默认）；
+/// - `All`：对所有歌曲生效（写入全局 key，并清除当前曲目的按曲目覆盖，
+///   其它没有单独覆盖的曲目在 `offset_for` / `rate_for` 时回退到全局值）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum LyricScope {
+    #[default]
+    Track,
+    All,
+}
+
+impl LyricScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Track => "本曲",
+            Self::All => "全部",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Track => "只对当前歌曲生效",
+            Self::All => "对所有歌曲生效（保存为全局默认）",
+        }
+    }
+}
+
 /// 调整偏移并立刻重算高亮（`-2` 是「与任何行都不相等」的哨兵，强制下一帧重算）。
+/// 兼容旧调用：默认只对当前曲目生效。
 pub fn set_offset(s: Store, delta: f64) {
+    set_offset_scoped(s, delta, LyricScope::Track);
+}
+
+/// 偏移作用范围的纯状态转移（便于单测）：返回 (新的按曲目 map, 新的全局值)。
+/// - `Track`：只写按曲目 map，全局值保持不变；
+/// - `All`：写全局值并移除当前曲目的按曲目覆盖，其它未覆盖曲目回退到全局值。
+fn offset_scoped_state(
+    map: &str,
+    id: &str,
+    v: f64,
+    scope: LyricScope,
+    global: f64,
+) -> (String, f64) {
+    let v = v.clamp(-OFFSET_LIMIT, OFFSET_LIMIT);
+    match scope {
+        LyricScope::Track => (map_put_f64_capped(map, id, v, OFFSET_CAP), global),
+        LyricScope::All => (map_remove_f64(map, id), v),
+    }
+}
+
+/// 按作用范围调整偏移：
+/// - `Track`：写当前曲目的按曲目覆盖，不改全局 `OFFSET_KEY`；
+/// - `All`：写全局 `OFFSET_KEY` 并清除当前曲目的按曲目覆盖，使所有未覆盖曲目回退到该值。
+pub fn set_offset_scoped(s: Store, delta: f64, scope: LyricScope) {
     let v = round_step((s.lyric_offset.get_untracked() + delta).clamp(-OFFSET_LIMIT, OFFSET_LIMIT));
     s.lyric_offset.set(v);
-    // 按曲目记住；全局 OFFSET_KEY 仍作为没记录过的新曲默认值。
-    save_offset_for(&s.lyric_for.get_untracked(), v);
-    crate::util::ls_set(OFFSET_KEY, &format!("{v:.2}"));
+    let id = s.lyric_for.get_untracked();
+    let cur_map = crate::util::ls_get(OFFSET_MAP_KEY).unwrap_or_default();
+    let (map, global) = offset_scoped_state(&cur_map, &id, v, scope, load_offset());
+    crate::util::ls_set(OFFSET_MAP_KEY, &map);
+    if scope == LyricScope::All {
+        crate::util::ls_set(OFFSET_KEY, &format!("{global:.2}"));
+    }
     s.lyric_idx.set(-2);
     tick(s);
 }
 
+/// 兼容旧调用：默认只重置当前曲目的偏移。
 pub fn reset_offset(s: Store) {
+    reset_offset_scoped(s, LyricScope::Track);
+}
+
+/// 按作用范围把偏移归零（`All` 同时清当前曲目的按曲目覆盖）。
+pub fn reset_offset_scoped(s: Store, scope: LyricScope) {
     s.lyric_offset.set(0.0);
-    save_offset_for(&s.lyric_for.get_untracked(), 0.0);
-    crate::util::ls_set(OFFSET_KEY, "0.00");
+    let id = s.lyric_for.get_untracked();
+    let cur_map = crate::util::ls_get(OFFSET_MAP_KEY).unwrap_or_default();
+    let (map, global) = offset_scoped_state(&cur_map, &id, 0.0, scope, load_offset());
+    crate::util::ls_set(OFFSET_MAP_KEY, &map);
+    if scope == LyricScope::All {
+        crate::util::ls_set(OFFSET_KEY, &format!("{global:.2}"));
+    }
     s.lyric_idx.set(-2);
     tick(s);
 }
@@ -258,14 +328,36 @@ pub fn decode_rate(saved: Option<f64>) -> f64 {
     }
 }
 
-/// 某曲目的歌词速度倍率：按曲目保存的值优先，没有记录则 1.0。
+/// 全局歌词速度倍率（存 localStorage `GLOBAL_RATE_KEY`，缺省/非法回退 1.0）。
+pub fn global_rate() -> f64 {
+    decode_rate(
+        crate::util::ls_get(GLOBAL_RATE_KEY)
+            .and_then(|v| v.parse::<f64>().ok()),
+    )
+}
+
+/// 写入全局歌词速度倍率（先按 `encode_rate` 规范化）。
+pub fn set_global_rate(v: f64) {
+    crate::util::ls_set(GLOBAL_RATE_KEY, &format!("{:.2}", encode_rate(v)));
+}
+
+/// 某曲目的歌词速度倍率：按曲目保存的值优先，没有记录则回退全局速度（默认 1.0）。
 pub fn rate_for(id: &str) -> f64 {
     let saved = if id.trim().is_empty() {
         None
     } else {
         crate::util::ls_get(RATE_KEY).and_then(|raw| map_get_f64(&raw, id))
     };
-    decode_rate(saved)
+    rate_or_default(saved, global_rate())
+}
+
+/// 倍率取值规则（纯函数便于单测）：按曲目有有限值就用它，否则用全局值，
+/// 两者都走 `encode_rate` 规范到 0.5~2.0 与 0.01 精度。
+pub fn rate_or_default(saved: Option<f64>, global: f64) -> f64 {
+    match saved {
+        Some(v) if v.is_finite() => encode_rate(v),
+        _ => encode_rate(global),
+    }
 }
 
 /// 实际生效的时间轴缩放 = 自动缩放（`lyric_scale_for`） × 手动倍率。
@@ -279,28 +371,59 @@ pub fn effective_scale(auto: f64, rate: f64) -> f64 {
     auto * encode_rate(rate)
 }
 
-/// 把某个曲目的倍率写进按曲目 map（id 为空则跳过）。
-fn save_rate_for(id: &str, v: f64) {
-    if id.trim().is_empty() {
-        return;
+/// 速度作用范围的纯状态转移（便于单测）：返回 (新的按曲目 map, 新的全局值)。
+fn rate_scoped_state(
+    map: &str,
+    id: &str,
+    v: f64,
+    scope: LyricScope,
+    global: f64,
+) -> (String, f64) {
+    let v = encode_rate(v);
+    match scope {
+        LyricScope::Track => (map_put_f64_capped(map, id, v, RATE_CAP), global),
+        LyricScope::All => (map_remove_f64(map, id), v),
     }
-    let cur = crate::util::ls_get(RATE_KEY).unwrap_or_default();
-    crate::util::ls_set(RATE_KEY, &map_put_f64_capped(&cur, id, v, RATE_CAP));
 }
 
 /// 调整手动倍率（步进 0.01）并立刻重算高亮与滚动位置。
+/// 兼容旧调用：默认只对当前曲目生效。
 pub fn set_rate(s: Store, delta: f64) {
+    set_rate_scoped(s, delta, LyricScope::Track);
+}
+
+/// 按作用范围调整手动倍率：
+/// - `Track`：写当前曲目的按曲目覆盖，不改全局速度；
+/// - `All`：写全局 `GLOBAL_RATE_KEY` 并清除当前曲目的按曲目覆盖，使所有未覆盖曲目回退到该值。
+pub fn set_rate_scoped(s: Store, delta: f64, scope: LyricScope) {
     let v = encode_rate(s.lyric_rate.get_untracked() + delta);
     s.lyric_rate.set(v);
-    save_rate_for(&s.lyric_for.get_untracked(), v);
+    let id = s.lyric_for.get_untracked();
+    let cur_map = crate::util::ls_get(RATE_KEY).unwrap_or_default();
+    let (map, global) = rate_scoped_state(&cur_map, &id, v, scope, global_rate());
+    crate::util::ls_set(RATE_KEY, &map);
+    if scope == LyricScope::All {
+        set_global_rate(global);
+    }
     s.lyric_idx.set(-2);
     tick(s);
 }
 
-/// 把当前曲目的手动倍率重置为 1.00x。
+/// 把当前曲目的手动倍率重置为 1.00x（兼容旧调用：只重置当前曲目）。
 pub fn reset_rate(s: Store) {
+    reset_rate_scoped(s, LyricScope::Track);
+}
+
+/// 按作用范围把倍率重置为 1.00x（`All` 同时清当前曲目的按曲目覆盖）。
+pub fn reset_rate_scoped(s: Store, scope: LyricScope) {
     s.lyric_rate.set(RATE_DEFAULT);
-    save_rate_for(&s.lyric_for.get_untracked(), RATE_DEFAULT);
+    let id = s.lyric_for.get_untracked();
+    let cur_map = crate::util::ls_get(RATE_KEY).unwrap_or_default();
+    let (map, global) = rate_scoped_state(&cur_map, &id, RATE_DEFAULT, scope, global_rate());
+    crate::util::ls_set(RATE_KEY, &map);
+    if scope == LyricScope::All {
+        set_global_rate(global);
+    }
     s.lyric_idx.set(-2);
     tick(s);
 }
@@ -1381,5 +1504,84 @@ mod tests {
         // 空文本解析为空表
         assert!(parse_trans("").is_empty());
         assert!(parse_trans("   \n ").is_empty());
+    }
+
+    // ------------------------------------------------ 作用范围（本曲 / 全部）
+
+    #[test]
+    fn global_rate_key_and_scope_defaults() {
+        assert_eq!(GLOBAL_RATE_KEY, "ty_lyric_rate_global");
+        assert_ne!(GLOBAL_RATE_KEY, RATE_KEY);
+        assert_ne!(GLOBAL_RATE_KEY, OFFSET_KEY);
+        // 全局速度与全局偏移一样属于设备级偏好，不随换账号清理
+        assert!(!crate::util::is_user_scoped_ls_key(GLOBAL_RATE_KEY));
+        assert_eq!(LyricScope::default(), LyricScope::Track);
+        assert_eq!(LyricScope::Track.label(), "本曲");
+        assert_eq!(LyricScope::All.label(), "全部");
+        assert_ne!(LyricScope::Track.hint(), LyricScope::All.hint());
+    }
+
+    #[test]
+    fn global_rate_fallback_and_track_override_priority() {
+        // 无按曲目记录 → 回退全局速度（并 clamp 到合法范围）
+        assert_eq!(rate_or_default(None, 0.8), 0.8);
+        assert_eq!(rate_or_default(None, 9.0), RATE_MAX);
+        assert_eq!(rate_or_default(None, f64::NAN), RATE_DEFAULT);
+        // 按曲目有记录 → 优先按曲目值
+        assert_eq!(rate_or_default(Some(1.25), 0.8), 1.25);
+        // 非有限按曲目值视为无记录 → 回退全局
+        assert_eq!(rate_or_default(Some(f64::NAN), 0.8), 0.8);
+    }
+
+    #[test]
+    fn rate_scope_all_applies_to_other_tracks_and_track_scope_keeps_global() {
+        // t1 先有按曲目覆盖 1.25，全局 0.80
+        let map = map_put_f64_capped("", "t1", 1.25, RATE_CAP);
+        assert_eq!(rate_or_default(map_get_f64(&map, "t1"), 0.8), 1.25);
+        // scope=Track 改 t2：只写 map，全局保持 0.80，t1 不受影响
+        let (map_t, global_t) = rate_scoped_state(&map, "t2", 0.9, LyricScope::Track, 0.8);
+        assert_eq!(global_t, 0.8);
+        assert_eq!(rate_or_default(map_get_f64(&map_t, "t1"), global_t), 1.25);
+        assert_eq!(rate_or_default(map_get_f64(&map_t, "t2"), global_t), 0.9);
+        // scope=All 改 t1 为 0.75：写全局 0.75 并清 t1 覆盖 → t1/t2 均回退 0.75
+        let (map_a, global_a) = rate_scoped_state(&map, "t1", 0.75, LyricScope::All, 0.8);
+        assert_eq!(global_a, 0.75);
+        assert_eq!(map_get_f64(&map_a, "t1"), None);
+        assert_eq!(rate_or_default(map_get_f64(&map_a, "t1"), global_a), 0.75);
+        assert_eq!(rate_or_default(map_get_f64(&map_a, "t2"), global_a), 0.75);
+        // 其它曲目自己的覆盖仍然优先
+        let map_b = map_put_f64_capped(&map_a, "t3", 1.1, RATE_CAP);
+        assert_eq!(rate_or_default(map_get_f64(&map_b, "t3"), global_a), 1.1);
+    }
+
+    #[test]
+    fn offset_scope_all_applies_to_other_tracks_and_track_scope_keeps_global() {
+        let map = map_put_f64_capped("", "t1", 1.5, OFFSET_CAP);
+        // scope=Track 只写按曲目覆盖，不改全局
+        let (map_t, global_t) = offset_scoped_state(&map, "t2", -0.5, LyricScope::Track, 2.0);
+        assert_eq!(global_t, 2.0);
+        assert_eq!(offset_or_default(map_get_f64(&map_t, "t1"), global_t), 1.5);
+        assert_eq!(offset_or_default(map_get_f64(&map_t, "t2"), global_t), -0.5);
+        // scope=All 写全局并清当前曲目覆盖；其它未覆盖曲目回退全局
+        let (map_a, global_a) = offset_scoped_state(&map, "t1", 3.0, LyricScope::All, 2.0);
+        assert_eq!(global_a, 3.0);
+        assert_eq!(map_get_f64(&map_a, "t1"), None);
+        assert_eq!(offset_or_default(map_get_f64(&map_a, "t1"), global_a), 3.0);
+        assert_eq!(offset_or_default(map_get_f64(&map_a, "t2"), global_a), 3.0);
+        // 其它曲目自己的覆盖仍然优先
+        let map_b = map_put_f64_capped(&map_a, "t3", -1.0, OFFSET_CAP);
+        assert_eq!(offset_or_default(map_get_f64(&map_b, "t3"), global_a), -1.0);
+        // 超限值 clamp 到 ±OFFSET_LIMIT
+        let (_, g) = offset_scoped_state("{}", "t1", 99.0, LyricScope::All, 0.0);
+        assert_eq!(g, OFFSET_LIMIT);
+    }
+
+    #[test]
+    fn map_remove_f64_removes_only_target_and_keeps_order() {
+        let m = r#"{"a":1.0,"b":2.0,"c":3.0}"#;
+        assert_eq!(map_remove_f64(m, "b"), r#"{"a":1.0,"c":3.0}"#);
+        assert_eq!(map_remove_f64(m, "missing"), m);
+        assert_eq!(map_remove_f64("oops", "a"), "{}");
+        assert_eq!(map_remove_f64(m, ""), m);
     }
 }

@@ -940,6 +940,17 @@ pub trait Source: Send + Sync {
         })
     }
 
+    /// 只读评论（按源内歌曲 id）。默认不支持；目前仅网易云实现。
+    fn comments<'a>(
+        &'a self,
+        _ctx: &'a Ctx,
+        _id: &'a str,
+        _limit: usize,
+        _offset: usize,
+    ) -> BoxFut<'a, Result<(Vec<netease::CommentItem>, bool)>> {
+        Box::pin(async move { Err(SourceError::unsupported("该音源暂不支持评论")) })
+    }
+
     fn cover<'a>(
         &'a self,
         _ctx: &'a Ctx,

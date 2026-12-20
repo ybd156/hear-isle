@@ -1041,6 +1041,26 @@ pub struct OnlineError {
     pub error: String,
 }
 
+/// 只读评论区的一条评论（网易云）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct OnlineComment {
+    pub user: String,
+    pub avatar: String,
+    pub content: String,
+    pub liked: i64,
+    pub time: i64,
+}
+
+/// `/api/online/comments` 的响应体。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct OnlineComments {
+    pub items: Vec<OnlineComment>,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct OnlineChartList {
@@ -1421,6 +1441,18 @@ pub struct StatItem {
     #[serde(rename = "lastPlayedAt")]
     pub last_played_at: i64,
     pub plays: i64,
+    /// 音频格式（如 `flac` / `mp3`），空串表示未知
+    #[serde(default)]
+    pub format: String,
+    /// 码率（扫描器写入 kbps，旧数据可能是 bps）
+    #[serde(default)]
+    pub bitrate: i32,
+    /// 在线平台来源 key（空串 = 本地曲目）
+    #[serde(default, rename = "onlineSource")]
+    pub online_source: String,
+    /// 时长（秒）
+    #[serde(default)]
+    pub duration: i64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1937,6 +1969,27 @@ pub async fn online_lyric(
     let path = crate::lyrics::online_lyric_path(source, id, name, singer, token().as_deref());
     let v = get::<serde_json::Value>(&path).await?;
     Ok(crate::lyrics::pick_online_lyric(&v))
+}
+
+/// 只读评论（网易云）：source 为 wy/netease 且 id 非空时直接按 id 取；
+/// 否则服务端按 name + singer 搜网易云第一首匹配歌曲再取。
+/// `limit` 默认 20、上限 50，`offset` 默认 0。
+pub async fn online_comments(
+    source: &str,
+    id: &str,
+    name: &str,
+    singer: &str,
+    limit: i64,
+    offset: i64,
+) -> Result<OnlineComments, String> {
+    get(&format!(
+        "/api/online/comments?source={}&id={}&name={}&singer={}&limit={limit}&offset={offset}",
+        crate::util::enc(source),
+        crate::util::enc(id),
+        crate::util::enc(name),
+        crate::util::enc(singer)
+    ))
+    .await
 }
 
 // ---------------------------------------------------------------- 流式搜索（NDJSON）

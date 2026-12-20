@@ -468,6 +468,66 @@ impl Kugou {
         );
         map
     }
+
+    /// 按酷狗歌曲 hash（可附带关键词）取歌词：krcs 搜索必须带 `hash`，否则返回 0 候选。
+    async fn lyric_by_hash(&self, keyword: &str, hash: &str) -> Result<String> {
+        if keyword.trim().is_empty() && hash.trim().is_empty() {
+            return Ok(String::new());
+        }
+        let resp = self
+            .client
+            .get(LYRIC_SEARCH_API)
+            .query(&[
+                ("ver", "1".to_string()),
+                ("man", "yes".to_string()),
+                ("client", "mobi".to_string()),
+                ("keyword", keyword.trim().to_string()),
+                ("duration", String::new()),
+                ("hash", hash.trim().to_string()),
+            ])
+            .headers(self.headers())
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await;
+        let Ok(resp) = resp else { return Ok(String::new()) };
+        if !resp.status().is_success() {
+            return Ok(String::new());
+        }
+        let data: Value = resp.json().await.unwrap_or(Value::Null);
+        let top = data
+            .get("candidates")
+            .and_then(|v| v.as_array())
+            .and_then(|v| v.first())
+            .cloned()
+            .unwrap_or(Value::Null);
+        let id = str_of(top.get("id"));
+        let accesskey = str_of(top.get("accesskey"));
+        if id.is_empty() {
+            return Ok(String::new());
+        }
+        let resp = self
+            .client
+            .get(LYRIC_DOWNLOAD_API)
+            .query(&[
+                ("ver", "1".to_string()),
+                ("client", "pc".to_string()),
+                ("id", id),
+                ("accesskey", accesskey),
+                ("fmt", "lrc".to_string()),
+                ("charset", "utf8".to_string()),
+            ])
+            .headers(self.headers())
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await;
+        let Ok(resp) = resp else { return Ok(String::new()) };
+        if !resp.status().is_success() {
+            return Ok(String::new());
+        }
+        let data: Value = resp.json().await.unwrap_or(Value::Null);
+        let content = str_of(data.get("content"));
+        Ok(decode_lyric_b64(&content))
+    }
 }
 
 impl Source for Kugou {
@@ -601,59 +661,20 @@ impl Source for Kugou {
             if kw.is_empty() {
                 return Ok(String::new());
             }
-            let resp = self
-                .client
-                .get(LYRIC_SEARCH_API)
-                .query(&[
-                    ("ver", "1".to_string()),
-                    ("man", "yes".to_string()),
-                    ("client", "mobi".to_string()),
-                    ("keyword", kw),
-                    ("duration", String::new()),
-                    ("hash", String::new()),
-                ])
-                .headers(self.headers())
-                .timeout(Duration::from_secs(8))
-                .send()
-                .await;
-            let Ok(resp) = resp else { return Ok(String::new()) };
-            if !resp.status().is_success() {
+            self.lyric_by_hash(&kw, "").await
+        })
+    }
+
+    fn lyric_by_id<'a>(
+        &'a self,
+        _ctx: &'a Ctx,
+        id: &'a str,
+    ) -> crate::BoxFut<'a, Result<String>> {
+        Box::pin(async move {
+            if id.trim().is_empty() {
                 return Ok(String::new());
             }
-            let data: Value = resp.json().await.unwrap_or(Value::Null);
-            let top = data
-                .get("candidates")
-                .and_then(|v| v.as_array())
-                .and_then(|v| v.first())
-                .cloned()
-                .unwrap_or(Value::Null);
-            let id = str_of(top.get("id"));
-            let accesskey = str_of(top.get("accesskey"));
-            if id.is_empty() {
-                return Ok(String::new());
-            }
-            let resp = self
-                .client
-                .get(LYRIC_DOWNLOAD_API)
-                .query(&[
-                    ("ver", "1".to_string()),
-                    ("client", "pc".to_string()),
-                    ("id", id),
-                    ("accesskey", accesskey),
-                    ("fmt", "lrc".to_string()),
-                    ("charset", "utf8".to_string()),
-                ])
-                .headers(self.headers())
-                .timeout(Duration::from_secs(8))
-                .send()
-                .await;
-            let Ok(resp) = resp else { return Ok(String::new()) };
-            if !resp.status().is_success() {
-                return Ok(String::new());
-            }
-            let data: Value = resp.json().await.unwrap_or(Value::Null);
-            let content = str_of(data.get("content"));
-            Ok(decode_lyric_b64(&content))
+            self.lyric_by_hash("", id).await
         })
     }
 

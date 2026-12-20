@@ -680,36 +680,119 @@ pub fn parse_qq(pages: &[Value], id: &str) -> ChartData {
 // 酷狗
 // --------------------------------------------------------------------------
 
-async fn fetch_kugou(ctx: &Ctx, id: &str) -> ChartData {
-    let url = format!("{KUGOU_RANK_API}?rankid={id}&page=1&pagesize=100&format=json");
+/// 酷狗榜单单页条数（`rank/song` 的 `pagesize` 上限 100）。
+const KG_PAGE_SIZE: usize = 100;
+/// 酷狗榜单最多翻多少页（防上游 total 异常导致狂翻）。
+const KG_MAX_PAGES: usize = 10;
+
+/// 根据接口返回的 `data.total` 计算要取几页；读不到总数时只取第 1 页。
+fn kugou_page_count(total: usize) -> usize {
+    if total == 0 {
+        return 1;
+    }
+    ((total + KG_PAGE_SIZE - 1) / KG_PAGE_SIZE).clamp(1, KG_MAX_PAGES)
+}
+
+/// 取酷狗榜单的一页（`page` 从 1 开始）。
+async fn fetch_kugou_page(ctx: &Ctx, id: &str, page: usize) -> Result<Value, String> {
+    let url = format!(
+        "{KUGOU_RANK_API}?rankid={id}&page={page}&pagesize={KG_PAGE_SIZE}&format=json"
+    );
     let resp = ctx
         .http
         .get(&url)
         .header(reqwest::header::USER_AGENT, PREVIEW_UA)
         .send()
-        .await;
-    let body: Value = match resp {
-        Ok(r) => match r.json().await {
-            Ok(v) => v,
-            Err(e) => {
-                return ChartData {
-                    source: "kg".to_string(),
-                    id: id.to_string(),
-                    error: Some(format!("榜单返回不是 JSON：{e}")),
-                    ..Default::default()
-                }
+        .await
+        .map_err(|e| format!("请求榜单失败：{e}"))?;
+    resp.json()
+        .await
+        .map_err(|e| format!("榜单返回不是 JSON：{e}"))
+}
+
+/// 把多页 `rank/song` 响应按页序合并：按 hash 去重、重排连续名次。
+/// 榜单名取第一个非空的 `data.rankname`。
+fn merge_kugou_pages(pages: &[Value], id: &str) -> ChartData {
+    let mut out = ChartData::new("kg", id);
+    let mut seen = HashSet::new();
+    for v in pages {
+        if out.name.is_empty() {
+            out.name = v
+                .get("data")
+                .and_then(|d| d.get("rankname"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+        }
+        let part = parse_kugou(v, id);
+        for it in part.items {
+            if seen.insert(it.id.clone()) {
+                out.items.push(it);
             }
-        },
-        Err(e) => {
+        }
+    }
+    for (i, it) in out.items.iter_mut().enumerate() {
+        it.rank = (i + 1) as i64;
+    }
+    if out.items.is_empty() {
+        out.error = Some("榜单这次没取到曲目（接口可能改了或限流）".to_string());
+    }
+    out
+}
+
+/// 把多页响应的 `data.info` 拼成一份，供 `fill_kugou_albums` 补封面用。
+fn combine_kugou_info(pages: &[Value]) -> Value {
+    let mut info: Vec<Value> = Vec::new();
+    for p in pages {
+        if let Some(arr) = p
+            .get("data")
+            .and_then(|d| d.get("info"))
+            .and_then(Value::as_array)
+        {
+            info.extend(arr.iter().cloned());
+        }
+    }
+    serde_json::json!({ "data": { "info": info } })
+}
+
+async fn fetch_kugou(ctx: &Ctx, id: &str) -> ChartData {
+    let first = match fetch_kugou_page(ctx, id, 1).await {
+        Ok(v) => v,
+        Err(msg) => {
             return ChartData {
                 source: "kg".to_string(),
                 id: id.to_string(),
-                error: Some(format!("请求榜单失败：{e}")),
+                error: Some(msg),
                 ..Default::default()
             }
         }
     };
-    let mut out = parse_kugou(&body, id);
+    let total = first
+        .get("data")
+        .and_then(|d| d.get("total"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let pages_n = kugou_page_count(total);
+    let mut pages: Vec<Value> = vec![first];
+    if pages_n > 1 {
+        // 其余页并发取（酷狗 TOP500 共 5 页）：按页号排序后再合并，名次不串。
+        let mut set = tokio::task::JoinSet::new();
+        for p in 2..=pages_n {
+            let ctx2 = ctx.clone();
+            let id2 = id.to_string();
+            set.spawn(async move { (p, fetch_kugou_page(&ctx2, &id2, p).await) });
+        }
+        let mut rest: Vec<(usize, Value)> = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok((p, Ok(v))) = joined {
+                rest.push((p, v));
+            }
+        }
+        rest.sort_by_key(|(p, _)| *p);
+        pages.extend(rest.into_iter().map(|(_, v)| v));
+    }
+    let mut out = merge_kugou_pages(&pages, id);
     if out.ok() {
         // 给封面补全留够「不把榜单整条拖超时」的时间：外层单榜预算 6s，
         // 这里最多只花剩余预算的一半（且不超过 KG_ALBUM_BUDGET），超时直接保留
@@ -719,9 +802,10 @@ async fn fetch_kugou(ctx: &Ctx, id: &str) -> ChartData {
         let budget = remaining / 2;
         if !budget.is_zero() {
             let budget = budget.min(KG_ALBUM_BUDGET);
+            let combined = combine_kugou_info(&pages);
             let _ = tokio::time::timeout(
                 budget,
-                fill_kugou_albums(ctx, &body, &mut out, budget),
+                fill_kugou_albums(ctx, &combined, &mut out, budget),
             )
             .await;
         }
@@ -1395,6 +1479,52 @@ mod tests {
         assert_eq!(d.items[0].name, "晴天");
         assert_eq!(d.items[1].singer, "林俊杰");
         assert_eq!(d.items.len(), 2);
+    }
+
+    #[test]
+    fn kugou_page_count_uses_total_and_caps() {
+        assert_eq!(kugou_page_count(0), 1);
+        assert_eq!(kugou_page_count(99), 1);
+        assert_eq!(kugou_page_count(100), 1);
+        assert_eq!(kugou_page_count(101), 2);
+        assert_eq!(kugou_page_count(500), 5);
+        assert_eq!(kugou_page_count(100_000), KG_MAX_PAGES);
+    }
+
+    #[test]
+    fn kugou_pages_merge_dedupes_and_reranks() {
+        let p1 = json!({
+            "data": {
+                "rankname": "酷狗TOP500",
+                "total": 500,
+                "info": [
+                    {"filename": "1. A - a", "hash": "H1", "duration": 200},
+                    {"filename": "2. B - b", "hash": "H2", "duration": 210}
+                ]
+            }
+        });
+        let p2 = json!({
+            "data": {
+                "rankname": "酷狗TOP500",
+                "total": 500,
+                "info": [
+                    {"filename": "1. B - b", "hash": "H2", "duration": 210},
+                    {"filename": "2. C - c", "hash": "H3", "duration": 220}
+                ]
+            }
+        });
+        let d = merge_kugou_pages(&[p1, p2], "8888");
+        assert!(d.ok(), "error={:?}", d.error);
+        assert_eq!(d.name, "酷狗TOP500");
+        assert_eq!(d.items.len(), 3);
+        assert_eq!(d.items[0].id, "H1");
+        assert_eq!(d.items[1].id, "H2");
+        assert_eq!(d.items[2].id, "H3");
+        assert_eq!(d.items[0].rank, 1);
+        assert_eq!(d.items[1].rank, 2);
+        assert_eq!(d.items[2].rank, 3);
+        let combined = combine_kugou_info(&[json!({"data":{"info":[{"hash":"H1"}]}}), json!({"data":{"info":[{"hash":"H2"}]}})]);
+        assert_eq!(combined["data"]["info"].as_array().unwrap().len(), 2);
     }
 
     #[test]

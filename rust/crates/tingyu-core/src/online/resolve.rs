@@ -1098,6 +1098,9 @@ impl Resolver {
     }
 
     /// 取歌词（含翻译）：按源走，失败由调用方决定要不要换源。
+    ///
+    /// 非网易源（酷狗 / 酷我 / 咪咕 / LX 源）自己取不到词或取到空时，
+    /// 统一回退到网易云按「歌名 + 歌手」找一首再取词（含翻译）。
     pub async fn lyric_full(
         &self,
         source: &str,
@@ -1105,12 +1108,82 @@ impl Resolver {
         singer: &str,
         budget: &Budget,
     ) -> OnlineResult<tingyu_sources::LyricText> {
-        let src = self
-            .registry
-            .get(source)
-            .ok_or_else(|| OnlineError::not_found(format!("未知在线音源：{source}")))?;
-        let label = format!("lyric:{source}");
-        let got = within_budget(budget, &label, src.lyric_full(&self.ctx, name, singer)).await?;
+        let key = source_key(source);
+        let mut src_err: Option<OnlineError> = None;
+        if let Some(src) = self.registry.get(source) {
+            let label = format!("lyric:{source}");
+            match within_budget(budget, &label, src.lyric_full(&self.ctx, name, singer)).await {
+                Ok(got) if !got.lyric.trim().is_empty() => return Ok(got),
+                Ok(_) => src_err = Some(OnlineError::not_found("该版本没有歌词")),
+                Err(e) => src_err = Some(e),
+            }
+        } else {
+            src_err = Some(OnlineError::not_found(format!("未知在线音源：{source}")));
+        }
+        if !matches!(key.as_str(), "wy" | "netease") {
+            if let Ok(got) = self.lyric_wy_fallback(name, singer, budget).await {
+                return Ok(got);
+            }
+        }
+        Err(src_err.unwrap_or_else(|| OnlineError::not_found("该版本没有歌词")))
+    }
+
+    /// 跨源歌词兜底：用网易云按「歌名 + 歌手」搜一首并取词（含翻译）。
+    async fn lyric_wy_fallback(
+        &self,
+        name: &str,
+        singer: &str,
+        budget: &Budget,
+    ) -> OnlineResult<tingyu_sources::LyricText> {
+        let Some(src) = self.registry.get(tingyu_sources::KEY_WY) else {
+            return Err(OnlineError::not_found("未知在线音源：wy"));
+        };
+        let name = name.trim();
+        let singer = singer.trim();
+        if name.is_empty() && singer.is_empty() {
+            return Err(OnlineError::not_found("缺少歌名，无法跨源获取歌词"));
+        }
+        // 先让网易云自己按名 + 歌手搜歌取词。
+        if let Ok(got) = within_budget(
+            budget,
+            "lyric:wy:fallback",
+            src.lyric_full(&self.ctx, name, singer),
+        )
+        .await
+        {
+            if !got.lyric.trim().is_empty() {
+                return Ok(got);
+            }
+        }
+        // 再兜一层：显式搜网易云拿首条歌曲 id，按 id 精确取词。
+        let keyword = match (name.is_empty(), singer.is_empty()) {
+            (false, false) => format!("{name} {singer}"),
+            (false, true) => name.to_string(),
+            (true, false) => singer.to_string(),
+            (true, true) => unreachable!(),
+        };
+        let req = SearchRequest::new(&keyword)
+            .with_sources([tingyu_sources::KEY_WY])
+            .with_limit(5)
+            .with_prefer(tingyu_sources::KEY_WY);
+        let outcome = search::collect(&self.ctx, &self.registry, &req).await?;
+        let Some(sid) = outcome
+            .items
+            .iter()
+            .find(|it| {
+                it.source.eq_ignore_ascii_case(tingyu_sources::KEY_WY)
+                    && !it.id.trim().is_empty()
+            })
+            .map(|it| it.id.trim().to_string())
+        else {
+            return Err(OnlineError::not_found("网易云也没有找到可用的歌词"));
+        };
+        let got = within_budget(
+            budget,
+            "lyric:wy:fallback:id",
+            src.lyric_by_id_full(&self.ctx, &sid),
+        )
+        .await?;
         if got.lyric.trim().is_empty() {
             return Err(OnlineError::not_found("该版本没有歌词"));
         }
@@ -1144,6 +1217,71 @@ impl Resolver {
             .lyric_full(source, name, singer, budget)
             .await?
             .lyric)
+    }
+
+    /// 只读评论（目前仅网易云）：返回 `(items, has_more)`。
+    ///
+    /// - `source` 归一后是 `wy`/`netease` 且 `id` 非空：直接按该网易云歌曲 id 取；
+    /// - 其它源，或 `id` 为空：先用现有搜索（限定并优先网易云源）按 `name + singer`
+    ///   找到第一首匹配歌曲的 id，再按该 id 取评论；
+    /// - `limit` 默认 20、上限 50，`offset` 负数按 0。
+    pub async fn comments(
+        &self,
+        source: &str,
+        id: &str,
+        name: &str,
+        singer: &str,
+        limit: i64,
+        offset: i64,
+        budget: &Budget,
+    ) -> OnlineResult<(Vec<tingyu_sources::netease::CommentItem>, bool)> {
+        let limit = if limit <= 0 {
+            tingyu_sources::netease::COMMENTS_DEFAULT_LIMIT
+        } else {
+            (limit as usize).min(tingyu_sources::netease::COMMENTS_MAX_LIMIT)
+        };
+        let offset = offset.max(0) as usize;
+
+        let src = self
+            .registry
+            .get(tingyu_sources::KEY_WY)
+            .ok_or_else(|| OnlineError::not_found("未知在线音源：wy"))?;
+
+        let key = source_key(source);
+        let sid = if matches!(key.as_str(), "wy" | "netease") && !id.trim().is_empty() {
+            id.trim().to_string()
+        } else {
+            let name = name.trim();
+            let singer = singer.trim();
+            if name.is_empty() && singer.is_empty() {
+                return Err(OnlineError::validation("缺少歌曲 id 或歌名，无法获取评论"));
+            }
+            let keyword = match (name.is_empty(), singer.is_empty()) {
+                (false, false) => format!("{name} {singer}"),
+                (false, true) => name.to_string(),
+                (true, false) => singer.to_string(),
+                (true, true) => unreachable!(),
+            };
+            let req = SearchRequest::new(&keyword)
+                .with_sources([tingyu_sources::KEY_WY])
+                .with_limit(5)
+                .with_prefer(tingyu_sources::KEY_WY);
+            let outcome = search::collect(&self.ctx, &self.registry, &req).await?;
+            outcome
+                .items
+                .iter()
+                .find(|it| {
+                    it.source.eq_ignore_ascii_case(tingyu_sources::KEY_WY)
+                        && !it.id.trim().is_empty()
+                })
+                .map(|it| it.id.trim().to_string())
+                .ok_or_else(|| OnlineError::not_found("未找到可用的网易云歌曲，无法获取评论"))?
+        };
+
+        let label = format!("comments:wy:{sid}");
+        let (items, has_more) =
+            within_budget(budget, &label, src.comments(&self.ctx, &sid, limit, offset)).await?;
+        Ok((items, has_more))
     }
 }
 

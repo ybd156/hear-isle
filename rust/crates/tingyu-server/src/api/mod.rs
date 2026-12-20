@@ -230,6 +230,7 @@ pub fn router() -> Router<St> {
         .route("/api/online/stream", get(online_api::online_stream))
         .route("/api/online/cover", get(online_api::cover))
         .route("/api/online/lyric", get(online_api::lyric))
+        .route("/api/online/comments", get(online_api::online_comments))
         .route("/api/online/charts", get(online_api::charts))
         .route("/api/online/download", post(online_api::download))
         .route(

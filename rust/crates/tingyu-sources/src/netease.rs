@@ -33,6 +33,11 @@ pub const API_BASE: &str = "https://music.163.com";
 pub const SEARCH_API: &str = "https://music.163.com/api/search/get";
 pub const PLAYER_URL_API: &str = "https://music.163.com/api/song/enhance/player/url";
 pub const LYRIC_API: &str = "https://music.163.com/api/song/lyric";
+pub const COMMENTS_API: &str = "https://music.163.com/api/v1/resource/comments/R_SO_4_";
+/// 评论单页上限（服务端接口与前端共用）。
+pub const COMMENTS_MAX_LIMIT: usize = 50;
+/// 评论默认单页条数。
+pub const COMMENTS_DEFAULT_LIMIT: usize = 20;
 pub const PLAYLIST_DETAIL_API: &str = "https://music.163.com/api/v6/playlist/detail";
 pub const SONG_DETAIL_API: &str = "https://music.163.com/api/song/detail";
 pub const CLOUDSEARCH_API: &str = "https://music.163.com/api/cloudsearch/pc";
@@ -50,6 +55,107 @@ pub const USER_PLAYLIST_MAX_LIMIT: usize = 100;
 pub const USER_PLAYLIST_FETCH_CAP: usize = 5000;
 /// 歌单曲目分页单页上限（详情每批 100，一页最多 5 批）。
 pub const PLAYLIST_PAGE_MAX_LIMIT: usize = 500;
+
+/// 一条网易云评论（只读展示用）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CommentItem {
+    pub user: String,
+    pub avatar: String,
+    pub content: String,
+    pub liked: i64,
+    pub time: i64,
+}
+
+/// 解析单条评论；缺字段给默认值，正文为空的条目丢弃。
+pub fn parse_comment_item(row: &Value) -> Option<CommentItem> {
+    let content = row
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if content.is_empty() {
+        return None;
+    }
+    let user = row.get("user");
+    let nickname = user
+        .and_then(|u| u.get("nickname"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let avatar = user
+        .and_then(|u| u.get("avatarUrl"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::charts::https_cover)
+        .unwrap_or_default();
+    let liked = row.get("likedCount").and_then(Value::as_i64).unwrap_or(0);
+    let time = row.get("time").and_then(Value::as_i64).unwrap_or(0);
+    Some(CommentItem {
+        user: nickname,
+        avatar,
+        content,
+        liked,
+        time,
+    })
+}
+
+/// 纯解析：合并 `hotComments`（先）与 `comments`（后）并去重，按 `limit` 截断。
+///
+/// 返回 `(items, has_more)`：
+/// - `has_more` 优先取响应里的 `more` 布尔值；
+/// - 缺 `more` 时退回 `total > offset + 本页 comments 原始条数`；
+/// - 两者都没有则为 `false`。
+///
+/// 响应非对象、`code` 存在且不是 200、字段缺失或类型不对都按空结果容错。
+pub fn parse_comments(data: &Value, limit: usize, offset: usize) -> (Vec<CommentItem>, bool) {
+    if !data.is_object() {
+        return (Vec::new(), false);
+    }
+    if let Some(code) = data.get("code").and_then(Value::as_i64) {
+        if code != 200 {
+            return (Vec::new(), false);
+        }
+    }
+    let mut out: Vec<CommentItem> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut raw_page_len: usize = 0;
+    for key in ["hotComments", "comments"] {
+        let Some(list) = data.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        if key == "comments" {
+            raw_page_len = list.len();
+        }
+        for row in list {
+            let Some(item) = parse_comment_item(row) else {
+                continue;
+            };
+            let dedupe_key = row
+                .get("commentId")
+                .and_then(|v| v.as_i64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_string)))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("{}\u{1f}{}\u{1f}{}", item.user, item.time, item.content));
+            if seen.insert(dedupe_key) {
+                out.push(item);
+            }
+        }
+    }
+    let has_more = match data.get("more").and_then(Value::as_bool) {
+        Some(m) => m,
+        None => data
+            .get("total")
+            .and_then(Value::as_u64)
+            .map(|total| (offset as u64).saturating_add(raw_page_len as u64) < total)
+            .unwrap_or(false),
+    };
+    if limit > 0 && out.len() > limit {
+        out.truncate(limit);
+    }
+    (out, has_more)
+}
 
 /// 把 `NETEASE_COOKIE` 拆成 cookie 对（`_netease_cookies`）。
 pub fn parse_cookie(raw: &str) -> Vec<(String, String)> {
@@ -750,6 +856,53 @@ impl Netease {
         Ok(parse_lyric_response(&data))
     }
 
+    /// 按网易云歌曲 id 取评论（热门在前、最新在后，去重）。
+    ///
+    /// `limit` 夹到 `1..=COMMENTS_MAX_LIMIT`，`offset` 负数按 0。
+    pub async fn fetch_comments(
+        &self,
+        ctx: &Ctx,
+        sid: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<CommentItem>, bool)> {
+        let sid = sid.trim();
+        if sid.is_empty() {
+            return Err(SourceError::api(400, "缺少网易云歌曲 id"));
+        }
+        let limit = if limit == 0 {
+            COMMENTS_DEFAULT_LIMIT
+        } else {
+            limit.min(COMMENTS_MAX_LIMIT)
+        };
+        let offset = offset.min(usize::MAX / 2);
+        let url = format!("{COMMENTS_API}{sid}");
+        let cookie = ctx.cfg.netease_cookie.clone();
+        let resp = self
+            .client
+            .get(&url)
+            .query(&[
+                ("offset", offset.to_string()),
+                ("limit", limit.to_string()),
+            ])
+            .headers(base_headers(&cookie))
+            .timeout(self.timeout(ctx))
+            .send()
+            .await
+            .map_err(|e| SourceError::api(502, format!("网易云评论请求失败：{e}")))?;
+        if !resp.status().is_success() {
+            return Err(SourceError::api(
+                502,
+                format!("网易云评论接口返回 HTTP {}", resp.status().as_u16()),
+            ));
+        }
+        let data: Value = resp
+            .json()
+            .await
+            .map_err(|e| SourceError::api(502, format!("网易云评论响应解析失败：{e}")))?;
+        Ok(parse_comments(&data, limit, offset))
+    }
+
     /// 按网易云歌曲 id 直接取 LRC（仅原文，兼容旧调用）。
     pub async fn lyric_by_sid(&self, sid: &str) -> Result<String> {
         Ok(self.lyric_pair_by_sid(sid).await?.lyric)
@@ -983,6 +1136,16 @@ impl Source for Netease {
         id: &'a str,
     ) -> crate::BoxFut<'a, Result<crate::LyricText>> {
         Box::pin(async move { self.lyric_pair_by_sid(id).await })
+    }
+
+    fn comments<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        id: &'a str,
+        limit: usize,
+        offset: usize,
+    ) -> crate::BoxFut<'a, Result<(Vec<CommentItem>, bool)>> {
+        Box::pin(async move { self.fetch_comments(ctx, id, limit, offset).await })
     }
 
     fn cover<'a>(
@@ -1463,6 +1626,124 @@ pub fn parse_lyric_response(data: &Value) -> crate::LyricText {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_comments_merges_hot_first_and_dedupes() {
+        let data = serde_json::json!({
+            "code": 200,
+            "more": true,
+            "total": 100,
+            "hotComments": [
+                {
+                    "commentId": 101,
+                    "user": {"nickname": "热门甲", "avatarUrl": "http://p1.music.126.net/a.jpg"},
+                    "content": "热门评论",
+                    "likedCount": 999,
+                    "time": 1700000000000i64
+                }
+            ],
+            "comments": [
+                {
+                    "commentId": 101,
+                    "user": {"nickname": "热门甲", "avatarUrl": "http://p1.music.126.net/a.jpg"},
+                    "content": "热门评论",
+                    "likedCount": 999,
+                    "time": 1700000000000i64
+                },
+                {
+                    "commentId": 102,
+                    "user": {"nickname": "最新乙", "avatarUrl": "https://p2.music.126.net/b.jpg"},
+                    "content": "最新评论",
+                    "likedCount": 7,
+                    "time": 1700000001000i64
+                }
+            ]
+        });
+        let (items, has_more) = parse_comments(&data, 20, 0);
+        assert!(has_more);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].user, "热门甲");
+        assert_eq!(items[0].content, "热门评论");
+        assert_eq!(items[0].avatar, "https://p1.music.126.net/a.jpg");
+        assert_eq!(items[0].liked, 999);
+        assert_eq!(items[0].time, 1700000000000);
+        assert_eq!(items[1].user, "最新乙");
+        assert_eq!(items[1].avatar, "https://p2.music.126.net/b.jpg");
+        assert_eq!(items[1].liked, 7);
+    }
+
+    #[test]
+    fn parse_comments_truncates_to_limit() {
+        let rows: Vec<Value> = (0..5)
+            .map(|i| {
+                serde_json::json!({
+                    "commentId": i,
+                    "user": {"nickname": format!("u{i}")},
+                    "content": format!("c{i}"),
+                    "likedCount": i,
+                    "time": i,
+                })
+            })
+            .collect();
+        let data = serde_json::json!({"code": 200, "comments": rows, "more": true});
+        let (items, has_more) = parse_comments(&data, 3, 0);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[2].content, "c2");
+        assert!(has_more);
+    }
+
+    #[test]
+    fn parse_comments_tolerates_empty_and_missing_fields() {
+        // 非对象 / null / 空对象
+        assert_eq!(parse_comments(&Value::Null, 20, 0), (Vec::new(), false));
+        assert_eq!(parse_comments(&serde_json::json!([]), 20, 0), (Vec::new(), false));
+        assert_eq!(parse_comments(&serde_json::json!({}), 20, 0), (Vec::new(), false));
+        // code 非 200
+        let bad = serde_json::json!({"code": -460, "comments": [{"content": "x"}]});
+        assert_eq!(parse_comments(&bad, 20, 0), (Vec::new(), false));
+        // 缺字段 / 类型错误 / 空正文
+        let data = serde_json::json!({
+            "code": 200,
+            "hotComments": "not-an-array",
+            "comments": [
+                null,
+                42,
+                {"content": "   "},
+                {"user": {"nickname": "只有昵称"}, "content": "正文A"},
+                {"user": {"nickname": null, "avatarUrl": 123}, "content": "正文B", "likedCount": "oops", "time": null}
+            ]
+        });
+        let (items, has_more) = parse_comments(&data, 20, 0);
+        assert!(!has_more);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].user, "只有昵称");
+        assert_eq!(items[0].avatar, "");
+        assert_eq!(items[0].content, "正文A");
+        assert_eq!(items[0].liked, 0);
+        assert_eq!(items[0].time, 0);
+        assert_eq!(items[1].user, "");
+        assert_eq!(items[1].avatar, "");
+        assert_eq!(items[1].content, "正文B");
+        assert_eq!(items[1].liked, 0);
+    }
+
+    #[test]
+    fn parse_comments_has_more_rules() {
+        // 显式 more 优先
+        let d = serde_json::json!({"code": 200, "comments": [{"content": "a"}], "more": true, "total": 1});
+        assert!(parse_comments(&d, 20, 0).1);
+        let d = serde_json::json!({"code": 200, "comments": [{"content": "a"}], "more": false, "total": 999});
+        assert!(!parse_comments(&d, 20, 0).1);
+        // 无 more 时按 total 与 offset + 本页条数判断
+        let d = serde_json::json!({"code": 200, "comments": [{"content": "a"}, {"content": "b"}], "total": 10});
+        assert!(parse_comments(&d, 20, 0).1);
+        assert!(parse_comments(&d, 20, 7).1);
+        assert!(!parse_comments(&d, 20, 8).1);
+        assert!(!parse_comments(&d, 20, 10).1);
+        // total 缺失 → false
+        let d = serde_json::json!({"code": 200, "comments": [{"content": "a"}]});
+        assert!(!parse_comments(&d, 20, 0).1);
+    }
 
     #[test]
     fn parse_lyric_response_reads_lrc_and_tlyric() {

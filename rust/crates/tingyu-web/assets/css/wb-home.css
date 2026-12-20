@@ -174,8 +174,10 @@
     grid-template-columns: minmax(0, 2.2fr) minmax(0, 1.1fr) minmax(0, 1.3fr) 56px;
 }
 
-/* 继续听行：曲名 + 副信息两行，行高比统计表略高，28px 封面垂直居中 */
-.ty-shell .wb-h-table.wb-h-table-cont tbody tr {
+/* 继续听 / 统计表行：曲名 + 副信息（格式 / 码率 / 来源）两行，统一 44px 行高，
+   28px 封面垂直居中；统计表没有副信息的行也保持同高，切换标签时表格不跳。 */
+.ty-shell .wb-h-table.wb-h-table-cont tbody tr,
+.ty-shell .wb-h-table.wb-h-table-stat tbody tr {
     height: 44px;
 }
 
