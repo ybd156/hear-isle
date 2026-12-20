@@ -28,6 +28,8 @@ const SEARCH_HIST_MAX: usize = 8;
 const SEARCH_PAGE_SIZE: usize = 30;
 /// 搜索请求条数：服务端 `/api/online/search` 与流式接口都把 limit clamp 到 1..200。
 const SEARCH_LIMIT: i64 = 200;
+/// 歌单卡片「收藏 / 保存」的兜底超时：超时复位按钮并允许重试，避免一直卡在「保存中…」。
+const CARD_OP_TIMEOUT_MS: u32 = 30_000;
 /// 在线歌单/榜单详情页的每页条数由用户偏好决定（`crate::prefs::page_size()`，10/20/30/50/100）。
 /// 详情页走服务端分页（`/api/online/playlist/tracks`）：每页只拉一页，
 /// 不再一次把整张歌单拉下来（源站单次上限 1000 首，超长歌单会被截断）。
@@ -220,14 +222,29 @@ async fn fetch_all_tracks(source: &str, id: &str) -> Result<Vec<OnlineItem>, Str
             return Ok(c.items);
         }
     };
+    // 收敛上限：总耗时不超过 25s，且源站原地踏步（反复返回同一页）时收手。
+    const BULK_FETCH_MAX_MS: f64 = 25_000.0;
+    let started_at = js_sys::Date::now();
     let total = first.total;
     let mut more = first.has_more;
+    let mut prev_first = first.items.first().map(|it| it.id.clone());
     let mut out = first.items;
     let mut offset = out.len();
     // 安全上限：防止源站 has_more 恒为 true 时无限翻页
-    while more && offset > 0 && offset < 5000 {
+    while more
+        && offset > 0
+        && offset < 5000
+        && js_sys::Date::now() - started_at < BULK_FETCH_MAX_MS
+    {
         let p = api::online_playlist_tracks(source, id, PL_BULK_PAGE_SIZE, offset).await?;
         let n = p.items.len();
+        let page_first = p.items.first().map(|it| it.id.clone());
+        if n > 0 && page_first.is_some() && page_first == prev_first {
+            break;
+        }
+        if page_first.is_some() {
+            prev_first = page_first;
+        }
         out.extend(p.items);
         offset += n;
         more = p.has_more && n > 0 && (total <= 0 || (offset as i64) < total);
@@ -262,22 +279,37 @@ pub fn download_online_playlist_all(source: String, id: String, format: String, 
 /// 分页接口不可用（源不支持 / 旧服务端）时回退整单接口。
 async fn fetch_playlist_all(source: &str, id: &str) -> Result<Vec<OnlineItem>, String> {
     const CARD_FETCH_LIMIT: usize = 500;
-    // 安全上限：防止源站 has_more 恒为 true 时无限翻页
-    const CARD_FETCH_MAX: usize = 20_000;
+    // 收敛上限：最多 10 页（5000 首）且总耗时不超过 25s；超限就带着已取到的曲目收手，
+    // 不让卡片按钮一直卡在「收藏中… / 保存中…」。
+    const CARD_FETCH_MAX_PAGES: usize = 10;
+    const CARD_FETCH_MAX_MS: f64 = 25_000.0;
+    let started_at = js_sys::Date::now();
     let mut out: Vec<OnlineItem> = Vec::new();
     let mut offset = 0usize;
     let mut first_err: Option<String> = None;
-    loop {
+    // 源站忽略 offset 时会反复返回同一页：记住上一页首曲 id，原地踏步就收手。
+    let mut prev_first: Option<String> = None;
+    for _ in 0..CARD_FETCH_MAX_PAGES {
+        if js_sys::Date::now() - started_at > CARD_FETCH_MAX_MS {
+            break;
+        }
         match api::online_playlist_tracks(source, id, CARD_FETCH_LIMIT, offset).await {
             Ok(p) => {
                 let n = p.items.len();
                 let total = p.total;
+                let page_first = p.items.first().map(|it| it.id.clone());
+                if n > 0 && page_first.is_some() && page_first == prev_first {
+                    break;
+                }
+                if page_first.is_some() {
+                    prev_first = page_first;
+                }
                 out.extend(p.items);
                 offset += n;
                 if !p.has_more
                     || n == 0
                     || (total > 0 && (offset as i64) >= total)
-                    || offset >= CARD_FETCH_MAX
+                    || js_sys::Date::now() - started_at > CARD_FETCH_MAX_MS
                 {
                     break;
                 }
@@ -317,6 +349,7 @@ fn canonical_link_source(raw: &str) -> String {
         "kuwo" | "kw" => "kw".to_string(),
         "qq" | "tx" | "tencent" => "tx".to_string(),
         "migu" | "mg" => "mg".to_string(),
+        "qs" | "soda" | "qishui" => "qs".to_string(),
         "bilibili" | "bili" => "bili".to_string(),
         other => other.to_string(),
     }
@@ -493,6 +526,9 @@ fn OnlinePlCard(
     let s = store();
     let fav_busy = RwSignal::new(false);
     let save_busy = RwSignal::new(false);
+    // 每次点击递增：超时兜底与迟到的完成回调用它判断自己是否还是「当前这一次」。
+    let fav_gen = RwSignal::new(0u32);
+    let save_gen = RwSignal::new(0u32);
     let tip = {
         let d = description.trim();
         if d.is_empty() {
@@ -543,37 +579,53 @@ fn OnlinePlCard(
                         let id = id_fav.clone();
                         let nm = name_fav.clone();
                         let cv = cover_fav.clone();
+                        let my = fav_gen.get_untracked().wrapping_add(1);
+                        fav_gen.set(my);
                         fav_busy.set(true);
                         crate::state::toast(&format!("正在收藏《{nm}》…"));
+                        // 兜底超时：超时复位按钮允许重试；迟到的结果按代次丢弃。
+                        let nm_to = nm.clone();
                         spawn_local(async move {
-                            match fetch_playlist_all(&src, &id).await {
-                                Ok(list) => {
-                                    match api::online_playlist_favorite(&nm, &cv, &src, &list)
-                                        .await
-                                    {
-                                        Ok(v) => {
-                                            let added = v
-                                                .get("added")
-                                                .and_then(|x| x.as_i64())
-                                                .unwrap_or(0);
-                                            if added > 0 {
-                                                crate::state::toast(&format!(
-                                                    "已收藏《{nm}》（{added} 首）"
-                                                ));
-                                            } else {
-                                                crate::state::toast(&format!(
-                                                    "《{nm}》已在收藏里"
-                                                ));
+                            gloo_timers::future::TimeoutFuture::new(CARD_OP_TIMEOUT_MS).await;
+                            if fav_gen.get_untracked() != my || !fav_busy.get_untracked() {
+                                return;
+                            }
+                            fav_gen.set(my.wrapping_add(1));
+                            fav_busy.set(false);
+                            crate::state::toast_err(&format!(
+                                "收藏《{nm_to}》超时，请稍后重试"
+                            ));
+                        });
+                        spawn_local(async move {
+                            let res: Result<String, String> =
+                                match fetch_playlist_all(&src, &id).await {
+                                    Ok(list) => {
+                                        match api::online_playlist_favorite(&nm, &cv, &src, &list)
+                                            .await
+                                        {
+                                            Ok(v) => {
+                                                let added = v
+                                                    .get("added")
+                                                    .and_then(|x| x.as_i64())
+                                                    .unwrap_or(0);
+                                                if added > 0 {
+                                                    Ok(format!("已收藏《{nm}》（{added} 首）"))
+                                                } else {
+                                                    Ok(format!("《{nm}》已在收藏里"))
+                                                }
                                             }
-                                        }
-                                        Err(e) => {
-                                            crate::state::toast_err(&format!("收藏失败：{e}"))
+                                            Err(e) => Err(format!("收藏失败：{e}")),
                                         }
                                     }
-                                }
-                                Err(e) => crate::state::toast_err(&format!(
-                                    "获取歌单曲目失败：{e}"
-                                )),
+                                    Err(e) => Err(format!("获取歌单曲目失败：{e}")),
+                                };
+                            // 已超时（或已重试）：迟到结果不再改状态/弹提示。
+                            if fav_gen.get_untracked() != my {
+                                return;
+                            }
+                            match res {
+                                Ok(m) => crate::state::toast(&m),
+                                Err(e) => crate::state::toast_err(&e),
                             }
                             fav_busy.set(false);
                         });
@@ -596,28 +648,61 @@ fn OnlinePlCard(
                         let id = id_save.clone();
                         let nm = name_save.clone();
                         let cv = cover_save.clone();
+                        let my = save_gen.get_untracked().wrapping_add(1);
+                        save_gen.set(my);
                         save_busy.set(true);
                         crate::state::toast(&format!("正在保存歌单《{nm}》…"));
+                        // 兜底超时：超时复位按钮允许重试；迟到的结果按代次丢弃。
+                        let nm_to = nm.clone();
                         spawn_local(async move {
-                            match fetch_playlist_all(&src, &id).await {
-                                Ok(list) => {
-                                    let n = list.len();
-                                    match api::online_add_to_playlist("", &nm, &cv, &list).await {
-                                        Ok(_) => {
-                                            crate::state::toast(&format!(
-                                                "已保存歌单《{nm}》（{n} 首）"
-                                            ));
-                                            s.reload
-                                                .update(|x| *x = x.wrapping_add(1));
+                            gloo_timers::future::TimeoutFuture::new(CARD_OP_TIMEOUT_MS).await;
+                            if save_gen.get_untracked() != my || !save_busy.get_untracked() {
+                                return;
+                            }
+                            save_gen.set(my.wrapping_add(1));
+                            save_busy.set(false);
+                            crate::state::toast_err(&format!(
+                                "保存歌单《{nm_to}》超时，请稍后重试"
+                            ));
+                        });
+                        spawn_local(async move {
+                            let res: Result<String, String> =
+                                match fetch_playlist_all(&src, &id).await {
+                                    Ok(list) => {
+                                        match api::online_add_to_playlist("", &nm, &cv, &list)
+                                            .await
+                                        {
+                                            Ok(job) => {
+                                                let n = if job.done > 0 {
+                                                    job.done
+                                                } else {
+                                                    list.len() as i64
+                                                };
+                                                let mut msg =
+                                                    format!("已保存歌单《{nm}》（{n} 首");
+                                                if job.failed > 0 {
+                                                    msg.push_str(&format!(
+                                                        "，{} 首失败",
+                                                        job.failed
+                                                    ));
+                                                }
+                                                msg.push('）');
+                                                Ok(msg)
+                                            }
+                                            Err(e) => Err(format!("保存歌单失败：{e}")),
                                         }
-                                        Err(e) => crate::state::toast_err(&format!(
-                                            "保存歌单失败：{e}"
-                                        )),
                                     }
+                                    Err(e) => Err(format!("获取歌单曲目失败：{e}")),
+                                };
+                            if save_gen.get_untracked() != my {
+                                return;
+                            }
+                            match res {
+                                Ok(m) => {
+                                    crate::state::toast(&m);
+                                    s.reload.update(|x| *x = x.wrapping_add(1));
                                 }
-                                Err(e) => crate::state::toast_err(&format!(
-                                    "获取歌单曲目失败：{e}"
-                                )),
+                                Err(e) => crate::state::toast_err(&e),
                             }
                             save_busy.set(false);
                         });
@@ -627,65 +712,6 @@ fn OnlinePlCard(
                 </button>
             </div>
         </div>
-    }
-}
-
-/// 歌单详情行封面加载闸门：全页最多同时 6 张封面在途，其余排队；
-/// 配合 `loading="lazy"` 避免一次性把整页封面全部打出去。
-mod cover_gate {
-    use std::cell::RefCell;
-    use std::collections::VecDeque;
-
-    const MAX_CONCURRENT: usize = 6;
-
-    struct State {
-        next_id: u64,
-        active: usize,
-        queue: VecDeque<(u64, Box<dyn FnOnce(u64)>)>,
-    }
-
-    thread_local! {
-        static STATE: RefCell<State> = RefCell::new(State {
-            next_id: 1,
-            active: 0,
-            queue: VecDeque::new(),
-        });
-    }
-
-    /// 申请一个加载槽位：有空闲立即执行 `f(slot_id)`，否则排队；返回本次请求的槽位 id。
-    pub fn request(f: impl FnOnce(u64) + 'static) -> u64 {
-        let mut f = Some(f);
-        let id = STATE.with(|s| {
-            let mut st = s.borrow_mut();
-            let id = st.next_id;
-            st.next_id += 1;
-            if st.active < MAX_CONCURRENT {
-                st.active += 1;
-            } else if let Some(f) = f.take() {
-                st.queue.push_back((id, Box::new(f)));
-            }
-            id
-        });
-        if let Some(f) = f {
-            f(id);
-        }
-        id
-    }
-
-    /// 归还槽位；有等待者时把槽位直接转交给下一个。
-    pub fn release(_id: u64) {
-        let next = STATE.with(|s| {
-            let mut st = s.borrow_mut();
-            if let Some((nid, cb)) = st.queue.pop_front() {
-                Some((nid, cb))
-            } else {
-                st.active = st.active.saturating_sub(1);
-                None
-            }
-        });
-        if let Some((nid, cb)) = next {
-            cb(nid);
-        }
     }
 }
 
@@ -726,45 +752,16 @@ fn OnlineRow(
     let qul = StoredValue::new(quality);
     // 点击即入队播放后，解析交给 `/api/online/preview` 在后台完成；
     // `quality` 参数留给调用方（下载/偏好）保持一致，这里不再前置 await。
+    // 封面：直接给地址 + `loading="lazy"` + `decoding="async"`，并发交给浏览器连接池；
+    // 不再用全局排队闸门——旧闸门翻页时不会取消旧页排队的回调，旧页行销毁后回调
+    // 仍排在队首、要等 8s 兜底超时才归还槽位，翻到后面几页封面会被堵住迟迟不加载。
     let cover_view = if lazy_cover {
         let raw = item.cover.trim().to_string();
         let failed = RwSignal::new(false);
-        let src = RwSignal::new(String::new());
-        let loaded = RwSignal::new(false);
-        let slot = StoredValue::new(0u64);
-        let img_ref = NodeRef::<leptos::html::Img>::new();
-        if !raw.is_empty() {
-            let url = row_cover_url(&raw);
-            cover_gate::request(move |slot_id| {
-                slot.set_value(slot_id);
-                src.set(url);
-                // 兜底：8s 内没收到 load/error 也归还槽位，避免并发槽被卡死。
-                spawn_local(async move {
-                    gloo_timers::future::TimeoutFuture::new(8_000).await;
-                    if slot.get_value() == slot_id && slot_id != 0 {
-                        let ok = img_ref
-                            .get()
-                            .map(|img| img.natural_width() > 0)
-                            .unwrap_or(false);
-                        if !ok && !loaded.get_untracked() {
-                            failed.set(true);
-                        }
-                        slot.set_value(0);
-                        cover_gate::release(slot_id);
-                    }
-                });
-            });
-        }
-        let release_slot = move || {
-            let id = slot.get_value();
-            if id != 0 {
-                slot.set_value(0);
-                cover_gate::release(id);
-            }
-        };
+        let url = row_cover_url(&raw);
         view! {
             <Show
-                when=move || !failed.get() && !src.get().is_empty()
+                when=move || !failed.get() && !raw.is_empty()
                 fallback=move || view! {
                     <img
                         class="oas-row-cover-ph"
@@ -775,19 +772,11 @@ fn OnlineRow(
                 }
             >
                 <img
-                    node_ref=img_ref
-                    src=move || src.get()
+                    src=url.clone()
                     alt=""
                     loading="lazy"
                     decoding="async"
-                    on:load=move |_: web_sys::Event| {
-                        loaded.set(true);
-                        release_slot();
-                    }
-                    on:error=move |_: web_sys::ErrorEvent| {
-                        failed.set(true);
-                        release_slot();
-                    }
+                    on:error=move |_: web_sys::ErrorEvent| failed.set(true)
                 />
             </Show>
         }
@@ -1681,6 +1670,57 @@ pub fn Online() -> impl IntoView {
         let load = load_pl_page.get_value();
         load(1);
     };
+
+    // 深链进入在线用户空间：`#/online?tab=user&uid=…&source=…&nick=…&avatar=…`
+    // （在线歌单详情页的创建者头像/昵称点进来）。没带 uid 只带 `q=` / `nick=` 时
+    // 退化为按昵称搜用户。与 `?q=` 一样挂载时消费一次并还原地址栏，避免刷新反复跳转。
+    {
+        Effect::new(move |_| {
+            let h = crate::util::current_hash();
+            if hash_query_value(&h, "tab") != Some("user") {
+                return;
+            }
+            let dec_opt = |k: &str| {
+                hash_query_value(&h, k)
+                    .map(crate::util::dec)
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default()
+            };
+            let uid = dec_opt("uid");
+            let nick = dec_opt("nick");
+            let q = dec_opt("q");
+            if uid.is_empty() && q.is_empty() && nick.is_empty() {
+                return;
+            }
+            if let Ok(history) = crate::util::win().history() {
+                let _ = history.replace_state_with_url(
+                    &wasm_bindgen::JsValue::NULL,
+                    "",
+                    Some("#/online"),
+                );
+            }
+            tab.set("user");
+            if !uid.is_empty() {
+                let source = dec_opt("source");
+                let avatar = dec_opt("avatar");
+                pick_user(api::OnlineUserProfile {
+                    source: if source.is_empty() {
+                        "wy".to_string()
+                    } else {
+                        source
+                    },
+                    uid,
+                    nickname: nick,
+                    avatar,
+                    signature: String::new(),
+                    playlist_count: 0,
+                });
+            } else {
+                kw.set(if q.is_empty() { nick } else { q });
+                do_user_search(false);
+            }
+        });
+    }
 
     let user_cards = move || {
         user_hits
@@ -2779,13 +2819,15 @@ fn backfill_creator_once(
     tried: std::rc::Rc<std::cell::Cell<bool>>,
     creator_name: RwSignal<String>,
     creator_avatar: RwSignal<String>,
+    creator_uid: RwSignal<String>,
 ) {
     if tried.get() {
         return;
     }
     let has_name = !creator_name.get_untracked().trim().is_empty();
     let has_avatar = !creator_avatar.get_untracked().trim().is_empty();
-    if has_name && has_avatar {
+    let has_uid = !creator_uid.get_untracked().trim().is_empty();
+    if has_name && has_avatar && has_uid {
         return;
     }
     tried.set(true);
@@ -2801,11 +2843,63 @@ fn backfill_creator_once(
             {
                 creator_avatar.set(pl.creator_avatar.clone());
             }
+            if !pl.creator_id.trim().is_empty()
+                && creator_uid.get_untracked() != pl.creator_id
+            {
+                creator_uid.set(pl.creator_id.clone());
+            }
         }
     });
 }
 
 /// 在线歌单/榜单详情页（`#/online/pl/<id>?source=<source>[&from=charts]`）
+/// 在线歌单详情页的「返回记忆」：离开页面（进全屏播放页 / 切到别的页再回来）时记住
+/// 当前页码、每页条数与滚动位置，重新挂载时恢复。只活在本次会话内存里。
+#[derive(Clone, Copy)]
+struct PlReturnMem {
+    page: usize,
+    per: usize,
+    scroll: f64,
+}
+
+thread_local! {
+    static PL_RETURN_MEM: std::cell::RefCell<std::collections::HashMap<String, PlReturnMem>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn pl_mem_key(source: &str, id: &str) -> String {
+    format!("{}:{}", source.trim(), id.trim())
+}
+
+fn pl_mem_get(key: &str) -> Option<PlReturnMem> {
+    PL_RETURN_MEM.with(|m| m.borrow().get(key).copied())
+}
+
+fn pl_mem_set_page(key: &str, page: usize, per: usize) {
+    PL_RETURN_MEM.with(|m| {
+        let mut map = m.borrow_mut();
+        let e = map.entry(key.to_string()).or_insert(PlReturnMem {
+            page: 1,
+            per: 30,
+            scroll: 0.0,
+        });
+        e.page = page.max(1);
+        e.per = per.max(1);
+    });
+}
+
+fn pl_mem_set_scroll(key: &str, scroll: f64) {
+    PL_RETURN_MEM.with(|m| {
+        if let Some(e) = m.borrow_mut().get_mut(key) {
+            e.scroll = if scroll.is_finite() && scroll > 0.0 {
+                scroll
+            } else {
+                0.0
+            };
+        }
+    });
+}
+
 /// 歌单详情页列表行数据：`<For>` 只按 key + 序号判等，行内容变化不影响其它行复用。
 #[derive(Clone)]
 struct PlaylistRow {
@@ -2827,11 +2921,23 @@ pub fn OnlinePlaylistPage(
 ) -> impl IntoView {
     let s = store();
     let cache_key = chart_cache_key(&source, &id);
-    // 每页条数初始值跟随偏好（10/20/30/50/100）：首屏页缓存查询/旧整单缓存切片/信号初值
-    // 必须用同一个容量，否则偏好非 30 时首屏会查错缓存键、退回空白或错位。
-    let initial_page_size = crate::prefs::page_size().max(1);
-    // 进入详情页：优先用第 1 页的页缓存渲染，其次用旧的整单缓存（上一版留下的）。
-    let cached_page = page_cache_get(&source, &id, initial_page_size, 0);
+    // 返回记忆：同一歌单离开再回来时沿用上次的页码 / 每页条数（进全屏播放页再返回不丢进度）。
+    let mem_key = pl_mem_key(&source, &id);
+    let mem = pl_mem_get(&mem_key);
+    // 每页条数初始值：有返回记忆用记忆，否则跟随偏好（10/20/30/50/100）：首屏页缓存查询 /
+    // 旧整单缓存切片 / 信号初值必须用同一个容量，否则容量不同会查错缓存键、退回空白或错位。
+    let initial_page_size = mem
+        .map(|m| m.per)
+        .filter(|p| *p > 0)
+        .unwrap_or_else(|| crate::prefs::page_size().max(1));
+    let initial_page = mem.map(|m| m.page.max(1)).unwrap_or(1);
+    // 进入详情页：优先用当前目标页的页缓存渲染，其次用旧的整单缓存（上一版留下的）。
+    let cached_page = page_cache_get(
+        &source,
+        &id,
+        initial_page_size,
+        (initial_page - 1) * initial_page_size,
+    );
     let cached_chart = CHART_CACHE.with(|c| c.borrow().get(&cache_key).cloned());
     let first_name = cached_page
         .as_ref()
@@ -2868,25 +2974,68 @@ pub fn OnlinePlaylistPage(
         .as_ref()
         .map(|p| p.creator_avatar.clone())
         .unwrap_or_default();
+    let first_creator_uid = cached_page
+        .as_ref()
+        .map(|p| p.creator_id.clone())
+        .unwrap_or_default();
     let items = RwSignal::new(first_items);
     let name = RwSignal::new(first_name);
     let cover = RwSignal::new(first_cover);
     let total = RwSignal::new(first_total);
     let creator_name = RwSignal::new(first_creator_name);
     let creator_avatar = RwSignal::new(first_creator_avatar);
+    // 创建者 uid（`creator_id`）：有值时创建者头像/昵称可点进在线用户空间。
+    let creator_uid = RwSignal::new(first_creator_uid);
     let err = RwSignal::new(String::new());
     // 有前端缓存：进入即渲染缓存，不再 loading 空白
     let loading = RwSignal::new(cached_page.is_none() && cached_chart.is_none());
     let refreshing = RwSignal::new(false);
-    let pl_page = RwSignal::new(1usize);
+    let pl_page = RwSignal::new(initial_page);
     // 每页条数（10/20/30/50/100，初值读偏好）：切页容量时重置到第 1 页并重新请求。
     let pl_page_size = RwSignal::new(initial_page_size);
     // 当前列表实际展示的是第几页（行序号按它算）：翻页过渡期间旧页仍可见，序号不提前跳页。
-    let shown_page = RwSignal::new(1usize);
+    let shown_page = RwSignal::new(initial_page);
     // 当前列表实际展示的是按多少条一页切的（过渡期间与 shown_page 配套，序号不乱）。
     let shown_size = RwSignal::new(initial_page_size);
     // 翻页过渡态：保留旧页内容，表格轻变淡 + 顶部细进度条，不用整块「加载中…」替换。
     let page_busy = RwSignal::new(false);
+    // 返回记忆：页码 / 每页条数变化即写入；卸载时记下滚动位置（`.ty-main` 是滚动容器）。
+    {
+        let mem_key = mem_key.clone();
+        Effect::new(move |_| {
+            pl_mem_set_page(&mem_key, pl_page.get(), pl_page_size.get());
+        });
+    }
+    {
+        let mem_key = mem_key.clone();
+        on_cleanup(move || {
+            if let Some(main) = crate::util::doc().query_selector(".ty-main").ok().flatten() {
+                pl_mem_set_scroll(&mem_key, main.scroll_top() as f64);
+            }
+        });
+    }
+    // 回到本页时恢复上次的滚动位置：等列表渲染出可滚动高度后（最多 ~1.6s）把滚动条设回去。
+    let restore_scroll = mem.map(|m| m.scroll).unwrap_or(0.0);
+    if restore_scroll > 1.0 {
+        spawn_local(async move {
+            for _ in 0..16 {
+                gloo_timers::future::TimeoutFuture::new(100).await;
+                let Some(main) = crate::util::doc().query_selector(".ty-main").ok().flatten()
+                else {
+                    continue;
+                };
+                let max = (main.scroll_height() - main.client_height()).max(0) as f64;
+                if max <= 0.0 {
+                    continue;
+                }
+                let target = restore_scroll.min(max);
+                main.set_scroll_top(target as i32);
+                if (main.scroll_top() as f64) >= target - 2.0 {
+                    break;
+                }
+            }
+        });
+    }
     // 回退模式：旧服务端没有 `/api/online/playlist/tracks`（或榜单 id 不能分页）时，
     // 回退到整单 `chart`，在本地分页；分页条始终只有 `Pager` 这一套。
     let legacy = RwSignal::new(Option::<api::OnlineChart>::None);
@@ -2917,6 +3066,9 @@ pub fn OnlinePlaylistPage(
             && creator_avatar.get_untracked() != p.creator_avatar
         {
             creator_avatar.set(p.creator_avatar.clone());
+        }
+        if !p.creator_id.trim().is_empty() && creator_uid.get_untracked() != p.creator_id {
+            creator_uid.set(p.creator_id.clone());
         }
         if !same_page(
             &name.get_untracked(),
@@ -3083,6 +3235,7 @@ pub fn OnlinePlaylistPage(
                             creator_ctl.clone(),
                             creator_name,
                             creator_avatar,
+                            creator_uid,
                         );
                         let pages = page_count(total.get_untracked(), ps);
                         if pl_page.get_untracked() > pages {
@@ -3127,6 +3280,7 @@ pub fn OnlinePlaylistPage(
                         creator_ctl.clone(),
                         creator_name,
                         creator_avatar,
+                        creator_uid,
                     );
                     let pages = page_count(total.get_untracked(), ps);
                     if pl_page.get_untracked() > pages {
@@ -3164,6 +3318,7 @@ pub fn OnlinePlaylistPage(
                                 creator_ctl.clone(),
                                 creator_name,
                                 creator_avatar,
+                                creator_uid,
                             );
                             if !err.get_untracked().is_empty() {
                                 err.set(String::new());
@@ -3359,6 +3514,27 @@ pub fn OnlinePlaylistPage(
         let _ = creator_avatar.get();
         creator_ava_failed.set(false);
     });
+    // 创建者主页链接：有 uid 直达在线用户空间；只有昵称时退化为按昵称搜用户；
+    // 两者都没有就停在原地（click 时 prevent_default）。
+    let creator_href = move || -> String {
+        let uid = creator_uid.get();
+        let uid = uid.trim();
+        let nick = creator_name.get();
+        let nick = nick.trim();
+        if !uid.is_empty() {
+            format!(
+                "#/online?tab=user&uid={}&source={}&nick={}&avatar={}",
+                enc(uid),
+                enc(&src_sv.get_value()),
+                enc(nick),
+                enc(&creator_avatar.get())
+            )
+        } else if !nick.is_empty() {
+            format!("#/online?tab=user&q={}", enc(nick))
+        } else {
+            "#/online".to_string()
+        }
+    };
 
     view! {
         <div class="ty-page oas online-pl-page">
@@ -3387,7 +3563,28 @@ pub fn OnlinePlaylistPage(
                     <p class="oas-plhead-meta">
                         {move || if loading.get() && items.get().is_empty() { String::new() } else { format!("共 {} 首", total_sig.get()) }}
                     </p>
-                    <div class="oas-plcreator" title="歌单创建者">
+                    <a
+                        class="oas-plcreator oas-plcreator--link"
+                        href=creator_href
+                        title=move || {
+                            if creator_uid.get().trim().is_empty() {
+                                if creator_name.get().trim().is_empty() {
+                                    "歌单创建者".to_string()
+                                } else {
+                                    "按昵称查找这位创建者".to_string()
+                                }
+                            } else {
+                                "进入创建者主页".to_string()
+                            }
+                        }
+                        on:click=move |ev| {
+                            if creator_uid.get_untracked().trim().is_empty()
+                                && creator_name.get_untracked().trim().is_empty()
+                            {
+                                ev.prevent_default();
+                            }
+                        }
+                    >
                         <span class="oas-plcreator-ava">
                             <Show
                                 when=move || {
@@ -3419,7 +3616,7 @@ pub fn OnlinePlaylistPage(
                                 }
                             }}
                         </span>
-                    </div>
+                    </a>
                     <div class="oas-plhead-acts">
                         <button
                             type="button"

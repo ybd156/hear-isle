@@ -14,9 +14,10 @@ use crate::api::{OnlineComment, OnlineItem, Track};
 use crate::components::icons::Icon;
 use crate::components::lyric_search::LyricSearchButton;
 use crate::components::play_info::{LoadingHint, NowInfoView};
+use crate::components::queue_panel::QueuePanel;
 use crate::lyrics;
 use crate::player;
-use crate::state::{store, PlayMode};
+use crate::state::{store, NowSideTab, PlayMode, Store};
 use crate::util::{
     current_hash, fmt_dur, fmt_stamp, navigate, ss_del, ss_get, ss_set, track_cover,
 };
@@ -428,6 +429,35 @@ pub fn leave() {
     navigate(&target);
 }
 
+/// 全屏播放页右侧栏的「播放列表」标签是否正在显示。
+pub fn queue_panel_active(s: Store) -> bool {
+    matches!(s.route.get(), crate::router::Route::Now)
+        && s.now_side_open.get()
+        && s.now_side_tab.get() == NowSideTab::Queue
+}
+
+/// 底栏 / 快捷键 / 全屏页共用的「播放列表」入口。
+///
+/// 在全屏播放页里切换右侧栏的「播放列表」标签；在其它页面则进入全屏页并
+/// 直接把右侧栏切到播放列表（不再弹出覆盖式抽屉）。
+pub fn toggle_queue_panel(s: Store) {
+    if matches!(s.route.get_untracked(), crate::router::Route::Now) {
+        let active = s.now_side_open.get_untracked()
+            && s.now_side_tab.get_untracked() == NowSideTab::Queue;
+        if active {
+            s.now_side_open.set(false);
+        } else {
+            s.now_side_tab.set(NowSideTab::Queue);
+            s.now_side_open.set(true);
+        }
+        return;
+    }
+    remember_from();
+    s.now_side_tab.set(NowSideTab::Queue);
+    s.now_side_open.set(true);
+    navigate("#/now");
+}
+
 /// 评论区失败提示压成一行短文案（过长截断，避免撑破侧栏）。
 fn short_cmt_err(e: &str) -> String {
     let t = e.trim();
@@ -525,12 +555,10 @@ pub fn NowPage() -> impl IntoView {
                 if !alive.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
                 }
+                // 只有「已载完（complete）且 naturalWidth=0」才算坏图：新换 src 还在加载时
+                // complete=false，不能误判成 404，否则点歌后大封面会先闪成占位图。
                 let bad = match cover_img.get() {
-                    Some(el) => js_sys::Reflect::get(&el, &"naturalWidth".into())
-                        .ok()
-                        .and_then(|v| v.as_f64())
-                        .map(|w| w <= 0.0)
-                        .unwrap_or(false),
+                    Some(el) => crate::util::img_broken(&el),
                     None => false,
                 };
                 if bad {
@@ -672,23 +700,40 @@ pub fn NowPage() -> impl IntoView {
     let plain_show = move || s.lyric_lines.get().is_empty() && !s.lyric_plain.get().trim().is_empty();
     let no_lyric = move || s.lyric_lines.get().is_empty() && s.lyric_plain.get().trim().is_empty();
 
+    // 歌词偏移 / 速度的作用范围：默认「本曲」，可切到「全部」。
+    let off_scope = RwSignal::new(lyrics::LyricScope::Track);
+    let rate_scope = RwSignal::new(lyrics::LyricScope::Track);
     let off_label = move || format!("偏移 {:+.1}s", s.lyric_offset.get());
     let off_aria = move || {
         format!(
-            "歌词偏移 {:.1} 秒（正数表示歌词提前，负数表示歌词延后）",
+            "歌词偏移 {:.1} 播放秒（正数表示歌词提前，负数表示歌词延后；整首线性生效）",
             s.lyric_offset.get()
         )
+    };
+    let off_reset_title = move || {
+        if off_scope.get() == lyrics::LyricScope::All {
+            "把全部歌曲的偏移都归零（清除各曲单独偏移）"
+        } else {
+            "只把本曲偏移归零"
+        }
     };
     let rate_label = move || format!("{:.2}x", s.lyric_rate.get());
     let rate_aria = move || {
         format!(
-            "歌词速度 {:.2} 倍（1.00 为原速，数值越大歌词越快）",
+            "手动歌词速度 {:.2} 倍（1.00 为不额外修正，在自动检测的整首缩放上叠加）",
             s.lyric_rate.get()
         )
     };
-    // 歌词偏移 / 速度的作用范围：默认「本曲」，可切到「全部」写全局默认。
-    let off_scope = RwSignal::new(lyrics::LyricScope::Track);
-    let rate_scope = RwSignal::new(lyrics::LyricScope::Track);
+    // 实际生效的整首缩放拆成「自动 × 手动」展示：用户看到示例「0.8xDJ版」
+    // 已自动压到 0.78 时就不会再手动填 0.80 造成双重缩放。
+    let scale_parts = move || {
+        let _ = s.lyric_lines.get();
+        let _ = s.dur.get();
+        let _ = s.queue.get();
+        let _ = s.qindex.get();
+        let _ = s.lyric_rate.get();
+        lyrics::current_scale_parts(s)
+    };
     // 歌词速度倍率支持点开直接输入：点击中间的 1.00x 胶囊切换为输入框。
     let rate_edit = RwSignal::new(false);
     let rate_draft = RwSignal::new(String::new());
@@ -697,8 +742,8 @@ pub fn NowPage() -> impl IntoView {
         rate_draft.set(format!("{:.2}", s.lyric_rate.get_untracked()));
         rate_edit.set(true);
     };
-    // 生效并退出编辑：解析数值 → clamp 到 [0.5, 2.0] → 走现有 set_rate
-    // （由它负责按 0.01 取整、持久化与重算歌词高亮）；非法输入保留原速率。
+    // 生效并退出编辑：解析数值 → 按当前作用域直接设为目标倍率
+    // （由 set_rate_to_scoped 负责 0.01 取整、持久化与重算歌词高亮）；非法输入保留原速率。
     let rate_commit = move || {
         if !rate_edit.get_untracked() {
             return;
@@ -706,8 +751,7 @@ pub fn NowPage() -> impl IntoView {
         if let Ok(v) = rate_draft.get_untracked().trim().parse::<f64>() {
             if v.is_finite() {
                 let target = v.clamp(lyrics::RATE_MIN, lyrics::RATE_MAX);
-                let cur = s.lyric_rate.get_untracked();
-                lyrics::set_rate_scoped(s, target - cur, rate_scope.get_untracked());
+                lyrics::set_rate_to_scoped(s, target, rate_scope.get_untracked());
             }
         }
         rate_edit.set(false);
@@ -980,11 +1024,15 @@ pub fn NowPage() -> impl IntoView {
 
                     </section>
 
-                    <section class="wb-m-now-lyr" aria-label="歌词与评论">
+                    <section
+                        class="wb-m-now-lyr"
+                        class:side-closed=move || !s.now_side_open.get()
+                        aria-label="歌词、评论与播放列表"
+                    >
                         <div class="wb-m-now-lyr-main">
                         <div class="wb-m-now-lyr-head">
                             <h2>"歌词"</h2>
-                            <p class="hint">"点某一句直接跳到那里；时间轴不准时用下面的偏移微调。"</p>
+                            <p class="hint">"点某一句直接跳到那里；速度按整首歌词时间轴缩放，偏移按播放秒线性平移（正数让歌词提前）。"</p>
                             <LyricSearchButton track_id=Signal::derive(move || s.lyric_for.get()) />
                         </div>
                         <div
@@ -1020,7 +1068,7 @@ pub fn NowPage() -> impl IntoView {
                                         type="button"
                                         class="wb-m-now-scope-btn"
                                         class:on=move || off_scope.get() == lyrics::LyricScope::All
-                                        title="对所有歌曲生效（保存为全局默认）"
+                                        title="全部歌曲：步进整体平移并保留各曲差异；直接设值/归零则统一生效"
                                         aria-pressed=move || off_scope.get() == lyrics::LyricScope::All
                                         on:click=move |_| off_scope.set(lyrics::LyricScope::All)
                                     >
@@ -1044,7 +1092,7 @@ pub fn NowPage() -> impl IntoView {
                                     </button>
                                     <button
                                         class="wb-m-now-off"
-                                        title="点此把偏移归零"
+                                        title=off_reset_title
                                         aria-label=off_aria
                                         on:click=move |_| {
                                             lyrics::reset_offset_scoped(s, off_scope.get_untracked())
@@ -1087,7 +1135,7 @@ pub fn NowPage() -> impl IntoView {
                                         type="button"
                                         class="wb-m-now-scope-btn"
                                         class:on=move || rate_scope.get() == lyrics::LyricScope::All
-                                        title="对所有歌曲生效（保存为全局默认）"
+                                        title="全部歌曲：步进整体平移并保留各曲差异；直接设值/重置则统一生效"
                                         aria-pressed=move || rate_scope.get() == lyrics::LyricScope::All
                                         on:click=move |_| rate_scope.set(lyrics::LyricScope::All)
                                     >
@@ -1115,7 +1163,7 @@ pub fn NowPage() -> impl IntoView {
                                             view! {
                                                 <button
                                                     class="wb-m-now-off"
-                                                    title="点击直接输入歌词速度倍率（0.5x ~ 2.0x）"
+                                                    title="点击直接输入手动速度倍率（0.5x ~ 2.0x；1.00 为不额外修正，实际整首缩放见下方）"
                                                     aria-label=rate_aria
                                                     on:click=move |_| rate_begin_edit()
                                                 >
@@ -1164,13 +1212,99 @@ pub fn NowPage() -> impl IntoView {
                                     >
                                         "快"
                                     </button>
+                                    <button
+                                        class="btn ghost small"
+                                        type="button"
+                                        title="恢复自动：把手动倍率重置为 1.00x（自动检测的整首缩放仍生效）"
+                                        aria-label="恢复自动歌词缩放"
+                                        on:click=move |_| {
+                                            lyrics::reset_rate_scoped(s, rate_scope.get_untracked())
+                                        }
+                                    >
+                                        "恢复自动"
+                                    </button>
                                 </div>
                             </div>
+                            <p class="hint wb-m-now-lxcalc" role="status">
+                                {move || {
+                                    let (auto, manual) = scale_parts();
+                                    let total = lyrics::effective_scale(auto, manual);
+                                    format!(
+                                        "整首缩放：自动 {:.2} × 手动 {:.2} = 实际 {:.2}",
+                                        auto, manual, total
+                                    )
+                                }}
+                            </p>
                         </footer>
                         </div>
-                        <aside class="wb-m-now-cmt" aria-label="评论区（只读）">
+                        <aside class="wb-m-now-side" aria-label="评论与播放列表">
+                            <div class="wb-m-now-side-head">
+                                <div class="wb-m-now-side-tabs" role="tablist" aria-label="右侧栏内容">
+                                    <button
+                                        class="wb-m-now-side-tab"
+                                        class:on=move || {
+                                            s.now_side_tab.get() == NowSideTab::Comments
+                                        }
+                                        type="button"
+                                        role="tab"
+                                        aria-selected=move || {
+                                            s.now_side_tab.get() == NowSideTab::Comments
+                                        }
+                                        on:click=move |_| {
+                                            s.now_side_tab.set(NowSideTab::Comments)
+                                        }
+                                    >
+                                        <span>"评论"</span>
+                                    </button>
+                                    <button
+                                        class="wb-m-now-side-tab"
+                                        class:on=move || s.now_side_tab.get() == NowSideTab::Queue
+                                        type="button"
+                                        role="tab"
+                                        aria-selected=move || {
+                                            s.now_side_tab.get() == NowSideTab::Queue
+                                        }
+                                        on:click=move |_| {
+                                            s.now_side_tab.set(NowSideTab::Queue)
+                                        }
+                                    >
+                                        <Icon name="i-queue" />
+                                        <span>"播放列表"</span>
+                                        <span
+                                            class="wb-m-now-side-badge"
+                                            class:hidden=move || s.queue.get().is_empty()
+                                        >
+                                            {move || s.queue.get().len()}
+                                        </span>
+                                    </button>
+                                </div>
+                                <button
+                                    class="icon-btn wb-m-now-side-collapse"
+                                    type="button"
+                                    title="收起右侧栏"
+                                    aria-label="收起右侧栏"
+                                    on:click=move |_| s.now_side_open.set(false)
+                                >
+                                    <Icon name="i-chevron-right" />
+                                </button>
+                            </div>
+                            <div class="wb-m-now-side-body">
+                            <div
+                                class="wb-m-now-panel wb-m-now-cmt"
+                                class:on=move || {
+                                    s.now_side_tab.get() == NowSideTab::Comments
+                                }
+                                role="tabpanel"
+                                aria-label="评论区（只读）"
+                            >
                             <div class="wb-m-now-cmt-head">
                                 <h2>"评论"</h2>
+                                <span
+                                    class="wb-m-now-cmt-platform"
+                                    title=move || format!("评论来源平台：{}", cmt_platform())
+                                >
+                                    {move || cmt_platform()}
+                                </span>
                                 <span class="wb-m-now-cmt-count">
                                     {move || {
                                         if cmt_loading.get() {
@@ -1293,6 +1427,14 @@ pub fn NowPage() -> impl IntoView {
                                                                 {user}
                                                             </span>
                                                             <span class="wb-m-now-cmt-time">{time}</span>
+                                                            <span
+                                                                class="wb-m-now-cmt-platform wb-m-now-cmt-item-src"
+                                                                title=move || {
+                                                                    format!("评论来源平台：{}", cmt_platform())
+                                                                }
+                                                            >
+                                                                {move || cmt_platform()}
+                                                            </span>
                                                         </div>
                                                         <p class="wb-m-now-cmt-text">{c.content}</p>
                                                         <div class="wb-m-now-cmt-foot">
@@ -1344,7 +1486,45 @@ pub fn NowPage() -> impl IntoView {
                                     </div>
                                 </Show>
                             </div>
+                            </div>
+                            <div
+                                class="wb-m-now-panel wb-m-now-queue-panel"
+                                class:on=move || s.now_side_tab.get() == NowSideTab::Queue
+                                role="tabpanel"
+                                aria-label="播放列表"
+                            >
+                                <QueuePanel />
+                            </div>
+                            </div>
                         </aside>
+                        <div
+                            class="wb-m-now-side-fab"
+                            class:hidden=move || s.now_side_open.get()
+                        >
+                            <button
+                                class="btn ghost small"
+                                type="button"
+                                title="展开评论区"
+                                on:click=move |_| {
+                                    s.now_side_tab.set(NowSideTab::Comments);
+                                    s.now_side_open.set(true);
+                                }
+                            >
+                                "评论"
+                            </button>
+                            <button
+                                class="btn ghost small"
+                                type="button"
+                                title="展开播放列表"
+                                on:click=move |_| {
+                                    s.now_side_tab.set(NowSideTab::Queue);
+                                    s.now_side_open.set(true);
+                                }
+                            >
+                                <Icon name="i-queue" />
+                                <span>"播放列表"</span>
+                            </button>
+                        </div>
                     </section>
 
                     <div class="wb-m-now-ctl">
@@ -1486,10 +1666,10 @@ pub fn NowPage() -> impl IntoView {
                                 <button
                                     type="button"
                                     class="btn ghost small wb-m-now-queuebtn"
-                                    class:on=move || s.queue_open.get()
+                                    class:on=move || queue_panel_active(s)
                                     title="播放列表"
                                     aria-label="打开播放列表"
-                                    on:click=move |_| s.queue_open.update(|v| *v = !*v)
+                                    on:click=move |_| toggle_queue_panel(s)
                                 >
                                     <Icon name="i-queue" />
                                     <span>"播放列表"</span>
@@ -1976,7 +2156,7 @@ pub fn SwapPanel() -> impl IntoView {
                                             <button
                                                 type="button"
                                                 class="wb-sim-pg-btn"
-                                                disabled=move || sim_cur_page() <= 1
+                                                disabled=move || { sim_cur_page() <= 1 }
                                                 on:click=move |_| {
                                                     sim_page.update(|p| {
                                                         *p = p.saturating_sub(1).max(1);
@@ -2009,7 +2189,7 @@ pub fn SwapPanel() -> impl IntoView {
                                             <button
                                                 type="button"
                                                 class="wb-sim-pg-btn"
-                                                disabled=move || sim_cur_page() >= sim_total()
+                                                disabled=move || { sim_cur_page() >= sim_total() }
                                                 on:click=move |_| {
                                                     let total =
                                                         sim_total_pages(sim_items.get_untracked().len());

@@ -21,7 +21,7 @@ use wasm_bindgen::JsCast;
 
 use crate::api;
 use crate::components::dialog::DialogHost;
-use crate::components::drawers::{LyricsDrawer, QueueDrawer};
+use crate::components::drawers::LyricsDrawer;
 use crate::components::icons::{BrandDot, Icon};
 use crate::components::inspector::Inspector;
 use crate::components::player_bar::PlayerBar;
@@ -286,7 +286,6 @@ pub fn App() -> impl IntoView {
 
             <PlayerBar />
             <LyricsDrawer />
-            <QueueDrawer />
             <views::now::SwapPanel />
             <DialogHost />
         </div>

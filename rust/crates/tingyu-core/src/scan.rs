@@ -6,7 +6,7 @@
 //! - 扫描收尾才 prune，中途停止不会误删索引；
 //! - 用户手动移除过的 `root\0rel` 记在 Ignored，重扫不复活。
 
-use crate::meta::{detect_format, fill_from_filename, parse_audio};
+use crate::meta::{detect_format, fill_from_filename, parse_audio, ParsedMeta};
 use crate::model::*;
 use crate::store::{now_unix, track_key, Db};
 use std::collections::{HashMap, HashSet};
@@ -22,7 +22,12 @@ pub struct Scanner {
     stop: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     done: Arc<AtomicI32>,
+    /// 扫描到内嵌封面时把图片落进封面库并返回 cover_key（server 注入）。
+    cover_sink: Option<CoverSink>,
 }
+
+/// 内嵌封面入库钩子：给一个音频文件路径，返回封面库里的 key。
+pub type CoverSink = Arc<dyn Fn(&Path) -> Option<String> + Send + Sync>;
 
 impl Scanner {
     pub fn new(db: Arc<Db>, lyrics_dir: impl Into<PathBuf>) -> Self {
@@ -33,7 +38,14 @@ impl Scanner {
             stop: Arc::new(AtomicBool::new(false)),
             running: Arc::new(AtomicBool::new(false)),
             done: Arc::new(AtomicI32::new(0)),
+            cover_sink: None,
         }
+    }
+
+    /// 注入封面入库钩子（见 [`CoverSink`]）。
+    pub fn with_cover_sink(mut self, sink: CoverSink) -> Self {
+        self.cover_sink = Some(sink);
+        self
     }
 
     pub fn state(&self) -> ScanState {
@@ -70,8 +82,9 @@ impl Scanner {
         let stop = self.stop.clone();
         let running = self.running.clone();
         let done = self.done.clone();
+        let sink = self.cover_sink.clone();
         std::thread::spawn(move || {
-            let mut st = scan_once(&db, &lyrics, force, Some(&stop), Some(&done));
+            let mut st = scan_once_with(&db, &lyrics, force, Some(&stop), Some(&done), sink.as_ref());
             st.running = false;
             *state.lock().unwrap_or_else(|e| e.into_inner()) = st;
             running.store(false, Ordering::SeqCst);
@@ -95,6 +108,18 @@ pub fn scan_once(
     force: bool,
     stop: Option<&AtomicBool>,
     done: Option<&AtomicI32>,
+) -> ScanState {
+    scan_once_with(db, lyrics_dir, force, stop, done, None)
+}
+
+/// 同 [`scan_once`]，额外接受内嵌封面入库钩子。
+pub fn scan_once_with(
+    db: &Db,
+    lyrics_dir: &Path,
+    force: bool,
+    stop: Option<&AtomicBool>,
+    done: Option<&AtomicI32>,
+    cover_sink: Option<&CoverSink>,
 ) -> ScanState {
     let mut st = ScanState {
         running: true,
@@ -144,7 +169,16 @@ pub fn scan_once(
         if let Some(d) = done {
             d.store(st.done, Ordering::Relaxed);
         }
-        match scan_one(db, &settings, &root, &path, &mut seen, force, &mut dirs) {
+        match scan_one(
+            db,
+            &settings,
+            &root,
+            &path,
+            &mut seen,
+            force,
+            &mut dirs,
+            cover_sink,
+        ) {
             ScanOutcome::Added => st.added += 1,
             ScanOutcome::Updated => st.updated += 1,
             ScanOutcome::Skipped => {}
@@ -180,6 +214,7 @@ fn scan_one(
     seen: &mut HashSet<String>,
     force: bool,
     dirs: &mut DirCache,
+    cover_sink: Option<&CoverSink>,
 ) -> ScanOutcome {
     let rel = match path.strip_prefix(root) {
         Ok(r) => r.to_string_lossy().replace('\\', "/"),
@@ -207,10 +242,22 @@ fn scan_one(
     let id = short_id(&key);
     let prev = db.track(&id);
 
-    // 增量：size/mtime 都没变就复用旧记录。
+    // 增量：size/mtime 都没变就复用旧记录 —— 但旧记录里时长/码率/采样率是空的
+    // （早先解析失败或下载扩展名与内容不符时落下的 0），要重读元数据修回来。
     if !force {
         if let Some(p) = &prev {
-            if p.size == size && p.mtime == mtime {
+            if p.size == size && p.mtime == mtime && !meta_incomplete(p) {
+                // 老记录只有 has_cover 标记、没挂 cover_key 的，顺手把内嵌封面入库。
+                if p.cover_key.is_empty() && p.has_cover {
+                    if let Some(sink) = cover_sink {
+                        if let Some(key) = sink(path) {
+                            let mut fixed = p.clone();
+                            fixed.cover_key = key;
+                            db.upsert_track(fixed);
+                            return ScanOutcome::Updated;
+                        }
+                    }
+                }
                 return ScanOutcome::Skipped;
             }
         }
@@ -219,12 +266,52 @@ fn scan_one(
     let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let format = detect_format(&name).unwrap_or("mp3");
 
-    let mut m = parse_audio(path, format).unwrap_or_else(|e| {
-        tracing::debug!("[scan] 元数据解析失败，改用文件名：{} ({e})", path.display());
-        Default::default()
-    });
-    m.format = format.to_string();
+    let mut m = match parse_audio(path, format) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::debug!("[scan] 元数据解析失败，改用旧记录/文件名：{} ({e})", path.display());
+            match &prev {
+                // 解析失败时保留旧记录里已有的元数据，别把好数据清成 0。
+                Some(p) => ParsedMeta {
+                    title: p.title.clone(),
+                    artist: p.artist.clone(),
+                    album_artist: p.album_artist.clone(),
+                    album: p.album.clone(),
+                    genre: p.genre.clone(),
+                    year: p.year,
+                    track_no: p.track_no,
+                    disc_no: p.disc_no,
+                    duration: p.duration,
+                    bitrate: p.bitrate,
+                    sample_rate: p.sample_rate,
+                    channels: p.channels,
+                    bits_per_sample: p.bits_per_sample,
+                    format: if p.format.is_empty() { format.to_string() } else { p.format.clone() },
+                    has_cover: p.has_cover,
+                },
+                None => ParsedMeta {
+                    format: format.to_string(),
+                    ..Default::default()
+                },
+            }
+        }
+    };
     fill_from_filename(&mut m, &name, &settings.filename_rule);
+
+    // 之前已经挂过封面的（用户上传/刮削/上次内嵌入库），重扫不要清掉。
+    let mut cover_key = prev
+        .as_ref()
+        .map(|p| p.cover_key.clone())
+        .filter(|k| !k.is_empty())
+        .unwrap_or_default();
+    if cover_key.is_empty() && m.has_cover {
+        if let Some(sink) = cover_sink {
+            if let Some(key) = sink(path) {
+                cover_key = key;
+            }
+        }
+    }
+    let has_cover = m.has_cover || !cover_key.is_empty();
 
     let added_at = prev.as_ref().map(|p| p.added_at).filter(|&v| v > 0).unwrap_or_else(now_unix);
     let t = Track {
@@ -248,8 +335,8 @@ fn scan_one(
         format: m.format,
         size,
         mtime,
-        cover_key: String::new(),
-        has_cover: m.has_cover,
+        cover_key,
+        has_cover,
         lyric_path: dirs.lrc_for(path),
         added_at,
         ..Default::default()
@@ -261,6 +348,14 @@ fn scan_one(
     } else {
         ScanOutcome::Updated
     }
+}
+
+/// 旧记录元数据是否残缺（需要重读文件修复）。
+fn meta_incomplete(t: &Track) -> bool {
+    t.duration <= 0
+        || t.sample_rate <= 0
+        || t.format.trim().is_empty()
+        || (t.bitrate <= 0 && t.format != "wav")
 }
 
 // 目录枚举次数（诊断/回归断言用）。**按线程计数**：单测并行跑时互不干扰，
@@ -519,6 +614,133 @@ mod tests {
         );
         // 没有对应 lrc → 空串（不是 panic、不是猜别的文件）。
         assert_eq!(find_lrc(&dir.join("missing.mp3")), "");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ── 下载/本地曲目元数据修复 ──────────────────────────────────────────────
+
+    /// 合成一段 1 秒 8kHz 单声道 16bit 的 WAV。
+    fn wav_1s() -> Vec<u8> {
+        let sr = 8000u32;
+        let data_len = sr * 2;
+        let mut v = Vec::new();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&(36 + data_len).to_le_bytes());
+        v.extend_from_slice(b"WAVE");
+        v.extend_from_slice(b"fmt ");
+        v.extend_from_slice(&16u32.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&sr.to_le_bytes());
+        v.extend_from_slice(&(sr * 2).to_le_bytes());
+        v.extend_from_slice(&2u16.to_le_bytes());
+        v.extend_from_slice(&16u16.to_le_bytes());
+        v.extend_from_slice(b"data");
+        v.extend_from_slice(&data_len.to_le_bytes());
+        v.extend(std::iter::repeat(0u8).take(data_len as usize));
+        v
+    }
+
+    /// 扩展名与内容不符（wav 存成 .mp3）也要按内容解析出时长/采样率/格式。
+    #[test]
+    fn mislabeled_extension_is_parsed_by_content() {
+        let dir = tmpdir("mislabeled");
+        fs::write(dir.join("song.mp3"), wav_1s()).unwrap();
+        let db = Db::open(dir.join("data")).unwrap();
+        db.ensure_roots(&[dir.to_string_lossy().to_string()]);
+        let st = scan_once(&db, &dir.join("lyrics"), false, None, None);
+        assert_eq!(st.added, 1);
+        let t = &db.tracks()[0];
+        assert_eq!(t.format, "wav", "格式应按内容识别");
+        assert!(t.duration >= 1, "时长不应为 0：{}", t.duration);
+        assert_eq!(t.sample_rate, 8000);
+        assert_eq!(t.channels, 1);
+        assert_eq!(t.bits_per_sample, 16);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 老记录里 duration/bitrate/sample_rate/format 为空：增量扫描（不 force）
+    /// 也要重读文件修回来，修好后再扫则正常跳过。
+    #[test]
+    fn old_zero_metadata_is_repaired_without_force() {
+        let dir = tmpdir("repair");
+        fs::write(dir.join("song.mp3"), wav_1s()).unwrap();
+        let db = Db::open(dir.join("data")).unwrap();
+        db.ensure_roots(&[dir.to_string_lossy().to_string()]);
+        scan_once(&db, &dir.join("lyrics"), false, None, None);
+        let id = db.tracks()[0].id.clone();
+
+        // 模拟旧版本落下的残缺记录。
+        let mut broken = db.track(&id).unwrap();
+        broken.duration = 0;
+        broken.bitrate = 0;
+        broken.sample_rate = 0;
+        broken.format = String::new();
+        db.upsert_track(broken);
+
+        let st = scan_once(&db, &dir.join("lyrics"), false, None, None);
+        assert_eq!(st.updated, 1, "残缺记录应被重解析修复");
+        let fixed = db.track(&id).unwrap();
+        assert!(fixed.duration >= 1);
+        assert_eq!(fixed.sample_rate, 8000);
+        assert_eq!(fixed.format, "wav");
+
+        let st = scan_once(&db, &dir.join("lyrics"), false, None, None);
+        assert_eq!(st.updated, 0, "修好后 size/mtime 未变应跳过");
+        assert_eq!(st.added, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 内嵌封面在扫描时落进封面库并挂 cover_key；重扫不会把 cover_key 清掉。
+    #[test]
+    fn embedded_cover_is_attached_and_preserved_across_rescans() {
+        use crate::media::cover::CoverStore;
+        use lofty::{MimeType, Picture, PictureType, Probe, TagExt, TaggedFileExt};
+
+        let dir = tmpdir("cover");
+        let p = dir.join("song.flac");
+        fs::write(&p, include_bytes!("media/testdata/tone.flac")).unwrap();
+        {
+            let mut tagged = Probe::open(&p).unwrap().guess_file_type().unwrap().read().unwrap();
+            let tag = tagged.primary_tag_mut().expect("flac 应有 VorbisComments");
+            // 封面库有最小体积限制（MIN_COVER_BYTES），用 256 字节的假 PNG。
+            let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+            png.extend(std::iter::repeat(7u8).take(248));
+            tag.push_picture(Picture::new_unchecked(
+                PictureType::CoverFront,
+                Some(MimeType::Png),
+                None,
+                png,
+            ));
+            tag.save_to_path(&p).unwrap();
+        }
+
+        let db = Db::open(dir.join("data")).unwrap();
+        db.ensure_roots(&[dir.to_string_lossy().to_string()]);
+        let store = Arc::new(CoverStore::open(dir.join("covers")).unwrap());
+        let sink: CoverSink = {
+            let store = store.clone();
+            Arc::new(move |path: &Path| -> Option<String> {
+                let bytes = crate::meta::extract_cover(path)?;
+                store.put(&bytes)
+            })
+        };
+
+        let st = scan_once_with(&db, &dir.join("lyrics"), false, None, None, Some(&sink));
+        assert_eq!(st.added, 1);
+        let t = &db.tracks()[0];
+        assert!(t.has_cover, "has_cover 应为 true");
+        assert!(!t.cover_key.is_empty(), "扫描应把内嵌封面挂成 cover_key");
+        let key = t.cover_key.clone();
+        assert!(
+            store.path(&key).map(|p| p.exists()).unwrap_or(false),
+            "封面文件应已落盘"
+        );
+
+        // force 重扫：已有 cover_key 不能被清掉。
+        scan_once_with(&db, &dir.join("lyrics"), true, None, None, Some(&sink));
+        let t2 = &db.tracks()[0];
+        assert_eq!(t2.cover_key, key);
         let _ = fs::remove_dir_all(&dir);
     }
 }

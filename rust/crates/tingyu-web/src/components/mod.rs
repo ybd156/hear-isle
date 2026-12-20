@@ -8,6 +8,7 @@ pub mod highlight;
 pub mod inspector;
 pub mod lyric_search;
 pub mod player_bar;
+pub mod queue_panel;
 pub mod state_view;
 pub mod toast;
 pub mod tracklist;

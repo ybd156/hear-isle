@@ -4023,6 +4023,356 @@ html[data-theme="dark"] .ty-shell .wb-m-now-cmt {
     }
 }
 
+/* ==========================================================================
+   11. 全屏播放页右侧栏：评论 / 播放列表融合
+   --------------------------------------------------------------------------
+   - 右侧栏不再只是一个评论区：顶部两个标签在「评论」和「播放列表」之间切换，
+     内容区用绝对定位叠放 + 透明度/位移动画，切换时高度不跳动。
+   - 右侧栏可收起；收起后歌词占满整卡，右上角保留「评论 / 播放列表」两个入口。
+   - 窄屏（≤1100）不再直接删除评论区，而是把右侧栏收成可开合的浮层。
+   ========================================================================== */
+
+.ty-shell .wb-m-now-lyr {
+    position: relative;
+    transition: grid-template-columns .24s cubic-bezier(.2, .7, .2, 1);
+}
+
+.ty-shell .wb-m-now-lyr.side-closed {
+    grid-template-columns: minmax(0, 1fr) 0px;
+}
+
+.ty-shell .wb-m-now-side {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    width: 100%;
+    overflow: hidden;
+    border-left: 1px solid var(--line);
+    border-left-color: color-mix(in srgb, var(--line) 62%, transparent);
+    background: var(--surface-sunken);
+    background: color-mix(in srgb, var(--surface-sunken) 30%, transparent);
+    transition: opacity .2s ease, transform .24s cubic-bezier(.2, .7, .2, 1),
+        border-color .2s ease;
+}
+
+.ty-shell .wb-m-now-lyr.side-closed .wb-m-now-side {
+    opacity: 0;
+    transform: translateX(12px);
+    pointer-events: none;
+    border-left-color: transparent;
+}
+
+html.dark .ty-shell .wb-m-now-side,
+html[data-theme="dark"] .ty-shell .wb-m-now-side {
+    background: color-mix(in srgb, var(--surface-sunken) 44%, transparent);
+    border-left-color: color-mix(in srgb, var(--line) 75%, transparent);
+}
+
+.ty-shell .wb-m-now-side-head {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 8px 8px 10px;
+    border-bottom: 1px solid var(--line);
+    border-bottom-color: color-mix(in srgb, var(--line) 62%, transparent);
+}
+
+.ty-shell .wb-m-now-side-tabs {
+    flex: 1 1 auto;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+    padding: 3px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-pill);
+    background: var(--surface-sunken);
+    background: color-mix(in srgb, var(--surface-sunken) 72%, transparent);
+}
+
+.ty-shell .wb-m-now-side-tab {
+    flex: 1 1 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    min-width: 0;
+    min-height: 26px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: var(--r-pill);
+    background: transparent;
+    color: var(--content-secondary);
+    font: inherit;
+    font-size: 12px;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background .18s ease, color .18s ease, box-shadow .18s ease;
+}
+
+.ty-shell .wb-m-now-side-tab .ico {
+    width: 13px;
+    height: 13px;
+    flex: none;
+}
+
+.ty-shell .wb-m-now-side-tab:hover {
+    color: var(--content);
+}
+
+.ty-shell .wb-m-now-side-tab.on {
+    background: var(--surface-raised);
+    color: var(--content);
+    font-weight: 600;
+    box-shadow: 0 1px 2px color-mix(in srgb, var(--content) 12%, transparent);
+}
+
+.ty-shell .wb-m-now-side-tab:focus-visible,
+.ty-shell .wb-m-now-side-collapse:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+
+.ty-shell .wb-m-now-side-badge {
+    flex: none;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    border-radius: var(--r-pill);
+    background: var(--accent-wash);
+    color: var(--accent);
+    font-family: var(--font-num);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 16px;
+    text-align: center;
+}
+
+.ty-shell .wb-m-now-side-collapse {
+    flex: none;
+    width: 26px;
+    height: 26px;
+    min-width: 26px;
+    min-height: 26px;
+}
+
+.ty-shell .wb-m-now-side-body {
+    position: relative;
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+}
+
+.ty-shell .wb-m-now-panel {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transform: translateY(8px);
+    transition: opacity .2s ease, transform .24s cubic-bezier(.2, .7, .2, 1),
+        visibility .24s;
+}
+
+.ty-shell .wb-m-now-panel.on {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transform: none;
+}
+
+.ty-shell .wb-m-now-side .wb-m-now-cmt {
+    flex: 1 1 auto;
+    border-left: 0;
+    background: transparent;
+}
+
+html.dark .ty-shell .wb-m-now-side .wb-m-now-cmt,
+html[data-theme="dark"] .ty-shell .wb-m-now-side .wb-m-now-cmt {
+    border-left: 0;
+    background: transparent;
+}
+
+.ty-shell .wb-m-now-side .wb-m-now-cmt-head {
+    flex-wrap: wrap;
+    row-gap: 6px;
+    padding: 10px 12px 9px;
+}
+
+.ty-shell .wb-m-now-cmt-platform {
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+    height: 18px;
+    padding: 0 6px;
+    border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+    border-radius: var(--r-pill);
+    background: var(--accent-wash);
+    color: var(--accent);
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 1;
+    white-space: nowrap;
+}
+
+.ty-shell .wb-m-now-cmt-item-src {
+    margin-left: auto;
+    height: 17px;
+    padding: 0 5px;
+    font-size: 10px;
+    font-weight: 500;
+    opacity: .9;
+}
+
+.ty-shell .wb-m-now-queue {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+}
+
+.ty-shell .wb-m-now-queue-head {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 12px 9px;
+    border-bottom: 1px solid var(--line);
+    border-bottom-color: color-mix(in srgb, var(--line) 62%, transparent);
+}
+
+.ty-shell .wb-m-now-queue-count {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    color: var(--content-secondary);
+}
+
+.ty-shell .wb-m-now-queue-clear {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+}
+
+.ty-shell .wb-m-now-queue-clear .ico {
+    width: 13px;
+    height: 13px;
+}
+
+.ty-shell .wb-m-now-queue-body {
+    flex: 1 1 0;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 8px 8px 14px;
+    scrollbar-width: thin;
+    scrollbar-color: var(--line-strong) transparent;
+}
+
+.ty-shell .wb-m-now-queue-body::-webkit-scrollbar {
+    width: 6px;
+}
+
+.ty-shell .wb-m-now-queue-body::-webkit-scrollbar-thumb {
+    border-radius: var(--r-pill);
+    background: var(--line-strong);
+}
+
+.ty-shell .wb-m-now-queue-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 200px;
+    padding: 28px 18px;
+    text-align: center;
+    color: var(--content-secondary);
+}
+
+.ty-shell .wb-m-now-queue-empty-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--content);
+}
+
+.ty-shell .wb-m-now-queue-empty-hint {
+    max-width: 220px;
+    font-size: 12px;
+    line-height: 1.6;
+}
+
+.ty-shell .wb-m-now-queue-list {
+    overflow-y: visible;
+    gap: 2px;
+}
+
+.ty-shell .wb-m-now-side-fab {
+    position: absolute;
+    top: 58px;
+    right: 14px;
+    z-index: 4;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+    opacity: 1;
+    transition: opacity .18s ease;
+}
+
+.ty-shell .wb-m-now-side-fab .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    background: var(--surface-raised);
+    box-shadow: var(--shadow-1);
+}
+
+.ty-shell .wb-m-now-side-fab .ico {
+    width: 13px;
+    height: 13px;
+}
+
+@media (max-width: 1100px) {
+    .ty-shell .wb-m-now-lyr,
+    .ty-shell .wb-m-now-lyr.side-closed {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .ty-shell .wb-m-now-side {
+        position: fixed;
+        top: calc(env(safe-area-inset-top) + 12px);
+        right: 12px;
+        bottom: calc(64px + env(safe-area-inset-bottom) + 12px);
+        width: min(340px, calc(100vw - 24px));
+        z-index: var(--z-drawer, 50);
+        border: 1px solid var(--line);
+        border-radius: var(--r-md);
+        box-shadow: var(--shadow-3);
+    }
+
+    .ty-shell .wb-m-now-panel.wb-m-now-cmt {
+        display: flex;
+    }
+
+    .ty-shell .wb-m-now-lyr.side-closed .wb-m-now-side {
+        transform: translateX(20px);
+    }
+}
+
 @media (max-width: 640px) {
     .wb-m-login-card {
         padding: 16px 16px 14px;

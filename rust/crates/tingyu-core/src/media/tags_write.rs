@@ -167,6 +167,8 @@ fn backup_path(path: &Path) -> PathBuf {
 fn write_and_verify(path: &Path, values: &TagValues) -> Result<(), String> {
     let mut tagged = Probe::open(path)
         .map_err(|e| format!("打开失败：{e}"))?
+        .guess_file_type()
+        .map_err(|e| format!("探测格式失败：{e}"))?
         .read()
         .map_err(|e| format!("解析失败：{e}"))?;
 

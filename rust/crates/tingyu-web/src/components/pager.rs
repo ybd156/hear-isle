@@ -114,7 +114,7 @@ pub fn Pager(
                     class="pg-btn pg-nav"
                     title="首页"
                     aria-label="首页"
-                    disabled=move || cur() <= 1
+                    disabled=move || { cur() <= 1 }
                     on:click=move |_| page.set(1)
                 >
                     "首页"
@@ -122,7 +122,7 @@ pub fn Pager(
                 <button
                     type="button"
                     class="pg-btn pg-nav"
-                    disabled=move || cur() <= 1
+                    disabled=move || { cur() <= 1 }
                     on:click=move |_| page.set(cur().saturating_sub(1).max(1))
                 >
                     <Icon name="i-arrow-left" />
@@ -149,7 +149,7 @@ pub fn Pager(
                 <button
                     type="button"
                     class="pg-btn pg-nav"
-                    disabled=move || cur() >= pages()
+                    disabled=move || { cur() >= pages() }
                     on:click=move |_| page.set((cur() + 1).min(pages()))
                 >
                     <span>"下一页"</span>
@@ -160,7 +160,7 @@ pub fn Pager(
                     class="pg-btn pg-nav"
                     title="末页"
                     aria-label="末页"
-                    disabled=move || cur() >= pages()
+                    disabled=move || { cur() >= pages() }
                     on:click=move |_| page.set(pages())
                 >
                     "末页"

@@ -57,8 +57,7 @@ pub fn init(s: Store) {
                 s.lyrics_open.set(v);
             }
             "q" | "Q" => {
-                let v = !s.queue_open.get_untracked();
-                s.queue_open.set(v);
+                crate::views::now::toggle_queue_panel(s);
             }
             _ => {}
         }

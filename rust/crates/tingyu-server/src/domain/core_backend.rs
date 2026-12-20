@@ -294,7 +294,7 @@ impl CoreBackend {
         };
         Ok(json!({
             "scripts": scripts,
-            "sources": SOURCE_KEYS,
+            "sources": lx_script_sources(),
             "host": {
                 "running": running,
                 "base": base.unwrap_or_default(),
@@ -1572,6 +1572,11 @@ impl CoreBackend {
         let quality = quality::Quality::parse(quality_raw.trim()).unwrap_or_default();
         let mut tried: Vec<String> = Vec::new();
         for key in tingyu_sources::SUPPORTED_KEYS.iter() {
+            // 汽水音乐匿名只能拿到加密音频，且按 id 取链需要先搜歌名；
+            // 这里按 id 逐源盲试时跳过，避免每次多打两次上游请求。
+            if *key == tingyu_sources::KEY_QS {
+                continue;
+            }
             let Some(src) = self.core.registry.get(key) else {
                 continue;
             };
@@ -2061,6 +2066,125 @@ pub(crate) fn backfill_local_online_covers(db: &Db) -> usize {
         db.save();
     }
     n
+}
+
+/// 下载落地 / 扫描入库后，按文件实际内容回填本地曲目的元数据与内嵌封面。
+///
+/// 解决两类时序/历史问题：
+/// - 扫库先于补标签或扩展名与真实容器不符时，`duration/bitrate/sample_rate`
+///   落成 0、`format` 记成错的扩展名 —— 列表显示 0:00 与空白；
+/// - 文件里嵌了封面，但 `cover_key` 还是空的（老版本扫的曲目、下载后没重扫）。
+///
+/// 只填空缺/错误的字段，不覆盖已有标签与已挂的封面。返回是否改动了曲目。
+pub(crate) fn refresh_local_track_meta(db: &Db, covers: &CoverStore, path: &str) -> bool {
+    let path = path.trim();
+    if path.is_empty() {
+        return false;
+    }
+    let Some(orig) = db.tracks().into_iter().find(|t| t.path == path) else {
+        return false;
+    };
+    let p = std::path::Path::new(path);
+    let fallback = orig
+        .format
+        .trim()
+        .to_string();
+    let fallback = if fallback.is_empty() {
+        crate::domain::core_backend::file_format_of(path)
+    } else {
+        fallback
+    };
+    let Ok(m) = tingyu_core::meta::parse_audio(p, &fallback) else {
+        return false;
+    };
+
+    let mut t = orig.clone();
+    if m.duration > 0 {
+        t.duration = m.duration;
+    }
+    if m.bitrate > 0 {
+        t.bitrate = m.bitrate;
+    }
+    if m.sample_rate > 0 {
+        t.sample_rate = m.sample_rate;
+    }
+    if m.channels > 0 {
+        t.channels = m.channels;
+    }
+    if m.bits_per_sample > 0 {
+        t.bits_per_sample = m.bits_per_sample;
+    }
+    if !m.format.trim().is_empty() {
+        t.format = m.format.clone();
+    }
+    if t.title.trim().is_empty() && !m.title.trim().is_empty() {
+        t.title = m.title.clone();
+    }
+    if t.artist.trim().is_empty() && !m.artist.trim().is_empty() {
+        t.artist = m.artist.clone();
+    }
+    if t.album.trim().is_empty() && !m.album.trim().is_empty() {
+        t.album = m.album.clone();
+    }
+    if t.album_artist.trim().is_empty() && !m.album_artist.trim().is_empty() {
+        t.album_artist = m.album_artist.clone();
+    }
+    if t.genre.trim().is_empty() && !m.genre.trim().is_empty() {
+        t.genre = m.genre.clone();
+    }
+    if t.year <= 0 && m.year > 0 {
+        t.year = m.year;
+    }
+    if t.track_no <= 0 && m.track_no > 0 {
+        t.track_no = m.track_no;
+    }
+    if t.disc_no <= 0 && m.disc_no > 0 {
+        t.disc_no = m.disc_no;
+    }
+    if m.has_cover {
+        t.has_cover = true;
+    }
+    if t.cover_key.trim().is_empty() && m.has_cover {
+        if let Some(bytes) = tingyu_core::meta::extract_cover(p) {
+            if let Some(key) = covers.put(&bytes) {
+                t.cover_key = key;
+                t.has_cover = true;
+            }
+        }
+    }
+
+    let changed = t.duration != orig.duration
+        || t.bitrate != orig.bitrate
+        || t.sample_rate != orig.sample_rate
+        || t.channels != orig.channels
+        || t.bits_per_sample != orig.bits_per_sample
+        || t.format != orig.format
+        || t.title != orig.title
+        || t.artist != orig.artist
+        || t.album != orig.album
+        || t.album_artist != orig.album_artist
+        || t.genre != orig.genre
+        || t.year != orig.year
+        || t.track_no != orig.track_no
+        || t.disc_no != orig.disc_no
+        || t.cover_key != orig.cover_key
+        || t.has_cover != orig.has_cover;
+    if !changed {
+        return false;
+    }
+    db.upsert_track(t);
+    db.save();
+    true
+}
+
+/// 从路径扩展名推格式（仅作解析兜底，真实格式由 `parse_audio` 嗅探）。
+fn file_format_of(path: &str) -> String {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(tingyu_core::meta::detect_format)
+        .unwrap_or("mp3")
+        .to_string()
 }
 
 /// 「已按真实取链回填过音质元数据」的在线曲目 id 集合，落盘在
@@ -3750,11 +3874,28 @@ fn parse_chart_kind(raw: &str) -> Option<charts::ChartKind> {
 /// 没有 `tx.rs` ⇒ 任何搜索都会回 `source not implemented: tx`。把它挂进搜索源
 /// 列表，前端 chips 里就永远有一个点开必报错的源。
 fn search_sources() -> Vec<&'static str> {
-    SOURCE_KEYS
+    let mut keys: Vec<&'static str> = SOURCE_KEYS
         .iter()
         .copied()
         .filter(|k| tingyu_sources::SUPPORTED_KEYS.contains(&k))
-        .collect()
+        .collect();
+    if tingyu_sources::SUPPORTED_KEYS.contains(&tingyu_sources::KEY_QS)
+        && !keys.contains(&tingyu_sources::KEY_QS)
+    {
+        keys.push(tingyu_sources::KEY_QS);
+    }
+    keys
+}
+
+/// `/api/lx/scripts` 的 `sources` 字段：LX 路由的 5 个平台 + 直连新源（汽水音乐）。
+fn lx_script_sources() -> Vec<&'static str> {
+    let mut keys: Vec<&'static str> = SOURCE_KEYS.to_vec();
+    if tingyu_sources::SUPPORTED_KEYS.contains(&tingyu_sources::KEY_QS)
+        && !keys.contains(&tingyu_sources::KEY_QS)
+    {
+        keys.push(tingyu_sources::KEY_QS);
+    }
+    keys
 }
 
 /// 目录里的一个榜单 + 真取到的数据 → 前端 `OnlineChartEntry`。
@@ -5274,6 +5415,21 @@ mod tests_charts {
         assert_eq!(tingyu_sources::normalize_source("qq"), Some("tx"));
         // 但目录里 qq 榜单能取数
         assert!(chart_data::fetchable("qq"));
+    }
+
+    #[test]
+    fn qs_is_listed_in_search_and_lx_script_sources() {
+        let keys = search_sources();
+        assert!(keys.contains(&"qs"), "汽水音乐应出现在搜索源列表：{keys:?}");
+        let lx = lx_script_sources();
+        assert!(lx.contains(&"qs"), "汽水音乐应出现在 /api/lx/scripts 源列表：{lx:?}");
+        // LX 原有 5 个平台保持不变
+        for k in ["wy", "tx", "kw", "kg", "mg"] {
+            assert!(lx.contains(&k), "缺 LX 源 {k}：{lx:?}");
+        }
+        assert_eq!(tingyu_sources::normalize_source("汽水音乐"), Some("qs"));
+        assert_eq!(tingyu_sources::alias_of("qs"), "soda");
+        assert_eq!(tingyu_sources::key_label("qs"), "汽水音乐");
     }
 
     #[test]
@@ -6953,6 +7109,52 @@ mod download_cover_tests {
         assert!(db.track("local-b").unwrap().online_cover.is_empty());
         // 再跑一遍幂等
         assert_eq!(backfill_local_online_covers(&db), 0);
+    }
+
+    /// 下载落地后按真实内容修复残缺元数据：扩展名与内容不符（flac 存成 .mp3）
+    /// 时 format/bitrate/sample_rate 要按魔数解析回填，而不是保留 0/错格式。
+    #[test]
+    fn refresh_local_track_meta_repairs_zero_metadata_from_content() {
+        let dir = std::env::temp_dir().join(format!(
+            "tingyu-refresh-meta-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("song.mp3");
+        std::fs::write(
+            &path,
+            include_bytes!("../../../tingyu-core/src/media/testdata/tone.flac"),
+        )
+        .unwrap();
+        let db = Db::open(dir.join("data")).unwrap();
+        let pstr = path.to_string_lossy().to_string();
+        db.upsert_track(Track {
+            id: "local-x".into(),
+            path: pstr.clone(),
+            title: "晴天".into(),
+            artist: "周杰伦".into(),
+            duration: 0,
+            bitrate: 0,
+            sample_rate: 0,
+            format: "mp3".into(),
+            ..Default::default()
+        });
+        let covers = CoverStore::open(dir.join("covers")).unwrap();
+
+        assert!(refresh_local_track_meta(&db, &covers, &pstr));
+        let t = db.track("local-x").unwrap();
+        assert_eq!(t.format, "flac", "格式应按真实内容回填");
+        assert!(t.sample_rate > 0, "采样率应回填");
+        assert!(t.bitrate > 0, "码率应回填");
+        assert_eq!(t.title, "晴天", "已有标题不能被覆盖");
+        // 幂等：没有可修的了。
+        assert!(!refresh_local_track_meta(&db, &covers, &pstr));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

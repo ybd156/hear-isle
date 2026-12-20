@@ -493,6 +493,24 @@ pub fn track_cover(t: &crate::api::Track) -> String {
     }
 }
 
+/// 封面 `<img>` 是否「已载完但解码失败」（404 / 裂图）。
+/// 只认 `complete == true && naturalWidth <= 0`：刚切曲换了 `src` 还在路上时
+/// `complete == false`，此时不能判成坏图——否则点歌后封面会先闪成占位图。
+pub fn img_broken(el: &web_sys::HtmlImageElement) -> bool {
+    let complete = js_sys::Reflect::get(el, &"complete".into())
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !complete {
+        return false;
+    }
+    js_sys::Reflect::get(el, &"naturalWidth".into())
+        .ok()
+        .and_then(|v| v.as_f64())
+        .map(|w| w <= 0.0)
+        .unwrap_or(false)
+}
+
 pub fn album_cover(a: &crate::api::Album) -> String {
     if !a.cover_key.is_empty() {
         cover_url(&a.cover_key)

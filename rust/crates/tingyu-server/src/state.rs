@@ -74,7 +74,28 @@ impl AppState {
         // 库里原本没有任何用户 = 全新安装。要在 `ensure_admin` 补建管理员之前判断，
         // 否则看 `db.users().is_empty()` 永远为假。
         let fresh_install = db.users().is_empty();
-        let scanner = Arc::new(Scanner::new(db.clone(), cfg.lyrics_dir()));
+        // 封面库建一次就一直在：目录是唯一真源，索引由 `put()` 增量维护；
+        // 外部删了文件（清理缓存）之后用 `reload_covers()` 重扫。
+        // 放在 scanner 之前建，好让扫描器拿到同一个句柄做内嵌封面入库。
+        let covers: Arc<RwLock<Arc<CoverStore>>> = Arc::new(RwLock::new(Arc::new(
+            CoverStore::open(cfg.covers_dir()).map_err(|e| {
+                io::Error::new(e.kind(), format!("封面目录不可用：{e}"))
+            })?,
+        )));
+        // 扫描器带内嵌封面入库钩子：本地文件里嵌着的封面在扫描时落进封面库并挂 cover_key，
+        // 库列表 / 正在播放 / 现在播放页才能显示本地曲目的封面。
+        let scanner = {
+            let cov = covers.clone();
+            Arc::new(
+                Scanner::new(db.clone(), cfg.lyrics_dir()).with_cover_sink(Arc::new(
+                    move |path: &Path| -> Option<String> {
+                        let bytes = tingyu_core::meta::extract_cover(path)?;
+                        let store = cov.read().unwrap_or_else(|e| e.into_inner()).clone();
+                        store.put(&bytes)
+                    },
+                )),
+            )
+        };
 
         let playback_cfg = PlaybackConfig {
             ffmpeg: detect_ffmpeg(),
@@ -133,15 +154,7 @@ impl AppState {
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .unwrap_or(50),
         );
-        // 建一次就一直在：目录是唯一真源，索引由 `put()` 增量维护；
-        // 外部删了文件（清理缓存）之后用 `reload_covers()` 重扫。
-        //
-        // 必须在装在线后端**之前**建好：`ScrapeDeps` 要拿同一份句柄。
-        let covers: Arc<RwLock<Arc<CoverStore>>> = Arc::new(RwLock::new(Arc::new(
-            CoverStore::open(cfg.covers_dir()).map_err(|e| {
-                io::Error::new(e.kind(), format!("封面目录不可用：{e}"))
-            })?,
-        )));
+        // `covers` 已在前面建好：`ScrapeDeps` 与扫描器共用同一份句柄。
         if let Some(core) = core_online.clone() {
             // 刮削要真写库、真落封面/歌词。目录必须与 scanner（`Scanner::new(..,
             // cfg.lyrics_dir())`）、播放端、封面读路径用的是同一套 `Config` 取值，
@@ -311,6 +324,7 @@ impl AppState {
             let dl = st.downloads.clone();
             let db = st.db.clone();
             let ops = st.ops.clone();
+            let covers = st.covers.clone();
             handle.spawn(async move {
                 let mut rx = q.subscribe();
                 while let Ok(ev) = rx.recv().await {
@@ -358,6 +372,14 @@ impl AppState {
                             db.as_ref(),
                             &t.source,
                             &t.track_id,
+                            &ev.path,
+                        );
+                        // 按文件实际内容回填时长/码率/采样率/格式与内嵌封面：
+                        // 扫库可能先于补标签完成，或老版本按错扩展名解析成了 0。
+                        let store = covers.read().unwrap_or_else(|e| e.into_inner()).clone();
+                        crate::domain::core_backend::refresh_local_track_meta(
+                            db.as_ref(),
+                            store.as_ref(),
                             &ev.path,
                         );
                     }

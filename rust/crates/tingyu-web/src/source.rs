@@ -23,6 +23,7 @@ pub fn canonical_key(src: &str) -> String {
         "migu" | "mg" => "mg".to_string(),
         "kuwo" | "kw" => "kw".to_string(),
         "qq" | "tencent" | "tx" => "tx".to_string(),
+        "qs" | "soda" | "qishui" => "qs".to_string(),
         "bilibili" | "bili" => "bili".to_string(),
         _ => key,
     }
@@ -38,13 +39,15 @@ pub fn label(src: &str) -> String {
     // 左边是「服务端 / LX 脚本可能给出的 key」，一律小写比较：
     // 全名（netease…）来自内置源，短码（wy/kg/kw/mg/tx）来自 LX 自定义源，
     // 线上实例就是拿短码当 key 的，只认全名会把 `kw` 直接怼到界面上。
-    let known: [(&str, &str); 17] = [
+    let known: [(&str, &str); 19] = [
         ("netease", "网易云"),
         ("wy", "网易云"),
         ("kugou", "酷狗"),
         ("kg", "酷狗"),
         ("migu", "咪咕"),
         ("mg", "咪咕"),
+        ("qs", "汽水音乐"),
+        ("soda", "汽水音乐"),
         ("kuwo", "酷我"),
         ("kw", "酷我"),
         ("qq", "QQ 音乐"),
