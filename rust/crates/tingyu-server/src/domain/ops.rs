@@ -113,9 +113,12 @@ impl Ops {
 
     // ── 统计 ───────────────────────────────────────────────────────────────
 
-    /// `/api/stats` 与 `/api/settings` 里的 stats 段共用。
-    pub fn stats(&self) -> Value {
-        let s = self.db.stats();
+    /// `/api/stats`、`/api/settings` 与系统信息里的 stats 段共用。
+    ///
+    /// `include_online` 传设置项 `chartsInLibrary`：关闭榜单曲目入库后，
+    /// 统计不能再把在线虚拟曲目算进去，否则侧栏计数与歌曲列表会对不上。
+    pub fn stats(&self, include_online: bool) -> Value {
+        let s = self.db.stats_with_online(include_online);
         let hidden = self.db.tracks().iter().filter(|t| t.hidden).count();
         json!({
             "tracks": s.tracks,
@@ -847,6 +850,63 @@ mod tests {
         let persisted = Db::open(&dir).expect("重开库").settings();
         assert!(persisted.charts_in_library);
         assert!(!persisted.fnos_charts_in_library);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 关闭榜单曲目入库后，Ops 统计的曲目/时长/格式/专辑/歌手都要剔除在线虚拟曲目。
+    #[test]
+    fn stats_respects_charts_in_library() {
+        let dir = std::env::temp_dir().join(format!(
+            "tingyu-ops-stats-charts-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let db = Arc::new(Db::open(&dir).expect("开库"));
+        let scanner = Arc::new(Scanner::new(db.clone(), dir.join("lyrics")));
+        let ops = Ops::new(db.clone(), scanner, &dir);
+
+        let mut local = track("/music", "/music/本地/1.flac", false);
+        local.title = "本地歌".into();
+        local.artist = "本地歌手".into();
+        local.album = "本地专辑".into();
+        local.format = "flac".into();
+        local.duration = 180;
+        db.upsert_track(local);
+
+        let online = Track {
+            id: "on-1".into(),
+            title: "榜单歌".into(),
+            artist: "榜单歌手".into(),
+            album: "榜单专辑".into(),
+            format: "mp3".into(),
+            duration: 200,
+            online_source: "netease".into(),
+            online_id: "123".into(),
+            ..Track::default()
+        };
+        db.upsert_track(online);
+        db.reindex();
+
+        let all = ops.stats(true);
+        assert_eq!(all["tracks"], json!(2), "开启时包含在线虚拟曲目");
+        assert_eq!(all["albums"], json!(1));
+        assert_eq!(all["artists"], json!(1));
+        assert_eq!(all["duration"], json!(380));
+
+        let mut body = Map::new();
+        body.insert("chartsInLibrary".to_string(), json!(false));
+        ops.update_settings(&body).expect("关闭 chartsInLibrary");
+
+        let off = ops.stats(db.settings().charts_in_library);
+        assert_eq!(off["tracks"], json!(1), "关闭时不含在线虚拟曲目");
+        assert_eq!(off["albums"], json!(1));
+        assert_eq!(off["artists"], json!(1));
+        assert_eq!(off["duration"], json!(180));
+        assert_eq!(off["formats"], json!({"flac": 1}));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -42,7 +42,7 @@ pub async fn stats(
     auth(&st, &headers, &method, &q)?;
     // Go 的 db.Stats() 把 LastScan 一并塞进响应（前端首页直接读 scan.running 判扫描态），
     // 这里保持同构，不是冗余字段。
-    let mut s = st.ops.stats();
+    let mut s = st.ops.stats(st.settings().charts_in_library);
     s["scan"] = serde_json::to_value(st.ops.scan_state()).unwrap_or(serde_json::Value::Null);
     Ok(ok(s))
 }
@@ -588,7 +588,7 @@ pub async fn get_settings(
     // Go 的 handleSettings 返回的是「运行时面板」而不是裸配置：前端 auth.js:54
     // 直接读 s.weakPassword 决定是否显示改密横幅，views-online.js:355 读 s.settings
     // 里的在线源字段。只回 db.settings() 前端会静默拿不到这些值。
-    let stats = st.ops.stats();
+    let stats = st.ops.stats(st.settings().charts_in_library);
     Ok(ok(json!({
         "version": crate::config::VERSION,
         "user": ctx.user,
@@ -729,7 +729,7 @@ pub async fn system_info(
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     auth(&st, &headers, &method, &q)?;
-    let stats = st.ops.stats();
+    let stats = st.ops.stats(st.settings().charts_in_library);
     Ok(ok(json!({
         "version": crate::config::VERSION,
         "os": std::env::consts::OS,
@@ -1233,5 +1233,129 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&probe);
+    }
+
+    // ── 关闭榜单曲目入库后，/api/stats 与 /api/settings 的统计同步剔除在线曲目 ──
+
+    async fn stats_harness(
+        tag: &str,
+    ) -> (axum::Router, String, std::path::PathBuf, crate::api::St) {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tingyu-stats-{tag}-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(4)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时数据目录");
+        let mut cfg = crate::config::Config::default();
+        cfg.data_dir = dir.clone();
+        cfg.admin_name = "admin".to_string();
+        cfg.admin_pass = "admin12345".to_string();
+        let st = std::sync::Arc::new(
+            crate::state::AppState::boot(cfg)
+                .await
+                .expect("boot 应成功"),
+        );
+        let app = crate::build_router(st.clone());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/auth/login")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"username":"admin","pw":"admin12345"}"#))
+            .expect("造登录请求");
+        let resp = app.clone().oneshot(req).await.expect("登录应有响应");
+        let bytes = resp.into_body().collect().await.expect("读 body").to_bytes();
+        let v: Value = serde_json::from_slice(&bytes).expect("登录回 JSON");
+        let token = v["data"]["token"]
+            .as_str()
+            .expect("登录应回 token")
+            .to_string();
+        (app, token, dir, st)
+    }
+
+    async fn fetch_stats(app: axum::Router, token: &str, uri: &str) -> (u16, Value) {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let req = Request::builder()
+            .uri(uri)
+            .header("cookie", format!("ty_token={token}"))
+            .body(Body::empty())
+            .expect("造请求");
+        let resp = app.oneshot(req).await.expect("取响应");
+        let status = resp.status().as_u16();
+        let bytes = resp.into_body().collect().await.expect("读 body").to_bytes();
+        (status, serde_json::from_slice(&bytes).expect("接口回 JSON"))
+    }
+
+    #[tokio::test]
+    async fn stats_endpoint_respects_charts_in_library() {
+        let (app, token, dir, st) = stats_harness("charts").await;
+        let local = Track {
+            id: "t-local".into(),
+            path: "/music/a.flac".into(),
+            root: "/music".into(),
+            rel_path: "a.flac".into(),
+            title: "本地歌".into(),
+            artist: "本地歌手".into(),
+            album: "本地专辑".into(),
+            duration: 180,
+            format: "flac".into(),
+            ..Track::default()
+        };
+        let online = Track {
+            id: "on-1".into(),
+            title: "榜单歌".into(),
+            artist: "榜单歌手".into(),
+            album: "榜单专辑".into(),
+            duration: 200,
+            format: "mp3".into(),
+            online_source: "netease".into(),
+            online_id: "123".into(),
+            ..Track::default()
+        };
+        st.db.upsert_track(local);
+        st.db.upsert_track(online);
+        st.db.reindex();
+
+        let (status, v) = fetch_stats(app.clone(), &token, "/api/stats").await;
+        assert_eq!(status, 200);
+        assert_eq!(v["data"]["tracks"], json!(2), "默认开启时含在线虚拟曲目");
+        assert_eq!(v["data"]["albums"], json!(1));
+        assert_eq!(v["data"]["artists"], json!(1));
+
+        let mut body = serde_json::Map::new();
+        body.insert("chartsInLibrary".to_string(), json!(false));
+        st.ops.update_settings(&body).expect("关闭 chartsInLibrary");
+
+        let (status, v) = fetch_stats(app.clone(), &token, "/api/stats").await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            v["data"]["tracks"],
+            json!(1),
+            "/api/stats 关闭后不含在线虚拟曲目"
+        );
+        assert_eq!(v["data"]["albums"], json!(1));
+        assert_eq!(v["data"]["artists"], json!(1));
+        assert_eq!(v["data"]["duration"], json!(180));
+
+        let (status, v) = fetch_stats(app, &token, "/api/settings").await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            v["data"]["stats"]["tracks"],
+            json!(1),
+            "/api/settings 统计同步"
+        );
+        assert_eq!(v["data"]["stats"]["albums"], json!(1));
+        assert_eq!(v["data"]["stats"]["artists"], json!(1));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

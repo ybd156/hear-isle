@@ -166,12 +166,17 @@
    52px 的默认列，歌名只剩 4 个字。 */
 .ty-shell .wb-h-table.wb-h-table-stat thead tr,
 .ty-shell .wb-h-table.wb-h-table-stat tbody tr {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 30%) 64px;
+    grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) minmax(0, 1.1fr) 64px;
 }
 
 .ty-shell .wb-h-table.wb-h-table-cont thead tr,
 .ty-shell .wb-h-table.wb-h-table-cont tbody tr {
     grid-template-columns: minmax(0, 2.2fr) minmax(0, 1.1fr) minmax(0, 1.3fr) 56px;
+}
+
+/* 继续听行：曲名 + 副信息两行，行高比统计表略高，28px 封面垂直居中 */
+.ty-shell .wb-h-table.wb-h-table-cont tbody tr {
+    height: 44px;
 }
 
 /* 小封面 28px（基础 .row-cover 为 24px，首页表格行高允许放到 28px） */
@@ -191,13 +196,79 @@
     outline-offset: -2px;
 }
 
-.ty-shell .wb-h-table tbody tr.wb-h-row:hover .wb-h-c-title .tt-txt {
+.ty-shell .wb-h-table tbody tr.wb-h-row:hover .wb-h-c-title .tt-txt,
+.ty-shell .wb-h-table tbody tr.wb-h-row:hover .wb-h-c-title .tt-name {
     color: var(--accent);
 }
 
+/* 标题列：封面 + 曲名（单行省略）+ 可选副信息行（格式 / 码率 / 来源标签） */
+.ty-shell .wb-h-table .wb-h-c-title .tt {
+    gap: 8px;
+}
+
 .ty-shell .wb-h-table .wb-h-c-title .tt-txt {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+    min-width: 0;
+    overflow: hidden;
     color: var(--content);
     font-weight: 500;
+    white-space: normal;
+}
+
+.ty-shell .wb-h-table .wb-h-c-title .tt-name {
+    display: block;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--content);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.35;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* 副信息行：小号标签 chip，单行不换行，放不下就裁掉末尾，绝不撑破列宽 */
+.ty-shell .wb-h-table .wb-h-meta {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    overflow: hidden;
+    line-height: 1;
+    white-space: nowrap;
+}
+
+.ty-shell .wb-h-table .wb-h-chip {
+    display: inline-flex;
+    align-items: center;
+    flex: 0 0 auto;
+    height: 16px;
+    padding: 0 5px;
+    border: 1px solid var(--line);
+    border-radius: 3px;
+    background: var(--surface-sunken);
+    color: var(--content-secondary);
+    font-family: var(--font-ui);
+    font-size: 10.5px;
+    font-weight: 500;
+    line-height: 1;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+}
+
+.ty-shell .wb-h-table .wb-h-chip.fmt {
+    font-family: var(--font-num);
+    letter-spacing: 0.04em;
+}
+
+.ty-shell .wb-h-table .wb-h-chip.src {
+    border-color: transparent;
+    background: var(--accent-wash);
+    color: var(--accent);
 }
 
 .ty-shell .wb-h-table td.wb-h-c-artist,
@@ -400,6 +471,15 @@
 @media (max-width: 640px) {
     .ty-shell .wb-h-stat {
         padding: 8px 12px;
+    }
+
+    .ty-shell .wb-h-table.wb-h-table-stat thead tr,
+    .ty-shell .wb-h-table.wb-h-table-stat tbody tr {
+        grid-template-columns: minmax(0, 1fr) minmax(0, 32%) 64px;
+    }
+
+    .ty-shell .wb-h-table-stat .wb-h-c-album {
+        display: none;
     }
 
     .ty-shell .wb-h-table.wb-h-table-cont thead tr,

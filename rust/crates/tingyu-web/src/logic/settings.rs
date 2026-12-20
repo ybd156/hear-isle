@@ -36,6 +36,9 @@ pub fn save_keyed_msg(s: Store, key: &str, patch: serde_json::Value, ok_msg: &'s
                 if let Ok(r) = load().await {
                     s.settings.set(r.settings);
                 }
+                // 设置可能改变曲库统计口径（如 chartsInLibrary 关闭榜单曲目入库）：
+                // 递增全局代次，让侧栏计数与当前页列表重新拉取。
+                s.reload.update(|n| *n += 1);
             }
             Err(e) => {
                 if !key.is_empty() {

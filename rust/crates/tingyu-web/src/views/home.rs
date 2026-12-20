@@ -47,7 +47,7 @@ fn play_stat(it: StatItem, s: crate::state::Store) {
     });
 }
 
-/// 统计表格的一行：28px 小封面（可选）+ 曲名 / 艺术家 / 播放次数，整行点击即播。
+/// 统计表格的一行：28px 小封面（可选）+ 曲名 / 歌手 / 专辑 / 播放次数，整行点击即播。
 fn stat_row(it: StatItem, s: crate::state::Store) -> impl IntoView {
     let title = if it.title.is_empty() {
         "未知歌曲".to_string()
@@ -55,11 +55,17 @@ fn stat_row(it: StatItem, s: crate::state::Store) -> impl IntoView {
         it.title.clone()
     };
     let artist = if it.artist.is_empty() {
-        it.album.clone()
+        "未知歌手".to_string()
     } else {
         it.artist.clone()
     };
     let artist_tip = artist.clone();
+    let album = if it.album.is_empty() {
+        "—".to_string()
+    } else {
+        it.album.clone()
+    };
+    let album_tip = album.clone();
     let cover = it.cover.clone();
     let has_cover = !cover.is_empty();
     let plays = it.plays;
@@ -86,12 +92,19 @@ fn stat_row(it: StatItem, s: crate::state::Store) -> impl IntoView {
                             <img src=cover.clone() alt="" loading="lazy" />
                         </span>
                     </Show>
-                    <span class="tt-txt">{title.clone()}</span>
+                    <span class="tt-txt">
+                        <span class="tt-name">{title.clone()}</span>
+                    </span>
                 </div>
             </td>
             <td class="wb-h-c-artist">
                 <span class="dim-2" title=artist_tip.clone()>
                     {artist.clone()}
+                </span>
+            </td>
+            <td class="wb-h-c-album">
+                <span class="dim-2" title=album_tip.clone()>
+                    {album.clone()}
                 </span>
             </td>
             <td class="num wb-h-c-plays">{plays}</td>
@@ -115,6 +128,38 @@ fn cont_row(t: Track, s: crate::state::Store, list: Vec<Track>, idx: usize) -> i
     let album = t.album.clone();
     let album_tip = album.clone();
     let dur = fmt_dur(t.duration as f64);
+    let cover = crate::util::track_cover(&t);
+    // 副信息标签：格式 / 码率 / 在线平台来源（本地曲目没有来源标签）
+    let mut chips: Vec<(String, String)> = Vec::new();
+    let fmt = t.format.trim().to_ascii_uppercase();
+    if !fmt.is_empty() {
+        chips.push(("wb-h-chip fmt".to_string(), fmt));
+    }
+    if t.bitrate > 0 {
+        // 扫描器写入的是 kbps，旧数据可能是 bps，做一次归一（与检查器一致）
+        let kbps = if t.bitrate >= 10_000 {
+            (t.bitrate as f64 / 1000.0).round() as i64
+        } else {
+            t.bitrate
+        };
+        if kbps > 0 {
+            chips.push(("wb-h-chip br".to_string(), format!("{kbps}kbps")));
+        }
+    }
+    let src = t.online_source.trim().to_string();
+    if !src.is_empty() {
+        chips.push(("wb-h-chip src".to_string(), crate::source::label(&src)));
+    }
+    let meta = (!chips.is_empty()).then(|| {
+        view! {
+            <span class="wb-h-meta">
+                {chips
+                    .into_iter()
+                    .map(|(cls, txt)| view! { <span class=cls>{txt}</span> })
+                    .collect_view()}
+            </span>
+        }
+    });
     let tip = format!("继续听：{title}");
     let list_key = list.clone();
     view! {
@@ -132,7 +177,13 @@ fn cont_row(t: Track, s: crate::state::Store, list: Vec<Track>, idx: usize) -> i
         >
             <td class="wb-h-c-title">
                 <div class="tt">
-                    <span class="tt-txt">{title}</span>
+                    <span class="row-cover">
+                        <img src=cover alt="" loading="lazy" />
+                    </span>
+                    <span class="tt-txt">
+                        <span class="tt-name">{title}</span>
+                        {meta}
+                    </span>
                 </div>
             </td>
             <td class="wb-h-c-artist">
@@ -199,6 +250,7 @@ fn StatTable(items: RwSignal<Vec<StatItem>>, #[prop(into)] label: String) -> imp
                     <tr>
                         <th class="wb-h-c-title">"曲名"</th>
                         <th class="wb-h-c-artist">"歌手"</th>
+                        <th class="wb-h-c-album">"专辑"</th>
                         <th class="num wb-h-c-plays">"播放次数"</th>
                     </tr>
                 </thead>
@@ -217,7 +269,7 @@ fn StatTable(items: RwSignal<Vec<StatItem>>, #[prop(into)] label: String) -> imp
     }
 }
 
-/// 「继续听」紧凑表：曲名 / 艺术家 / 专辑 / 时长。
+/// 「继续听」紧凑表：封面 + 曲名 / 副信息标签 / 歌手 / 专辑 / 时长。
 #[component]
 fn ContTable(list: RwSignal<Vec<Track>>) -> impl IntoView {
     let s = store();

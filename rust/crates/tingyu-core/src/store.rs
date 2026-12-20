@@ -841,22 +841,49 @@ impl Db {
     // ---- 统计 ----
 
     pub fn stats(&self) -> Stats {
+        self.stats_with_online(true)
+    }
+
+    /// 按是否包含在线虚拟曲目统计曲库。
+    ///
+    /// `include_online=false` 对应设置项 `chartsInLibrary=false`：榜单曲目
+    /// 不再出现在歌曲库时，统计里的曲目数、时长、格式以及专辑/歌手数都要
+    /// 跟着剔除在线曲目，避免侧栏仍显示「歌曲 312」而列表只有 0 条。
+    pub fn stats_with_online(&self, include_online: bool) -> Stats {
         let inner = self.read();
         let mut duration = 0i64;
         let mut formats: HashMap<String, i32> = HashMap::new();
         let mut visible = 0;
+        let mut album_ids: HashSet<String> = HashSet::new();
+        let mut artist_ids: HashSet<String> = HashSet::new();
         for t in &inner.data.tracks {
             if t.hidden {
+                continue;
+            }
+            if !include_online && !t.online_id.trim().is_empty() {
                 continue;
             }
             visible += 1;
             duration += t.duration as i64;
             *formats.entry(t.format.clone()).or_default() += 1;
+            if !include_online {
+                if !t.album_id.is_empty() {
+                    album_ids.insert(t.album_id.clone());
+                }
+                if !t.artist_id.is_empty() {
+                    artist_ids.insert(t.artist_id.clone());
+                }
+            }
         }
+        let (albums, artists) = if include_online {
+            (inner.albums.len() as i32, inner.artists.len() as i32)
+        } else {
+            (album_ids.len() as i32, artist_ids.len() as i32)
+        };
         Stats {
             tracks: visible,
-            albums: inner.albums.len() as i32,
-            artists: inner.artists.len() as i32,
+            albums,
+            artists,
             duration,
             formats,
         }
@@ -1760,5 +1787,45 @@ mod tests {
         assert_eq!(db.albums()[0].name, "下载");
         let s = db.stats();
         assert_eq!((s.albums, s.artists), (1, 1));
+    }
+
+    /// 关闭榜单曲目入库时，统计要剔除在线虚拟曲目：曲目数、时长、格式与
+    /// 专辑/歌手数都只按剩余本地曲目计算。
+    #[test]
+    fn stats_with_online_filters_online_tracks() {
+        let dir = tmpdir("stats-online");
+        let db = Db::open(&dir).unwrap();
+        db.upsert_track(local_track("t-local", "夜曲", "周杰伦"));
+        db.upsert_track(local_track("t-local2", "晴天", "周杰伦"));
+        db.upsert_track(virtual_track("on-v1", "netease", "2614435703", "弱水三千", "某歌手"));
+        db.reindex();
+
+        let all = db.stats();
+        assert_eq!(all.tracks, 3, "默认统计包含在线虚拟曲目");
+        assert_eq!((all.albums, all.artists), (1, 1));
+        assert_eq!(all.duration, 540);
+
+        let off = db.stats_with_online(false);
+        assert_eq!(off.tracks, 2, "关闭时只数本地曲目");
+        assert_eq!((off.albums, off.artists), (1, 1), "专辑/歌手按剩余本地曲目统计");
+        assert_eq!(off.duration, 360);
+        assert_eq!(off.formats.get("mp3").copied(), Some(2));
+
+        // 库里只有在线虚拟曲目时，关闭后曲目/专辑/歌手都应归零。
+        let only_online_dir = tmpdir("stats-only-online");
+        let only_online = Db::open(&only_online_dir).unwrap();
+        only_online.upsert_track(virtual_track(
+            "on-v2",
+            "netease",
+            "2614435704",
+            "弱水三千 2",
+            "某歌手",
+        ));
+        only_online.reindex();
+        let off = only_online.stats_with_online(false);
+        assert_eq!(off.tracks, 0);
+        assert_eq!((off.albums, off.artists), (0, 0));
+        assert_eq!(off.duration, 0);
+        assert!(off.formats.is_empty());
     }
 }
