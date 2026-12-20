@@ -1,4 +1,12 @@
-//! 下载中心：任务进度 + 下载记录。
+//! 下载中心：队列概览 + 进行中任务 + 下载记录。
+//!
+//! 下载记录表重做（反馈第 11 项）：复用首页/曲目列表的 `.tracks` + `.wb-h-table`
+//! 表格风格，列扩展为 歌曲 / 歌手 / 专辑 / 来源平台 / 大小 / 时间 / 状态 / 操作，
+//! 带首屏骨架、统一空态、失败重试、复制路径与客户端分页。
+//!
+//! 数据口径：`DownloadRecord` 只有 id / name / singer / album / source / path /
+//! bytes / at / ok / error，没有格式与码率字段——「格式」只能从保存路径扩展名
+//! 识别，码率不展示（不编造）。
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -7,86 +15,86 @@ use std::sync::Arc;
 
 use crate::api::{self, Download};
 use crate::components::icons::Icon;
-use crate::state::store;
+use crate::components::pager::Pager;
+use crate::prefs;
+use crate::state::{store, Store};
 use crate::util::{fmt_size, fmt_when_iso};
-use crate::views::{Empty, ErrLine, PageHead, Spinner};
+use crate::views::{Empty, ErrLine, PageHead};
 
 #[component]
 pub fn Downloads() -> impl IntoView {
     let s = store();
     let items = RwSignal::new(Vec::<Download>::new());
-    let counts = RwSignal::new(api::DownloadCounts {
-        pending: 0,
-        running: 0,
-        done: 0,
-        failed: 0,
-        records: 0,
-        tasks: 0,
-        paused: 0,
-    });
+    let total = RwSignal::new(0i64);
+    let counts = RwSignal::new(api::DownloadCounts::default());
     let tasks = RwSignal::new(Vec::<serde_json::Value>::new());
     let err = RwSignal::new(String::new());
     let loading = RwSignal::new(true);
+    let loaded = RwSignal::new(false);
     // t130：全局暂停开关（服务端顶层 `paused`）。
     let paused = RwSignal::new(false);
+    let page = RwSignal::new(1usize);
+    // 下载记录每页条数（客户端分页；接口一次最多取 5000 条）：默认 30，可在 10/30/50 切换。
+    let rec_per = RwSignal::new(prefs::page_size().max(1));
+    // 请求代次：只采纳最新一次请求的结果，避免慢响应把新列表盖回旧数据。
+    let seq = RwSignal::new(0u64);
 
-    let reload = move || {
-        loading.set(true);
+    let fetch = move || {
+        let g = seq.get_untracked().wrapping_add(1);
+        seq.set(g);
+        // 只有首屏显示骨架；后台轮询 / 手动刷新不闪。
+        if !loaded.get_untracked() {
+            loading.set(true);
+        }
         spawn_local(async move {
-            match api::downloads(200).await {
+            let r = api::downloads(5000).await;
+            if seq.get_untracked() != g {
+                return;
+            }
+            match r {
                 Ok(v) => {
+                    // 接口的 `total` 是「本页条数」；全库记录数在 `counts.records`
+                    // （一次最多取 5000 条，超出时计数仍按全库显示）。
+                    total.set(v.counts.records.max(v.items.len() as i64));
                     counts.set(v.counts);
                     tasks.set(v.tasks);
                     items.set(v.items);
                     paused.set(v.paused);
+                    err.set(String::new());
                 }
                 Err(e) => err.set(e),
             }
+            loaded.set(true);
             loading.set(false);
         });
     };
 
+    // 首屏 + 任何 s.reload 变化（全局下载监听、歌单「全部下载」、删除 / 清空、设置保存）
+    // 都立即重拉一次。
     Effect::new(move |_| {
         let _ = s.reload.get();
-        reload();
+        fetch();
     });
 
-    // t112：有「下载中/排队」任务时每 2s 自动拉一次，全部进入终态就停。
-    // 三条硬约束：①切走路由必须停（on_cleanup 置位）；②终态后不留永久定时器；
-    // ③连续失败退避 2s → 4s → 10s（网络断了别继续每 2s 打一次）。
+    // 停留本页期间的轻量轮询：有活动任务 2s 一拍，空闲 3s 一拍，出错 8s 一拍。
+    // 这样从歌单 / 在线搜索新排进来的任务无需重新进入页面就会出现；切走路由或
+    // 组件卸载（on_cleanup）即退出，不留后台定时器。
     let stop = Arc::new(AtomicBool::new(false));
-    leptos::prelude::on_cleanup({
+    on_cleanup({
         let stop = Arc::clone(&stop);
         move || stop.store(true, Ordering::Relaxed)
     });
     spawn_local({
         let stop = Arc::clone(&stop);
         async move {
-            // 「还有活」= 排队 + 下载中 + 被全局暂停挂起的。只有三类都归零才停轮询，
-            // 否则暂停期间界面会停在旧数字上（t130 的 paused 也算活动）。
-            let running = |c: &api::DownloadCounts| c.pending + c.running + c.paused;
-            let mut fails: u32 = 0;
-            // 首屏那次 reload 是异步的，先等它落地再判断「有没有活动任务」，
-            // 否则读到全 0 就退出，等于永远不轮询。
-            gloo_timers::future::TimeoutFuture::new(600).await;
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
-            // 初次加载失败时队列状态未知（可能正有任务在跑），按退避重试几次再收手；
-            // 加载成功且没有活动任务才算「真的没事」，直接退出，不留定时器。
-            if running(&counts.get_untracked()) == 0 && err.get_untracked().is_empty() {
-                return;
-            }
+            let mut active_seen = false;
             loop {
-                // 全局暂停时队列几乎不动，用 5s 慢轮询代替 2s，避免空转。
-                let wait = if paused.get_untracked() {
-                    5_000
+                let wait = if !err.get_untracked().is_empty() {
+                    8_000
+                } else if active_seen {
+                    2_000
                 } else {
-                    match fails {
-                        0 => 2_000,
-                        1 => 4_000,
-                        _ => 10_000,
-                    }
+                    3_000
                 };
                 gloo_timers::future::TimeoutFuture::new(wait).await;
                 if stop.load(Ordering::Relaxed)
@@ -94,28 +102,28 @@ pub fn Downloads() -> impl IntoView {
                 {
                     return;
                 }
-                match api::downloads(200).await {
-                    Ok(v) => {
-                        fails = 0;
-                        let still = running(&v.counts);
-                        counts.set(v.counts);
-                        tasks.set(v.tasks);
-                        items.set(v.items);
-                        paused.set(v.paused);
-                        if still == 0 {
-                            return; // 全部终态：停轮询
-                        }
-                    }
-                    // 轮询失败不打扰用户（首屏已有 ErrLine），只记退避档位；
-                    // 连败 3 次（2s + 4s + 10s）就收手，别一直打。
-                    Err(_) => {
-                        fails = fails.saturating_add(1);
-                        if fails >= 3 {
-                            return;
-                        }
-                    }
+                fetch();
+                // 等这一拍的数据落地后再决定下一拍节奏。
+                gloo_timers::future::TimeoutFuture::new(180).await;
+                if stop.load(Ordering::Relaxed) {
+                    return;
                 }
+                let c = counts.get_untracked();
+                active_seen = c.pending + c.running + c.paused > 0;
             }
+        }
+    });
+
+    let pages = move || {
+        let n = items.get().len();
+        let per = rec_per.get().max(1);
+        ((n + per - 1) / per).max(1)
+    };
+    // 记录被删 / 清空后页码越界 → 收回到最后一页。
+    Effect::new(move |_| {
+        let max = pages();
+        if page.get_untracked() > max {
+            page.set(max);
         }
     });
 
@@ -261,12 +269,13 @@ pub fn Downloads() -> impl IntoView {
                                 <button
                                     class="icon-btn"
                                     title="取消"
+                                    aria-label="取消下载"
                                     on:click=move |_| {
                                         let id = id_sv.get_value();
                                         spawn_local(async move {
                                             let _ = api::download_cancel(&id).await;
                                         });
-                                        reload();
+                                        fetch();
                                     }
                                 >
                                     <Icon name="i-close" />
@@ -296,7 +305,7 @@ pub fn Downloads() -> impl IntoView {
                                             {
                                                 Ok(_) => {
                                                     s.toast("已重新加入下载队列");
-                                                    reload();
+                                                    fetch();
                                                 }
                                                 Err(e) => crate::state::toast_err(&format!("重试失败：{e}")),
                                             }
@@ -312,11 +321,11 @@ pub fn Downloads() -> impl IntoView {
                                 aria-label="复制保存路径"
                                 on:click=move |_| {
                                     let p = save_sv.get_value();
-                                    if p.is_empty() {
+                                    if p.trim().is_empty() {
                                         s.toast("这一行还没有保存路径");
                                     } else {
                                         // util::copy_text 已经负责 toast「已复制」
-                                        crate::util::copy_text(&p);
+                                        crate::util::copy_text(p.trim());
                                     }
                                 }
                             >
@@ -330,114 +339,105 @@ pub fn Downloads() -> impl IntoView {
     };
 
     let rows = move || {
-        items
-            .get()
-            .into_iter()
-            .map(|d| {
-                let id_sv = StoredValue::new(d.id.clone());
-                let ok = d.ok;
-                let singer = d.singer.trim();
-                let album = d.album.trim();
-                let sub = match (singer.is_empty(), album.is_empty()) {
-                    (true, true) => String::new(),
-                    (false, true) => singer.to_string(),
-                    (true, false) => album.to_string(),
-                    (false, false) => format!("{singer} · {album}"),
-                };
-                let full_title = if sub.is_empty() {
-                    d.name.clone()
-                } else {
-                    format!("{} · {}", d.name, sub)
-                };
-                view! {
-                    <tr class:bad=move || !ok>
-                        <td class="col-name wb-m-dl-name" title=full_title>
-                            <div class="t-title">{d.name.clone()}</div>
-                            {(!sub.is_empty())
-                                .then(|| view! { <div class="t-sub">{sub.clone()}</div> })}
-                        </td>
-                        // 源名统一走 source::label()：后端给的是 key（`wy`/`kw`…），
-                        // 直出 key 用户看不懂。
-                        <td class="col-src">{crate::source::label(&d.source)}</td>
-                        <td class="col-size num">{fmt_size(d.bytes as f64)}</td>
-                        <td class="col-time">{fmt_when_iso(&d.at.to_string())}</td>
-                        <td>
-                            <Show when=move || !ok fallback=|| view! { <span class="tag ok">"完成"</span> }>
-                                <span class="tag bad" title=d.error.clone()>"失败"</span>
-                            </Show>
-                        </td>
-                        <td class="col-acts">
-                            <button
-                                class="icon-btn"
-                                title="删除这条下载记录"
-                                on:click=move |_| {
-                                    let id = id_sv.get_value();
-                                    let mode = s.settings.get().delete_mode.trim().to_ascii_lowercase();
-                                    if mode == "ask" {
-                                        let id = id.clone();
-                                        s.confirm(
-                                            "删除下载记录",
-                                            "同时删除已下载到磁盘的文件？",
-                                            "删除记录和文件",
-                                            true,
-                                            move || delete_download_record(id.clone(), true, reload),
-                                        );
-                                    } else {
-                                        delete_download_record(
-                                            id,
-                                            mode == "file" || mode == "purge",
-                                            reload,
-                                        );
-                                    }
-                                }
-                            >
-                                <Icon name="i-trash" />
-                            </button>
-                        </td>
-                    </tr>
-                }
-            })
+        let all = items.get();
+        let per = rec_per.get().max(1);
+        let start = page.get().saturating_sub(1) * per;
+        all.into_iter()
+            .skip(start)
+            .take(per)
+            .map(|d| download_row(d, s, fetch))
             .collect_view()
+    };
+
+    let records_body = move || {
+        if items.get().is_empty() && loading.get() {
+            return view! {
+                <div class="sk-list wb-dl-sk-list" aria-busy="true" aria-live="polite">
+                    {(0..6).map(|_| view! { <div class="sk wb-dl-sk"></div> }).collect_view()}
+                </div>
+            }
+            .into_any();
+        }
+        if items.get().is_empty() {
+            return view! {
+                <div class="empty state-view wb-dl-empty">
+                    <p class="hint">
+                        "还没有下载记录。到在线搜索里点下载，或在在线歌单里点「全部下载」。"
+                    </p>
+                    <div class="ty-actions">
+                        <button
+                            class="ty-btn ghost"
+                            on:click=move |_| crate::util::navigate("#/online")
+                        >
+                            <Icon name="i-search" />
+                            "去在线搜索"
+                        </button>
+                    </div>
+                </div>
+            }
+            .into_any();
+        }
+        view! {
+            <div class="tracks-wrap wb-dl-wrap">
+                <table class="tracks wb-h-table wb-dl-table" aria-label="下载记录">
+                    <thead>
+                        <tr>
+                            <th class="wb-h-c-title wb-dl-c-title">"歌曲"</th>
+                            <th class="wb-dl-c-artist">"歌手"</th>
+                            <th class="wb-dl-c-album">"专辑"</th>
+                            <th class="wb-dl-c-src">"来源平台"</th>
+                            <th class="wb-dl-c-size num">"大小"</th>
+                            <th class="wb-dl-c-time">"时间"</th>
+                            <th class="wb-dl-c-state">"状态"</th>
+                            <th class="wb-dl-c-acts" aria-label="操作"></th>
+                        </tr>
+                    </thead>
+                    <tbody>{rows}</tbody>
+                </table>
+            </div>
+            <div class="wb-dl-foot" class:hidden=move || pages() < 2>
+                <Pager page=page total=Signal::derive(move || items.get().len()) per=rec_per />
+            </div>
+        }
+        .into_any()
+    };
+
+    let count_label = move || {
+        let n = items.get().len();
+        let t = total.get();
+        if t > n as i64 {
+            format!("显示前 {n} 条 / 共 {t} 条")
+        } else {
+            format!("{n} 条")
+        }
     };
 
     view! {
         <div class="ty-page wb-m-dl">
-            <PageHead title="下载" sub="在线歌曲下载队列与历史" />
-            <Show
-                when=move || {
-                    let c = counts.get();
-                    c.running + c.pending + c.done + c.failed == 0 && tasks.get().is_empty()
-                        && items.get().is_empty()
-                }
-                fallback=|| ()
-            >
-                <p class="hint">
-                    "还没有下载任务。到 " <a class="link" href="#/online">"在线搜索"</a>
-                    " 里点下载，或在歌曲行点下载图标。"
-                </p>
-            </Show>
+            <PageHead title="下载" sub="在线歌曲下载队列与历史记录" />
+
             <div class="wb-m-dl-bar">
                 <div class="wb-m-dl-stats">
-                <div class="wb-m-dl-stat">
-                    <span class="num">{move || counts.get().running}</span>
-                    <span class="lbl">"进行中"</span>
-                </div>
-                <div class="wb-m-dl-stat">
-                    <span class="num">{move || counts.get().pending}</span>
-                    <span class="lbl">"排队"</span>
-                </div>
-                <div class="wb-m-dl-stat">
-                    <span class="num">{move || counts.get().done}</span>
-                    <span class="lbl">"完成"</span>
-                </div>
-                <div class="wb-m-dl-stat">
-                    <span class="num">{move || counts.get().failed}</span>
-                    <span class="lbl">"失败"</span>
-                </div>
-                <div class="wb-m-dl-stat">
-                    <span class="num">{move || counts.get().paused}</span>
-                    <span class="lbl">"已暂停"</span>
-                </div>
+                    <div class="wb-m-dl-stat">
+                        <span class="num">{move || counts.get().running}</span>
+                        <span class="lbl">"进行中"</span>
+                    </div>
+                    <div class="wb-m-dl-stat">
+                        <span class="num">{move || counts.get().pending}</span>
+                        <span class="lbl">"排队"</span>
+                    </div>
+                    <div class="wb-m-dl-stat">
+                        <span class="num">{move || counts.get().done}</span>
+                        <span class="lbl">"完成"</span>
+                    </div>
+                    <div class="wb-m-dl-stat">
+                        <span class="num">{move || counts.get().failed}</span>
+                        <span class="lbl">"失败"</span>
+                    </div>
+                    <div class="wb-m-dl-stat">
+                        <span class="num">{move || counts.get().paused}</span>
+                        <span class="lbl">"已暂停"</span>
+                    </div>
                 </div>
                 <div class="wb-m-dl-ctl">
                     // t130：全局暂停 / 继续。按钮文案按当前状态给，不让人猜。
@@ -463,7 +463,7 @@ pub fn Downloads() -> impl IntoView {
                                     }),
                                     Err(e) => s.toast(e),
                                 }
-                                reload();
+                                fetch();
                             });
                         }
                     >
@@ -524,12 +524,13 @@ pub fn Downloads() -> impl IntoView {
                             }
                         />
                     </label>
-                    <button class="ty-btn ghost" on:click=move |_| reload()>
+                    <button class="ty-btn ghost" title="刷新下载队列与记录" on:click=move |_| fetch()>
                         <Icon name="i-swap" />
                         "刷新"
                     </button>
                     <button
                         class="ty-btn ghost"
+                        title="清空下载记录"
                         on:click=move |_| {
                             let mode = s.settings.get().delete_mode.trim().to_ascii_lowercase();
                             let with_file = mode == "file" || mode == "purge";
@@ -544,7 +545,7 @@ pub fn Downloads() -> impl IntoView {
                                 "清空",
                                 true,
                                 move || {
-                                    clear_download_records(with_file, reload);
+                                    clear_download_records(with_file, fetch);
                                 },
                             );
                         }
@@ -556,13 +557,13 @@ pub fn Downloads() -> impl IntoView {
             </div>
 
             <ErrLine err=err />
-            <Show when=move || loading.get() fallback=|| ()>
-                <Spinner />
-            </Show>
 
             <section class="ty-sec">
                 <div class="ty-sec-head">
                     <h2>"进行中"</h2>
+                    <Show when=move || paused.get() fallback=|| ()>
+                        <span class="tag run">"已全局暂停"</span>
+                    </Show>
                 </div>
                 <Show
                     when=move || !tasks.get().is_empty()
@@ -575,36 +576,226 @@ pub fn Downloads() -> impl IntoView {
             <section class="ty-sec">
                 <div class="ty-sec-head">
                     <h2>"下载记录"</h2>
-                    <span class="dim">{move || format!("{} 条", items.get().len())}</span>
+                    <span class="dim">{count_label}</span>
                 </div>
-                <Show
-                    when=move || !items.get().is_empty()
-                    fallback=|| view! { <Empty text="还没有下载记录" /> }
-                >
-                    <div class="tracks-wrap wb-m-dl-wrap">
-                    <table class="tracks wb-m-dl-table">
-                        <thead>
-                            <tr>
-                                <th class="col-name">"歌曲"</th>
-                                <th class="col-src">"来源"</th>
-                                <th class="col-size num">"大小"</th>
-                                <th class="col-time">"时间"</th>
-                                <th class="col-state">"状态"</th>
-                                <th></th>
-                            </tr>
-                        </thead>
-                        <tbody>{rows}</tbody>
-                    </table>
-                    </div>
-                </Show>
+                {records_body}
             </section>
         </div>
     }
 }
 
+/// 单条下载记录行。
+fn download_row<F: Fn() + Copy + Send + Sync + 'static>(
+    d: Download,
+    s: Store,
+    reload: F,
+) -> impl IntoView {
+    let id_sv = StoredValue::new(d.id.clone());
+    let path_sv = StoredValue::new(d.path.clone());
+    let ok = d.ok;
+
+    let title = title_of(&d);
+    let singer = d.singer.trim().to_string();
+    let album = d.album.trim().to_string();
+    let artist_disp = if singer.is_empty() {
+        "—".to_string()
+    } else {
+        singer.clone()
+    };
+    let album_disp = if album.is_empty() {
+        "—".to_string()
+    } else {
+        album.clone()
+    };
+    let src_label = crate::source::label(&d.source);
+    let src_tip = format!("来源平台：{}（{}）", src_label, d.source);
+    let fmt = fmt_of_path(&d.path);
+    let size = fmt_size(d.bytes as f64);
+    let when = fmt_when_iso(&d.at.to_string());
+    let error = d.error.trim().to_string();
+    let file_name = file_name_of(&d.path);
+    let full_title = if file_name.is_empty() {
+        title.clone()
+    } else {
+        format!("{title}\n{file_name}")
+    };
+    let can_retry = !ok && !d.source.trim().is_empty() && !d.id.trim().is_empty();
+    let can_copy = ok && !d.path.trim().is_empty();
+    let retry_sv = StoredValue::new((
+        d.source.clone(),
+        d.id.clone(),
+        title.clone(),
+        singer.clone(),
+        album.clone(),
+    ));
+
+    view! {
+        <tr class:bad=move || !ok>
+            <td class="wb-h-c-title wb-dl-c-title">
+                <div class="tt">
+                    <span class="row-cover wb-dl-cover" aria-hidden="true">
+                        <Icon name="i-music" />
+                    </span>
+                    <span class="tt-txt">
+                        <span class="tt-name" title=full_title.clone()>
+                            {title.clone()}
+                        </span>
+                        <span class="wb-h-meta">
+                            {(!fmt.is_empty()).then(|| view! {
+                                <span class="wb-h-chip fmt" title="格式（按保存文件扩展名识别）">
+                                    {fmt.clone()}
+                                </span>
+                            })}
+                            <span class="wb-h-chip src wb-dl-meta-src" title=src_tip.clone()>
+                                {src_label.clone()}
+                            </span>
+                            {(!ok && !error.is_empty()).then(|| view! {
+                                <span class="wb-dl-err" title=error.clone()>{error.clone()}</span>
+                            })}
+                        </span>
+                    </span>
+                </div>
+            </td>
+            <td class="wb-dl-c-artist" title=artist_disp.clone()>{artist_disp.clone()}</td>
+            <td class="wb-dl-c-album" title=album_disp.clone()>{album_disp.clone()}</td>
+            <td class="wb-dl-c-src">
+                <span class="wb-h-chip src" title=src_tip.clone()>{src_label.clone()}</span>
+            </td>
+            <td class="wb-dl-c-size num">{size}</td>
+            <td class="wb-dl-c-time">{when}</td>
+            <td class="wb-dl-c-state">
+                {if ok {
+                    view! { <span class="tag ok">"完成"</span> }.into_any()
+                } else {
+                    view! {
+                        <span class="tag bad" title=error.clone()>"失败"</span>
+                    }.into_any()
+                }}
+            </td>
+            <td class="act wb-dl-c-acts">
+                {can_retry.then(|| view! {
+                    <button
+                        class="icon-btn"
+                        title="重试下载"
+                        aria-label="重试下载"
+                        on:click=move |_| {
+                            let (src, guid, name, singer, album) = retry_sv.get_value();
+                            if src.trim().is_empty() || guid.trim().is_empty() {
+                                s.toast("这一条缺少在线源信息，无法重试");
+                                return;
+                            }
+                            s.toast("正在重新解析并加入下载…");
+                            spawn_local(async move {
+                                match api::download_retry(&src, &guid, &name, &singer, &album, 0)
+                                    .await
+                                {
+                                    Ok(_) => {
+                                        s.toast("已重新加入下载队列");
+                                        reload();
+                                    }
+                                    Err(e) => crate::state::toast_err(&format!("重试失败：{e}")),
+                                }
+                            });
+                        }
+                    >
+                        <Icon name="i-swap" />
+                    </button>
+                })}
+                {can_copy.then(|| view! {
+                    <button
+                        class="icon-btn"
+                        title="复制保存路径"
+                        aria-label="复制保存路径"
+                        on:click=move |_| {
+                            let p = path_sv.get_value();
+                            let p = p.trim().to_string();
+                            if p.is_empty() {
+                                s.toast("这一行还没有保存路径");
+                            } else {
+                                crate::util::copy_text(&p);
+                            }
+                        }
+                    >
+                        <Icon name="i-folder" />
+                    </button>
+                })}
+                <button
+                    class="icon-btn"
+                    title="删除这条下载记录"
+                    aria-label="删除这条下载记录"
+                    on:click=move |_| {
+                        let id = id_sv.get_value();
+                        let mode = s.settings.get().delete_mode.trim().to_ascii_lowercase();
+                        if mode == "ask" {
+                            let id = id.clone();
+                            s.confirm(
+                                "删除下载记录",
+                                "同时删除已下载到磁盘的文件？",
+                                "删除记录和文件",
+                                true,
+                                move || delete_download_record(id.clone(), true, reload),
+                            );
+                        } else {
+                            delete_download_record(
+                                id,
+                                mode == "file" || mode == "purge",
+                                reload,
+                            );
+                        }
+                    }
+                >
+                    <Icon name="i-trash" />
+                </button>
+            </td>
+        </tr>
+    }
+}
+
+/// 从保存路径的扩展名推断格式（DownloadRecord 没有 format 字段）。
+fn fmt_of_path(path: &str) -> String {
+    let name = file_name_of(path);
+    match name.rsplit_once('.') {
+        Some((_, ext))
+            if !ext.is_empty()
+                && ext.len() <= 5
+                && ext.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            ext.to_ascii_lowercase()
+        }
+        _ => String::new(),
+    }
+}
+
+/// 保存路径里的文件名（含扩展名）。
+fn file_name_of(path: &str) -> String {
+    let p = path.trim();
+    if p.is_empty() {
+        return String::new();
+    }
+    p.rsplit(['/', '\\']).next().unwrap_or("").to_string()
+}
+
+/// 记录标题；name 为空时退回文件名（去扩展名），再不行给占位。
+fn title_of(d: &Download) -> String {
+    let n = d.name.trim();
+    if !n.is_empty() {
+        return n.to_string();
+    }
+    let f = file_name_of(&d.path);
+    match f.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem.to_string(),
+        _ if !f.is_empty() => f,
+        _ => "(未命名)".to_string(),
+    }
+}
+
 /// 删除一条下载记录：必等接口返回后再刷新列表（旧实现先刷新后请求，
 /// 第一次点看起来没反应、要点两次），并按全局「删除方式」决定是否连带删文件。
-fn delete_download_record<F: Fn() + Copy + 'static>(id: String, with_file: bool, reload: F) {
+fn delete_download_record<F: Fn() + Copy + Send + Sync + 'static>(
+    id: String,
+    with_file: bool,
+    reload: F,
+) {
     spawn_local(async move {
         match api::download_delete(&id, with_file).await {
             Ok(v) => {
@@ -623,7 +814,7 @@ fn delete_download_record<F: Fn() + Copy + 'static>(id: String, with_file: bool,
     });
 }
 
-fn clear_download_records<F: Fn() + Copy + 'static>(with_file: bool, reload: F) {
+fn clear_download_records<F: Fn() + Copy + Send + Sync + 'static>(with_file: bool, reload: F) {
     spawn_local(async move {
         match api::downloads_clear(with_file).await {
             Ok(v) => {

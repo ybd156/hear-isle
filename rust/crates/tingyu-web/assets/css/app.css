@@ -1995,3 +1995,210 @@ textarea[aria-invalid="true"] {
 .ty-page.ty-scrape .ty-sec-head {
   min-height: 32px;
 }
+
+/* =============================================================================
+   播放器反馈批 2：音质选择 · 换源面板宿主 · 全屏播放页控制条 · 全屏队列抽屉
+   -----------------------------------------------------------------------------
+   - 底部播放条与全屏播放页都提供音质选择（128k/320k/FLAC/Hi-Res/自动）。
+   - 换源面板改为挂在 .ty-shell 下的独立组件（.wb-swap-host），外壳
+     display:contents 不参与网格，内部 .wb-ls-* 样式继续命中 .wb-m-now 选择器。
+   - now-open 时底部播放条隐藏，队列抽屉延伸到视口底。
+   ============================================================================= */
+
+/* 换源面板宿主：不参与 .ty-shell 的网格布局，仅作为命名空间供 .wb-m-now 选择器命中。
+   wb-misc.css 后加载，且 `.ty-shell .ty-page.wb-m-now`（0,3,0）会把宿主变成 flex 盒子，
+   这里用 !important 压住，让 display:contents 生效（元素不生成盒子，其余盒模型属性失效）。 */
+.ty-shell > .wb-m-now.wb-swap-host {
+  display: contents !important;
+}
+
+/* now-open：.player 隐藏后抽屉贴底，不再为播放条让位 */
+.ty-shell.now-open .drawer {
+  bottom: 0;
+}
+
+/* ---- 底部播放条：音质选择 ---- */
+.player .pl-quality {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  height: 32px;
+  padding: 0 4px 0 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: var(--surface-sunken);
+  color: var(--content-secondary);
+  white-space: nowrap;
+  box-sizing: border-box;
+}
+
+.player .pl-q-label {
+  font-size: 11px;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  color: var(--content-secondary);
+}
+
+.player .pl-q-sel {
+  height: 28px;
+  max-width: 88px;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--content);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 28px;
+  cursor: pointer;
+}
+
+.player .pl-q-sel:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+.player .pl-q-sel option,
+.ty-shell .wb-m-now-q-sel option {
+  background: var(--surface-raised);
+  color: var(--content);
+}
+
+/* ---- 全屏播放页控制条：音质选择 + 播放列表按钮（与 .wb-m-now-srcbtn 同款胶囊） ---- */
+.ty-shell .wb-m-now-btns .wb-m-now-quality {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 38px;
+  padding: 0 6px 0 12px;
+  border: 1px solid var(--line);
+  border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  border-radius: var(--r-pill);
+  background: var(--surface-sunken);
+  background: color-mix(in srgb, var(--surface-sunken) 52%, transparent);
+  color: var(--content-secondary);
+  font-size: 12.5px;
+  white-space: nowrap;
+  box-sizing: border-box;
+}
+
+.ty-shell .wb-m-now-btns .wb-m-now-q-label {
+  font-size: 12px;
+  line-height: 1;
+  color: var(--content-secondary);
+}
+
+.ty-shell .wb-m-now-btns .wb-m-now-q-sel {
+  height: 34px;
+  max-width: 96px;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--content);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ty-shell .wb-m-now-btns .wb-m-now-q-sel:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+.ty-shell .wb-m-now-btns .btn.wb-m-now-queuebtn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 38px;
+  min-height: 38px;
+  padding: 0 14px 0 12px;
+  border: 1px solid var(--line);
+  border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  border-radius: var(--r-pill);
+  background: var(--surface-sunken);
+  background: color-mix(in srgb, var(--surface-sunken) 52%, transparent);
+  color: var(--content-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  max-width: 100%;
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease),
+    border-color var(--dur-1) var(--ease);
+}
+
+.ty-shell .wb-m-now-btns .btn.wb-m-now-queuebtn .ico {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.ty-shell .wb-m-now-btns .btn.wb-m-now-queuebtn:hover {
+  background: var(--row-hover);
+  border-color: var(--line-strong);
+  color: var(--content);
+}
+
+.ty-shell .wb-m-now-btns .btn.wb-m-now-queuebtn.on {
+  color: var(--accent);
+  border-color: var(--accent-ring);
+}
+
+/* 尾部区（音量 + 音质 + 换源 + 播放列表）在桌面全屏页放宽上限，窄屏自动换行 */
+.ty-shell .wb-m-now-ctl .wb-m-now-btns .wb-m-now-tail {
+  max-width: 560px;
+  flex: 1 1 380px;
+}
+
+/* 评论区（反馈第 3 项）：刷新按钮 / 失败重试 / 加载更多 */
+.ty-shell .wb-m-now-cmt-head .wb-m-now-cmt-refresh {
+  flex: none;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.ty-shell .wb-m-now-cmt-head .wb-m-now-cmt-refresh .ico {
+  display: inline-grid;
+  place-items: center;
+  width: 12px;
+  height: 12px;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.ty-shell .wb-m-now-cmt-head .wb-m-now-cmt-refresh:disabled {
+  opacity: .6;
+}
+
+.ty-shell .wb-m-now-cmt-retry {
+  display: flex;
+  justify-content: center;
+  margin-top: 8px;
+}
+
+.ty-shell .wb-m-now-cmt-more {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 0 2px;
+}
+
+.ty-shell .wb-m-now-cmt-more .wb-m-now-cmt-state {
+  padding: 4px 10px;
+}
+
+.ty-shell .wb-m-now-cmt-more .wb-m-now-cmt-morebtn {
+  flex: none;
+  white-space: nowrap;
+}

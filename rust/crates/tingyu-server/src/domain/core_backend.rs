@@ -53,8 +53,16 @@ pub struct CoreBackend {
     playlist_cache: std::sync::Mutex<tingyu_sources::cache::LruTtl<PlaylistBody>>,
 }
 
-/// 歌单/榜单内容的响应体三元组：`(name, cover, tracks)`。
-type PlaylistBody = (String, String, Vec<Value>);
+/// 歌单/榜单内容的响应体：名称、封面、曲目，以及创建者信息（源站没有则留空）。
+#[derive(Debug, Clone, Default, PartialEq)]
+struct PlaylistBody {
+    name: String,
+    cover: String,
+    tracks: Vec<Value>,
+    creator_nickname: String,
+    creator_avatar: String,
+    creator_id: String,
+}
 /// 歌单/榜单内容缓存 TTL（秒级 5 分钟）。
 const PLAYLIST_CACHE_TTL: Duration = Duration::from_secs(300);
 /// 歌单/榜单内容缓存容量上限。
@@ -99,7 +107,7 @@ where
         }
     }
     let body = fetch().await?;
-    if !body.2.is_empty() {
+    if !body.tracks.is_empty() {
         cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -896,7 +904,14 @@ impl CoreBackend {
                 .await
                 .map_err(|e| e.to_string())?;
             let tracks = playlist_tracks(&pl);
-            Ok((pl.name, pl.cover, tracks))
+            Ok(PlaylistBody {
+                name: pl.name,
+                cover: pl.cover,
+                tracks,
+                creator_nickname: pl.creator_nickname,
+                creator_avatar: pl.creator_avatar,
+                creator_id: pl.creator_id,
+            })
         })
         .await
     }
@@ -934,11 +949,16 @@ impl CoreBackend {
         // 先走歌单接口（老路径）；它取不到（如 QQ 榜单没有可播歌单、或源站
         // 限流）或返回空曲目时，退回榜单真取数，并注明这次用了哪条路。
         let mut note = String::new();
-        let (mut name, mut cover, mut items) = match self.playlist_body(source, id, fresh).await {
+        let PlaylistBody {
+            mut name,
+            mut cover,
+            tracks: mut items,
+            ..
+        } = match self.playlist_body(source, id, fresh).await {
             Ok(v) => v,
             Err(e) => {
                 note = format!("歌单接口取不到（{e}），改用榜单接口");
-                (String::new(), String::new(), Vec::new())
+                PlaylistBody::default()
             }
         };
         if items.is_empty() {
@@ -991,7 +1011,14 @@ impl CoreBackend {
             return Err("缺少歌单 id".to_string());
         }
         let fresh = wants_fresh(req);
-        let (name, cover, tracks) = self.playlist_body(source, id, fresh).await?;
+        let PlaylistBody {
+            name,
+            cover,
+            tracks,
+            creator_nickname,
+            creator_avatar,
+            creator_id,
+        } = self.playlist_body(source, id, fresh).await?;
         Ok(json!({
             "name": name,
             "cover": cover,
@@ -999,6 +1026,9 @@ impl CoreBackend {
             "id": id,
             "tracks": tracks,
             "items": tracks,
+            "creator_nickname": creator_nickname,
+            "creator_avatar": creator_avatar,
+            "creator_id": creator_id,
         }))
     }
 
@@ -3805,6 +3835,9 @@ fn chart_playlist_page(
         "limit": limit,
         "offset": offset,
         "has_more": end < total,
+        "creator_nickname": "",
+        "creator_avatar": "",
+        "creator_id": "",
     })
 }
 
@@ -5394,7 +5427,12 @@ mod playlist_cache_tests {
         let tracks: Vec<Value> = (0..n)
             .map(|i| json!({ "id": i.to_string(), "name": format!("歌{i}") }))
             .collect();
-        (name.to_string(), "https://cover/x.jpg".to_string(), tracks)
+        PlaylistBody {
+            name: name.to_string(),
+            cover: "https://cover/x.jpg".to_string(),
+            tracks,
+            ..Default::default()
+        }
     }
 
     async fn call<R>(
@@ -5426,8 +5464,8 @@ mod playlist_cache_tests {
             .expect("二次应命中缓存");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "第二次必须走缓存，不再打上游");
         assert_eq!(first, second, "两次返回同一份缓存内容");
-        assert_eq!(second.0, "飙升榜");
-        assert_eq!(second.2.len(), 2);
+        assert_eq!(second.name, "飙升榜");
+        assert_eq!(second.tracks.len(), 2);
     }
 
     #[tokio::test]
@@ -5437,18 +5475,18 @@ mod playlist_cache_tests {
         let old = call(&c, "wy:3778678", false, &calls, || Ok(body("旧版", 1)))
             .await
             .unwrap();
-        assert_eq!(old.0, "旧版");
+        assert_eq!(old.name, "旧版");
         let new = call(&c, "wy:3778678", true, &calls, || Ok(body("新版", 3)))
             .await
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2, "fresh=true 必须回源");
-        assert_eq!(new.0, "新版");
+        assert_eq!(new.name, "新版");
         let after = call(&c, "wy:3778678", false, &calls, || Ok(body("不该出现", 1)))
             .await
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2, "fresh 回源结果应已回填缓存");
-        assert_eq!(after.0, "新版");
-        assert_eq!(after.2.len(), 3);
+        assert_eq!(after.name, "新版");
+        assert_eq!(after.tracks.len(), 3);
     }
 
     #[tokio::test]
@@ -5458,13 +5496,13 @@ mod playlist_cache_tests {
         let a = call(&c, "wy:1", false, &calls, || Ok(body("第一版", 1)))
             .await
             .unwrap();
-        assert_eq!(a.0, "第一版");
+        assert_eq!(a.name, "第一版");
         tokio::time::sleep(Duration::from_millis(45)).await;
         let b = call(&c, "wy:1", false, &calls, || Ok(body("第二版", 2)))
             .await
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2, "TTL 过期后必须重取上游");
-        assert_eq!(b.0, "第二版");
+        assert_eq!(b.name, "第二版");
     }
 
     #[tokio::test]
@@ -5480,7 +5518,7 @@ mod playlist_cache_tests {
             .await
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2, "失败后下一次必须重试上游");
-        assert_eq!(ok.0, "恢复");
+        assert_eq!(ok.name, "恢复");
         assert_eq!(c.lock().unwrap().len(), 1);
     }
 
@@ -5491,13 +5529,13 @@ mod playlist_cache_tests {
         let empty = call(&c, "qq:26", false, &calls, || Ok(body("空榜单", 0)))
             .await
             .unwrap();
-        assert_eq!(empty.2.len(), 0);
+        assert_eq!(empty.tracks.len(), 0);
         assert_eq!(c.lock().unwrap().len(), 0, "曲目为空的结果不得入缓存");
         let full = call(&c, "qq:26", false, &calls, || Ok(body("有歌了", 2)))
             .await
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2, "空结果后下一次必须回源");
-        assert_eq!(full.2.len(), 2);
+        assert_eq!(full.tracks.len(), 2);
         assert_eq!(c.lock().unwrap().len(), 1);
     }
 

@@ -24,6 +24,123 @@ use crate::util::{
 /// 搜相似歌曲弹窗每页显示的候选数。
 const SIM_PAGE_SIZE: usize = 8;
 
+/// 评论区每页拉取的条数（与后端默认一致，下限 1、上限 50）。
+const CMT_PAGE_SIZE: i64 = 20;
+
+/// 一条「当前曲目播放失败 → 请换源」的提示请求。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwapPrompt {
+    /// 曲目版本身份（id + 当前音源 + 在线 id）：同一版本只提示一次。
+    pub key: String,
+    pub query: String,
+    pub banner: String,
+}
+
+/// 「换源 / 其他版本」面板的全部状态（全站唯一一份）。
+///
+/// 面板挂在 App 外壳上（`app.rs` 的 `<SwapPanel/>`），底栏、全屏播放页、解析失败
+/// 自动提示都操作这一份状态与同一个搜索结果；离开全屏页、切路由都不丢。
+#[derive(Clone, Copy)]
+struct SwapCtl {
+    open: RwSignal<bool>,
+    /// 播放器上报的失败提示请求（由面板 Effect 消费，按版本身份去重）。
+    prompt: RwSignal<Option<SwapPrompt>>,
+    q: RwSignal<String>,
+    items: RwSignal<Vec<OnlineItem>>,
+    loading: RwSignal<bool>,
+    err: RwSignal<String>,
+    done: RwSignal<bool>,
+    /// 试听/替换触发换歌时置真，让换歌 Effect 跳过清空重搜。
+    suppress: RwSignal<bool>,
+    /// 上次同步到搜索框的曲目 id：只有当前曲目真的换了才覆盖输入框。
+    last_id: RwSignal<String>,
+    /// 搜索请求代次：迟到的旧响应一律丢弃。
+    gen: RwSignal<u32>,
+    /// 分页：1 基；搜索成功 / 换歌 / 打开面板时回到第 1 页。
+    page: RwSignal<usize>,
+    /// 解析失败提示文案；手动打开面板 / 换歌时清空。
+    banner: RwSignal<String>,
+    /// 已自动提示过的版本身份 key（`swap_identity`）：同一版本只自动提示一次。
+    shown: RwSignal<String>,
+    /// 可用在线源（面板音源 chips）；首次打开时从 lx_scripts().sources 拉一次。
+    sources: RwSignal<Vec<String>>,
+    sources_loaded: RwSignal<bool>,
+    /// 已勾选的音源（多选；空 = 全部音源）。
+    picked: RwSignal<Vec<String>>,
+    /// 音质筛选（客户端本地过滤，不重新请求）。
+    quality: RwSignal<SimQuality>,
+}
+
+thread_local! {
+    static SWAP_CTL: std::cell::RefCell<Option<SwapCtl>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn swap_ctl() -> SwapCtl {
+    SWAP_CTL.with(|slot| {
+        if let Some(c) = *slot.borrow() {
+            return c;
+        }
+        let owner = Owner::new();
+        let c = owner.with(|| SwapCtl {
+            open: RwSignal::new(false),
+            prompt: RwSignal::new(None),
+            q: RwSignal::new(String::new()),
+            items: RwSignal::new(Vec::<OnlineItem>::new()),
+            loading: RwSignal::new(false),
+            err: RwSignal::new(String::new()),
+            done: RwSignal::new(false),
+            suppress: RwSignal::new(false),
+            last_id: RwSignal::new(String::new()),
+            gen: RwSignal::new(0u32),
+            page: RwSignal::new(1usize),
+            banner: RwSignal::new(String::new()),
+            shown: RwSignal::new(String::new()),
+            sources: RwSignal::new(Vec::<String>::new()),
+            sources_loaded: RwSignal::new(false),
+            picked: RwSignal::new(Vec::<String>::new()),
+            quality: RwSignal::new(SimQuality::All),
+        });
+        std::mem::forget(owner);
+        *slot.borrow_mut() = Some(c);
+        c
+    })
+}
+
+/// 当前曲目版本的唯一身份 key（同一首歌的不同音源版本互不相同）。
+fn swap_identity(t: &Track) -> String {
+    format!(
+        "{}\u{1}{}\u{1}{}",
+        t.id.trim(),
+        t.online_source.trim(),
+        t.online_id.trim()
+    )
+}
+
+/// 在线曲目解析失败 / 直链不可播时调用：在当前曲目上打开「换源 / 其他版本」面板。
+///
+/// 两条失败路径（`online_info` 解析失败、`<audio>` error）都汇到这里；面板按
+/// [`SwapPrompt::key`] 去重，同一版本只自动提示一次。提示到达时若当前曲目已经
+/// 换成了别的版本，key 对不上会被忽略，不会拿旧曲的失败去弹新曲的窗。
+pub fn prompt_swap_failure(t: &Track, banner: &str) {
+    if !crate::util::is_online_track(t) {
+        return;
+    }
+    let c = swap_ctl();
+    let key = swap_identity(t);
+    if c.shown.get_untracked() == key {
+        return;
+    }
+    let query = format!("{} {}", t.title.trim(), t.artist.trim())
+        .trim()
+        .to_string();
+    c.prompt.set(Some(SwapPrompt {
+        key,
+        query,
+        banner: banner.to_string(),
+    }));
+}
+
 /// 搜索结果总页数（空结果也按 1 页计，页码始终从 1 开始）。
 fn sim_total_pages(len: usize) -> usize {
     ((len + SIM_PAGE_SIZE - 1) / SIM_PAGE_SIZE).max(1)
@@ -45,6 +162,80 @@ fn sim_page_window(page: usize, total: usize) -> Vec<usize> {
         start = 1;
     }
     (start..start + MAX_BUTTONS).collect()
+}
+
+fn sim_reset_filters_for(c: SwapCtl) {
+    c.picked.set(Vec::new());
+    c.quality.set(SimQuality::All);
+}
+
+/// 关闭换源面板并复位筛选（手动关闭、替换成功都走这里）。
+fn sim_close() {
+    let c = swap_ctl();
+    c.open.set(false);
+    sim_reset_filters_for(c);
+}
+
+/// 发起一次跨平台搜索：多选音源（空选择 = 全部，传空串让服务端走默认全部源）。
+fn sim_run() {
+    let c = swap_ctl();
+    let q = c.q.get_untracked().trim().to_string();
+    if q.is_empty() {
+        c.err.set("先输入歌名或歌手".to_string());
+        return;
+    }
+    let sources = c.picked.get_untracked().join(",");
+    let gen = c.gen.get_untracked().wrapping_add(1);
+    c.gen.set(gen);
+    c.loading.set(true);
+    c.err.set(String::new());
+    c.done.set(false);
+    leptos::task::spawn_local(async move {
+        let res = crate::api::online_search(&q, &sources, 50).await;
+        if c.gen.get_untracked() != gen {
+            return;
+        }
+        match res {
+            Ok(res) => {
+                c.items.set(res.items);
+                c.page.set(1);
+                c.loading.set(false);
+                c.done.set(true);
+            }
+            Err(e) => {
+                c.loading.set(false);
+                c.err.set(e);
+            }
+        }
+    });
+}
+
+/// 换源面板当前是否打开（底栏入口按钮的高亮状态用）。
+pub fn swap_open() -> RwSignal<bool> {
+    swap_ctl().open
+}
+
+/// 手动打开 / 关闭「换源 / 其他版本」面板（底栏与全屏页的入口按钮共用）。
+pub fn toggle_swap_panel() {
+    let c = swap_ctl();
+    if c.open.get_untracked() {
+        sim_close();
+        return;
+    }
+    // 手动打开：不带失败提示，清掉上一次的自动提示与迟到的旧响应。
+    c.banner.set(String::new());
+    c.gen.set(c.gen.get_untracked().wrapping_add(1));
+    c.loading.set(false);
+    c.page.set(1);
+    if c.q.get_untracked().trim().is_empty() {
+        if let Some(t) = store().current() {
+            let q = format!("{} {}", t.title.trim(), t.artist.trim())
+                .trim()
+                .to_string();
+            c.q.set(q);
+        }
+    }
+    c.open.set(true);
 }
 
 /// 音质筛选档位（搜相似弹窗）：结果由客户端按 `quality` / `ext` 本地过滤。
@@ -259,12 +450,6 @@ pub fn NowPage() -> impl IntoView {
         let _ = (s.queue.get(), s.qindex.get());
         s.current()
     };
-    // 当前曲目在搜相似列表里的 key（`source:id`），用于行高亮与试听按钮文案。
-    let cur_sim_key = move || {
-        cur()
-            .map(|t| format!("{}:{}", t.online_source.trim(), t.online_id.trim()))
-            .unwrap_or_default()
-    };
     let has = move || cur().is_some();
     // 当前队列原始曲目（未应用替换映射）；保存/恢复替换映射时用于拿原曲身份与原名。
     let cur_raw = move || {
@@ -397,316 +582,22 @@ pub fn NowPage() -> impl IntoView {
         }
     };
 
-    // ---------------------------------------------------- 搜相似 / 换源替换当前曲目
-    // 判定匹配错了（版本不对、翻唱、音源太差、歌词对不上）：按当前歌名/歌手搜其他
-    // 平台与版本，挑一条替换队列里当前这首并立刻播放。
-    let sim_open = RwSignal::new(false);
-    let sim_q = RwSignal::new(String::new());
-    let sim_items = RwSignal::new(Vec::<OnlineItem>::new());
-    let sim_loading = RwSignal::new(false);
-    let sim_err = RwSignal::new(String::new());
-    let sim_done = RwSignal::new(false);
-    // 试听/替换触发换歌时置真，让下面的「换歌 Effect」跳过清空重搜（下次真换歌再恢复跟随）。
-    let sim_suppress = RwSignal::new(false);
-    // 上次同步到搜索框的曲目 id：只有当前曲目真的换了才覆盖输入框，手动输入不被抢。
-    let sim_last_id = RwSignal::new(String::new());
-    // 搜索请求代次：换歌/重新搜索后，迟到的旧响应一律丢弃。
-    let sim_gen = RwSignal::new(0u32);
-    // 分页：1 基；搜索成功 / 换歌 / 打开弹窗时回到第 1 页。
-    let sim_page = RwSignal::new(1usize);
-    // 解析失败自动弹窗时显示的提示文案；手动打开弹窗 / 换歌时清空。
-    let sim_banner = RwSignal::new(String::new());
-    // 已自动提示过解析失败的 track_id：同一首只自动弹一次，换歌时重置。
-    let sim_err_shown = RwSignal::new(String::new());
-    // 可用在线源（弹窗音源 chips）；打开弹窗时从 lx_scripts().sources 拉一次，失败兜底常用源。
-    let sim_sources = RwSignal::new(Vec::<String>::new());
-    let sim_sources_loaded = RwSignal::new(false);
-    // 已勾选的音源（多选；空 = 全部音源）。
-    let sim_picked = RwSignal::new(Vec::<String>::new());
-    // 音质筛选（客户端本地过滤，不重新请求）。
-    let sim_quality = RwSignal::new(SimQuality::All);
-
-    // 音质过滤后的结果：分页 / 页信息 / 空态都基于它。
-    let sim_filtered = move || {
-        let qf = sim_quality.get();
-        sim_items
-            .get()
-            .into_iter()
-            .filter(|it| qf.matches(it))
-            .collect::<Vec<_>>()
-    };
-    let sim_total = move || sim_total_pages(sim_filtered().len());
-    let sim_cur_page = move || sim_page.get().clamp(1, sim_total());
-    let sim_page_items = move || {
-        let all = sim_filtered();
-        let total = sim_total_pages(all.len());
-        let page = sim_page.get().clamp(1, total);
-        all.into_iter()
-            .skip((page - 1) * SIM_PAGE_SIZE)
-            .take(SIM_PAGE_SIZE)
-            .collect::<Vec<_>>()
-    };
-    let sim_pg_info = move || {
-        format!(
-            "第 {} / {} 页 · 共 {} 条",
-            sim_cur_page(),
-            sim_total(),
-            sim_filtered().len()
-        )
-    };
-    let sim_page_nums = move || sim_page_window(sim_cur_page(), sim_total());
-    let sim_status_err = move || !sim_err.get().trim().is_empty();
-    let sim_status_msg = move || {
-        let err = sim_err.get();
-        if !err.trim().is_empty() {
-            return err;
-        }
-        if sim_loading.get() && sim_items.get().is_empty() {
-            return "正在各平台搜索…".to_string();
-        }
-        if sim_done.get() {
-            if sim_items.get().is_empty() {
-                return "没有搜到同名歌曲，换个关键词试试。".to_string();
-            }
-            if sim_filtered().is_empty() {
-                return "当前筛选下没有结果，换个音源/音质试试。".to_string();
-            }
-        }
-        String::new()
-    };
-
-    let reset_sim_filters = move || {
-        sim_picked.set(Vec::new());
-        sim_quality.set(SimQuality::All);
-    };
-    let close_sim = move || {
-        sim_open.set(false);
-        reset_sim_filters();
-    };
-
-    let run_sim = move || {
-        let q = sim_q.get_untracked().trim().to_string();
-        if q.is_empty() {
-            sim_err.set("先输入歌名或歌手".to_string());
-            return;
-        }
-        // 多选音源；空选择 = 全部（传空串让服务端走默认全部源）。
-        let sources = sim_picked.get_untracked().join(",");
-        let gen = sim_gen.get_untracked().wrapping_add(1);
-        sim_gen.set(gen);
-        sim_loading.set(true);
-        sim_err.set(String::new());
-        sim_done.set(false);
-        leptos::task::spawn_local(async move {
-            let res = crate::api::online_search(&q, &sources, 50).await;
-            if sim_gen.get_untracked() != gen {
-                return;
-            }
-            match res {
-                Ok(res) => {
-                    sim_items.set(res.items);
-                    sim_page.set(1);
-                    sim_loading.set(false);
-                    sim_done.set(true);
-                }
-                Err(e) => {
-                    sim_loading.set(false);
-                    sim_err.set(e);
-                }
-            }
-        });
-    };
-
-    // 打开弹窗（含解析失败自动弹出）时拉一次可用在线源；失败/为空兜底内置常用源。
-    Effect::new(move |_| {
-        if !sim_open.get() || sim_sources_loaded.get_untracked() {
-            return;
-        }
-        sim_sources_loaded.set(true);
-        leptos::task::spawn_local(async move {
-            let list = match crate::api::lx_scripts().await {
-                Ok(sc) => sim_normalize_sources(sc.sources),
-                Err(_) => sim_normalize_sources(Vec::new()),
-            };
-            sim_sources.set(list);
-        });
-    });
-
-    // 换歌后：搜索框跟随当前歌曲（歌名 歌手），清掉旧结果/错误；
-    // 面板开着时自动按新歌名重搜。只有当前曲目 id 变化才覆盖，手动输入不受影响。
-    Effect::new(move |_| {
-        let _ = (s.queue.get(), s.qindex.get());
-        let cur_t = s.current();
-        // 面板里的试听/替换会切歌：不当作「用户换了歌」，保留面板与搜索结果。
-        if sim_suppress.get_untracked() {
-            sim_suppress.set(false);
-            if let Some(t) = cur_t {
-                if sim_last_id.get_untracked() != t.id {
-                    sim_banner.set(String::new());
-                    sim_err_shown.set(String::new());
-                    sim_page.set(1);
-                }
-                sim_last_id.set(t.id);
-            }
-            return;
-        }
-        let Some(t) = cur_t else { return };
-        let id = t.id.clone();
-        if sim_last_id.get_untracked() == id {
-            return;
-        }
-        sim_last_id.set(id);
-        sim_banner.set(String::new());
-        sim_err_shown.set(String::new());
-        sim_page.set(1);
-        reset_sim_filters();
-        let q = format!("{} {}", t.title.trim(), t.artist.trim());
-        let q = q.trim().to_string();
-        sim_q.set(q.clone());
-        sim_items.set(Vec::new());
-        sim_err.set(String::new());
-        sim_done.set(false);
-        sim_loading.set(false);
-        sim_gen.set(sim_gen.get_untracked().wrapping_add(1));
-        if sim_open.get_untracked() && !q.is_empty() {
-            run_sim();
-        }
-    });
-
-    // 当前在线曲目解析失败：自动打开搜相似弹窗，带入「歌名 歌手」重搜可替换版本。
-    // 同一 track_id 只自动提示一次；手动打开 / 换歌会清掉提示与记录。
-    Effect::new(move |_| {
-        let _ = (s.queue.get(), s.qindex.get());
-        let Some(t) = s.current() else { return };
-        if !crate::util::is_online_track(&t) {
-            return;
-        }
-        let Some(ni) = s.now_info.get() else { return };
-        if ni.track_id != t.id || ni.pending {
-            return;
-        }
-        let Some(err) = ni.error.as_deref() else { return };
-        if sim_err_shown.get_untracked() == t.id {
-            return;
-        }
-        let q = format!("{} {}", t.title.trim(), t.artist.trim());
-        let q = q.trim().to_string();
-        let short = short_sim_error(err);
-        let short = if short.is_empty() {
-            "未知错误".to_string()
+    // 换源面板与失败提示：面板本体挂在 App 外壳（`<SwapPanel/>`），这里只负责
+    // 全屏页上的入口按钮与音质选择。
+    let swap_open = swap_ctl().open;
+    let toggle_sim = move |_| toggle_swap_panel();
+    let quality = move || {
+        let q = s.settings.get().preview_quality;
+        if q.trim().is_empty() {
+            "auto".to_string()
         } else {
-            short
-        };
-        sim_err_shown.set(t.id.clone());
-        sim_banner.set(format!("没能解析到可播放的音源：{short}"));
-        sim_q.set(q.clone());
-        reset_sim_filters();
-        sim_open.set(true);
-        sim_page.set(1);
-        if !q.is_empty() {
-            run_sim();
-        }
-    });
-
-    let toggle_sim = move |_| {
-        let opening = !sim_open.get_untracked();
-        sim_open.set(opening);
-        if !opening {
-            reset_sim_filters();
-            return;
-        }
-        sim_banner.set(String::new());
-        sim_page.set(1);
-        if sim_q.get_untracked().trim().is_empty() {
-            if let Some(t) = cur() {
-                let q = format!("{} {}", t.title.trim(), t.artist.trim());
-                sim_q.set(q.trim().to_string());
-            }
+            q
         }
     };
-    let replace_with = move |it: OnlineItem| {
-        let source = it.source.trim().to_string();
-        let oid = it.id.trim().to_string();
-        if source.is_empty() || oid.is_empty() {
-            return;
-        }
-        // 替换前先记下原曲原始快照（不是已应用替换的 current()），
-        // 按在线身份写入「原曲 → 替换版本」映射。
-        let orig = s.current_raw();
-        // 替换即换歌：关面板（并重置筛选），避免换歌 Effect 在面板仍开着时白搜一次。
-        close_sim();
-        let dur = if it.duration > 0 {
-            it.duration
-        } else {
-            it.duration_s.round() as i64
-        };
-        let t = Track {
-            id: format!("online:{source}:{oid}"),
-            path: String::new(),
-            title: it.name.clone(),
-            artist: it.singer.clone(),
-            album: it.album.clone(),
-            duration: dur,
-            format: it.ext.trim().trim_start_matches('.').to_string(),
-            online_source: source.clone(),
-            online_id: oid,
-            online_cover: it.cover.clone(),
-            ..Default::default()
-        };
-        if let Some(o) = orig.as_ref() {
-            crate::util::swap_save_track(o, &t);
-        }
-        sim_suppress.set(true);
-        if !s.replace_current(t.clone()) {
-            s.play_list(vec![t], 0);
-        }
-        s.toast(format!(
-            "已替换为 {} — {}（{}），下次播放原曲自动使用",
-            it.name,
-            it.singer,
-            crate::source::label(&source)
-        ));
+    let set_quality = move |ev: web_sys::Event| {
+        let q = event_target_value(&ev);
+        player::set_preview_quality(s, &q);
     };
-
-    // 试听一行候选：走主播放器（同一时刻只有一路音频）。当前正是该候选时切换
-    // 暂停/继续；否则用它替换下方正在播放的曲目并立刻播放。
-    let toggle_preview = move |it: OnlineItem| {
-        let source = it.source.trim().to_string();
-        let oid = it.id.trim().to_string();
-        if source.is_empty() || oid.is_empty() {
-            s.toast("这条结果缺少音源信息，换一条试试");
-            return;
-        }
-        if let Some(cur_t) = s.current() {
-            if cur_t.online_source.trim() == source && cur_t.online_id.trim() == oid {
-                crate::player::toggle(s);
-                return;
-            }
-        }
-        let dur = if it.duration > 0 {
-            it.duration
-        } else {
-            it.duration_s.round() as i64
-        };
-        let t = Track {
-            id: format!("online:{source}:{oid}"),
-            path: String::new(),
-            title: it.name.clone(),
-            artist: it.singer.clone(),
-            album: it.album.clone(),
-            duration: dur,
-            format: it.ext.trim().trim_start_matches('.').to_string(),
-            online_source: source.clone(),
-            online_id: oid,
-            online_cover: it.cover.clone(),
-            ..Default::default()
-        };
-        sim_suppress.set(true);
-        if !s.replace_current(t.clone()) {
-            s.play_list(vec![t], 0);
-        }
-    };
-
     let seek = move |ev: web_sys::Event| {
         let v = event_target_value(&ev).parse::<f64>().unwrap_or(0.0);
         let d = s.dur.get_untracked();
@@ -835,21 +726,34 @@ pub fn NowPage() -> impl IntoView {
     });
 
     // ---------------------------------------------------------------- 评论区（只读）
-    // 监听当前曲目：在线曲目带 source/id 精确取评论；本地曲目传空 source/id，
-    // 由后端按「歌名 + 歌手」去网易云搜。请求代次 token 丢弃过期响应。
+    // 监听当前曲目：在线曲目带实际 source/id 取评论（网易云 / 酷我 / 酷狗 / QQ 音乐
+    // 各有原生评论，咪咕为空态）；本地曲目传空 source/id，由后端按「歌名 + 歌手」
+    // 去网易云搜。请求代次 token 丢弃过期响应；刷新按钮只重拉 offset=0，不动播放状态。
     let cmt_items = RwSignal::new(Vec::<OnlineComment>::new());
     let cmt_loading = RwSignal::new(false);
     let cmt_err = RwSignal::new(String::new());
     let cmt_key = RwSignal::new(String::new());
     let cmt_gen = RwSignal::new(0u32);
+    let cmt_has_more = RwSignal::new(false);
+    let cmt_more_loading = RwSignal::new(false);
+    let cmt_more_err = RwSignal::new(String::new());
+    // 刷新触发器：值变化即强制重拉当前曲目 offset=0 的评论。
+    let cmt_reload = RwSignal::new(0u32);
+    let cmt_seen_reload = RwSignal::new(0u32);
     Effect::new(move |_| {
         let _ = (s.queue.get(), s.qindex.get());
+        let reload_tick = cmt_reload.get();
+        let force = reload_tick != cmt_seen_reload.get_untracked();
+        cmt_seen_reload.set(reload_tick);
         let Some(t) = s.current() else {
             cmt_key.set(String::new());
             cmt_gen.set(cmt_gen.get_untracked().wrapping_add(1));
             cmt_items.set(Vec::new());
             cmt_err.set(String::new());
             cmt_loading.set(false);
+            cmt_has_more.set(false);
+            cmt_more_loading.set(false);
+            cmt_more_err.set(String::new());
             return;
         };
         let source = t.online_source.trim().to_string();
@@ -857,7 +761,7 @@ pub fn NowPage() -> impl IntoView {
         let name = t.title.trim().to_string();
         let singer = t.artist.trim().to_string();
         let key = format!("{source}\u{1}{id}\u{1}{name}\u{1}{singer}");
-        if cmt_key.get_untracked() == key {
+        if !force && cmt_key.get_untracked() == key {
             return;
         }
         cmt_key.set(key);
@@ -865,23 +769,94 @@ pub fn NowPage() -> impl IntoView {
         cmt_gen.set(gen);
         cmt_items.set(Vec::new());
         cmt_err.set(String::new());
+        cmt_has_more.set(false);
+        cmt_more_loading.set(false);
+        cmt_more_err.set(String::new());
         if name.is_empty() && id.is_empty() {
             cmt_loading.set(false);
             return;
         }
         cmt_loading.set(true);
         leptos::task::spawn_local(async move {
-            let res = crate::api::online_comments(&source, &id, &name, &singer, 20, 0).await;
+            let res =
+                crate::api::online_comments(&source, &id, &name, &singer, CMT_PAGE_SIZE, 0).await;
             if cmt_gen.get_untracked() != gen {
                 return;
             }
             cmt_loading.set(false);
             match res {
-                Ok(r) => cmt_items.set(r.items),
+                Ok(r) => {
+                    cmt_has_more.set(r.has_more);
+                    cmt_items.set(r.items);
+                }
                 Err(e) => cmt_err.set(e),
             }
         });
     });
+    // 刷新：不重置播放状态，只让 Effect 重新拉当前曲目第一页。
+    let cmt_refresh = move |_| {
+        cmt_reload.update(|n| *n = n.wrapping_add(1));
+    };
+    // 加载更多：按当前已加载条数作 offset 追加下一页，代次不一致（已切歌/刷新）丢弃。
+    let cmt_load_more = move |_| {
+        if cmt_loading.get_untracked() || cmt_more_loading.get_untracked() {
+            return;
+        }
+        if !cmt_has_more.get_untracked() {
+            return;
+        }
+        let Some(t) = s.current() else {
+            return;
+        };
+        let offset = cmt_items.get_untracked().len() as i64;
+        let source = t.online_source.trim().to_string();
+        let id = t.online_id.trim().to_string();
+        let name = t.title.trim().to_string();
+        let singer = t.artist.trim().to_string();
+        let gen = cmt_gen.get_untracked();
+        cmt_more_loading.set(true);
+        cmt_more_err.set(String::new());
+        leptos::task::spawn_local(async move {
+            let res =
+                crate::api::online_comments(&source, &id, &name, &singer, CMT_PAGE_SIZE, offset)
+                    .await;
+            if cmt_gen.get_untracked() != gen {
+                return;
+            }
+            cmt_more_loading.set(false);
+            match res {
+                Ok(r) => {
+                    if r.items.is_empty() {
+                        cmt_has_more.set(false);
+                    } else {
+                        cmt_items.update(|v| v.extend(r.items));
+                        cmt_has_more.set(r.has_more);
+                    }
+                }
+                Err(e) => cmt_more_err.set(e),
+            }
+        });
+    };
+    // 评论区平台标注：本地曲目走后端「按歌名搜网易云」，在线曲目显示实际平台名。
+    let cmt_platform = move || {
+        let _ = (s.queue.get(), s.qindex.get());
+        match s.current() {
+            Some(t) if !t.online_source.trim().is_empty() => {
+                crate::source::label(t.online_source.trim())
+            }
+            _ => "网易云".to_string(),
+        }
+    };
+    // 咪咕没有公开评论能力：后端返回空结果，这里给明确空态文案而不是笼统的「暂无评论」。
+    let cmt_empty_text = move || {
+        let _ = (s.queue.get(), s.qindex.get());
+        match s.current() {
+            Some(t) if crate::source::canonical_key(&t.online_source) == "mg" => {
+                "该平台暂不提供评论".to_string()
+            }
+            _ => "暂无评论".to_string(),
+        }
+    };
 
     view! {
         <div class="ty-page wb-m-now" class:playing=move || s.playing.get()>
@@ -1202,13 +1177,42 @@ pub fn NowPage() -> impl IntoView {
                                             "加载中…".to_string()
                                         } else {
                                             let n = cmt_items.get().len();
-                                            if n > 0 { format!("{n} 条") } else { String::new() }
+                                            if n > 0 {
+                                                if cmt_has_more.get() {
+                                                    format!("{n}+ 条")
+                                                } else {
+                                                    format!("{n} 条")
+                                                }
+                                            } else {
+                                                String::new()
+                                            }
                                         }
                                     }}
                                 </span>
-                                <span class="wb-m-now-cmt-ro" title="只展示网易云热门评论，不支持发言或点赞">
+                                <span
+                                    class="wb-m-now-cmt-ro"
+                                    title=move || {
+                                        format!(
+                                            "只读：展示{}评论，不支持发言或点赞",
+                                            cmt_platform()
+                                        )
+                                    }
+                                >
                                     "只读"
                                 </span>
+                                <button
+                                    class="btn ghost small wb-m-now-cmt-refresh"
+                                    type="button"
+                                    title=move || format!("刷新{}评论", cmt_platform())
+                                    aria-label="刷新评论"
+                                    disabled=move || cmt_loading.get()
+                                    on:click=cmt_refresh
+                                >
+                                    <span class="ico" aria-hidden="true">"↻"</span>
+                                    <span>
+                                        {move || if cmt_loading.get() { "刷新中…" } else { "刷新" }}
+                                    </span>
+                                </button>
                             </div>
                             <div class="wb-m-now-cmt-list" role="list">
                                 <Show when=move || cmt_loading.get()>
@@ -1217,6 +1221,16 @@ pub fn NowPage() -> impl IntoView {
                                 <Show when=move || !cmt_err.get().is_empty()>
                                     <div class="wb-m-now-cmt-state wb-m-now-cmt-err">
                                         {move || format!("评论加载失败：{}", short_cmt_err(&cmt_err.get()))}
+                                        <div class="wb-m-now-cmt-retry">
+                                            <button
+                                                class="btn ghost small"
+                                                type="button"
+                                                disabled=move || cmt_loading.get()
+                                                on:click=cmt_refresh
+                                            >
+                                                "重试"
+                                            </button>
+                                        </div>
                                     </div>
                                 </Show>
                                 <Show when=move || {
@@ -1224,7 +1238,7 @@ pub fn NowPage() -> impl IntoView {
                                         && cmt_err.get().is_empty()
                                         && cmt_items.get().is_empty()
                                 }>
-                                    <div class="wb-m-now-cmt-state">"暂无评论"</div>
+                                    <div class="wb-m-now-cmt-state">{cmt_empty_text}</div>
                                 </Show>
                                 {move || {
                                     cmt_items
@@ -1292,6 +1306,43 @@ pub fn NowPage() -> impl IntoView {
                                         })
                                         .collect_view()
                                 }}
+                                <Show when=move || {
+                                    !cmt_loading.get()
+                                        && cmt_err.get().is_empty()
+                                        && !cmt_items.get().is_empty()
+                                        && (cmt_has_more.get()
+                                            || cmt_more_loading.get()
+                                            || !cmt_more_err.get().is_empty())
+                                }>
+                                    <div class="wb-m-now-cmt-more">
+                                        <Show when=move || !cmt_more_err.get().is_empty()>
+                                            <div class="wb-m-now-cmt-state wb-m-now-cmt-err">
+                                                {move || {
+                                                    format!(
+                                                        "加载更多失败：{}",
+                                                        short_cmt_err(&cmt_more_err.get())
+                                                    )
+                                                }}
+                                            </div>
+                                        </Show>
+                                        <button
+                                            class="btn ghost small wb-m-now-cmt-morebtn"
+                                            type="button"
+                                            disabled=move || cmt_more_loading.get()
+                                            on:click=cmt_load_more
+                                        >
+                                            {move || {
+                                                if cmt_more_loading.get() {
+                                                    "加载更多…".to_string()
+                                                } else if !cmt_more_err.get().is_empty() {
+                                                    "重试加载更多".to_string()
+                                                } else {
+                                                    "加载更多".to_string()
+                                                }
+                                            }}
+                                        </button>
+                                    </div>
+                                </Show>
                             </div>
                         </aside>
                     </section>
@@ -1390,20 +1441,331 @@ pub fn NowPage() -> impl IntoView {
                                     />
                                 </div>
                                 <span class="wb-m-now-ctl-sep" aria-hidden="true"></span>
+                                <label
+                                    class="wb-m-now-quality"
+                                    title="在线音质（切换后立即按新音质重新解析当前在线曲目）"
+                                >
+                                    <span class="wb-m-now-q-label">"音质"</span>
+                                    <select
+                                        class="wb-m-now-q-sel"
+                                        aria-label="在线音质"
+                                        on:change=set_quality
+                                    >
+                                        <For
+                                            each=|| {
+                                                player::PREVIEW_QUALITIES
+                                                    .iter()
+                                                    .copied()
+                                                    .collect::<Vec<_>>()
+                                            }
+                                            key=|(v, _)| *v
+                                            children=move |(value, label)| {
+                                                view! {
+                                                    <option
+                                                        value=value
+                                                        selected=move || quality() == value
+                                                    >
+                                                        {label}
+                                                    </option>
+                                                }
+                                            }
+                                        />
+                                    </select>
+                                </label>
                                 <button
                                     type="button"
                                     class="btn ghost small wb-m-now-srcbtn"
-                                    title="音源 / 音质搜索（按平台/音质换源）"
-                                    aria-label="音源 / 音质搜索（按平台/音质换源）"
+                                    class:on=move || swap_open.get()
+                                    title="换源 / 其他版本（按平台/音质搜索其他版本）"
+                                    aria-label="换源 / 其他版本"
                                     on:click=toggle_sim
                                 >
                                     <Icon name="i-search" />
-                                    <span>"音源 / 音质"</span>
+                                    <span>"换源"</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    class="btn ghost small wb-m-now-queuebtn"
+                                    class:on=move || s.queue_open.get()
+                                    title="播放列表"
+                                    aria-label="打开播放列表"
+                                    on:click=move |_| s.queue_open.update(|v| *v = !*v)
+                                >
+                                    <Icon name="i-queue" />
+                                    <span>"播放列表"</span>
                                 </button>
                             </div>
                         </div>
                     </div>
 
+                </div>
+            </Show>
+        </div>
+    }
+}
+
+/// 「换源 / 其他版本」面板（全站唯一实例，挂在 App 外壳上）。
+///
+/// 底栏按钮、全屏播放页按钮与「当前曲目真实解析失败」自动提示共用同一份状态：
+/// 面板开着时换歌会自动跟随重搜；试听/替换直接作用于主播放器当前曲目。
+#[component]
+pub fn SwapPanel() -> impl IntoView {
+    let s = store();
+    let c = swap_ctl();
+    let sim_open = c.open;
+    let sim_prompt = c.prompt;
+    let sim_q = c.q;
+    let sim_items = c.items;
+    let sim_loading = c.loading;
+    let sim_err = c.err;
+    let sim_done = c.done;
+    let sim_suppress = c.suppress;
+    let sim_last_id = c.last_id;
+    let sim_gen = c.gen;
+    let sim_page = c.page;
+    let sim_banner = c.banner;
+    let sim_shown = c.shown;
+    let sim_sources = c.sources;
+    let sim_sources_loaded = c.sources_loaded;
+    let sim_picked = c.picked;
+    let sim_quality = c.quality;
+
+    // 当前曲目在候选列表里的 key（`source:id`），用于行高亮与试听按钮文案。
+    let cur_sim_key = move || {
+        s.current()
+            .map(|t| format!("{}:{}", t.online_source.trim(), t.online_id.trim()))
+            .unwrap_or_default()
+    };
+
+    // 音质过滤后的结果：分页 / 页信息 / 空态都基于它。
+    let sim_filtered = move || {
+        let qf = sim_quality.get();
+        sim_items
+            .get()
+            .into_iter()
+            .filter(|it| qf.matches(it))
+            .collect::<Vec<_>>()
+    };
+    let sim_total = move || sim_total_pages(sim_filtered().len());
+    let sim_cur_page = move || sim_page.get().clamp(1, sim_total());
+    let sim_page_items = move || {
+        let all = sim_filtered();
+        let total = sim_total_pages(all.len());
+        let page = sim_page.get().clamp(1, total);
+        all.into_iter()
+            .skip((page - 1) * SIM_PAGE_SIZE)
+            .take(SIM_PAGE_SIZE)
+            .collect::<Vec<_>>()
+    };
+    let sim_pg_info = move || {
+        format!(
+            "第 {} / {} 页 · 共 {} 条",
+            sim_cur_page(),
+            sim_total(),
+            sim_filtered().len()
+        )
+    };
+    let sim_page_nums = move || sim_page_window(sim_cur_page(), sim_total());
+    let sim_status_err = move || !sim_err.get().trim().is_empty();
+    let sim_status_msg = move || {
+        let err = sim_err.get();
+        if !err.trim().is_empty() {
+            return short_sim_error(&err);
+        }
+        if sim_loading.get() && sim_items.get().is_empty() {
+            return "正在各平台搜索…".to_string();
+        }
+        if sim_done.get() {
+            if sim_items.get().is_empty() {
+                return "没有搜到同名歌曲，换个关键词试试。".to_string();
+            }
+            if sim_filtered().is_empty() {
+                return "当前筛选下没有结果，换个音源/音质试试。".to_string();
+            }
+        }
+        String::new()
+    };
+
+    let close_sim = move || sim_close();
+    let run_sim = move || sim_run();
+
+    // 首次打开面板时拉一次可用在线源；失败/为空兜底内置常用源。
+    Effect::new(move |_| {
+        if !sim_open.get() || sim_sources_loaded.get_untracked() {
+            return;
+        }
+        sim_sources_loaded.set(true);
+        leptos::task::spawn_local(async move {
+            let list = match crate::api::lx_scripts().await {
+                Ok(sc) => sim_normalize_sources(sc.sources),
+                Err(_) => sim_normalize_sources(Vec::new()),
+            };
+            sim_sources.set(list);
+        });
+    });
+
+    // 换歌后：搜索框跟随当前歌曲（歌名 歌手），清掉旧结果/错误；
+    // 面板开着时自动按新歌名重搜。只有当前曲目 id 变化才覆盖，手动输入不受影响。
+    Effect::new(move |_| {
+        let _ = (s.queue.get(), s.qindex.get());
+        let cur_t = s.current();
+        // 面板里的试听/替换会切歌：不当作「用户换了歌」，保留面板与搜索结果。
+        if sim_suppress.get_untracked() {
+            sim_suppress.set(false);
+            if let Some(t) = cur_t {
+                if sim_last_id.get_untracked() != t.id {
+                    sim_banner.set(String::new());
+                    sim_page.set(1);
+                }
+                sim_last_id.set(t.id);
+            }
+            return;
+        }
+        let Some(t) = cur_t else { return };
+        let id = t.id.clone();
+        if sim_last_id.get_untracked() == id {
+            return;
+        }
+        sim_last_id.set(id);
+        // 新曲一到就带着它的失败提示：交给失败提示 Effect 接管，不在这里冲掉。
+        match sim_prompt.get_untracked() {
+            Some(p) if p.key == swap_identity(&t) => return,
+            Some(_) => {
+                // 旧曲残留的提示：清掉，别拿旧曲的失败去弹新曲的窗。
+                sim_prompt.set(None);
+            }
+            None => {}
+        }
+        sim_banner.set(String::new());
+        sim_page.set(1);
+        sim_reset_filters_for(c);
+        let q = format!("{} {}", t.title.trim(), t.artist.trim())
+            .trim()
+            .to_string();
+        sim_q.set(q.clone());
+        sim_items.set(Vec::new());
+        sim_err.set(String::new());
+        sim_done.set(false);
+        sim_loading.set(false);
+        sim_gen.set(sim_gen.get_untracked().wrapping_add(1));
+        if sim_open.get_untracked() && !q.is_empty() {
+            sim_run();
+        }
+    });
+
+    // 当前在线曲目真实解析失败 / 直链不可播：播放器上报提示请求，这里在当前曲目上
+    // 自动打开换源面板并重搜；同一版本只提示一次，提示与当前曲目对不上就忽略。
+    Effect::new(move |_| {
+        let Some(p) = sim_prompt.get() else { return };
+        let _ = (s.queue.get(), s.qindex.get());
+        let Some(t) = s.current() else { return };
+        if swap_identity(&t) != p.key {
+            return;
+        }
+        if sim_shown.get_untracked() == p.key {
+            return;
+        }
+        sim_shown.set(p.key.clone());
+        sim_banner.set(p.banner.clone());
+        sim_reset_filters_for(c);
+        sim_q.set(p.query.clone());
+        sim_page.set(1);
+        sim_items.set(Vec::new());
+        sim_err.set(String::new());
+        sim_done.set(false);
+        sim_open.set(true);
+        if !p.query.trim().is_empty() {
+            sim_run();
+        }
+    });
+
+    let replace_with = move |it: OnlineItem| {
+        let source = it.source.trim().to_string();
+        let oid = it.id.trim().to_string();
+        if source.is_empty() || oid.is_empty() {
+            return;
+        }
+        // 替换前先记下原曲原始快照（不是已应用替换的 current()），
+        // 按在线身份写入「原曲 → 替换版本」映射。
+        let orig = s.current_raw();
+        // 替换即换歌：关面板（并重置筛选），避免换歌 Effect 在面板仍开着时白搜一次。
+        sim_close();
+        let dur = if it.duration > 0 {
+            it.duration
+        } else {
+            it.duration_s.round() as i64
+        };
+        let t = Track {
+            id: format!("online:{source}:{oid}"),
+            path: String::new(),
+            title: it.name.clone(),
+            artist: it.singer.clone(),
+            album: it.album.clone(),
+            duration: dur,
+            format: it.ext.trim().trim_start_matches('.').to_string(),
+            online_source: source.clone(),
+            online_id: oid,
+            online_cover: it.cover.clone(),
+            ..Default::default()
+        };
+        if let Some(o) = orig.as_ref() {
+            crate::util::swap_save_track(o, &t);
+        }
+        sim_suppress.set(true);
+        if !s.replace_current(t.clone()) {
+            s.play_list(vec![t], 0);
+        }
+        s.toast(format!(
+            "已替换为 {} — {}（{}），下次播放原曲自动使用",
+            it.name,
+            it.singer,
+            crate::source::label(&source)
+        ));
+    };
+
+    // 试听一行候选：走主播放器（同一时刻只有一路音频）。当前正是该候选时切换
+    // 暂停/继续；否则用它替换下方正在播放的曲目并立刻播放。
+    let toggle_preview = move |it: OnlineItem| {
+        let source = it.source.trim().to_string();
+        let oid = it.id.trim().to_string();
+        if source.is_empty() || oid.is_empty() {
+            s.toast("这条结果缺少音源信息，换一条试试");
+            return;
+        }
+        if let Some(cur_t) = s.current() {
+            if cur_t.online_source.trim() == source && cur_t.online_id.trim() == oid {
+                crate::player::toggle(s);
+                return;
+            }
+        }
+        let dur = if it.duration > 0 {
+            it.duration
+        } else {
+            it.duration_s.round() as i64
+        };
+        let t = Track {
+            id: format!("online:{source}:{oid}"),
+            path: String::new(),
+            title: it.name.clone(),
+            artist: it.singer.clone(),
+            album: it.album.clone(),
+            duration: dur,
+            format: it.ext.trim().trim_start_matches('.').to_string(),
+            online_source: source.clone(),
+            online_id: oid,
+            online_cover: it.cover.clone(),
+            ..Default::default()
+        };
+        sim_suppress.set(true);
+        if !s.replace_current(t.clone()) {
+            s.play_list(vec![t], 0);
+        }
+    };
+
+    view! {
+        // 沿用 `.wb-m-now` 前缀让 wb-misc.css 里的弹窗样式继续命中；
+        // 外壳本身 `display:contents`（app.css），不参与 `.ty-shell` 的网格布局。
+        <div class="wb-m-now wb-swap-host">
                     <Show when=move || sim_open.get()>
                         <div
                             class="wb-ls-mask"
@@ -1647,7 +2009,7 @@ pub fn NowPage() -> impl IntoView {
                                             <button
                                                 type="button"
                                                 class="wb-sim-pg-btn"
-                                                disabled=move || (sim_cur_page() >= sim_total())
+                                                disabled=move || sim_cur_page() >= sim_total()
                                                 on:click=move |_| {
                                                     let total =
                                                         sim_total_pages(sim_items.get_untracked().len());
@@ -1664,8 +2026,6 @@ pub fn NowPage() -> impl IntoView {
                             </div>
                         </div>
                     </Show>
-                </div>
-            </Show>
         </div>
     }
 }

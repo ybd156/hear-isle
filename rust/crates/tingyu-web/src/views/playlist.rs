@@ -17,10 +17,6 @@ use crate::state::store;
 use crate::util::{fmt_dur, img_src};
 use crate::views::Empty;
 
-/// 每页条数：服务端一个歌单可能有几百首（实测 491 首那个），
-/// 一次性 `<TrackTable>` 全渲染会卡住主线程，所以详情页也走分页。
-const PER: usize = 100;
-
 thread_local! {
     /// 歌单详情缓存：key = 歌单 id，value = (s.reload 代次, 详情)。
     /// 离开再回到歌单页（组件重挂）且代次未变时直接用缓存，不再无条件重拉；
@@ -36,12 +32,19 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
     let loading = RwSignal::new(true);
     let tracks = RwSignal::new(Vec::new());
     let page = RwSignal::new(1usize);
+    // 每页条数：默认 30，可在 10/30/50 之间切换；服务端一个歌单可能有几百首，
+    // 一次性 `<TrackTable>` 全渲染会卡住主线程，所以详情页只渲染当前页。
+    let per = RwSignal::new(crate::prefs::page_size().max(1));
     let id_sv = StoredValue::new(id.clone());
     let id_play = StoredValue::new(id.clone());
     let id_ren = StoredValue::new(id.clone());
     let id_del = StoredValue::new(id.clone());
     let id_pl = StoredValue::new(id.clone());
     let id_share = StoredValue::new(id.clone());
+    // 「全部下载」：是否正在提交 / 已处理条数 / 本次总条数（进度直接写在按钮文案上）。
+    let dl_busy = RwSignal::new(false);
+    let dl_done = RwSignal::new(0usize);
+    let dl_total = RwSignal::new(0usize);
 
     Effect::new(move |_| {
         let gen = s.reload.get();
@@ -89,13 +92,14 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
     };
     // 元数据行：曲目数 ·（超过一页时注明每页条数）· 总时长。
     let meta = move || {
+        let per_now = per.get().max(1);
         detail
             .get()
             .map(|d| {
                 let n = d.tracks.len();
                 let dur: f64 = d.tracks.iter().map(|t| t.duration.max(0) as f64).sum();
-                if n > PER {
-                    format!("{n} 首 · 每页 {PER} 首 · {}", fmt_dur(dur))
+                if n > per_now {
+                    format!("{n} 首 · 每页 {per_now} 首 · {}", fmt_dur(dur))
                 } else {
                     format!("{n} 首 · {}", fmt_dur(dur))
                 }
@@ -137,18 +141,36 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
         }
     });
     let total = Signal::derive(move || tracks.get().len());
+    // 在线曲目数 = 虚拟曲目（有在线源、尚无本地文件）且带在线 id 的条数。
+    // 歌单里没有在线曲目时整个「全部下载」按钮都不出现。
+    let online_count = Signal::derive(move || {
+        tracks
+            .get()
+            .iter()
+            .filter(|t| t.is_virtual() && !t.online_id.trim().is_empty())
+            .count()
+    });
+    let dl_label = move || {
+        if dl_busy.get() {
+            format!("加入中 {}/{}", dl_done.get(), dl_total.get())
+        } else {
+            "全部下载".to_string()
+        }
+    };
     // `TrackTable` 收的是 `RwSignal<Vec<Track>>`，所以这里用信号 + Effect 切片，
     // 而不是派生一个 `Signal`（类型对不上）。
     let shown = RwSignal::new(Vec::new());
     Effect::new(move |_| {
         let all = tracks.get();
-        let start = (page.get().max(1) - 1) * PER;
-        shown.set(all.into_iter().skip(start).take(PER).collect::<Vec<_>>());
+        let ps = per.get().max(1);
+        let start = (page.get().max(1) - 1) * ps;
+        shown.set(all.into_iter().skip(start).take(ps).collect::<Vec<_>>());
     });
     // 换歌单 / 重新加载后曲目变少时，页码可能超出范围，回到第一页。
     Effect::new(move |_| {
         let n = tracks.get().len();
-        let max = ((n + PER - 1) / PER).max(1);
+        let ps = per.get().max(1);
+        let max = ((n + ps - 1) / ps).max(1);
         if page.get_untracked() > max {
             page.set(max);
         }
@@ -203,6 +225,236 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
                                 <Icon name="i-play" />
                                 "播放"
                             </button>
+                            <Show when=move || { online_count.get() > 0 } fallback=|| ()>
+                                <button
+                                    class="ty-btn ghost wb-l-dlall"
+                                    disabled=move || dl_busy.get()
+                                    title=move || {
+                                        format!(
+                                            "把歌单里的 {} 首在线曲目加入下载队列（跳过本地曲目和已下载/下载中的曲目）",
+                                            online_count.get(),
+                                        )
+                                    }
+                                    on:click=move |_| {
+                                        if dl_busy.get_untracked() {
+                                            return;
+                                        }
+                                        let all = tracks.get_untracked();
+                                        if all.is_empty() {
+                                            s.toast("这个歌单还是空的");
+                                            return;
+                                        }
+                                        // 只挑虚拟曲目（在线源 + 无本地文件）：本地曲目（含已下载
+                                        // 回填了 online_source 的本地曲目，path 非空）一律跳过。
+                                        let mut seen = std::collections::HashSet::<String>::new();
+                                        let mut candidates: Vec<(String, crate::api::OnlineItem)> =
+                                            Vec::new();
+                                        let mut local_skipped = 0usize;
+                                        for t in &all {
+                                            let oid = t.online_id.trim();
+                                            if !t.is_virtual() || oid.is_empty() {
+                                                local_skipped += 1;
+                                                continue;
+                                            }
+                                            let src = t.online_source.trim().to_ascii_lowercase();
+                                            // 同一首歌在歌单里重复出现只排一次。
+                                            if !seen.insert(format!("{src}:{oid}")) {
+                                                continue;
+                                            }
+                                            candidates.push((
+                                                format!("{src}:{oid}"),
+                                                crate::api::OnlineItem {
+                                                    source: t.online_source.clone(),
+                                                    id: oid.to_string(),
+                                                    name: t.title.clone(),
+                                                    singer: t.artist.clone(),
+                                                    album: t.album.clone(),
+                                                    cover: t.online_cover.clone(),
+                                                    duration: t.duration.max(0),
+                                                    ..Default::default()
+                                                },
+                                            ));
+                                        }
+                                        if candidates.is_empty() {
+                                            s.toast("这个歌单里没有需要下载的在线曲目");
+                                            return;
+                                        }
+                                        dl_busy.set(true);
+                                        dl_done.set(0);
+                                        dl_total.set(candidates.len());
+                                        spawn_local(async move {
+                                            // 已下载成功 / 仍在队列里的曲目跳过（下载记录的 id 就是
+                                            // 在线音源 id；失败记录不算已下载，允许重新排队）。
+                                            let (done_keys, active_keys) =
+                                                match crate::api::downloads(5000).await {
+                                                    Ok(v) => {
+                                                        let done = v
+                                                            .items
+                                                            .iter()
+                                                            .filter(|d| d.ok)
+                                                            .map(|d| {
+                                                                format!(
+                                                                    "{}:{}",
+                                                                    d.source.trim().to_ascii_lowercase(),
+                                                                    d.id.trim(),
+                                                                )
+                                                            })
+                                                            .collect::<std::collections::HashSet<_>>();
+                                                        let active = v
+                                                            .tasks
+                                                            .iter()
+                                                            .filter_map(|t| {
+                                                                let st = t
+                                                                    .get("status")
+                                                                    .or_else(|| t.get("state"))
+                                                                    .and_then(|x| x.as_str())
+                                                                    .unwrap_or("");
+                                                                if matches!(
+                                                                    st,
+                                                                    "done" | "failed" | "cancelled"
+                                                                ) {
+                                                                    return None;
+                                                                }
+                                                                let src = t
+                                                                    .get("source")
+                                                                    .and_then(|x| x.as_str())
+                                                                    .unwrap_or("")
+                                                                    .trim()
+                                                                    .to_ascii_lowercase();
+                                                                let guid = t
+                                                                    .get("guid")
+                                                                    .and_then(|x| x.as_str())
+                                                                    .unwrap_or("")
+                                                                    .trim()
+                                                                    .to_string();
+                                                                if guid.is_empty() {
+                                                                    return None;
+                                                                }
+                                                                Some(format!("{src}:{guid}"))
+                                                            })
+                                                            .collect::<std::collections::HashSet<_>>();
+                                                        (done, active)
+                                                    }
+                                                    // 列表拿不到时退化为不跳过，别让「全部下载」卡死。
+                                                    Err(_) => (
+                                                        std::collections::HashSet::new(),
+                                                        std::collections::HashSet::new(),
+                                                    ),
+                                                };
+                                            let already_skipped = candidates
+                                                .iter()
+                                                .filter(|(k, _)| {
+                                                    done_keys.contains(k) || active_keys.contains(k)
+                                                })
+                                                .count();
+                                            let todo: Vec<crate::api::OnlineItem> = candidates
+                                                .into_iter()
+                                                .filter(|(k, _)| {
+                                                    !done_keys.contains(k) && !active_keys.contains(k)
+                                                })
+                                                .map(|(_, it)| it)
+                                                .collect();
+                                            if todo.is_empty() {
+                                                dl_busy.set(false);
+                                                s.toast(format!(
+                                                    "歌单里的在线曲目都已下载或在下载队列中（已跳过 {already_skipped} 首）"
+                                                ));
+                                                return;
+                                            }
+                                            let total = todo.len();
+                                            dl_total.set(total);
+                                            dl_done.set(0);
+                                            let st = s.settings.get_untracked();
+                                            let fmt = st.prefer_format;
+                                            let src_pref = st.prefer_source;
+                                            // 音质档位与试听 / 在线歌单页 / 换源面板同口径：
+                                            // 取设置里的「试听音质」preview_quality。
+                                            let quality = st.preview_quality.trim().to_string();
+                                            let mut queued = 0usize;
+                                            let mut failed = 0usize;
+                                            let mut last_err = String::new();
+                                            let mut processed = 0usize;
+                                            // 服务端单次最多收 200 首；这里 50 首一片，进度更新更细。
+                                            for chunk in todo.chunks(50) {
+                                                match crate::api::online_download_batch(
+                                                    chunk, &fmt, &quality, &src_pref,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(v) => {
+                                                        let q = v
+                                                            .get("queued")
+                                                            .and_then(|x| x.as_u64())
+                                                            .unwrap_or(0)
+                                                            as usize;
+                                                        let fails = v
+                                                            .get("failed")
+                                                            .and_then(|x| x.as_array());
+                                                        let f = fails.map(|a| a.len()).unwrap_or(0);
+                                                        queued += q;
+                                                        failed += f;
+                                                        if f > 0 && last_err.is_empty() {
+                                                            last_err = fails
+                                                                .and_then(|a| a.first())
+                                                                .and_then(|x| {
+                                                                    x.get("error")
+                                                                        .or_else(|| x.get("name"))
+                                                                })
+                                                                .and_then(|x| x.as_str())
+                                                                .unwrap_or("")
+                                                                .to_string();
+                                                        }
+                                                    }
+                                                    Err(e) => {
+                                                        failed += chunk.len();
+                                                        if last_err.is_empty() {
+                                                            last_err = e;
+                                                        }
+                                                    }
+                                                }
+                                                processed += chunk.len();
+                                                dl_done.set(processed.min(total));
+                                            }
+                                            dl_busy.set(false);
+                                            // 队列已开始跑：bump 一次让侧栏/曲库/下载页立刻反映
+                                            // 新任务；收尾与入库由 app.rs 的队列监听自动刷新。
+                                            s.reload.update(|n| *n += 1);
+                                            let mut parts: Vec<String> = Vec::new();
+                                            if queued > 0 {
+                                                parts.push(format!("已加入下载队列 {queued} 首"));
+                                            }
+                                            if failed > 0 {
+                                                parts.push(if last_err.is_empty() {
+                                                    format!("{failed} 首加入失败")
+                                                } else {
+                                                    format!("{failed} 首加入失败：{last_err}")
+                                                });
+                                            }
+                                            if already_skipped > 0 {
+                                                parts.push(format!(
+                                                    "跳过已下载/下载中 {already_skipped} 首"
+                                                ));
+                                            }
+                                            if local_skipped > 0 {
+                                                parts.push(format!(
+                                                    "跳过本地曲目 {local_skipped} 首"
+                                                ));
+                                            }
+                                            let msg = parts.join("，");
+                                            if queued == 0 && failed > 0 {
+                                                crate::state::toast_err(&format!(
+                                                    "加入下载失败：{msg}"
+                                                ));
+                                            } else {
+                                                s.toast(msg);
+                                            }
+                                        });
+                                    }
+                                >
+                                    <Icon name="i-download" />
+                                    {dl_label}
+                                </button>
+                            </Show>
                             <button
                                 class="ty-btn ghost"
                                 on:click=move |_| {
@@ -322,7 +574,7 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
                         removable=true
                         remove_label="移出"
                     />
-                    <Pager page=page total=total per=PER />
+                    <Pager page=page total=total per=per />
                 </Show>
             </Show>
         </div>

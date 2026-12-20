@@ -1041,7 +1041,7 @@ pub struct OnlineError {
     pub error: String,
 }
 
-/// 只读评论区的一条评论（网易云）。
+/// 只读评论区的一条评论（网易云 / 酷我 / 酷狗 / QQ 音乐）。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct OnlineComment {
@@ -1050,6 +1050,8 @@ pub struct OnlineComment {
     pub content: String,
     pub liked: i64,
     pub time: i64,
+    /// 评论者用户 id（源站没给时为空串）。
+    pub uid: String,
 }
 
 /// `/api/online/comments` 的响应体。
@@ -1098,6 +1100,12 @@ pub struct OnlinePlaylist {
     pub items: Vec<OnlineItem>,
     /// `/api/online/playlist/search` 的命中歌单列表（普通歌单接口不带这个键）。
     pub playlists: Vec<OnlineItem>,
+    /// 创建者昵称（源站有则给，没有为空串）。
+    pub creator_nickname: String,
+    /// 创建者头像（源站有则给，没有为空串；绝不回退成歌单封面）。
+    pub creator_avatar: String,
+    /// 创建者用户 id（源站有则给，没有为空串）。
+    pub creator_id: String,
 }
 
 impl OnlinePlaylist {
@@ -1183,6 +1191,12 @@ pub struct OnlinePlaylistTracksPage {
     pub offset: i64,
     #[serde(rename = "has_more")]
     pub has_more: bool,
+    /// 创建者昵称（源站有则给，没有为空串）。
+    pub creator_nickname: String,
+    /// 创建者头像（源站有则给，没有为空串；绝不回退成歌单封面）。
+    pub creator_avatar: String,
+    /// 创建者用户 id（源站有则给，没有为空串）。
+    pub creator_id: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

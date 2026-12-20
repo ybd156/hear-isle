@@ -42,12 +42,12 @@ pub fn set_ly_font(px: i32) {
 pub fn page_size() -> usize {
     ls_get(K_PAGE_SIZE)
         .and_then(|v| v.parse::<usize>().ok())
-        .filter(|v| [20, 30, 50, 100].contains(v))
+        .filter(|v| [10, 20, 30, 50, 100].contains(v))
         .unwrap_or(30)
 }
 
 pub fn set_page_size(n: usize) {
-    let v = if [20, 30, 50, 100].contains(&n) { n } else { 30 };
+    let v = if [10, 20, 30, 50, 100].contains(&n) { n } else { 30 };
     ls_set(K_PAGE_SIZE, &v.to_string());
 }
 

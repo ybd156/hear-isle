@@ -1219,11 +1219,14 @@ impl Resolver {
             .lyric)
     }
 
-    /// 只读评论（目前仅网易云）：返回 `(items, has_more)`。
+    /// 只读评论：返回 `(items, has_more)`。
     ///
-    /// - `source` 归一后是 `wy`/`netease` 且 `id` 非空：直接按该网易云歌曲 id 取；
-    /// - 其它源，或 `id` 为空：先用现有搜索（限定并优先网易云源）按 `name + singer`
-    ///   找到第一首匹配歌曲的 id，再按该 id 取评论；
+    /// - 有源内歌曲 id 且源支持评论（网易云 `wy`/`netease`、QQ 音乐 `tx`/`qq`、
+    ///   酷我 `kw`/`kuwo`、酷狗 `kg`/`kugou`）：统一走
+    ///   `tingyu_sources::comments::fetch_comments` 分发到对应平台原生评论接口；
+    /// - 咪咕（`mg`/`migu`）没有公开评论能力：直接返回空且不报错；
+    /// - 其它源，或 `id` 为空：保留既有逻辑——先用搜索（限定并优先网易云源）按
+    ///   `name + singer` 找到第一首匹配歌曲的 id，再按该 id 取网易云评论；
     /// - `limit` 默认 20、上限 50，`offset` 负数按 0。
     pub async fn comments(
         &self,
@@ -1234,22 +1237,41 @@ impl Resolver {
         limit: i64,
         offset: i64,
         budget: &Budget,
-    ) -> OnlineResult<(Vec<tingyu_sources::netease::CommentItem>, bool)> {
+    ) -> OnlineResult<(Vec<tingyu_sources::comments::CommentItem>, bool)> {
         let limit = if limit <= 0 {
-            tingyu_sources::netease::COMMENTS_DEFAULT_LIMIT
+            tingyu_sources::comments::COMMENTS_DEFAULT_LIMIT
         } else {
-            (limit as usize).min(tingyu_sources::netease::COMMENTS_MAX_LIMIT)
+            (limit as usize).min(tingyu_sources::comments::COMMENTS_MAX_LIMIT)
         };
         let offset = offset.max(0) as usize;
 
-        let src = self
-            .registry
-            .get(tingyu_sources::KEY_WY)
-            .ok_or_else(|| OnlineError::not_found("未知在线音源：wy"))?;
-
         let key = source_key(source);
-        let sid = if matches!(key.as_str(), "wy" | "netease") && !id.trim().is_empty() {
-            id.trim().to_string()
+        let id_trim = id.trim();
+
+        // 咪咕等没有公开评论能力的源：返回空结果且不报错。
+        if matches!(key.as_str(), "mg" | "migu") {
+            return Ok((Vec::new(), false));
+        }
+
+        // 网易云 / QQ 音乐 / 酷我 / 酷狗：有源内歌曲 id 时走统一入口分发（best-effort）。
+        if !id_trim.is_empty()
+            && !matches!(
+                tingyu_sources::comments::comment_platform(&key),
+                tingyu_sources::comments::CommentPlatform::Unsupported
+            )
+        {
+            let label = format!("comments:{key}:{id_trim}");
+            let (items, has_more) = within_budget(
+                budget,
+                &label,
+                tingyu_sources::comments::fetch_comments(&self.ctx, &key, id_trim, limit, offset),
+            )
+            .await?;
+            return Ok((items, has_more));
+        }
+
+        let sid = if matches!(key.as_str(), "wy" | "netease") && !id_trim.is_empty() {
+            id_trim.to_string()
         } else {
             let name = name.trim();
             let singer = singer.trim();
@@ -1279,8 +1301,18 @@ impl Resolver {
         };
 
         let label = format!("comments:wy:{sid}");
-        let (items, has_more) =
-            within_budget(budget, &label, src.comments(&self.ctx, &sid, limit, offset)).await?;
+        let (items, has_more) = within_budget(
+            budget,
+            &label,
+            tingyu_sources::comments::fetch_comments(
+                &self.ctx,
+                tingyu_sources::KEY_WY,
+                &sid,
+                limit,
+                offset,
+            ),
+        )
+        .await?;
         Ok((items, has_more))
     }
 }

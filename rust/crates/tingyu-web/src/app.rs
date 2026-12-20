@@ -87,6 +87,111 @@ pub fn App() -> impl IntoView {
         });
     });
 
+    // 下载完成 → 自动刷新侧栏计数与曲库列表（反馈第 13 项）。
+    // 下载入库发生在服务端后台线程，前端没有回调；这里全局盯住下载队列：
+    // 有活动任务（排队 + 下载中 + 被全局暂停挂起）时 2s 探一次 `/api/downloads?limit=1`，
+    // 空闲时 5s 探一次。看到「空闲 → 有活动」或「有活动 → 归零」都 bump `s.reload`；
+    // 归零后再对比 `/api/stats` 的曲目数基线，入库稍晚落地时补一次刷新。
+    // 不依赖用户停留在哪个页面，也不依赖各下载入口是否记得 bump。
+    Effect::new(move |_| {
+        if s.auth.get() != Auth::LoggedIn {
+            return;
+        }
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_cleanup = std::sync::Arc::clone(&stop);
+        on_cleanup(move || {
+            stop_cleanup.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        leptos::task::spawn_local(async move {
+            // 基线：当前曲目数。下载入库后 /api/stats.tracks 会 +1。
+            let mut baseline: Option<i64> = api::stats().await.ok().map(|st| st.tracks);
+            let mut was_active = false;
+            // 队列归零后还要观察几拍（入库比任务结束略晚）。
+            let mut settle_ticks: u8 = 0;
+            let mut idle_ticks: u32 = 0;
+            let mut failures: u32 = 0;
+            loop {
+                let wait = if was_active || settle_ticks > 0 {
+                    2_000
+                } else {
+                    5_000
+                };
+                gloo_timers::future::TimeoutFuture::new(wait).await;
+                if stop.load(std::sync::atomic::Ordering::Relaxed)
+                    || s.auth.get_untracked() != Auth::LoggedIn
+                {
+                    return;
+                }
+                match api::downloads(1).await {
+                    Ok(v) => {
+                        failures = 0;
+                        let c = &v.counts;
+                        let active = c.pending + c.running + c.paused > 0;
+                        if active {
+                            if !was_active {
+                                // 新任务入队：让下载页 / 曲库立即反映（不依赖入口是否 bump）。
+                                s.reload.update(|n| *n += 1);
+                            }
+                            was_active = true;
+                            settle_ticks = 0;
+                            idle_ticks = 0;
+                        } else if was_active {
+                            // 队列刚归零：任务结束 → 刷新侧栏计数与当前列表。
+                            was_active = false;
+                            idle_ticks = 0;
+                            s.reload.update(|n| *n += 1);
+                            let changed = match api::stats().await {
+                                Ok(st) => {
+                                    let ch = baseline.map(|b| b != st.tracks).unwrap_or(true);
+                                    baseline = Some(st.tracks);
+                                    ch
+                                }
+                                Err(_) => false,
+                            };
+                            // 曲目数还没变（入库可能稍晚）：接下来几拍继续对比基线。
+                            settle_ticks = if changed { 0 } else { 6 };
+                        } else if settle_ticks > 0 {
+                            settle_ticks -= 1;
+                            if let Ok(st) = api::stats().await {
+                                let changed = baseline.map(|b| b != st.tracks).unwrap_or(true);
+                                baseline = Some(st.tracks);
+                                if changed {
+                                    settle_ticks = 0;
+                                    s.reload.update(|n| *n += 1);
+                                }
+                            }
+                        } else {
+                            // 空闲：每 2 拍（约 10s）校准一次曲目数基线。若有变化——极快的
+                            // 下载在两拍之间就跑完、其它客户端下载入库、扫描 / 删歌——也顺手
+                            // bump 一次让侧栏与列表保持同步。
+                            idle_ticks = idle_ticks.wrapping_add(1);
+                            if idle_ticks % 2 == 0 {
+                                if let Ok(st) = api::stats().await {
+                                    let changed =
+                                        baseline.map(|b| b != st.tracks).unwrap_or(false);
+                                    baseline = Some(st.tracks);
+                                    if changed {
+                                        s.reload.update(|n| *n += 1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        failures = failures.saturating_add(1);
+                        // 连续失败就放慢到 10s 一拍，别一直打；下一拍自动恢复。
+                        if failures >= 2 {
+                            gloo_timers::future::TimeoutFuture::new(10_000).await;
+                            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    });
+
     // 非管理员手敲管理类 hash（`#/settings`、`#/logs` …）：踢回首页并提示一次。
     // 必须等登录态判定完成（`/api/auth/me` 已给结论）再判，否则管理员深链会在
     // me 返回前被误判成普通用户。
@@ -182,6 +287,7 @@ pub fn App() -> impl IntoView {
             <PlayerBar />
             <LyricsDrawer />
             <QueueDrawer />
+            <views::now::SwapPanel />
             <DialogHost />
         </div>
         </Show>

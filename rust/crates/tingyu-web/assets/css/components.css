@@ -544,6 +544,84 @@ button.tt-play:hover { color: var(--accent); }
 }
 
 
+/* 共享数据表基础：搜索歌单命中表等简单表格；.wb-l-table 为既有类名兼容别名。
+   .tracks 体系（曲库/下载记录）继续使用本文件上方的 .tracks-wrap / .tracks 规则。 */
+.ty-tablewrap,
+.wb-l-tablewrap {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-raised);
+}
+
+.ty-table,
+.wb-l-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 13px;
+}
+
+.ty-table th,
+.wb-l-table th {
+  height: 32px;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--line-strong);
+  background: var(--surface-sunken);
+  color: var(--content-secondary);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.ty-table td,
+.wb-l-table td {
+  height: 36px;
+  padding: 0 10px;
+  border-top: 1px solid var(--line);
+  color: var(--content-secondary);
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ty-table tbody tr:first-child td,
+.wb-l-table tbody tr:first-child td {
+  border-top: 0;
+}
+
+.ty-table tbody tr,
+.wb-l-table tbody tr {
+  transition: background-color var(--dur-1) var(--ease);
+}
+
+.ty-table tbody tr:hover,
+.wb-l-table tbody tr:hover {
+  background: var(--row-hover);
+}
+
+/* 共享小号徽标：来源平台等紧凑标签（在线歌单行内来源等） */
+.ty-badge {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--r-xs);
+  background: var(--accent-wash);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .tag {
   display: inline-block;
   padding: 1px 6px;
@@ -564,15 +642,149 @@ button.tt-play:hover { color: var(--accent); }
 .unplayable .link { text-decoration: line-through; text-decoration-thickness: 1px; }
 
 
-/* 分页 */
-.pager {
+/* 共享分页条（components/pager.rs）：在线搜索/在线歌单/资料库/歌单详情/下载记录统一 */
+.pgbar {
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: var(--sp-3);
-  padding: var(--sp-4) 0 var(--sp-1);
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 2px 2px;
   color: var(--content-secondary);
-  font-size: var(--fs-caption);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.pg-total {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.pg-btns {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.pg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-raised);
+  color: var(--content);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: border-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease),
+    background-color var(--dur-1) var(--ease);
+}
+
+.pg-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.pg-btn.on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.pg-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.pg-btn .ico {
+  width: 14px;
+  height: 14px;
+}
+
+.pg-pos {
+  margin-left: auto;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.pg-size {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.pgbar select.pg-select {
+  height: 28px;
+  min-width: 0;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-raised);
+  color: var(--content);
+  font: inherit;
+  font-size: inherit;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.pgbar select.pg-select:hover {
+  border-color: var(--accent);
+}
+
+.pg-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.pgbar input.pg-input {
+  width: 52px;
+  height: 28px;
+  min-width: 0;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-raised);
+  color: var(--content);
+  font: inherit;
+  font-size: inherit;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.pgbar input.pg-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+@media (max-width: 560px) {
+  .pgbar {
+    gap: 6px 8px;
+  }
+
+  .pg-pos {
+    margin-left: 0;
+  }
+
+  .pg-btn.pg-nav span {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pg-btn {
+    transition: none;
+  }
 }
 
 .more-row {
