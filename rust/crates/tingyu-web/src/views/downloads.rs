@@ -395,7 +395,7 @@ pub fn Downloads() -> impl IntoView {
                     <tbody>{rows}</tbody>
                 </table>
             </div>
-            <div class="wb-dl-foot" class:hidden=move || pages() < 2>
+            <div class="wb-dl-foot" class:hidden=move || { pages() < 2 }>
                 <Pager page=page total=Signal::derive(move || items.get().len()) per=rec_per />
             </div>
         }

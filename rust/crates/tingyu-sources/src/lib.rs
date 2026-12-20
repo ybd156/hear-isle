@@ -32,6 +32,7 @@ pub mod migu;
 pub mod netease;
 pub mod playlist;
 pub mod probe;
+pub mod qs;
 pub mod quality;
 pub mod resolve;
 pub mod search;
@@ -64,6 +65,7 @@ pub const KEY_KG: &str = "kg";
 pub const KEY_KW: &str = "kw";
 pub const KEY_TX: &str = "tx";
 pub const KEY_MG: &str = "mg";
+pub const KEY_QS: &str = "qs";
 pub const KEY_LOCAL: &str = "local";
 
 /// 歌词 + 可选翻译（`trans` 为空表示该源没有翻译）。
@@ -74,7 +76,7 @@ pub struct LyricText {
 }
 
 /// 真正实现了的源。
-pub const SUPPORTED_KEYS: &[&str] = &[KEY_WY, KEY_KG, KEY_KW, KEY_MG];
+pub const SUPPORTED_KEYS: &[&str] = &[KEY_WY, KEY_KG, KEY_KW, KEY_MG, KEY_QS];
 
 /// 默认搜索白名单（`ENABLE_KUGOU=0` 时去掉酷狗）。
 pub const DEFAULT_KEYS: &[&str] = &[KEY_WY, KEY_KW, KEY_KG];
@@ -639,6 +641,15 @@ pub const ALIASES: &[(&str, &str)] = &[
     ("migu", KEY_MG),
     ("咪咕", KEY_MG),
     ("musicmigucn", KEY_MG),
+    // 汽水音乐（抖音车机协议直连）
+    ("qs", KEY_QS),
+    ("qishui", KEY_QS),
+    ("soda", KEY_QS),
+    ("sodamusic", KEY_QS),
+    ("douyin", KEY_QS),
+    ("抖音", KEY_QS),
+    ("汽水", KEY_QS),
+    ("汽水音乐", KEY_QS),
     // 本地
     ("local", KEY_LOCAL),
     ("file", KEY_LOCAL),
@@ -706,6 +717,7 @@ pub fn key_label(key: &str) -> &'static str {
         KEY_KW => "酷我",
         KEY_TX => "QQ音乐",
         KEY_MG => "咪咕",
+        KEY_QS => "汽水音乐",
         KEY_LOCAL => "本地",
         _ => "第三方",
     }
@@ -733,6 +745,7 @@ pub fn alias_of(raw: &str) -> String {
         Some(KEY_KW) => "kuwo".to_string(),
         Some(KEY_TX) => "qq".to_string(),
         Some(KEY_MG) => "migu".to_string(),
+        Some(KEY_QS) => "soda".to_string(),
         Some(other) => other.to_string(),
         None => raw.trim().to_string(),
     }
@@ -1119,6 +1132,7 @@ impl Registry {
             Arc::new(netease::Netease::with_policy(mode, url, allow(KEY_WY))),
             Arc::new(kuwo::Kuwo::with_policy(mode, url, allow(KEY_KW))),
             Arc::new(migu::Migu::with_policy(mode, url, allow(KEY_MG))),
+            Arc::new(qs::Qishui::with_policy(mode, url, allow(KEY_QS))),
         ];
         if ctx.cfg.enable_kugou {
             sources.push(Arc::new(kugou::Kugou::with_policy(
@@ -1289,6 +1303,11 @@ mod tests {
         assert_eq!(normalize_source("KugouMusicClient"), Some(KEY_KG));
         assert_eq!(normalize_source("qq"), Some(KEY_TX));
         assert_eq!(normalize_source("migu"), Some(KEY_MG));
+        for raw in ["qs", "QS", "qishui", "soda", "SodaMusic", "汽水", "汽水音乐"] {
+            assert_eq!(normalize_source(raw), Some(KEY_QS), "{raw}");
+        }
+        assert_eq!(alias_of("qs"), "soda");
+        assert_eq!(key_label(KEY_QS), "汽水音乐");
         assert_eq!(normalize_source("local"), Some(KEY_LOCAL));
         assert_eq!(normalize_source("nope"), None);
         assert_eq!(normalize_source(""), None);

@@ -279,6 +279,8 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
             let d = a2.duration();
             if d.is_finite() && d > 0.0 {
                 s.dur.set(d);
+                // 时长变化会改变自动缩放（歌词轴 end / duration），立刻重算当前行。
+                crate::lyrics::tick(s);
             }
         });
     }
@@ -289,14 +291,15 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
             if !is_active(&a2) {
                 return;
             }
-            let Some((id, pos)) = RESTORE_SEEK.with(|c| c.borrow_mut().take()) else {
-                return;
-            };
-            let same = s.current().map(|t| t.id == id).unwrap_or(false);
-            if same {
-                let _ = a2.set_current_time(pos);
-                s.pos.set(pos);
+            if let Some((id, pos)) = RESTORE_SEEK.with(|c| c.borrow_mut().take()) {
+                let same = s.current().map(|t| t.id == id).unwrap_or(false);
+                if same {
+                    let _ = a2.set_current_time(pos);
+                    s.pos.set(pos);
+                }
             }
+            // 元数据到达后 duration 才是真实的；恢复进度后也要按新位置重算歌词。
+            crate::lyrics::tick(s);
         });
     }
     {
@@ -317,6 +320,13 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
             }
             s.playing.set(false);
             stop_lyric_raf();
+            // 暂停瞬间补记一次真实播放位置：timeupdate 约 4Hz，最后一次可能滞后 250ms，
+            // 不补的话暂停时歌词高亮会停在上一行、恢复播放时也会跳一下。
+            let t = a2.current_time();
+            if t.is_finite() && t >= 0.0 {
+                s.pos.set(t);
+            }
+            crate::lyrics::tick(s);
             // 加载中用户暂停：停掉「加载中…」。另外 load() 换源时浏览器可能补发
             // 旧曲的 pause，此时新曲已经调用 play()（paused=false），不能误清新曲的 loading。
             if a2.paused() {
@@ -344,6 +354,21 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
                 return;
             }
             s.end_loading();
+        });
+    }
+    {
+        // 拖动进度条 / 点歌词跳转后，浏览器异步完成 seek；以 seeked 的实际位置为准，
+        // 避免拖动过程中旧的 timeupdate 把歌词高亮留在旧位置。
+        let a2 = a.clone();
+        on(a, "seeked", move || {
+            if !is_active(&a2) {
+                return;
+            }
+            let t = a2.current_time();
+            if t.is_finite() && t >= 0.0 {
+                s.pos.set(t);
+            }
+            crate::lyrics::tick(s);
         });
     }
     {

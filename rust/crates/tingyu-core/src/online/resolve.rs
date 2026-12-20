@@ -1332,6 +1332,7 @@ fn source_label(key: &str) -> &'static str {
         "kg" | "kugou" => "酷狗",
         "tx" | "qq" | "tencent" => "QQ 音乐",
         "mg" | "migu" => "咪咕",
+        "qs" | "soda" => "汽水音乐",
         _ => "其它源",
     }
 }

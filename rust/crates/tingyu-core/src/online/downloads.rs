@@ -827,7 +827,7 @@ impl Queue {
             }
 
             // 排队期间被取消（或已终止）就别干了
-            let (cancel, req, part, final_path) = {
+            let (cancel, req, part, mut final_path) = {
                 let inner = match self.inner.lock() {
                     Ok(v) => v,
                     Err(e) => e.into_inner(),
@@ -920,6 +920,9 @@ impl Queue {
                     // 改名落位
                     match tokio::fs::rename(&part, &final_path).await {
                         Ok(()) => {
+                            // 收尾：纠正与内容不符的扩展名 + 把平台给的歌名/歌手/专辑
+                            // 补进文件标签（只补文件里缺的字段），失败不影响下载结果。
+                            final_path = postprocess_download(&req, &final_path);
                             self.update(&id, |s| {
                                 s.bytes_done = outcome.bytes;
                                 s.bytes_total = outcome.total.max(outcome.bytes);
@@ -1063,6 +1066,91 @@ fn now_millis() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// 下载完成后的收尾（同步、尽力而为）：
+/// 1. 按文件头魔数纠正扩展名 —— 源站/CDN 经常把 flac/ogg 标成 `.mp3`，只信 URL
+///    扩展名会让扫描器按错格式解析、时长/码率/采样率全成 0（列表显示 0:00 和空白）；
+/// 2. 把平台给的歌名/歌手/专辑补进文件标签，只补文件里缺的字段，已有标签不覆盖。
+/// 任何一步出错都只记日志，不影响下载成功落盘。
+fn postprocess_download(req: &DownloadRequest, final_path: &Path) -> PathBuf {
+    let mut path = final_path.to_path_buf();
+
+    // ── 1. 扩展名对齐真实格式 ────────────────────────────────────────────
+    if let Some(actual) = crate::meta::sniff_format(&path) {
+        let want = match actual {
+            "aac" => "m4a",
+            other => other,
+        };
+        let cur_ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if cur_ext != want {
+            let corrected = path.with_extension(want);
+            let target = if corrected.exists() {
+                let dir = path.parent().unwrap_or_else(|| Path::new("."));
+                let stem = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "track".to_string());
+                unique_path(dir, &stem, want, &BTreeSet::new())
+            } else {
+                corrected
+            };
+            match std::fs::rename(&path, &target) {
+                Ok(()) => {
+                    tracing::debug!(
+                        "[download] 扩展名按真实格式纠正：{} → {}",
+                        path.display(),
+                        target.display()
+                    );
+                    path = target;
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        "[download] 扩展名纠正改名为 {} 失败，保持原名：{e}",
+                        target.display()
+                    );
+                }
+            }
+        }
+    }
+
+    // ── 2. 补标签（只补缺的字段）────────────────────────────────────────
+    if crate::media::tags_write::is_writable(&path) {
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let parsed = crate::meta::parse_audio(&path, &ext).ok();
+        let (title, artist, album) = match &parsed {
+            Some(m) => (
+                if m.title.trim().is_empty() { req.name.clone() } else { String::new() },
+                if m.artist.trim().is_empty() { req.singer.clone() } else { String::new() },
+                if m.album.trim().is_empty() { req.album.clone() } else { String::new() },
+            ),
+            None => (req.name.clone(), req.singer.clone(), req.album.clone()),
+        };
+        let values = crate::media::tags_write::TagValues {
+            title: title.trim().to_string(),
+            artist: artist.trim().to_string(),
+            album: album.trim().to_string(),
+            ..Default::default()
+        };
+        if !values.is_empty() {
+            let r = crate::media::tags_write::write_tags(&path, &values);
+            if !r.ok {
+                tracing::debug!(
+                    "[download] 补标签失败（不影响播放）：{} ({})",
+                    path.display(),
+                    r.error
+                );
+            }
+        }
+    }
+
+    path
 }
 
 #[cfg(test)]
@@ -1699,6 +1787,83 @@ mod tests {
             got as f64 / 1024.0 / took.as_secs_f64()
         );
         assert!(got >= total, "限速下载字节数应不少于基准文件");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn post_tmp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tingyu-dl-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 回归：源站把 flac 标成 .mp3 下载下来，收尾要按内容纠正扩展名并补标签，
+    /// 这样扫库解析出的时长/码率/采样率/格式才完整。
+    #[test]
+    fn postprocess_fixes_mislabeled_ext_and_fills_missing_tags() {
+        let dir = post_tmp("post-mislabeled");
+        let path = dir.join("晴天.mp3");
+        std::fs::write(&path, include_bytes!("../media/testdata/tone.flac")).unwrap();
+
+        let mut req = DownloadRequest::new(
+            "netease",
+            "1",
+            "晴天",
+            "周杰伦",
+            "https://example.test/a.mp3",
+        );
+        req.album = "叶惠美".to_string();
+        let out = postprocess_download(&req, &path);
+
+        assert_eq!(
+            out.extension().and_then(|e| e.to_str()),
+            Some("flac"),
+            "扩展名应按真实内容纠正"
+        );
+        assert!(!path.exists(), "旧 .mp3 路径应已改名");
+        let m = crate::meta::parse_audio(&out, "flac").unwrap();
+        assert_eq!(m.format, "flac");
+        assert!(m.sample_rate > 0);
+        assert!(m.bitrate > 0);
+        assert_eq!(m.title, "晴天", "缺的标题应补进标签");
+        assert_eq!(m.artist, "周杰伦");
+        assert_eq!(m.album, "叶惠美");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 文件里已有标签时只补缺的字段，不覆盖原有标题/歌手/专辑。
+    #[test]
+    fn postprocess_keeps_existing_tags() {
+        let dir = post_tmp("post-keep");
+        let path = dir.join("song.flac");
+        std::fs::write(&path, include_bytes!("../media/testdata/tone.flac")).unwrap();
+        let w = crate::media::tags_write::write_tags(
+            &path,
+            &crate::media::tags_write::TagValues {
+                title: "原曲名".into(),
+                artist: "原唱".into(),
+                album: "原专辑".into(),
+                ..Default::default()
+            },
+        );
+        assert!(w.ok, "预置标签失败：{}", w.error);
+
+        let mut req = DownloadRequest::new("netease", "2", "平台名", "平台歌手", "https://example.test/b");
+        req.album = "平台专辑".to_string();
+        let out = postprocess_download(&req, &path);
+
+        let m = crate::meta::parse_audio(&out, "flac").unwrap();
+        assert_eq!(m.title, "原曲名");
+        assert_eq!(m.artist, "原唱");
+        assert_eq!(m.album, "原专辑");
+        assert!(m.sample_rate > 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

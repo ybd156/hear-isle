@@ -41,6 +41,13 @@ pub enum PlayMode {
     Shuffle,
 }
 
+/// 全屏播放页右侧栏的两个标签：评论 / 播放列表。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NowSideTab {
+    Comments,
+    Queue,
+}
+
 /// 登录态三态（t160）。
 ///
 /// 以前只有 `user: Option<String>` 一个信号：`None` 既表示「还没判定」也表示
@@ -179,7 +186,10 @@ pub struct Store {
     pub toast: RwSignal<Option<String>>,
     pub sidebar: RwSignal<bool>,
     pub lyrics_open: RwSignal<bool>,
-    pub queue_open: RwSignal<bool>,
+    /// 全屏播放页右侧栏当前标签（评论 / 播放列表）。
+    pub now_side_tab: RwSignal<NowSideTab>,
+    /// 全屏播放页右侧栏是否展开；窄屏默认收起，避免一进页面就盖住歌词。
+    pub now_side_open: RwSignal<bool>,
     pub lyric_lines: RwSignal<Vec<(f64, String)>>,
     /// 翻译歌词行（双语显示）：与 `lyric_lines` 同时间轴，按时间对齐后渲染在主文下方。
     pub lyric_trans: RwSignal<Vec<(f64, String)>>,
@@ -223,6 +233,11 @@ impl Store {
         let vol = ls_get(VOL_KEY)
             .and_then(|v| v.parse::<f64>().ok())
             .unwrap_or(0.85);
+        let wide = web_sys::window()
+            .and_then(|w| w.inner_width().ok())
+            .and_then(|v| v.as_f64())
+            .map(|w| w > 1100.0)
+            .unwrap_or(true);
         Store {
             user: RwSignal::new(None),
             admin: RwSignal::new(false),
@@ -245,7 +260,8 @@ impl Store {
             toast: RwSignal::new(None),
             sidebar: RwSignal::new(false),
             lyrics_open: RwSignal::new(false),
-            queue_open: RwSignal::new(false),
+            now_side_tab: RwSignal::new(NowSideTab::Comments),
+            now_side_open: RwSignal::new(wide),
             lyric_lines: RwSignal::new(Vec::new()),
             lyric_trans: RwSignal::new(Vec::new()),
             lyric_idx: RwSignal::new(-1),
@@ -401,7 +417,7 @@ impl Store {
     }
 
     /// `Esc` 的关闭顺序：按「最上层优先」逐层收，一次只关一层。
-    /// 对话框 > 输入框 > 歌单选择 > 播放队列抽屉 > 歌词抽屉。
+    /// 对话框 > 输入框 > 歌单选择 > 全屏页右侧栏 > 歌词抽屉。
     /// 返回 true 表示确实关掉了东西（调用方据此 preventDefault）。
     pub fn close_sheet(&self) -> bool {
         if self.confirm.get_untracked().is_some() {
@@ -420,8 +436,10 @@ impl Store {
             self.pl_pick_online.set(None);
             return true;
         }
-        if self.queue_open.get_untracked() {
-            self.queue_open.set(false);
+        if matches!(self.route.get_untracked(), Route::Now)
+            && self.now_side_open.get_untracked()
+        {
+            self.now_side_open.set(false);
             return true;
         }
         if self.lyrics_open.get_untracked() {

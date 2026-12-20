@@ -1153,6 +1153,25 @@
   white-space: nowrap;
 }
 
+/* 可点进用户空间的创建者：去掉链接下划线，悬停时昵称变色加下划线提示可点 */
+.online-pl-page a.oas-plcreator {
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.online-pl-page a.oas-plcreator:hover .oas-plcreator-nick,
+.online-pl-page a.oas-plcreator:focus-visible .oas-plcreator-nick {
+  color: var(--content-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.online-pl-page a.oas-plcreator:focus-visible {
+  outline: 2px solid var(--accent, #7aa2ff);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
 .online-pl-page .oas-plhead-acts {
   display: flex;
   flex-wrap: wrap;

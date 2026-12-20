@@ -9,7 +9,9 @@ use wasm_bindgen::JsCast;
 use crate::api;
 use crate::state::Store;
 
-/// 偏移量存这里；**正值 = 歌词提前**（现场常见「歌词慢半拍」用它救）。
+/// 偏移量存这里；单位是**播放秒（wall-clock of playback）**，**正值 = 歌词提前**
+/// （现场常见「歌词慢半拍」用它救）。无论自动缩放或手动倍率是多少，+0.5 都表示
+/// 歌词相对音频提前 0.5 秒响起。
 pub const OFFSET_KEY: &str = "ty_lyric_offset";
 /// 按曲目保存的歌词偏移：JSON map `{ track_id: 秒 }`。
 /// `ty_user_` 前缀让退出登录 / 换账号时 `clear_user_storage` 一并清掉。
@@ -24,7 +26,7 @@ pub const OFFSET_LIMIT: f64 = 10.0;
 /// 手动歌词速度倍率（按曲目保存）：JSON map `{ track_id: 倍率 }`。
 /// `ty_user_` 前缀让退出登录 / 换账号时 `clear_user_storage` 一并清掉。
 pub const RATE_KEY: &str = "ty_user_lyric_rate_v1";
-/// 全局歌词速度倍率（对所有未单独设置的歌曲生效，存 localStorage）。
+/// 全局歌词速度倍率（对全部歌曲生效，存 localStorage）。
 pub const GLOBAL_RATE_KEY: &str = "ty_lyric_rate_global";
 pub const RATE_CAP: usize = 500;
 pub const RATE_DEFAULT: f64 = 1.0;
@@ -41,7 +43,7 @@ pub const SCALE_TOLERANCE: f64 = 0.08;
 pub const SCALE_MIN_DURATION: f64 = 20.0;
 /// 缩放系数上限：超出说明歌词根本不是这一版（错词），硬缩放只会更离谱。
 pub const SCALE_LIMIT: f64 = 2.5;
-/// 标题倍速标记与实测 `duration/end` 的匹配容差（相对误差 ≤ 10% 才采信）。
+/// 标题倍速标记与实测 `end/duration`（歌词轴/播放轴）的匹配容差（相对误差 ≤ 10% 才采信）。
 pub const SPEED_MATCH_TOLERANCE: f64 = 0.10;
 /// 歌词高亮相对播放头的提前量（秒）。
 ///
@@ -195,6 +197,22 @@ pub fn map_remove_f64(src: &str, key: &str) -> String {
     dump_object(&pairs)
 }
 
+/// 对 `{ key: number }` 里每个有限数值应用 `f`（非法/非数值条目丢弃），保持原有顺序。
+/// 用于「全部」作用域的步进：每首歌已有的按曲目覆盖一起移动，而不是被当前曲目的值覆盖。
+fn map_transform_f64(src: &str, f: impl Fn(f64) -> f64) -> String {
+    let mut pairs = parse_object(src);
+    let mut out: Vec<(String, serde_json::Value)> = Vec::with_capacity(pairs.len());
+    for (k, v) in pairs.drain(..) {
+        let Some(x) = v.as_f64().filter(|x| x.is_finite()) else {
+            continue;
+        };
+        if let Some(n) = serde_json::Number::from_f64(f(x)) {
+            out.push((k, serde_json::Value::Number(n)));
+        }
+    }
+    dump_object(&out)
+}
+
 /// 偏移取值规则（纯函数便于单测）：按曲目存了有限值就用它 clamp，
 /// 否则退回全局默认值（同样 clamp）。
 fn offset_or_default(saved: Option<f64>, default: f64) -> f64 {
@@ -222,9 +240,10 @@ fn round_step(v: f64) -> f64 {
 }
 
 /// 歌词偏移 / 速度的作用范围：
-/// - `Track`：只对当前曲目生效（写入按曲目 map，不动全局默认）；
-/// - `All`：对所有歌曲生效（写入全局 key，并清除当前曲目的按曲目覆盖，
-///   其它没有单独覆盖的曲目在 `offset_for` / `rate_for` 时回退到全局值）。
+/// - `Track`：只改当前曲目的按曲目覆盖，不动全局默认；
+/// - `All`：对全部歌曲施加同一个动作：
+///   - 步进（±0.5s / ±0.01x）：全局值与所有按曲目覆盖一起移动，**保留各曲已有差异**；
+///   - 直接设值 / 归零 / 重置：全局值写为目标值，并清空全部按曲目覆盖，**所有歌曲统一**为目标值。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum LyricScope {
     #[default]
@@ -243,7 +262,7 @@ impl LyricScope {
     pub fn hint(self) -> &'static str {
         match self {
             Self::Track => "只对当前歌曲生效",
-            Self::All => "对所有歌曲生效（保存为全局默认）",
+            Self::All => "对全部歌曲生效（步进保留各曲差异；设值/重置统一生效）",
         }
     }
 }
@@ -254,36 +273,79 @@ pub fn set_offset(s: Store, delta: f64) {
     set_offset_scoped(s, delta, LyricScope::Track);
 }
 
-/// 偏移作用范围的纯状态转移（便于单测）：返回 (新的按曲目 map, 新的全局值)。
+/// 偏移绝对设置的作用域纯状态转移（便于单测）：返回 (新的按曲目 map, 新的全局值)。
 /// - `Track`：只写按曲目 map，全局值保持不变；
-/// - `All`：写全局值并移除当前曲目的按曲目覆盖，其它未覆盖曲目回退到全局值。
-fn offset_scoped_state(
+/// - `All`：全局值写成目标值，并清空全部按曲目覆盖（所有歌曲统一为目标值）。
+fn offset_scoped_set_state(
     map: &str,
     id: &str,
-    v: f64,
+    target: f64,
     scope: LyricScope,
     global: f64,
 ) -> (String, f64) {
-    let v = v.clamp(-OFFSET_LIMIT, OFFSET_LIMIT);
+    let v = round_step(target.clamp(-OFFSET_LIMIT, OFFSET_LIMIT));
     match scope {
         LyricScope::Track => (map_put_f64_capped(map, id, v, OFFSET_CAP), global),
-        LyricScope::All => (map_remove_f64(map, id), v),
+        LyricScope::All => ("{}".to_string(), v),
+    }
+}
+
+/// 偏移步进的作用域纯状态转移（便于单测）：返回 (新的按曲目 map, 新的全局值)。
+/// 步进都是「在各自现有有效值上加 delta」，不做「当前曲目值覆盖全局」：
+/// - `Track`：当前曲目的有效值 + delta，写成按曲目覆盖；全局不变；
+/// - `All`：全局值与所有按曲目覆盖都 + delta（保留各曲之间的差异）。
+fn offset_scoped_state(
+    map: &str,
+    id: &str,
+    delta: f64,
+    scope: LyricScope,
+    global: f64,
+) -> (String, f64) {
+    let norm = |v: f64| round_step(v.clamp(-OFFSET_LIMIT, OFFSET_LIMIT));
+    match scope {
+        LyricScope::Track => {
+            let cur = offset_or_default(map_get_f64(map, id), global);
+            (map_put_f64_capped(map, id, norm(cur + delta), OFFSET_CAP), global)
+        }
+        LyricScope::All => {
+            let g = norm(global + delta);
+            (map_transform_f64(map, |v| norm(v + delta)), g)
+        }
     }
 }
 
 /// 按作用范围调整偏移：
 /// - `Track`：写当前曲目的按曲目覆盖，不改全局 `OFFSET_KEY`；
-/// - `All`：写全局 `OFFSET_KEY` 并清除当前曲目的按曲目覆盖，使所有未覆盖曲目回退到该值。
+/// - `All`：全局值与所有按曲目覆盖一起加减 delta（保留各曲差异）。
 pub fn set_offset_scoped(s: Store, delta: f64, scope: LyricScope) {
-    let v = round_step((s.lyric_offset.get_untracked() + delta).clamp(-OFFSET_LIMIT, OFFSET_LIMIT));
-    s.lyric_offset.set(v);
     let id = s.lyric_for.get_untracked();
     let cur_map = crate::util::ls_get(OFFSET_MAP_KEY).unwrap_or_default();
-    let (map, global) = offset_scoped_state(&cur_map, &id, v, scope, load_offset());
+    let (map, global) = offset_scoped_state(&cur_map, &id, delta, scope, load_offset());
     crate::util::ls_set(OFFSET_MAP_KEY, &map);
-    if scope == LyricScope::All {
+    let global_after = if scope == LyricScope::All {
         crate::util::ls_set(OFFSET_KEY, &format!("{global:.2}"));
-    }
+        global
+    } else {
+        load_offset()
+    };
+    s.lyric_offset.set(offset_or_default(map_get_f64(&map, &id), global_after));
+    s.lyric_idx.set(-2);
+    tick(s);
+}
+
+/// 直接设置偏移（目标值，单位播放秒）：`All` 时全部歌曲统一为目标值。
+pub fn set_offset_to_scoped(s: Store, target: f64, scope: LyricScope) {
+    let id = s.lyric_for.get_untracked();
+    let cur_map = crate::util::ls_get(OFFSET_MAP_KEY).unwrap_or_default();
+    let (map, global) = offset_scoped_set_state(&cur_map, &id, target, scope, load_offset());
+    crate::util::ls_set(OFFSET_MAP_KEY, &map);
+    let global_after = if scope == LyricScope::All {
+        crate::util::ls_set(OFFSET_KEY, &format!("{global:.2}"));
+        global
+    } else {
+        load_offset()
+    };
+    s.lyric_offset.set(offset_or_default(map_get_f64(&map, &id), global_after));
     s.lyric_idx.set(-2);
     tick(s);
 }
@@ -293,18 +355,9 @@ pub fn reset_offset(s: Store) {
     reset_offset_scoped(s, LyricScope::Track);
 }
 
-/// 按作用范围把偏移归零（`All` 同时清当前曲目的按曲目覆盖）。
+/// 按作用范围把偏移归零：`Track` 只归零当前曲目；`All` 清空全部按曲目覆盖并归零全局。
 pub fn reset_offset_scoped(s: Store, scope: LyricScope) {
-    s.lyric_offset.set(0.0);
-    let id = s.lyric_for.get_untracked();
-    let cur_map = crate::util::ls_get(OFFSET_MAP_KEY).unwrap_or_default();
-    let (map, global) = offset_scoped_state(&cur_map, &id, 0.0, scope, load_offset());
-    crate::util::ls_set(OFFSET_MAP_KEY, &map);
-    if scope == LyricScope::All {
-        crate::util::ls_set(OFFSET_KEY, &format!("{global:.2}"));
-    }
-    s.lyric_idx.set(-2);
-    tick(s);
+    set_offset_to_scoped(s, 0.0, scope);
 }
 
 // ------------------------------------------------------------ 歌词速度倍率
@@ -360,7 +413,9 @@ pub fn rate_or_default(saved: Option<f64>, global: f64) -> f64 {
     }
 }
 
-/// 实际生效的时间轴缩放 = 自动缩放（`lyric_scale_for`） × 手动倍率。
+/// 实际生效的时间轴缩放（歌词轴秒 / 播放秒）= 自动缩放（`lyric_scale_for`） × 手动倍率。
+/// 手动倍率是叠加在自动校准之上的修正量（1.00 = 不再额外修正），作用范围为整首
+/// 歌词时间轴（从 0:00 起按比例缩放），不是「调整点之后」生效。
 /// 自动缩放非法时按 1.0 处理；倍率统一走 `encode_rate` 保证范围与精度。
 pub fn effective_scale(auto: f64, rate: f64) -> f64 {
     let auto = if auto.is_finite() && auto > 0.0 {
@@ -371,18 +426,43 @@ pub fn effective_scale(auto: f64, rate: f64) -> f64 {
     auto * encode_rate(rate)
 }
 
-/// 速度作用范围的纯状态转移（便于单测）：返回 (新的按曲目 map, 新的全局值)。
-fn rate_scoped_state(
+/// 倍率绝对设置的作用域纯状态转移（便于单测）：返回 (新的按曲目 map, 新的全局值)。
+/// - `Track`：只写当前曲目的按曲目覆盖，全局不变；
+/// - `All`：全局写成目标值并清空全部按曲目覆盖（所有歌曲统一为目标值）。
+fn rate_scoped_set_state(
     map: &str,
     id: &str,
-    v: f64,
+    target: f64,
     scope: LyricScope,
     global: f64,
 ) -> (String, f64) {
-    let v = encode_rate(v);
+    let v = encode_rate(target);
     match scope {
         LyricScope::Track => (map_put_f64_capped(map, id, v, RATE_CAP), global),
-        LyricScope::All => (map_remove_f64(map, id), v),
+        LyricScope::All => ("{}".to_string(), v),
+    }
+}
+
+/// 倍率步进的作用域纯状态转移（便于单测）：返回 (新的按曲目 map, 新的全局值)。
+/// 步进是「在各自现有有效值上加 delta」，不会把当前曲目的值写成全局默认：
+/// - `Track`：当前曲目有效值 + delta，写成按曲目覆盖；全局不变；
+/// - `All`：全局值与所有按曲目覆盖都 + delta（保留各曲之间的差异）。
+fn rate_scoped_state(
+    map: &str,
+    id: &str,
+    delta: f64,
+    scope: LyricScope,
+    global: f64,
+) -> (String, f64) {
+    match scope {
+        LyricScope::Track => {
+            let cur = rate_or_default(map_get_f64(map, id), global);
+            (map_put_f64_capped(map, id, encode_rate(cur + delta), RATE_CAP), global)
+        }
+        LyricScope::All => {
+            let g = encode_rate(global + delta);
+            (map_transform_f64(map, |v| encode_rate(v + delta)), g)
+        }
     }
 }
 
@@ -394,17 +474,36 @@ pub fn set_rate(s: Store, delta: f64) {
 
 /// 按作用范围调整手动倍率：
 /// - `Track`：写当前曲目的按曲目覆盖，不改全局速度；
-/// - `All`：写全局 `GLOBAL_RATE_KEY` 并清除当前曲目的按曲目覆盖，使所有未覆盖曲目回退到该值。
+/// - `All`：全局值与所有按曲目覆盖一起加减 delta（保留各曲差异）。
 pub fn set_rate_scoped(s: Store, delta: f64, scope: LyricScope) {
-    let v = encode_rate(s.lyric_rate.get_untracked() + delta);
-    s.lyric_rate.set(v);
     let id = s.lyric_for.get_untracked();
     let cur_map = crate::util::ls_get(RATE_KEY).unwrap_or_default();
-    let (map, global) = rate_scoped_state(&cur_map, &id, v, scope, global_rate());
+    let (map, global) = rate_scoped_state(&cur_map, &id, delta, scope, global_rate());
     crate::util::ls_set(RATE_KEY, &map);
-    if scope == LyricScope::All {
+    let global_after = if scope == LyricScope::All {
         set_global_rate(global);
-    }
+        global
+    } else {
+        global_rate()
+    };
+    s.lyric_rate.set(rate_or_default(map_get_f64(&map, &id), global_after));
+    s.lyric_idx.set(-2);
+    tick(s);
+}
+
+/// 直接设置手动倍率（目标值，0.5~2.0）：`All` 时全部歌曲统一为目标倍率。
+pub fn set_rate_to_scoped(s: Store, target: f64, scope: LyricScope) {
+    let id = s.lyric_for.get_untracked();
+    let cur_map = crate::util::ls_get(RATE_KEY).unwrap_or_default();
+    let (map, global) = rate_scoped_set_state(&cur_map, &id, target, scope, global_rate());
+    crate::util::ls_set(RATE_KEY, &map);
+    let global_after = if scope == LyricScope::All {
+        set_global_rate(global);
+        global
+    } else {
+        global_rate()
+    };
+    s.lyric_rate.set(rate_or_default(map_get_f64(&map, &id), global_after));
     s.lyric_idx.set(-2);
     tick(s);
 }
@@ -414,18 +513,9 @@ pub fn reset_rate(s: Store) {
     reset_rate_scoped(s, LyricScope::Track);
 }
 
-/// 按作用范围把倍率重置为 1.00x（`All` 同时清当前曲目的按曲目覆盖）。
+/// 按作用范围把倍率重置为 1.00x：`Track` 只重置当前曲目；`All` 清空全部覆盖并重置全局。
 pub fn reset_rate_scoped(s: Store, scope: LyricScope) {
-    s.lyric_rate.set(RATE_DEFAULT);
-    let id = s.lyric_for.get_untracked();
-    let cur_map = crate::util::ls_get(RATE_KEY).unwrap_or_default();
-    let (map, global) = rate_scoped_state(&cur_map, &id, RATE_DEFAULT, scope, global_rate());
-    crate::util::ls_set(RATE_KEY, &map);
-    if scope == LyricScope::All {
-        set_global_rate(global);
-    }
-    s.lyric_idx.set(-2);
-    tick(s);
+    set_rate_to_scoped(s, RATE_DEFAULT, scope);
 }
 
 /// 歌词时间轴跨度（最后一条有效时间戳，秒）。
@@ -503,7 +593,7 @@ fn find_text_speed(lower: &str) -> Option<(usize, f64)> {
     best
 }
 
-/// 从标题（可拼上歌手/专辑）解析倍速标记，返回「歌词轴 → 播放轴」的期望缩放 `1/f`。
+/// 从标题（可拼上歌手/专辑）解析倍速标记，返回相对原版的播放倍速 `f`（如 0.8x → 0.8）。
 /// 取文本里最先出现的倍速标记；`f` 不在 `[0.5, 2.0]` 或 `f≈1` 视为没有标记。
 pub fn parse_speed_hint(text: &str) -> Option<f64> {
     if text.trim().is_empty() {
@@ -540,11 +630,16 @@ pub fn lyric_scale(duration: f64, lines: &[(f64, String)]) -> f64 {
 
 /// 带倍速证据的歌词时间轴缩放系数：`title` 传当前曲目标题（可拼上歌手/专辑）。
 ///
-/// - 歌词轴比音频长（`end > duration` 且偏差 > 8%）：通常是加速版/截短版，
-///   `scale = duration / end` 可信，直接采用；
+/// 缩放系数是「歌词轴秒 → 播放秒」：`scale = end / duration`（0.8x 慢放版
+/// 约 0.78，播放 11s 时歌词轴走到 8.58s）。因为同一句歌词在慢放版里更晚到达，
+/// 所以歌词轴必须按小于 1 的比例压缩。**旧实现写成 `duration / end` 是把方向
+/// 弄反了**，导致 0.8x 被放大成 1.28x、越放越对不上。
+///
+/// - 歌词轴比音频长（`end > duration` 且偏差 > 8%）：音轨被剪短/压到原版更快，
+///   `scale = end / duration` 可信，直接采用；
 /// - 歌词轴比音频短（`end < duration` 且偏差 > 8%）：可能只是正常的长尾奏，
-///   **只有标题里有倍速标记**且 `duration/end` 与期望缩放 `1/f` 相对误差 ≤ 10%
-///   时才缩放（用实测值 `duration/end`，更贴合真实 LRC）；否则保持 1.0；
+///   **只有标题里有倍速标记**且 `end/duration` 与标题倍速 `f` 相对误差 ≤ 10%
+///   时才缩放（用实测值 `end/duration`，更贴合真实 LRC）；否则保持 1.0；
 /// - 偏差 ≤ 8%、时长不可信、缩放超界：一律 1.0。
 pub fn lyric_scale_for(title: &str, duration: f64, lines: &[(f64, String)]) -> f64 {
     let end = timeline_end(lines);
@@ -555,19 +650,20 @@ pub fn lyric_scale_for(title: &str, duration: f64, lines: &[(f64, String)]) -> f
     if diff / duration <= SCALE_TOLERANCE {
         return 1.0;
     }
-    let scale = duration / end;
+    let scale = end / duration;
     if !scale.is_finite() || !(1.0 / SCALE_LIMIT..=SCALE_LIMIT).contains(&scale) {
         return 1.0;
     }
     if end > duration {
-        // 歌词轴比音频长：音频更短 → 加速/截短，按实测缩放
+        // 歌词轴比音频长：音频更短 → 加速/截短，按实测压缩歌词时间轴
         return scale;
     }
     // 歌词轴比音频短：可能是长尾奏，必须有倍速证据才缩放
     let Some(f) = parse_speed_hint(title) else {
         return 1.0;
     };
-    let expect = 1.0 / f;
+    // 慢放 0.8x → end/duration ≈ 0.8；加速 1.25x → end/duration ≈ 1.25。
+    let expect = f;
     if ((scale - expect) / expect).abs() <= SPEED_MATCH_TOLERANCE {
         scale
     } else {
@@ -590,18 +686,38 @@ fn current_speed_text(s: Store) -> String {
         .unwrap_or_default()
 }
 
-/// 播放头（秒）→ 歌词时间轴上的位置（秒）：先按比例缩放，再叠加手动偏移。
-/// 偏移语义不变：正值 = 歌词提前。
+/// 播放头（秒）→ 歌词时间轴上的位置（秒）：`(playhead + offset) * scale`。
+///
+/// - `offset` 单位是**播放秒**：正值 = 歌词提前（同一句更早播到），整首线性平移；
+///   先加偏移再乘缩放，因此无论自动/手动倍速是多少，偏移 0.5s 永远恰好提前 0.5 播放秒；
+/// - `scale` = 自动缩放 × 手动倍率，作用于**整首**歌词时间轴（从 0:00 起），
+///   不存在「从调整点之后才生效」的分段逻辑。
 pub fn lyric_pos(playhead: f64, scale: f64, offset: f64) -> f64 {
     let scale = if scale.is_finite() && scale > 0.0 {
         scale
     } else {
         1.0
     };
-    playhead * scale + offset
+    (playhead + offset) * scale
 }
 
-/// 点某一行 = 把播放头挪到这一行**真正响起**的时刻（要抵消偏移）。
+/// 当前曲目生效的缩放拆成 `(自动缩放, 手动倍率)`，供 UI 明确展示
+/// 「实际总系数 = 自动 × 手动」以及「恢复自动（手动 1.00）」。
+pub fn current_scale_parts(s: Store) -> (f64, f64) {
+    let lines = s.lyric_lines.get_untracked();
+    let auto = lyric_scale_for(
+        &current_speed_text(s),
+        s.dur.get_untracked(),
+        &lines,
+    );
+    let manual = encode_rate(s.lyric_rate.get_untracked());
+    (auto, manual)
+}
+
+/// 点某一行 = 把播放头挪到这一行**真正响起**的时刻（与 `tick` 互逆）。
+///
+/// `tick` 用 `pos = (playhead + LEAD + offset) * scale` 求高亮，因此反解：
+/// `playhead = t / scale - offset - LEAD`。
 pub fn seek_line(s: Store, t: f64) {
     let lines = s.lyric_lines.get_untracked();
     let scale = effective_scale(
@@ -609,7 +725,7 @@ pub fn seek_line(s: Store, t: f64) {
         s.lyric_rate.get_untracked(),
     );
     // 与 tick 的 `lyric_pos(playhead + LYRIC_LEAD_SECS, scale, offset)` 互逆。
-    let at = ((t - s.lyric_offset.get_untracked()) / scale - LYRIC_LEAD_SECS).max(0.0);
+    let at = (t / scale - s.lyric_offset.get_untracked() - LYRIC_LEAD_SECS).max(0.0);
     crate::player::seek(s, at);
 }
 
@@ -869,7 +985,9 @@ pub fn load(s: Store, track: &crate::api::Track) {
         s.lyric_plain.set(plain);
         s.lyric_lines.set(lines);
         s.lyric_trans.set(parse_trans(&trans_raw));
-        s.lyric_idx.set(-1);
+        // 新歌词到达时播放早已在进行：强制重算高亮，不要停在空的未开始态。
+        s.lyric_idx.set(-2);
+        tick(s);
     });
 }
 
@@ -920,7 +1038,9 @@ pub fn reload_online(
         s.lyric_plain.set(plain);
         s.lyric_lines.set(lines);
         s.lyric_trans.set(parse_trans(&trans_raw));
-        s.lyric_idx.set(-1);
+        // 换源后歌词换了版本（时间轴可能不同），按当前播放头立即重算高亮。
+        s.lyric_idx.set(-2);
+        tick(s);
         s.lyric_manual.set(false);
     });
 }
@@ -1041,21 +1161,29 @@ mod tests {
     #[test]
     fn scales_stretched_timeline_for_slowed_version() {
         // 线上真实样本：0.8xDJ 版时长 234s，LRC 末时间戳 182.51s（未随 0.8x 拉长）
+        // 歌词轴秒 → 播放秒：scale = end / duration = 182.51 / 234 ≈ 0.78（不是倒数 1.28）。
         let lines = vec![
             (4.78, "我醉提酒游寒山".to_string()),
             (182.51, "我画美观带你出".to_string()),
         ];
         let scale = lyric_scale_for("游山恋 (0.8xDJ版) DJ筱轩", 234.0, &lines);
-        assert!((scale - 234.0 / 182.51).abs() < 1e-9);
-        // 11s 播放头 → 歌词轴 ~14.1s（0.18s 延迟补偿另算）
-        assert!((lyric_pos(11.0 + 0.18, scale, 0.0) - 14.34).abs() < 0.05);
-        // 手动偏移仍叠加在缩放之后：-6s 延迟
-        assert!((lyric_pos(11.0, scale, -6.0) - (11.0 * scale - 6.0)).abs() < 1e-9);
-        // 点行 seek 是 tick 的逆运算：((t - offset) / scale) * scale + offset = t
+        assert!((scale - 182.51 / 234.0).abs() < 1e-9);
+        assert!((scale - 0.8).abs() < 0.05, "0.8x 版实测缩放应贴近 0.8，而不是 1.25");
+        // 11s 播放头 → 歌词轴约 8.72s（0.18s 延迟补偿另算）；0.8x 歌词应比播放头更靠前
+        assert!((lyric_pos(11.0 + 0.18, scale, 0.0) - 11.18 * scale).abs() < 1e-9);
+        assert!(lyric_pos(11.0, scale, 0.0) < 11.0);
+        // 偏移按播放秒线性生效：+0.5s 偏移等价于播放头 +0.5s（先加偏移再乘缩放）
+        assert!((lyric_pos(11.0, scale, 0.5) - lyric_pos(11.5, scale, 0.0)).abs() < 1e-9);
+        assert!((lyric_pos(11.0, scale, -6.0) - (11.0 - 6.0) * scale).abs() < 1e-9);
+        // 点行 seek 是 tick 的逆运算：playhead = t / scale - offset，再乘回 scale 得 t
         let t = 60.0;
         let off = -1.5;
-        let playhead = (t - off) / scale;
+        let playhead = t / scale - off;
         assert!((lyric_pos(playhead, scale, off) - t).abs() < 1e-9);
+        // 手动 0.80x 会叠在自动 0.78 上 → 总 0.62；正常情况下手动应为 1.00（不额外修正）
+        assert!((effective_scale(scale, 1.0) - scale).abs() < 1e-9);
+        assert!((effective_scale(scale, 0.8) - scale * 0.8).abs() < 1e-9);
+        assert!(effective_scale(scale, 0.8) < 0.65);
         // 标题没有倍速标记时不缩放（哪怕偏差一样大）
         assert_eq!(lyric_scale_for("游山恋 DJ筱轩", 234.0, &lines), 1.0);
         assert_eq!(lyric_scale(234.0, &lines), 1.0);
@@ -1070,24 +1198,27 @@ mod tests {
     }
 
     #[test]
-    fn longer_lyric_than_audio_scales_down_without_title_hint() {
-        // 标题 1.2x、duration 200s、end 240s → 音频比歌词轴短，scale≈0.833
+    fn longer_lyric_than_audio_uses_end_over_duration() {
+        // 标题 1.2x、duration 200s、end 240s → 音频比歌词轴短，scale = 240/200 = 1.2
         let lines = vec![(10.0, "a".to_string()), (240.0, "b".to_string())];
         let s = lyric_scale_for("某某 (1.2x版)", 200.0, &lines);
-        assert!((s - 200.0 / 240.0).abs() < 1e-9);
-        // 标题无倍速，但 end > duration*1.08 → 仍按 duration/end（截短版/加速版）
+        assert!((s - 240.0 / 200.0).abs() < 1e-9);
+        // 标题无倍速，但 end > duration*1.08 → 仍按 end/duration（截短版/加速版）
         let s2 = lyric_scale_for("某某", 200.0, &lines);
-        assert!((s2 - 200.0 / 240.0).abs() < 1e-9);
+        assert!((s2 - 240.0 / 200.0).abs() < 1e-9);
     }
 
     #[test]
     fn speed_hint_must_match_measured_ratio() {
-        // 标题 0.8x（期望 1.25），但 duration/end = 2.0，不匹配 → 1.0
+        // 标题 0.8x（期望 end/duration = 0.8），但实测 end/duration = 0.5，不匹配 → 1.0
         let lines = vec![(10.0, "a".to_string()), (100.0, "b".to_string())];
         assert_eq!(lyric_scale_for("某某 (0.8x)", 200.0, &lines), 1.0);
-        // 匹配（1.282 vs 1.25，相对误差 2.6%）→ 采用实测值
+        // 匹配（0.7799 vs 0.8，相对误差 2.5%）→ 采用实测值
         let lines2 = vec![(10.0, "a".to_string()), (182.51, "b".to_string())];
-        assert!((lyric_scale_for("游山恋 (0.8xDJ版)", 234.0, &lines2) - 234.0 / 182.51).abs() < 1e-9);
+        assert!((lyric_scale_for("游山恋 (0.8xDJ版)", 234.0, &lines2) - 182.51 / 234.0).abs() < 1e-9);
+        // 1.2x 加速版：end/duration ≈ 1.2 也通过
+        let faster = vec![(10.0, "a".to_string()), (240.0, "b".to_string())];
+        assert!((lyric_scale_for("某某 (1.2x版)", 200.0, &faster) - 1.2).abs() < 1e-9);
     }
 
     #[test]
@@ -1110,9 +1241,9 @@ mod tests {
             (240.0, "b".to_string()),
             (999.0, "  ".to_string()),
         ];
-        assert!((lyric_scale_for("某某", 200.0, &long) - 200.0 / 240.0).abs() < 1e-9);
+        assert!((lyric_scale_for("某某", 200.0, &long) - 240.0 / 200.0).abs() < 1e-9);
         assert!(
-            (lyric_scale_for("某某", 200.0, &with_blank_tail) - 200.0 / 240.0).abs() < 1e-9
+            (lyric_scale_for("某某", 200.0, &with_blank_tail) - 240.0 / 200.0).abs() < 1e-9
         );
     }
 
@@ -1144,7 +1275,7 @@ mod tests {
         assert_eq!(parse_speed_hint(&text), Some(0.8));
         let lines = vec![(4.78, "a".to_string()), (182.51, "b".to_string())];
         let scale = lyric_scale_for(&text, 234.0, &lines);
-        assert!((scale - 234.0 / 182.51).abs() < 1e-9);
+        assert!((scale - 182.51 / 234.0).abs() < 1e-9);
         // 对照：原始标题没有倍速线索，end < duration 时缩放为 1.0 → 会越播越偏
         let orig_text = speed_text(&orig.title, &orig.artist, &orig.album);
         assert_eq!(parse_speed_hint(&orig_text), None);
@@ -1181,12 +1312,15 @@ mod tests {
 
     #[test]
     fn seek_line_is_inverse_of_tick_with_lead_constant() {
-        let scale = 1.25;
-        let off = -0.5;
+        let scale = 0.8;
+        let off = 6.0;
         let t = 42.0;
-        let playhead = ((t - off) / scale - LYRIC_LEAD_SECS).max(0.0);
+        let playhead = (t / scale - off - LYRIC_LEAD_SECS).max(0.0);
         let pos = lyric_pos(playhead + LYRIC_LEAD_SECS, scale, off);
         assert!((pos - t).abs() < 1e-9);
+        // 旧的 `(t - off) / scale - LEAD` 只在 scale=1 时才碰巧成立，scale≠1 会错位。
+        let old = ((t - off) / scale - LYRIC_LEAD_SECS).max(0.0);
+        assert!((lyric_pos(old + LYRIC_LEAD_SECS, scale, off) - t).abs() > 1.0);
     }
 
     #[test]
@@ -1401,7 +1535,9 @@ mod tests {
     #[test]
     fn effective_scale_multiplies_auto_by_rate() {
         assert_eq!(effective_scale(1.0, 1.0), 1.0);
-        assert!((effective_scale(1.282, 0.8) - 1.282 * 0.8).abs() < 1e-9);
+        assert!((effective_scale(0.78, 0.8) - 0.78 * 0.8).abs() < 1e-9);
+        // 0.8x 慢放版自动压到 0.78 后，若手动再填 0.80 会叠成 0.624（双重缩放）
+        assert!((effective_scale(0.78, 0.8) - 0.624).abs() < 1e-9);
         assert!((effective_scale(1.0, 1.25) - 1.25).abs() < 1e-9);
         // 自动缩放非法按 1.0；倍率一律走 encode_rate
         assert_eq!(effective_scale(f64::NAN, 1.0), 1.0);
@@ -1441,14 +1577,15 @@ mod tests {
     #[test]
     fn rate_scales_position_and_seek_inverse() {
         // 最终缩放 = 自动缩放 × 手动倍率；点行 seek 是 tick 的逆运算
-        let auto = 1.25;
-        let rate = 0.8;
-        let scale = effective_scale(auto, rate);
-        assert!((scale - 1.0).abs() < 1e-9);
+        let scale = effective_scale(0.8, 0.8);
+        assert!((scale - 0.64).abs() < 1e-9);
         let off = 1.5;
         let t = 42.0;
-        let playhead = (t - off) / scale;
+        // 逆运算：t = (playhead + offset) * scale → playhead = t / scale - offset
+        let playhead = t / scale - off;
         assert!((lyric_pos(playhead, scale, off) - t).abs() < 1e-9);
+        // 偏移是播放秒：同一 offset 下，任何缩放的总平移量保持一致
+        assert!((lyric_pos(10.0, scale, off) - lyric_pos(10.0 + off, scale, 0.0)).abs() < 1e-9);
         // 倍率 > 1 时歌词更快：相同播放头映射到更靠后的歌词位置
         let fast = lyric_pos(10.0, effective_scale(1.0, 1.5), 0.0);
         let slow = lyric_pos(10.0, effective_scale(1.0, 0.5), 0.0);
@@ -1538,42 +1675,64 @@ mod tests {
         // t1 先有按曲目覆盖 1.25，全局 0.80
         let map = map_put_f64_capped("", "t1", 1.25, RATE_CAP);
         assert_eq!(rate_or_default(map_get_f64(&map, "t1"), 0.8), 1.25);
-        // scope=Track 改 t2：只写 map，全局保持 0.80，t1 不受影响
-        let (map_t, global_t) = rate_scoped_state(&map, "t2", 0.9, LyricScope::Track, 0.8);
+        // scope=Track 步进 t2 +0.10：t2 有效值 0.80 → 0.90，只写 map；t1 与全局不变
+        let (map_t, global_t) = rate_scoped_state(&map, "t2", 0.10, LyricScope::Track, 0.8);
         assert_eq!(global_t, 0.8);
         assert_eq!(rate_or_default(map_get_f64(&map_t, "t1"), global_t), 1.25);
         assert_eq!(rate_or_default(map_get_f64(&map_t, "t2"), global_t), 0.9);
-        // scope=All 改 t1 为 0.75：写全局 0.75 并清 t1 覆盖 → t1/t2 均回退 0.75
-        let (map_a, global_a) = rate_scoped_state(&map, "t1", 0.75, LyricScope::All, 0.8);
-        assert_eq!(global_a, 0.75);
-        assert_eq!(map_get_f64(&map_a, "t1"), None);
-        assert_eq!(rate_or_default(map_get_f64(&map_a, "t1"), global_a), 0.75);
-        assert_eq!(rate_or_default(map_get_f64(&map_a, "t2"), global_a), 0.75);
-        // 其它曲目自己的覆盖仍然优先
-        let map_b = map_put_f64_capped(&map_a, "t3", 1.1, RATE_CAP);
-        assert_eq!(rate_or_default(map_get_f64(&map_b, "t3"), global_a), 1.1);
+        // scope=All 步进 +0.05：全局 0.80→0.85，t1 覆盖 1.25→1.30，各曲差异（0.45）保留
+        let (map_a, global_a) = rate_scoped_state(&map, "t1", 0.05, LyricScope::All, 0.8);
+        assert_eq!(global_a, 0.85);
+        assert_eq!(map_get_f64(&map_a, "t1"), Some(1.3));
+        assert_eq!(rate_or_default(map_get_f64(&map_a, "t1"), global_a), 1.3);
+        // 没有覆盖的 t2 回退到新全局值
+        assert_eq!(rate_or_default(map_get_f64(&map_a, "t2"), global_a), 0.85);
+        // 直接设值 scope=All：全部统一为目标值并清空所有按曲目覆盖
+        let (map_s, global_s) =
+            rate_scoped_set_state(&map, "t1", 0.75, LyricScope::All, 0.8);
+        assert_eq!(global_s, 0.75);
+        assert_eq!(map_s, "{}");
+        assert_eq!(rate_or_default(map_get_f64(&map_s, "t1"), global_s), 0.75);
+        assert_eq!(rate_or_default(map_get_f64(&map_s, "t2"), global_s), 0.75);
+        // 步进 scope=All 时超界的覆盖也 clamp 到 RATE_MAX
+        let high = map_put_f64_capped("", "t1", RATE_MAX, RATE_CAP);
+        let (map_c, global_c) = rate_scoped_state(&high, "t1", 0.5, LyricScope::All, 1.99);
+        assert_eq!(global_c, RATE_MAX);
+        assert_eq!(map_get_f64(&map_c, "t1"), Some(RATE_MAX));
     }
 
     #[test]
     fn offset_scope_all_applies_to_other_tracks_and_track_scope_keeps_global() {
-        let map = map_put_f64_capped("", "t1", 1.5, OFFSET_CAP);
-        // scope=Track 只写按曲目覆盖，不改全局
-        let (map_t, global_t) = offset_scoped_state(&map, "t2", -0.5, LyricScope::Track, 2.0);
+        let mut map = map_put_f64_capped("", "t1", 1.5, OFFSET_CAP);
+        map = map_put_f64_capped(&map, "t4", 0.5, OFFSET_CAP);
+        // scope=Track 步进 t2 +0.5：t2 有效值 = 全局 2.0 → 2.5，只写按曲目覆盖
+        let (map_t, global_t) = offset_scoped_state(&map, "t2", 0.5, LyricScope::Track, 2.0);
         assert_eq!(global_t, 2.0);
         assert_eq!(offset_or_default(map_get_f64(&map_t, "t1"), global_t), 1.5);
-        assert_eq!(offset_or_default(map_get_f64(&map_t, "t2"), global_t), -0.5);
-        // scope=All 写全局并清当前曲目覆盖；其它未覆盖曲目回退全局
-        let (map_a, global_a) = offset_scoped_state(&map, "t1", 3.0, LyricScope::All, 2.0);
+        assert_eq!(offset_or_default(map_get_f64(&map_t, "t4"), global_t), 0.5);
+        assert_eq!(offset_or_default(map_get_f64(&map_t, "t2"), global_t), 2.5);
+        // scope=All 步进 +1.0：全局 2.0→3.0；t1 1.5→2.5、t4 0.5→1.5（各曲差异保留）
+        let (map_a, global_a) = offset_scoped_state(&map, "t1", 1.0, LyricScope::All, 2.0);
         assert_eq!(global_a, 3.0);
-        assert_eq!(map_get_f64(&map_a, "t1"), None);
-        assert_eq!(offset_or_default(map_get_f64(&map_a, "t1"), global_a), 3.0);
+        assert_eq!(map_get_f64(&map_a, "t1"), Some(2.5));
+        assert_eq!(map_get_f64(&map_a, "t4"), Some(1.5));
+        // 没有覆盖的 t2 回退到新全局值
         assert_eq!(offset_or_default(map_get_f64(&map_a, "t2"), global_a), 3.0);
-        // 其它曲目自己的覆盖仍然优先
-        let map_b = map_put_f64_capped(&map_a, "t3", -1.0, OFFSET_CAP);
-        assert_eq!(offset_or_default(map_get_f64(&map_b, "t3"), global_a), -1.0);
-        // 超限值 clamp 到 ±OFFSET_LIMIT
-        let (_, g) = offset_scoped_state("{}", "t1", 99.0, LyricScope::All, 0.0);
+        // 直接设值 scope=All：全部统一为目标值并清空所有按曲目覆盖
+        let (map_s, global_s) =
+            offset_scoped_set_state(&map, "t1", 3.0, LyricScope::All, 2.0);
+        assert_eq!(global_s, 3.0);
+        assert_eq!(map_s, "{}");
+        assert_eq!(offset_or_default(map_get_f64(&map_s, "t1"), global_s), 3.0);
+        assert_eq!(offset_or_default(map_get_f64(&map_s, "t2"), global_s), 3.0);
+        // 归零（直接设值 0.0）同样统一所有歌曲
+        let (_, g0) = offset_scoped_set_state(&map, "t1", 0.0, LyricScope::All, 2.0);
+        assert_eq!(g0, 0.0);
+        // 超限值 clamp：全局与已有覆盖分别夹到 ±OFFSET_LIMIT
+        let (map_c, g) = offset_scoped_state(&map, "t1", 99.0, LyricScope::All, 0.0);
         assert_eq!(g, OFFSET_LIMIT);
+        assert_eq!(map_get_f64(&map_c, "t1"), Some(OFFSET_LIMIT));
+        assert_eq!(map_get_f64(&map_c, "t4"), Some(OFFSET_LIMIT));
     }
 
     #[test]

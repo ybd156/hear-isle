@@ -2402,19 +2402,47 @@ fn online_tracks_json(tracks: &[OnlineItem]) -> Vec<Value> {
     tracks.iter().map(online_track_json).collect()
 }
 
+/// 服务端单次 `playlist.import` / `playlist.favorite` 的曲目上限
+/// （`core_backend::PLAYLIST_IMPORT_MAX = 200`，超过会被整单拒绝）。
+pub const ONLINE_IMPORT_CHUNK: usize = 200;
+
 /// 收藏一批在线曲目（`on: true` 幂等：重复点不会把已收藏的取消掉）。
+/// 超过 [`ONLINE_IMPORT_CHUNK`] 时按批调用并汇总 `added` / `removed`。
 pub async fn online_playlist_favorite(
     name: &str,
     cover: &str,
     source: &str,
     tracks: &[OnlineItem],
 ) -> Result<Value, String> {
-    let list = online_tracks_json(tracks);
-    post(
-        "/api/online/playlist/favorite",
-        &json!({ "name": name, "cover": cover, "source": source, "tracks": list, "on": true }),
-    )
-    .await
+    if tracks.is_empty() {
+        return Err("歌单里没有曲目".to_string());
+    }
+    let chunks: Vec<&[OnlineItem]> = tracks.chunks(ONLINE_IMPORT_CHUNK).collect();
+    let batch_total = chunks.len();
+    let mut added = 0i64;
+    let mut removed = 0i64;
+    for (i, chunk) in chunks.iter().enumerate() {
+        let list = online_tracks_json(chunk);
+        let v: Value = post(
+            "/api/online/playlist/favorite",
+            &json!({ "name": name, "cover": cover, "source": source, "tracks": list, "on": true }),
+        )
+        .await
+        .map_err(|e| {
+            if batch_total > 1 && i > 0 {
+                format!("第 {}/{} 批收藏失败（前 {i} 批已收藏）：{e}", i + 1, batch_total)
+            } else {
+                e
+            }
+        })?;
+        added += v.get("added").and_then(|x| x.as_i64()).unwrap_or(0);
+        removed += v.get("removed").and_then(|x| x.as_i64()).unwrap_or(0);
+    }
+    Ok(json!({
+        "added": added,
+        "removed": removed,
+        "count": tracks.len(),
+    }))
 }
 
 /// 把一批在线曲目加进歌单：`playlist_id` 非空时进已有歌单，否则按 `name` 新建。
@@ -2427,12 +2455,43 @@ pub async fn online_add_to_playlist(
     cover: &str,
     tracks: &[OnlineItem],
 ) -> Result<ImportJob, String> {
-    let list = online_tracks_json(tracks);
-    let mut body = json!({ "name": name, "cover": cover, "tracks": list });
-    if !playlist_id.trim().is_empty() {
-        body["playlistId"] = json!(playlist_id.trim());
+    if tracks.is_empty() {
+        return Err("歌单里没有曲目".to_string());
     }
-    post("/api/online/playlist/import", &body).await
+    let chunks: Vec<&[OnlineItem]> = tracks.chunks(ONLINE_IMPORT_CHUNK).collect();
+    let batch_total = chunks.len();
+    let mut pid = playlist_id.trim().to_string();
+    let mut last: Option<ImportJob> = None;
+    for (i, chunk) in chunks.iter().enumerate() {
+        let list = online_tracks_json(chunk);
+        let mut body = json!({ "name": name, "cover": cover, "tracks": list });
+        if !pid.is_empty() {
+            body["playlistId"] = json!(pid);
+        }
+        let job: ImportJob = post("/api/online/playlist/import", &body)
+            .await
+            .map_err(|e| {
+                if batch_total > 1 && i > 0 {
+                    format!(
+                        "第 {}/{} 批保存失败（前 {i} 批共 {} 首已入歌单）：{e}",
+                        i + 1,
+                        batch_total,
+                        i * ONLINE_IMPORT_CHUNK
+                    )
+                } else {
+                    e
+                }
+            })?;
+        // 后续批次必须写进同一张歌单：新建时服务端会回传 playlistId。
+        if pid.is_empty() {
+            pid = job.playlist_id.clone();
+            if pid.is_empty() {
+                pid = job.id.clone();
+            }
+        }
+        last = Some(job);
+    }
+    last.ok_or_else(|| "歌单里没有曲目".to_string())
 }
 
 pub async fn online_playlist_import(

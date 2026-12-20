@@ -49,12 +49,10 @@ pub fn PlayerBar() -> impl IntoView {
         leptos::task::spawn_local(async move {
             for _ in 0..2 {
                 gloo_timers::future::TimeoutFuture::new(900).await;
+                // 只有「已载完（complete）且 naturalWidth=0」才算坏图：新换 src 还在加载时
+                // complete=false，不能误判成 404，否则点歌后底栏封面会先闪成占位图。
                 let bad = match cover_img.get() {
-                    Some(el) => js_sys::Reflect::get(&el, &"naturalWidth".into())
-                        .ok()
-                        .and_then(|v| v.as_f64())
-                        .map(|w| w <= 0.0)
-                        .unwrap_or(false),
+                    Some(el) => crate::util::img_broken(&el),
                     None => false,
                 };
                 if bad {
@@ -203,9 +201,10 @@ pub fn PlayerBar() -> impl IntoView {
                     </button>
                     <button
                         class="icon-btn"
-                        title="播放队列"
-                        class:on=move || s.queue_open.get()
-                        on:click=move |_| s.queue_open.update(|v| *v = !*v)
+                        title="播放列表"
+                        aria-label="播放列表"
+                        class:on=move || crate::views::now::queue_panel_active(s)
+                        on:click=move |_| crate::views::now::toggle_queue_panel(s)
                     >
                         <Icon name="i-queue" />
                     </button>
