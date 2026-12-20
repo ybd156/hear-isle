@@ -69,7 +69,8 @@ pub async fn list(
         sort: sort.clone(),
         limit,
         offset,
-        // 榜单曲目进不进歌曲库（`track/list` 就是飞牛客户端的歌曲库列表）。
+        // 榜单曲目进不进飞牛客户端歌曲库（`track/list` 就是飞牛客户端的歌曲库列表，
+        // 由独立开关 `fnosChartsInLibrary` 控制；网页端由 `chartsInLibrary` 控制）。
         include_online: st.settings().fnos_charts_in_library,
         ..Default::default()
     };

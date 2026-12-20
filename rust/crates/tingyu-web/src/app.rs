@@ -603,12 +603,16 @@ fn SearchBox() -> impl IntoView {
     let has_hist = move || !hist.get().is_empty();
     let show = move || open.get() && has_hist();
     view! {
-        <div class="ty-search has-hist">
+        <div class="ty-search has-hist" role="search">
             <Icon name="i-search" />
             <input
                 type="search"
                 placeholder="搜索歌曲 / 专辑 / 歌手"
                 aria-label="搜索歌曲、专辑或歌手"
+                enterkeyhint="search"
+                autocomplete="off"
+                autocapitalize="off"
+                spellcheck="false"
                 prop:value=move || q.get()
                 on:input=move |ev| q.set(event_target_value(&ev))
                 on:focus=move |_| {

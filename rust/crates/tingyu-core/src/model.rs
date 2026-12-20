@@ -367,9 +367,15 @@ pub struct Settings {
     /// 默认开启。
     #[serde(rename = "fnosShowOnlineCharts", default = "default_true")]
     pub fnos_show_online_charts: bool,
-    /// 飞牛（fnOS）兼容层打开在线榜单时登记的虚拟曲目是否进入「歌曲库」列表
-    /// （兼容层 `track/list` 与网页端 `/api/tracks`）。默认开启（与旧行为一致）；
-    /// 关闭后榜单照常展示与播放，只是这些在线曲目不再出现在歌曲库里。
+    /// 服务端（网页端）歌曲库列表是否收录榜单登记的在线曲目。
+    /// 控制网页端 `/api/tracks` 的 `include_online`；默认开启（与旧行为一致）。
+    /// 关闭后榜单照常展示与播放，只是在线曲目不再出现在网页端歌曲库列表里。
+    #[serde(rename = "chartsInLibrary", default = "default_true")]
+    pub charts_in_library: bool,
+    /// 飞牛（fnOS）兼容层打开在线榜单时登记的虚拟曲目是否进入飞牛客户端「歌曲库」
+    /// 列表（兼容层 `track/list`）。默认开启（与旧行为一致）；关闭后榜单照常展示与
+    /// 播放，只是这些在线曲目不再出现在飞牛音乐 App 的歌曲库里。网页端由
+    /// `charts_in_library` 独立控制。
     #[serde(rename = "fnosChartsInLibrary", default = "default_true")]
     pub fnos_charts_in_library: bool,
     /// 飞牛（fnOS）兼容层是否在客户端播放在线歌曲时把音频文件缓存到服务器
@@ -435,6 +441,7 @@ impl Default for Settings {
             fnos_version_code: String::new(),
             fnos_show_online_playlists: true,
             fnos_show_online_charts: true,
+            charts_in_library: true,
             fnos_charts_in_library: true,
             fnos_cache_played: false,
         }
@@ -736,6 +743,26 @@ mod tests {
         assert_eq!(back.trash_days, 7);
         let off: Settings = serde_json::from_str("{\"fnosCompat\":false}").unwrap();
         assert!(!off.fnos_compat);
+    }
+
+    #[test]
+    fn charts_in_library_defaults_true_and_independent_from_fnos() {
+        let s = Settings::default();
+        assert!(s.charts_in_library);
+        assert!(s.fnos_charts_in_library);
+        let j = serde_json::to_string(&s).unwrap();
+        assert!(
+            j.contains("\"chartsInLibrary\":true"),
+            "服务端歌曲库开关默认开启：{j}"
+        );
+        // 老库没有 chartsInLibrary 键：按默认开启处理，旧配置升级后行为不变。
+        let old: Settings = serde_json::from_str("{\"trashDays\":7}").unwrap();
+        assert!(old.charts_in_library);
+        assert!(old.fnos_charts_in_library);
+        // 两个开关互不影响。
+        let off: Settings = serde_json::from_str("{\"chartsInLibrary\":false}").unwrap();
+        assert!(!off.charts_in_library);
+        assert!(off.fnos_charts_in_library);
     }
 
     #[test]

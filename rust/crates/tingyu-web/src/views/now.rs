@@ -45,6 +45,113 @@ fn sim_page_window(page: usize, total: usize) -> Vec<usize> {
     (start..start + MAX_BUTTONS).collect()
 }
 
+/// 音质筛选档位（搜相似弹窗）：结果由客户端按 `quality` / `ext` 本地过滤。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SimQuality {
+    All,
+    Lossless,
+    K320,
+    K192,
+    K128,
+}
+
+impl SimQuality {
+    const ALL: [SimQuality; 5] = [
+        Self::All,
+        Self::Lossless,
+        Self::K320,
+        Self::K192,
+        Self::K128,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Lossless => "无损",
+            Self::K320 => "320k",
+            Self::K192 => "192k",
+            Self::K128 => "128k",
+        }
+    }
+
+    fn matches(self, it: &OnlineItem) -> bool {
+        match self {
+            Self::All => true,
+            _ => sim_quality_class(&it.quality, &it.ext) == Some(self),
+        }
+    }
+}
+
+/// 取字符串里的码率数字（`320k` → 320、`999k` → 999、`192kbps` → 192）。
+/// 格式名里的数字不算码率：`mp3` 的 `3` 前面是字母且后面不是 `k`，直接跳过。
+fn sim_first_number(s: &str) -> Option<u32> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        let prev_alpha = start > 0 && chars[start - 1].is_ascii_alphabetic();
+        let next_k = i < chars.len() && (chars[i] == 'k' || chars[i] == 'K');
+        if prev_alpha && !next_k {
+            continue;
+        }
+        let digits: String = chars[start..i].iter().collect();
+        if let Ok(n) = digits.parse::<u32>() {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// 音质分类纯函数：
+/// - 无损：quality/ext 含 flac/ape/wav/alac/aiff/dsf/dff，或 quality 含「无损」；
+/// - 320k：quality 含 320，或码率数字 ≥ 256（无损优先，如 flac+320k 仍算无损）；
+/// - 192k：码率数字 160..256；
+/// - 128k：码率数字 < 160；
+/// - 字段为空（或无法判断码率）返回 `None`，只在「全部」下出现。
+fn sim_quality_class(quality: &str, ext: &str) -> Option<SimQuality> {
+    let q = quality.trim().to_ascii_lowercase();
+    let ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    if q.is_empty() && ext.is_empty() {
+        return None;
+    }
+    const LOSSLESS_KEYS: [&str; 8] = ["flac", "ape", "wav", "alac", "aiff", "dsf", "dff", "无损"];
+    if LOSSLESS_KEYS.iter().any(|k| q.contains(k) || ext.contains(k)) {
+        return Some(SimQuality::Lossless);
+    }
+    let bitrate = sim_first_number(&q);
+    if q.contains("320") || bitrate.map(|b| b >= 256).unwrap_or(false) {
+        return Some(SimQuality::K320);
+    }
+    match bitrate {
+        Some(b) if b >= 160 => Some(SimQuality::K192),
+        Some(_) => Some(SimQuality::K128),
+        None => None,
+    }
+}
+
+/// `lx_scripts().sources` 清洗：去空、去重、保持原顺序；失败/为空时兜底常用在线源。
+fn sim_normalize_sources(list: Vec<String>) -> Vec<String> {
+    const FALLBACK: [&str; 5] = ["wy", "tx", "kg", "kw", "mg"];
+    let mut out: Vec<String> = Vec::new();
+    for raw in list {
+        let key = raw.trim().to_string();
+        if !key.is_empty() && !out.iter().any(|x| x == &key) {
+            out.push(key);
+        }
+    }
+    if out.is_empty() {
+        out = FALLBACK.iter().map(|s| s.to_string()).collect();
+    }
+    out
+}
+
 /// 解析失败原因可能很长（含 URL/换行），压成弹窗里一行可读的短句。
 fn short_sim_error(err: &str) -> String {
     let flat = err.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -295,11 +402,27 @@ pub fn NowPage() -> impl IntoView {
     let sim_banner = RwSignal::new(String::new());
     // 已自动提示过解析失败的 track_id：同一首只自动弹一次，换歌时重置。
     let sim_err_shown = RwSignal::new(String::new());
+    // 可用在线源（弹窗音源 chips）；打开弹窗时从 lx_scripts().sources 拉一次，失败兜底常用源。
+    let sim_sources = RwSignal::new(Vec::<String>::new());
+    let sim_sources_loaded = RwSignal::new(false);
+    // 已勾选的音源（多选；空 = 全部音源）。
+    let sim_picked = RwSignal::new(Vec::<String>::new());
+    // 音质筛选（客户端本地过滤，不重新请求）。
+    let sim_quality = RwSignal::new(SimQuality::All);
 
-    let sim_total = move || sim_total_pages(sim_items.get().len());
+    // 音质过滤后的结果：分页 / 页信息 / 空态都基于它。
+    let sim_filtered = move || {
+        let qf = sim_quality.get();
+        sim_items
+            .get()
+            .into_iter()
+            .filter(|it| qf.matches(it))
+            .collect::<Vec<_>>()
+    };
+    let sim_total = move || sim_total_pages(sim_filtered().len());
     let sim_cur_page = move || sim_page.get().clamp(1, sim_total());
     let sim_page_items = move || {
-        let all = sim_items.get();
+        let all = sim_filtered();
         let total = sim_total_pages(all.len());
         let page = sim_page.get().clamp(1, total);
         all.into_iter()
@@ -312,7 +435,7 @@ pub fn NowPage() -> impl IntoView {
             "第 {} / {} 页 · 共 {} 条",
             sim_cur_page(),
             sim_total(),
-            sim_items.get().len()
+            sim_filtered().len()
         )
     };
     let sim_page_nums = move || sim_page_window(sim_cur_page(), sim_total());
@@ -325,10 +448,24 @@ pub fn NowPage() -> impl IntoView {
         if sim_loading.get() && sim_items.get().is_empty() {
             return "正在各平台搜索…".to_string();
         }
-        if sim_done.get() && sim_items.get().is_empty() {
-            return "没有搜到同名歌曲，换个关键词试试。".to_string();
+        if sim_done.get() {
+            if sim_items.get().is_empty() {
+                return "没有搜到同名歌曲，换个关键词试试。".to_string();
+            }
+            if sim_filtered().is_empty() {
+                return "当前筛选下没有结果，换个音源/音质试试。".to_string();
+            }
         }
         String::new()
+    };
+
+    let reset_sim_filters = move || {
+        sim_picked.set(Vec::new());
+        sim_quality.set(SimQuality::All);
+    };
+    let close_sim = move || {
+        sim_open.set(false);
+        reset_sim_filters();
     };
 
     let run_sim = move || {
@@ -337,13 +474,15 @@ pub fn NowPage() -> impl IntoView {
             sim_err.set("先输入歌名或歌手".to_string());
             return;
         }
+        // 多选音源；空选择 = 全部（传空串让服务端走默认全部源）。
+        let sources = sim_picked.get_untracked().join(",");
         let gen = sim_gen.get_untracked().wrapping_add(1);
         sim_gen.set(gen);
         sim_loading.set(true);
         sim_err.set(String::new());
         sim_done.set(false);
         leptos::task::spawn_local(async move {
-            let res = crate::api::online_search(&q, "", 30).await;
+            let res = crate::api::online_search(&q, &sources, 50).await;
             if sim_gen.get_untracked() != gen {
                 return;
             }
@@ -361,6 +500,21 @@ pub fn NowPage() -> impl IntoView {
             }
         });
     };
+
+    // 打开弹窗（含解析失败自动弹出）时拉一次可用在线源；失败/为空兜底内置常用源。
+    Effect::new(move |_| {
+        if !sim_open.get() || sim_sources_loaded.get_untracked() {
+            return;
+        }
+        sim_sources_loaded.set(true);
+        leptos::task::spawn_local(async move {
+            let list = match crate::api::lx_scripts().await {
+                Ok(sc) => sim_normalize_sources(sc.sources),
+                Err(_) => sim_normalize_sources(Vec::new()),
+            };
+            sim_sources.set(list);
+        });
+    });
 
     // 换歌后：搜索框跟随当前歌曲（歌名 歌手），清掉旧结果/错误；
     // 面板开着时自动按新歌名重搜。只有当前曲目 id 变化才覆盖，手动输入不受影响。
@@ -389,6 +543,7 @@ pub fn NowPage() -> impl IntoView {
         sim_banner.set(String::new());
         sim_err_shown.set(String::new());
         sim_page.set(1);
+        reset_sim_filters();
         let q = format!("{} {}", t.title.trim(), t.artist.trim());
         let q = q.trim().to_string();
         sim_q.set(q.clone());
@@ -429,6 +584,7 @@ pub fn NowPage() -> impl IntoView {
         sim_err_shown.set(t.id.clone());
         sim_banner.set(format!("没能解析到可播放的音源：{short}"));
         sim_q.set(q.clone());
+        reset_sim_filters();
         sim_open.set(true);
         sim_page.set(1);
         if !q.is_empty() {
@@ -440,6 +596,7 @@ pub fn NowPage() -> impl IntoView {
         let opening = !sim_open.get_untracked();
         sim_open.set(opening);
         if !opening {
+            reset_sim_filters();
             return;
         }
         sim_banner.set(String::new());
@@ -460,8 +617,8 @@ pub fn NowPage() -> impl IntoView {
         // 替换前先记下原曲原始快照（不是已应用替换的 current()），
         // 按在线身份写入「原曲 → 替换版本」映射。
         let orig = s.current_raw();
-        // 替换即换歌：关面板，避免换歌 Effect 在面板仍开着时白搜一次。
-        sim_open.set(false);
+        // 替换即换歌：关面板（并重置筛选），避免换歌 Effect 在面板仍开着时白搜一次。
+        close_sim();
         let dur = if it.duration > 0 {
             it.duration
         } else {
@@ -622,6 +779,41 @@ pub fn NowPage() -> impl IntoView {
             s.lyric_rate.get()
         )
     };
+    // 歌词速度倍率支持点开直接输入：点击中间的 1.00x 胶囊切换为输入框。
+    let rate_edit = RwSignal::new(false);
+    let rate_draft = RwSignal::new(String::new());
+    let rate_input_ref = NodeRef::<leptos::html::Input>::new();
+    let rate_begin_edit = move || {
+        rate_draft.set(format!("{:.2}", s.lyric_rate.get_untracked()));
+        rate_edit.set(true);
+    };
+    // 生效并退出编辑：解析数值 → clamp 到 [0.5, 2.0] → 走现有 set_rate
+    // （由它负责按 0.01 取整、持久化与重算歌词高亮）；非法输入保留原速率。
+    let rate_commit = move || {
+        if !rate_edit.get_untracked() {
+            return;
+        }
+        if let Ok(v) = rate_draft.get_untracked().trim().parse::<f64>() {
+            if v.is_finite() {
+                let target = v.clamp(lyrics::RATE_MIN, lyrics::RATE_MAX);
+                let cur = s.lyric_rate.get_untracked();
+                lyrics::set_rate(s, target - cur);
+            }
+        }
+        rate_edit.set(false);
+    };
+    let rate_cancel = move || {
+        rate_edit.set(false);
+    };
+    // 输入框挂载后自动聚焦并全选，便于直接键入覆盖。
+    Effect::new(move |_| {
+        if rate_edit.get() {
+            if let Some(input) = rate_input_ref.get() {
+                let _ = input.focus();
+                let _ = input.select();
+            }
+        }
+    });
 
     view! {
         <div class="ty-page wb-m-now" class:playing=move || s.playing.get()>
@@ -710,16 +902,6 @@ pub fn NowPage() -> impl IntoView {
                         />
                         // 在线播放信息：平台 / LX 脚本与版本 / 音质 / 大小 / 链接形态 / 可下载
                         <NowInfoView />
-                        <div class="wb-m-now-actions">
-                            <button
-                                class="btn ghost small"
-                                title="当前这首匹配不对？搜同名的其他版本或其他音源，点一下替换当前曲目"
-                                on:click=toggle_sim
-                            >
-                                <span class="ico"><Icon name="i-search" /></span>
-                                <span>"搜相似歌曲"</span>
-                            </button>
-                        </div>
                         <Show when=is_online fallback=|| ()>
                             <div class="wb-m-now-actions">
                                 <button
@@ -819,14 +1001,47 @@ pub fn NowPage() -> impl IntoView {
                                     >
                                         "慢"
                                     </button>
-                                    <button
-                                        class="wb-m-now-off"
-                                        title="点此把歌词速度重置为 1.00x"
-                                        aria-label=rate_aria
-                                        on:click=move |_| lyrics::reset_rate(s)
+                                    <Show
+                                        when=move || rate_edit.get()
+                                        fallback=move || {
+                                            view! {
+                                                <button
+                                                    class="wb-m-now-off"
+                                                    title="点击直接输入歌词速度倍率（0.5x ~ 2.0x）"
+                                                    aria-label=rate_aria
+                                                    on:click=move |_| rate_begin_edit()
+                                                >
+                                                    {rate_label}
+                                                </button>
+                                            }
+                                        }
                                     >
-                                        {rate_label}
-                                    </button>
+                                        <input
+                                            node_ref=rate_input_ref
+                                            class="wb-m-now-off wb-m-now-rate-input"
+                                            type="number"
+                                            min="0.5"
+                                            max="2.0"
+                                            step="0.05"
+                                            autocomplete="off"
+                                            aria-label="歌词速度倍率"
+                                            title="输入 0.5 ~ 2.0 之间的倍率，回车或失焦生效，Esc 取消"
+                                            prop:value=move || rate_draft.get()
+                                            on:input=move |ev| rate_draft.set(event_target_value(&ev))
+                                            on:blur=move |_| rate_commit()
+                                            on:keydown:capture=move |ev: web_sys::KeyboardEvent| {
+                                                if ev.key() == "Escape" {
+                                                    ev.prevent_default();
+                                                    ev.stop_propagation();
+                                                    rate_cancel();
+                                                } else if ev.key() == "Enter" {
+                                                    ev.prevent_default();
+                                                    ev.stop_propagation();
+                                                    rate_commit();
+                                                }
+                                            }
+                                        />
+                                    </Show>
                                     <button
                                         class="btn ghost small"
                                         title="歌词变快 0.01x"
@@ -933,13 +1148,25 @@ pub fn NowPage() -> impl IntoView {
                                 />
                             </div>
                         </div>
+
+                        <div class="wb-m-now-ctl-extra">
+                            <button
+                                type="button"
+                                class="btn ghost small wb-m-now-ctl-srcbtn"
+                                title="按音源与音质搜索其他版本，替换当前曲目"
+                                on:click=toggle_sim
+                            >
+                                <span class="ico"><Icon name="i-search" /></span>
+                                <span>"音源 / 音质搜索"</span>
+                            </button>
+                        </div>
                     </div>
 
                     <Show when=move || sim_open.get()>
                         <div
                             class="wb-ls-mask"
                             role="presentation"
-                            on:click=move |_| sim_open.set(false)
+                            on:click=move |_| close_sim()
                         >
                             <div
                                 class="wb-ls-panel"
@@ -954,7 +1181,7 @@ pub fn NowPage() -> impl IntoView {
                                         type="button"
                                         class="wb-ls-close"
                                         aria-label="关闭"
-                                        on:click=move |_| sim_open.set(false)
+                                        on:click=move |_| close_sim()
                                     >
                                         "×"
                                     </button>
@@ -987,6 +1214,91 @@ pub fn NowPage() -> impl IntoView {
                                         {move || if sim_loading.get() { "搜索中…" } else { "搜索" }}
                                     </button>
                                 </div>
+                                <div class="wb-ls-filters">
+                                    <div class="wb-ls-flt-row">
+                                        <span class="wb-ls-flt-label">"音源"</span>
+                                        <div class="wb-ls-chips" role="group" aria-label="按音源筛选">
+                                            <button
+                                                type="button"
+                                                class="wb-ls-chip"
+                                                class:on=move || sim_picked.get().is_empty()
+                                                title="全部音源"
+                                                on:click=move |_| {
+                                                    sim_picked.set(Vec::new());
+                                                    sim_page.set(1);
+                                                    run_sim();
+                                                }
+                                            >
+                                                "全部"
+                                            </button>
+                                            <For
+                                                each=move || sim_sources.get()
+                                                key=|s: &String| s.clone()
+                                                let:src
+                                            >
+                                                {
+                                                    let lbl = crate::source::label(&src);
+                                                    let title = format!("只搜索 {lbl}（可多选）");
+                                                    let src_on = src.clone();
+                                                    let src_aria = src.clone();
+                                                    let src_click = src;
+                                                    view! {
+                                                        <button
+                                                            type="button"
+                                                            class="wb-ls-chip"
+                                                            class:on=move || {
+                                                                sim_picked.get().iter().any(|x| x == &src_on)
+                                                            }
+                                                            title=title
+                                                            aria-pressed=move || {
+                                                                sim_picked.get().iter().any(|x| x == &src_aria)
+                                                            }
+                                                            on:click=move |_| {
+                                                                let k = src_click.clone();
+                                                                sim_picked.update(|picked| {
+                                                                    if let Some(pos) =
+                                                                        picked.iter().position(|x| x == &k)
+                                                                    {
+                                                                        picked.remove(pos);
+                                                                    } else {
+                                                                        picked.push(k);
+                                                                    }
+                                                                });
+                                                                sim_page.set(1);
+                                                                run_sim();
+                                                            }
+                                                        >
+                                                            {lbl}
+                                                        </button>
+                                                    }
+                                                }
+                                            </For>
+                                        </div>
+                                    </div>
+                                    <div class="wb-ls-flt-row">
+                                        <span class="wb-ls-flt-label">"音质"</span>
+                                        <div class="wb-ls-chips" role="group" aria-label="按音质筛选">
+                                            <For
+                                                each=|| SimQuality::ALL
+                                                key=|q: &SimQuality| q.label()
+                                                let:q
+                                            >
+                                                <button
+                                                    type="button"
+                                                    class="wb-ls-chip"
+                                                    class:on=move || sim_quality.get() == q
+                                                    aria-pressed=move || sim_quality.get() == q
+                                                    on:click=move |_| {
+                                                        sim_quality.set(q);
+                                                        sim_page.set(1);
+                                                    }
+                                                >
+                                                    {q.label()}
+                                                </button>
+                                            </For>
+                                        </div>
+                                    </div>
+                                </div>
                                 <p class="wb-ls-status" class:err=move || sim_status_err()>
                                     {move || sim_status_msg()}
                                 </p>
@@ -1017,7 +1329,9 @@ pub fn NowPage() -> impl IntoView {
                                                     <span class="wb-m-sim-src">
                                                         {crate::source::label(&item.source)}
                                                     </span>
-                                                    <span class="wb-m-sim-q">{item.quality.clone()}</span>
+                                                    <span class="wb-m-sim-q">
+                                                        {crate::views::online::quality_label(&item)}
+                                                    </span>
                                                     <button
                                                         class="btn ghost small wb-m-sim-try"
                                                         class:on=move || cur_sim_key() == row_key_btn
@@ -1111,5 +1425,90 @@ pub fn NowPage() -> impl IntoView {
                 </div>
             </Show>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{sim_normalize_sources, sim_quality_class, SimQuality};
+
+    #[test]
+    fn quality_lossless_detected_from_quality_or_ext() {
+        assert_eq!(sim_quality_class("flac", ""), Some(SimQuality::Lossless));
+        assert_eq!(sim_quality_class("", "FLAC"), Some(SimQuality::Lossless));
+        assert_eq!(sim_quality_class("无损", "mp3"), Some(SimQuality::Lossless));
+        assert_eq!(sim_quality_class(".ape", ""), Some(SimQuality::Lossless));
+        assert_eq!(sim_quality_class("", ".wav"), Some(SimQuality::Lossless));
+        assert_eq!(sim_quality_class("alac", "m4a"), Some(SimQuality::Lossless));
+        assert_eq!(sim_quality_class("aiff", ""), Some(SimQuality::Lossless));
+        assert_eq!(sim_quality_class("dsf", ""), Some(SimQuality::Lossless));
+        assert_eq!(sim_quality_class("dff", ""), Some(SimQuality::Lossless));
+        // 无损优先：flac 文件即便 quality 写 320k 也归无损。
+        assert_eq!(sim_quality_class("320k", "flac"), Some(SimQuality::Lossless));
+    }
+
+    #[test]
+    fn quality_bitrate_buckets() {
+        assert_eq!(sim_quality_class("320k", "mp3"), Some(SimQuality::K320));
+        assert_eq!(sim_quality_class("HQ 320", ""), Some(SimQuality::K320));
+        assert_eq!(sim_quality_class("999k", ""), Some(SimQuality::K320));
+        assert_eq!(sim_quality_class("256k", "mp3"), Some(SimQuality::K320));
+        assert_eq!(sim_quality_class("192k", "mp3"), Some(SimQuality::K192));
+        assert_eq!(sim_quality_class("192kbps", ""), Some(SimQuality::K192));
+        assert_eq!(sim_quality_class("160k", ""), Some(SimQuality::K192));
+        assert_eq!(sim_quality_class("128k", "mp3"), Some(SimQuality::K128));
+        // 格式名里的数字不干扰码率解析
+        assert_eq!(sim_quality_class("mp3 320k", "mp3"), Some(SimQuality::K320));
+        assert_eq!(sim_quality_class("mp3 128k", "mp3"), Some(SimQuality::K128));
+        assert_eq!(sim_quality_class("96k", ""), Some(SimQuality::K128));
+        assert_eq!(sim_quality_class("64kbps", ""), Some(SimQuality::K128));
+    }
+
+    #[test]
+    fn quality_empty_or_unknown_only_in_all() {
+        assert_eq!(sim_quality_class("", ""), None);
+        assert_eq!(sim_quality_class("  ", " . "), None);
+        // 只有格式没有码率：不猜档位，只落在「全部」。
+        assert_eq!(sim_quality_class("mp3", "mp3"), None);
+        for q in [
+            SimQuality::Lossless,
+            SimQuality::K320,
+            SimQuality::K192,
+            SimQuality::K128,
+        ] {
+            assert_ne!(sim_quality_class("", ""), Some(q));
+            assert_ne!(sim_quality_class("mp3", "mp3"), Some(q));
+        }
+    }
+
+    #[test]
+    fn quality_filter_matches_uses_item_fields() {
+        let mut it = crate::api::OnlineItem::default();
+        it.quality = "320k".to_string();
+        it.ext = "mp3".to_string();
+        assert!(SimQuality::All.matches(&it));
+        assert!(SimQuality::K320.matches(&it));
+        assert!(!SimQuality::Lossless.matches(&it));
+        assert!(!SimQuality::K192.matches(&it));
+        it.quality = "flac".to_string();
+        it.ext = "flac".to_string();
+        assert!(SimQuality::Lossless.matches(&it));
+        assert!(!SimQuality::K320.matches(&it));
+    }
+
+    #[test]
+    fn sources_normalized_dedup_and_fallback() {
+        let got = sim_normalize_sources(vec![
+            " wy ".into(),
+            "tx".into(),
+            "".into(),
+            "wy".into(),
+            "kg".into(),
+        ]);
+        assert_eq!(got, vec!["wy", "tx", "kg"]);
+        let fb = sim_normalize_sources(Vec::new());
+        assert_eq!(fb, vec!["wy", "tx", "kg", "kw", "mg"]);
+        let fb2 = sim_normalize_sources(vec!["  ".into()]);
+        assert_eq!(fb2, vec!["wy", "tx", "kg", "kw", "mg"]);
     }
 }

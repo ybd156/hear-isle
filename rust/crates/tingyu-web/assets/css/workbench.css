@@ -317,26 +317,31 @@
 .ty-shell .ty-search {
     display: flex;
     align-items: center;
-    gap: 6px;
-    flex: 0 1 300px;
-    width: 300px;
+    gap: 8px;
+    flex: 0 1 280px;
+    width: 280px;
     min-width: 0;
     max-width: 100%;
     height: 30px;
     min-height: 30px;
-    padding: 0 8px;
+    padding: 0 10px;
     border: 1px solid var(--line);
     border-radius: var(--r-sm);
     background: var(--surface-raised);
     box-shadow: none;
     color: var(--content-secondary);
-    transition: border-color var(--dur-1) var(--ease), box-shadow var(--dur-1) var(--ease);
+    transition: border-color var(--dur-1) var(--ease), box-shadow var(--dur-1) var(--ease),
+        background-color var(--dur-1) var(--ease);
+}
+
+.ty-shell .ty-search:hover {
+    border-color: var(--line-strong);
 }
 
 .ty-shell .ty-search:focus-within {
     border-color: var(--accent);
     background: var(--surface-raised);
-    box-shadow: 0 0 0 1px var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-wash);
 }
 
 .ty-shell .ty-search .ico {
@@ -344,6 +349,11 @@
     height: 15px;
     flex: 0 0 15px;
     color: var(--content-secondary);
+    transition: color var(--dur-1) var(--ease);
+}
+
+.ty-shell .ty-search:focus-within .ico {
+    color: var(--accent);
 }
 
 .ty-shell .ty-search input {
@@ -356,16 +366,55 @@
     border-radius: 0;
     background: transparent;
     box-shadow: none;
-    outline: none;
     color: var(--content);
     font-family: var(--font-ui);
     font-size: 13px;
     line-height: 26px;
+    -webkit-appearance: none;
+    appearance: none;
+}
+
+/* 内层 input 只负责打字：焦点环由外层 .ty-search:focus-within 统一画，
+   压过 components.css 的 `input:not(...):focus { outline: 2px solid accent }`，
+   否则框里会再套一圈矩形描边（看起来像双层边框）。 */
+.ty-shell .ty-search input:focus,
+.ty-shell .ty-search input:focus-visible,
+.ty-shell .ty-search input:not([type="range"]):not([type="checkbox"]):focus,
+.ty-shell .ty-search input:not([type="range"]):not([type="checkbox"]):focus-visible {
+    border: 0;
+    outline: none;
+    outline-offset: 0;
+    box-shadow: none;
 }
 
 .ty-shell .ty-search input::placeholder {
     color: var(--content-secondary);
-    opacity: 0.85;
+    opacity: 0.8;
+}
+
+/* type=search 的原生清除按钮：统一成细线 ×，避免浏览器默认样式把框撑乱 */
+.ty-shell .ty-search input::-webkit-search-decoration {
+    -webkit-appearance: none;
+    appearance: none;
+}
+
+.ty-shell .ty-search input::-webkit-search-cancel-button {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    margin-right: 0;
+    background: currentColor;
+    color: var(--content-secondary);
+    opacity: 0.7;
+    cursor: pointer;
+    -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4.5 4.5l7 7M11.5 4.5l-7 7' stroke='%23000' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E") center / 12px 12px no-repeat;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4.5 4.5l7 7M11.5 4.5l-7 7' stroke='%23000' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E") center / 12px 12px no-repeat;
+}
+
+.ty-shell .ty-search input::-webkit-search-cancel-button:hover {
+    opacity: 1;
+    color: var(--content);
 }
 
 .ty-shell .ty-search kbd {
@@ -2352,6 +2401,14 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
         padding: 0 6px;
     }
 
+    /* 顶栏搜索框窄屏自适应：吃掉面包屑与用户区之间的剩余宽度，不再被 280px 卡死 */
+    .ty-shell .ty-top .ty-search {
+        flex: 1 1 auto;
+        width: auto;
+        max-width: none;
+        padding: 0 8px;
+    }
+
     /* 移动端两行播放条（ios.css ≤640 的 "left seek right" / "btns" 布局）：
        时间标签按内容宽收起，把横向空间让给进度条。 */
     .ty-shell .pl-seek {
@@ -2903,19 +2960,19 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
 }
 
 .ty-shell .ty-top .ty-search {
-    flex: 1 1 180px;
-    width: auto;
-    max-width: 360px;
+    flex: 0 1 280px;
+    width: 280px;
+    max-width: 280px;
     height: 28px;
     min-height: 28px;
-    padding: 0 7px;
+    padding: 0 8px;
     margin: 0;
 }
 
 .ty-shell .ty-top .ty-search input {
     height: 24px;
     min-height: 24px;
-    font-size: 12.5px;
+    font-size: 13px;
     line-height: 24px;
 }
 

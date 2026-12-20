@@ -174,6 +174,7 @@ fn settings_whitelist(s: &Settings) -> Value {
         "fnosVersionCode": s.fnos_version_code,
         "fnosShowOnlinePlaylists": s.fnos_show_online_playlists,
         "fnosShowOnlineCharts": s.fnos_show_online_charts,
+        "chartsInLibrary": s.charts_in_library,
         "fnosChartsInLibrary": s.fnos_charts_in_library,
         "fnosCachePlayed": s.fnos_cache_played,
     })
@@ -417,7 +418,7 @@ fn apply_settings(g: &mut tingyu_core::store::Inner, incoming: &Value) {
         Ok(Value::Object(m)) => m,
         _ => return,
     };
-    let allowed: [&str; 34] = [
+    let allowed: [&str; 35] = [
         "scanInterval",
         "dedupe",
         "transcodeBitrate",
@@ -450,6 +451,7 @@ fn apply_settings(g: &mut tingyu_core::store::Inner, incoming: &Value) {
         "fnosVersionCode",
         "fnosShowOnlinePlaylists",
         "fnosShowOnlineCharts",
+        "chartsInLibrary",
         "fnosChartsInLibrary",
         "fnosCachePlayed",
     ];
@@ -557,5 +559,33 @@ mod tests {
         for bad in ["password", "passwd", "secret", "token"] {
             assert!(!text.contains(bad), "settings 白名单里出现了 {bad}");
         }
+    }
+
+    /// 榜单曲目入库两个开关：导出白名单都带、导入 apply_settings 各自独立覆盖。
+    #[test]
+    fn settings_whitelist_and_apply_cover_charts_in_library() {
+        let w = settings_whitelist(&Settings::default());
+        assert_eq!(w["chartsInLibrary"], json!(true));
+        assert_eq!(w["fnosChartsInLibrary"], json!(true));
+
+        // 导入只给一个键：另一个保持原值，互不覆盖。
+        let mut inner = tingyu_core::store::Inner::default();
+        apply_settings(&mut inner, &json!({"chartsInLibrary": false}));
+        assert!(!inner.data.settings.charts_in_library);
+        assert!(inner.data.settings.fnos_charts_in_library);
+
+        let mut inner = tingyu_core::store::Inner::default();
+        apply_settings(&mut inner, &json!({"fnosChartsInLibrary": false}));
+        assert!(inner.data.settings.charts_in_library);
+        assert!(!inner.data.settings.fnos_charts_in_library);
+
+        // 两个键一起导入都能生效。
+        let mut inner = tingyu_core::store::Inner::default();
+        apply_settings(
+            &mut inner,
+            &json!({"chartsInLibrary": false, "fnosChartsInLibrary": false}),
+        );
+        assert!(!inner.data.settings.charts_in_library);
+        assert!(!inner.data.settings.fnos_charts_in_library);
     }
 }

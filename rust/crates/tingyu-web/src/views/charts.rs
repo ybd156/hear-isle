@@ -12,10 +12,14 @@ use crate::api::{self, OnlineChartEntry};
 use crate::components::icons::Icon;
 use crate::state::store;
 use crate::util::{enc, img_src};
-use crate::views::{Empty, ErrLine, PageHead, Spinner};
+use crate::views::{Empty, ErrLine, PageHead};
 
 /// 来源展示顺序：网易云 → QQ 音乐 → 酷狗；其它来源排在最后。
 const SOURCE_ORDER: [&str; 3] = ["wy", "tx", "kg"];
+
+/// 首屏骨架占位：5 个来源分组（wy/tx/kg/kw/mg），每组建榜目录最多 4 张卡片。
+const SKELETON_GROUPS: usize = 5;
+const SKELETON_CARDS: usize = 4;
 
 fn source_rank(source: &str) -> usize {
     SOURCE_ORDER
@@ -36,6 +40,35 @@ fn group_by_source(items: Vec<OnlineChartEntry>) -> Vec<(String, Vec<(usize, Onl
     }
     grouped.sort_by_key(|(s, _)| source_rank(s));
     grouped
+}
+
+/// 无缓存首屏骨架：先摆出各来源分组标题与卡片框架，数据回来后原地替换。
+fn charts_skeleton() -> impl IntoView {
+    (0..SKELETON_GROUPS)
+        .map(|_| {
+            let cards = (0..SKELETON_CARDS)
+                .map(|_| {
+                    view! {
+                        <div class="oas-card charts-skel-card" aria-hidden="true">
+                            <div class="charts-skel-cover charts-skel"></div>
+                            <div class="charts-skel-body">
+                                <div class="charts-skel-line charts-skel-line--title charts-skel"></div>
+                                <div class="charts-skel-line charts-skel-line--meta charts-skel"></div>
+                            </div>
+                        </div>
+                    }
+                })
+                .collect_view();
+            view! {
+                <section class="charts-group charts-skel-group" aria-hidden="true">
+                    <div class="charts-group-head charts-skel-head">
+                        <div class="charts-skel-title charts-skel"></div>
+                    </div>
+                    <div class="oas-cards">{cards}</div>
+                </section>
+            }
+        })
+        .collect_view()
 }
 
 thread_local! {
@@ -185,16 +218,26 @@ pub fn ChartsPage() -> impl IntoView {
                 </button>
             </div>
             <ErrLine err=err />
-            <Show when=move || loading.get() && charts.get().is_empty() fallback=|| ()>
-                <Spinner text="正在拉取榜单…" />
-            </Show>
             <Show
                 when=move || !loading.get() && charts.get().is_empty() && err.get().is_empty()
                 fallback=|| ()
             >
                 <Empty text="暂时没有榜单数据" />
             </Show>
-            <div class="charts-groups">{groups}</div>
+            <div
+                class="charts-groups"
+                aria-busy=move || {
+                    if loading.get() && charts.get().is_empty() { "true" } else { "false" }
+                }
+            >
+                {move || {
+                    if loading.get() && charts.get().is_empty() {
+                        charts_skeleton().into_any()
+                    } else {
+                        groups().into_any()
+                    }
+                }}
+            </div>
         </div>
     }
 }

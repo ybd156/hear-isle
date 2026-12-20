@@ -223,6 +223,98 @@
   color: var(--content);
 }
 
+/* ---- 榜单首屏骨架（无缓存时先出框架，数据回来后原地替换） ---- */
+@keyframes charts-shimmer {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
+
+.charts-page .charts-skel-group {
+  min-width: 0;
+}
+
+.charts-page .charts-skel-head {
+  min-height: 19px;
+}
+
+.charts-page .charts-skel-title {
+  width: 96px;
+  max-width: 45%;
+  height: 15px;
+  border-radius: 4px;
+}
+
+.charts-page .charts-skel {
+  position: relative;
+  overflow: hidden;
+  background: var(--surface-sunken);
+}
+
+.charts-page .charts-skel::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--surface-raised) 75%, transparent) 50%,
+    transparent 100%
+  );
+  transform: translateX(-100%);
+  animation: charts-shimmer 1.4s ease-in-out infinite;
+}
+
+.charts-page .oas-cards .charts-skel-card {
+  pointer-events: none;
+  user-select: none;
+}
+
+.charts-page .oas-cards .charts-skel-card:hover {
+  border-color: var(--line);
+  background: var(--surface-raised);
+}
+
+.charts-page .charts-skel-cover {
+  flex: 0 0 44px;
+  width: 44px;
+  height: 44px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-xs);
+}
+
+.charts-page .charts-skel-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.charts-page .charts-skel-line {
+  border-radius: 4px;
+}
+
+.charts-page .charts-skel-line--title {
+  width: 72%;
+  height: 13px;
+}
+
+.charts-page .charts-skel-line--meta {
+  width: 46%;
+  height: 10px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .charts-page .charts-skel::after {
+    display: none;
+    animation: none;
+  }
+}
+
 /* ---- 阶段容器 ---- */
 .oas .oas-stage {
   display: flex;
@@ -475,6 +567,50 @@
   border-radius: var(--r-md);
   background: var(--surface-raised);
   min-width: 0;
+  transition: opacity 0.14s ease;
+}
+
+/* ---- 歌单详情翻页：保留旧页内容，轻量过渡（表格变淡 + 顶部细进度条） ---- */
+.oas .oas-table.is-page-busy {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.oas .oas-pl-progress {
+  position: relative;
+  height: 2px;
+  margin: 0 0 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--line);
+}
+
+.oas .oas-pl-progress-bar {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 36%;
+  border-radius: inherit;
+  background: var(--accent);
+  animation: oas-pl-progress-slide 1.05s ease-in-out infinite;
+}
+
+@keyframes oas-pl-progress-slide {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(310%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .oas .oas-pl-progress-bar {
+    animation: none;
+    width: 100%;
+    opacity: 0.6;
+  }
 }
 
 /* ---- 表格：表头 + 行（共用同一列模板） ---- */
@@ -737,8 +873,10 @@
 /* ---- 榜单 / 歌单网格（紧凑卡片） ---- */
 .oas .oas-cards {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
   gap: 10px;
+  width: 100%;
+  min-width: 0;
 }
 
 .oas .oas-card {
@@ -798,6 +936,7 @@
 
 .oas .oas-card-body {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
   gap: 2px;
   min-width: 0;
@@ -1043,7 +1182,7 @@
   }
 
   .oas .oas-cards {
-    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
   }
 
   .oas .oas-linkrow {

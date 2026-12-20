@@ -42,6 +42,10 @@ thread_local! {
     /// 不摘除：之后切到任何一首新歌，加载完元数据都会被这个残留监听器
     /// `set_current_time(上次保存的进度)` 拉走 —— 表现就是「换歌不是从零开始」。
     static RESTORE_SEEK: RefCell<Option<(String, f64)>> = const { RefCell::new(None) };
+    /// 歌词高精度跟随的 rAF 循环是否已启动（避免重复起循环）。
+    static LYRIC_RAF_RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 最近一次 `requestAnimationFrame` 的句柄，暂停/结束时用来取消。
+    static LYRIC_RAF_ID: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 
 /// 取得全站唯一的 `<audio>`：先复用 `index.html` 里已写好的 `<audio id="audio">`，
@@ -112,6 +116,90 @@ fn same(a: &HtmlAudioElement, b: &HtmlAudioElement) -> bool {
 /// 不加这道闸门就会出现「备用元素的 timeupdate 把进度改回 0」这类串台。
 fn is_active(a: &HtmlAudioElement) -> bool {
     audio().map(|cur| same(&cur, a)).unwrap_or(false)
+}
+
+/// 当前主播放元素的实时播放位置（秒）。
+///
+/// 只在「主元素正在播放且 `currentTime` 有效」时返回 `Some`；暂停/无效返回 `None`，
+/// 调用方回落到 `s.pos`。`<audio>` 的 `timeupdate` 只有约 4Hz，歌词高亮若只靠它
+/// 最多滞后 ~250ms，这里给 rAF 逐帧驱动提供高精度时间源。
+pub fn live_pos() -> Option<f64> {
+    let a = AUDIO.with(|c| c.borrow().clone())?;
+    if !is_active(&a) || a.paused() {
+        return None;
+    }
+    let t = a.current_time();
+    if t.is_finite() && t >= 0.0 {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+/// 取全局 `requestAnimationFrame` / `cancelAnimationFrame`（用 Reflect 避免给
+/// web-sys 增加 feature 依赖）。
+fn raf_fn(name: &str) -> Option<js_sys::Function> {
+    let win = web_sys::window()?;
+    js_sys::Reflect::get(win.as_ref(), &JsValue::from_str(name))
+        .ok()?
+        .dyn_into::<js_sys::Function>()
+        .ok()
+}
+
+/// 启动歌词高精度跟随循环（幂等：已在运行时不重复起）。
+fn start_lyric_raf(s: Store) {
+    if LYRIC_RAF_RUNNING.with(|c| c.replace(true)) {
+        return;
+    }
+    schedule_lyric_raf(s);
+}
+
+/// 停止歌词跟随循环并取消已排队的下一帧。
+fn stop_lyric_raf() {
+    let was_running = LYRIC_RAF_RUNNING.with(|c| c.replace(false));
+    let id = LYRIC_RAF_ID.with(|c| c.take());
+    if !was_running {
+        return;
+    }
+    if let (Some(id), Some(win), Some(cancel)) =
+        (id, web_sys::window(), raf_fn("cancelAnimationFrame"))
+    {
+        let _ = cancel.call1(win.as_ref(), &JsValue::from_f64(id as f64));
+    }
+}
+
+/// 排下一帧：每帧只驱动 `lyrics::tick`（内部只在当前行变化时才写信号/滚动），
+/// 不在这里写 `s.pos`，避免 60fps 触发整页重渲染；页面切后台 rAF 自动暂停无妨。
+fn schedule_lyric_raf(s: Store) {
+    let Some(win) = web_sys::window() else {
+        stop_lyric_raf();
+        return;
+    };
+    let Some(raf) = raf_fn("requestAnimationFrame") else {
+        stop_lyric_raf();
+        return;
+    };
+    // 一次性闭包：执行后由 wasm-bindgen 释放，避免 60fps 下逐帧泄漏 Closure。
+    let cb = Closure::once_into_js(move || {
+        if !LYRIC_RAF_RUNNING.with(|c| c.get()) {
+            return;
+        }
+        let Some(a) = AUDIO.with(|c| c.borrow().clone()) else {
+            stop_lyric_raf();
+            return;
+        };
+        if a.paused() {
+            stop_lyric_raf();
+            return;
+        }
+        crate::lyrics::tick(s);
+        schedule_lyric_raf(s);
+    });
+    let cb: &js_sys::Function = cb.unchecked_ref();
+    match raf.call1(win.as_ref(), cb).ok().and_then(|v| v.as_f64()) {
+        Some(id) => LYRIC_RAF_ID.with(|c| c.set(Some(id as i32))),
+        None => stop_lyric_raf(),
+    }
 }
 
 /// 拿到（必要时创建）预取元素。它没有 `id`：`document.querySelectorAll('audio')`
@@ -223,6 +311,7 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
                 return;
             }
             s.playing.set(true);
+            start_lyric_raf(s);
         });
     }
     {
@@ -232,6 +321,7 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
                 return;
             }
             s.playing.set(false);
+            stop_lyric_raf();
             // 加载中用户暂停：停掉「加载中…」。另外 load() 换源时浏览器可能补发
             // 旧曲的 pause，此时新曲已经调用 play()（paused=false），不能误清新曲的 loading。
             if a2.paused() {
@@ -249,6 +339,8 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
             }
             s.end_loading();
             FAILS.with(|c| c.set(0));
+            // 兜底：个别浏览器 play 事件与 playing 事件顺序不同，这里再确保 rAF 已启动。
+            start_lyric_raf(s);
         });
     }
     {
@@ -266,6 +358,7 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
             if !is_active(&a2) {
                 return;
             }
+            stop_lyric_raf();
             s.end_loading();
             on_ended(s);
         });

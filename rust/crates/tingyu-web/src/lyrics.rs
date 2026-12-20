@@ -41,6 +41,13 @@ pub const SCALE_MIN_DURATION: f64 = 20.0;
 pub const SCALE_LIMIT: f64 = 2.5;
 /// 标题倍速标记与实测 `duration/end` 的匹配容差（相对误差 ≤ 10% 才采信）。
 pub const SPEED_MATCH_TOLERANCE: f64 = 0.10;
+/// 歌词高亮相对播放头的提前量（秒）。
+///
+/// 早期高亮只靠 `<audio>` 的 `timeupdate`（约 4Hz），代码用硬编码 `+0.18s`
+/// 补偿最多 ~250ms 的滞后；现在播放中由 `player` 的 rAF 循环逐帧用
+/// `live_pos()`（真实 `currentTime`）驱动，再预支提前量会让歌词系统性偏早，
+/// 所以归零。需要个别微调时用按曲目保存的用户偏移（正值 = 歌词提前）。
+pub const LYRIC_LEAD_SECS: f64 = 0.0;
 
 pub fn load_offset() -> f64 {
     crate::util::ls_get(OFFSET_KEY)
@@ -298,12 +305,16 @@ pub fn reset_rate(s: Store) {
     tick(s);
 }
 
-/// 歌词时间轴跨度（最后一条时间戳，秒）。
+/// 歌词时间轴跨度（最后一条有效时间戳，秒）。
+///
+/// 只统计「文本非空且时间戳有限」的行：空文本行（或残留的异常尾时间戳）往往
+/// 来自 LRC 末尾的空标签/脏数据，不能当作歌词真正的结束点，否则会把整首的
+/// 自动缩放系数拉偏，出现「开头能对上、越播越不同步」。
 pub fn timeline_end(lines: &[(f64, String)]) -> f64 {
     lines
         .iter()
+        .filter(|(t, text)| t.is_finite() && !text.trim().is_empty())
         .map(|(t, _)| *t)
-        .filter(|t| t.is_finite())
         .fold(0.0, f64::max)
 }
 
@@ -441,17 +452,19 @@ pub fn lyric_scale_for(title: &str, duration: f64, lines: &[(f64, String)]) -> f
     }
 }
 
+/// 把曲目的标题/歌手/专辑拼成倍速线索文本（纯函数便于单测）。
+fn speed_text(title: &str, artist: &str, album: &str) -> String {
+    format!("{title} {artist} {album}")
+}
+
 /// 当前曲目的倍速线索文本（标题 + 歌手 + 专辑）；untracked 读取，不引入响应式依赖。
+///
+/// 必须走 `s.current()`：它会应用「替换版本」映射，被替换成 0.8x DJ 版之后
+/// 倍速线索要跟着替换版的标题走；直接读队列原始快照会拿错标题、缩放失效。
 fn current_speed_text(s: Store) -> String {
-    let i = s.qindex.get_untracked();
-    if i < 0 {
-        return String::new();
-    }
-    s.queue.with_untracked(|q| {
-        q.get(i as usize)
-            .map(|t| format!("{} {} {}", t.title, t.artist, t.album))
-            .unwrap_or_default()
-    })
+    s.current()
+        .map(|t| speed_text(&t.title, &t.artist, &t.album))
+        .unwrap_or_default()
 }
 
 /// 播放头（秒）→ 歌词时间轴上的位置（秒）：先按比例缩放，再叠加手动偏移。
@@ -472,8 +485,24 @@ pub fn seek_line(s: Store, t: f64) {
         lyric_scale_for(&current_speed_text(s), s.dur.get_untracked(), &lines),
         s.lyric_rate.get_untracked(),
     );
-    let at = ((t - s.lyric_offset.get_untracked()) / scale).max(0.0);
+    // 与 tick 的 `lyric_pos(playhead + LYRIC_LEAD_SECS, scale, offset)` 互逆。
+    let at = ((t - s.lyric_offset.get_untracked()) / scale - LYRIC_LEAD_SECS).max(0.0);
     crate::player::seek(s, at);
+}
+
+/// 歌词时间轴位置（秒）→ 当前应高亮行下标；早于第一行返回 -1。
+/// 跳过非有限时间戳；纯函数，便于单测边界。
+pub fn active_line_index(lines: &[(f64, String)], pos: f64) -> i32 {
+    if !pos.is_finite() {
+        return -1;
+    }
+    let mut idx: i32 = -1;
+    for (i, (t, _)) in lines.iter().enumerate() {
+        if t.is_finite() && *t <= pos {
+            idx = i as i32;
+        }
+    }
+    idx
 }
 
 #[derive(Deserialize, Default)]
@@ -670,6 +699,11 @@ pub fn load(s: Store, track: &crate::api::Track) {
     let singer = track.artist.trim().to_string();
     // 切歌即清掉上一首的手动换词标记，回到默认歌词流程。
     s.lyric_manual.set(false);
+    // 立刻清掉上一首的歌词与纯文本：新歌请求返回前（或失败时）不能继续显示旧歌词，
+    // 否则换歌瞬间会出现「新歌配旧词」且时间轴完全对不上。
+    s.lyric_plain.set(String::new());
+    s.lyric_lines.set(Vec::new());
+    s.lyric_idx.set(-1);
     leptos::task::spawn_local(async move {
         let mut raw = String::new();
         let mut trans_raw = String::new();
@@ -797,29 +831,26 @@ pub fn apply_online_lyric(s: Store, track_id: &str, raw: &str) -> bool {
     true
 }
 
-/// 每帧（timeupdate）调用：更新当前行并滚动居中。
+/// 每帧调用（播放中由 rAF 驱动，暂停/后台时由 timeupdate 兜底）：更新当前行并滚动居中。
 pub fn tick(s: Store) {
-    let lines = s.lyric_lines.get_untracked();
-    if lines.is_empty() {
-        return;
-    }
-    let scale = effective_scale(
-        lyric_scale_for(&current_speed_text(s), s.dur.get_untracked(), &lines),
-        s.lyric_rate.get_untracked(),
-    );
-    let pos = lyric_pos(
-        s.pos.get_untracked() + 0.18,
-        scale,
-        s.lyric_offset.get_untracked(),
-    );
-    let mut idx: i32 = -1;
-    for (i, (t, _)) in lines.iter().enumerate() {
-        if *t <= pos {
-            idx = i as i32;
-        } else {
-            break;
+    // 播放中用主 `<audio>` 的实时位置（逐帧、无 timeupdate 的 ~250ms 滞后）；
+    // 暂停 / 无有效位置时退回 timeupdate 写入的 s.pos。
+    let playhead = crate::player::live_pos().unwrap_or_else(|| s.pos.get_untracked());
+    let idx = s.lyric_lines.with_untracked(|lines| {
+        if lines.is_empty() {
+            return -1;
         }
-    }
+        let scale = effective_scale(
+            lyric_scale_for(&current_speed_text(s), s.dur.get_untracked(), lines),
+            s.lyric_rate.get_untracked(),
+        );
+        let pos = lyric_pos(
+            playhead + LYRIC_LEAD_SECS,
+            scale,
+            s.lyric_offset.get_untracked(),
+        );
+        active_line_index(lines, pos)
+    });
     if idx == s.lyric_idx.get_untracked() {
         return;
     }
@@ -934,6 +965,105 @@ mod tests {
         // 匹配（1.282 vs 1.25，相对误差 2.6%）→ 采用实测值
         let lines2 = vec![(10.0, "a".to_string()), (182.51, "b".to_string())];
         assert!((lyric_scale_for("游山恋 (0.8xDJ版)", 234.0, &lines2) - 234.0 / 182.51).abs() < 1e-9);
+    }
+
+    #[test]
+    fn timeline_end_ignores_blank_lines_and_non_finite_timestamps() {
+        let lines = vec![
+            (10.0, "a".to_string()),
+            (205.0, "b".to_string()),
+            (260.0, "   ".to_string()), // 空文本的异常尾时间戳
+            (400.0, "".to_string()),
+            (f64::NAN, "nan".to_string()),
+            (f64::INFINITY, "inf".to_string()),
+        ];
+        assert_eq!(timeline_end(&lines), 205.0);
+        // 有效 end 205 与时长 200 偏差 2.5% ≤ 8%：不因空行 260 被误缩放成 200/260
+        assert_eq!(lyric_scale_for("某某", 200.0, &lines), 1.0);
+        // 清洗后 end 仍明显超过时长（>8%）时照常缩放
+        let long = vec![(10.0, "a".to_string()), (240.0, "b".to_string())];
+        let with_blank_tail = vec![
+            (10.0, "a".to_string()),
+            (240.0, "b".to_string()),
+            (999.0, "  ".to_string()),
+        ];
+        assert!((lyric_scale_for("某某", 200.0, &long) - 200.0 / 240.0).abs() < 1e-9);
+        assert!(
+            (lyric_scale_for("某某", 200.0, &with_blank_tail) - 200.0 / 240.0).abs() < 1e-9
+        );
+    }
+
+    #[test]
+    fn replaced_track_title_drives_speed_scale() {
+        use crate::api::Track;
+        let orig = Track {
+            id: "online:wy:100".to_string(),
+            title: "游山恋".to_string(),
+            artist: "海伦".to_string(),
+            online_source: "wy".to_string(),
+            online_id: "100".to_string(),
+            ..Default::default()
+        };
+        let repl = Track {
+            id: "online:kw:200".to_string(),
+            title: "游山恋 (0.8xDJ版)".to_string(),
+            artist: "DJ筱轩".to_string(),
+            online_source: "kw".to_string(),
+            online_id: "200".to_string(),
+            duration: 234,
+            ..Default::default()
+        };
+        let raw = crate::util::swap_save_track_in("", &orig, &repl, 10)
+            .expect("替换映射应保存成功");
+        let sw = crate::util::swap_lookup_track_in(&raw, &orig).expect("应命中替换映射");
+        // 模拟 Store::current()：替换版覆盖 title/artist/album，id 仍为原曲 id
+        let text = speed_text(&sw.title, &sw.artist, &sw.album);
+        assert_eq!(parse_speed_hint(&text), Some(0.8));
+        let lines = vec![(4.78, "a".to_string()), (182.51, "b".to_string())];
+        let scale = lyric_scale_for(&text, 234.0, &lines);
+        assert!((scale - 234.0 / 182.51).abs() < 1e-9);
+        // 对照：原始标题没有倍速线索，end < duration 时缩放为 1.0 → 会越播越偏
+        let orig_text = speed_text(&orig.title, &orig.artist, &orig.album);
+        assert_eq!(parse_speed_hint(&orig_text), None);
+        assert_eq!(lyric_scale_for(&orig_text, 234.0, &lines), 1.0);
+    }
+
+    #[test]
+    fn active_line_index_handles_boundaries() {
+        let lines = vec![
+            (1.0, "a".to_string()),
+            (2.0, "b".to_string()),
+            (3.0, "c".to_string()),
+        ];
+        assert_eq!(active_line_index(&lines, 0.99), -1);
+        assert_eq!(active_line_index(&lines, 1.0), 0);
+        assert_eq!(active_line_index(&lines, 1.999), 0);
+        assert_eq!(active_line_index(&lines, 2.0), 1);
+        assert_eq!(active_line_index(&lines, 2.999), 1);
+        assert_eq!(active_line_index(&lines, 3.0), 2);
+        assert_eq!(active_line_index(&lines, 99.0), 2);
+        assert_eq!(active_line_index(&[], 1.0), -1);
+        assert_eq!(active_line_index(&lines, f64::NAN), -1);
+        assert_eq!(active_line_index(&lines, f64::NEG_INFINITY), -1);
+        // 非有限时间戳不参与高亮
+        let dirty = vec![
+            (f64::NAN, "x".to_string()),
+            (1.0, "a".to_string()),
+            (f64::INFINITY, "y".to_string()),
+        ];
+        assert_eq!(active_line_index(&dirty, 0.5), -1);
+        assert_eq!(active_line_index(&dirty, 1.0), 1);
+        assert_eq!(active_line_index(&dirty, 50.0), 1);
+    }
+
+    #[test]
+    fn seek_line_is_inverse_of_tick_with_lead_constant() {
+        let scale = 1.25;
+        let off = -0.5;
+        let t = 42.0;
+        let playhead = ((t - off) / scale - LYRIC_LEAD_SECS).max(0.0);
+        let pos = lyric_pos(playhead + LYRIC_LEAD_SECS, scale, off);
+        assert!((pos - t).abs() < 1e-9);
     }
 
     #[test]

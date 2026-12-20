@@ -354,9 +354,9 @@ pub async fn tracks(
 ) -> Result<Response, ApiError> {
     auth(&st, &headers, &method, &q)?;
     let mut tq = track_query(&q);
-    // 榜单曲目进不进歌曲库：由设置 `fnosChartsInLibrary` 决定（关掉后歌曲库列表
+    // 榜单曲目进不进网页端歌曲库：由设置 `chartsInLibrary` 决定（关掉后歌曲库列表
     // 不列在线虚拟曲目；榜单、歌单与播放不受影响）。
-    tq.include_online = st.settings().fnos_charts_in_library;
+    tq.include_online = st.settings().charts_in_library;
     let page = st.lib.tracks(&tq);
     // 与 `envelope::json_response` 同款响应头，只是 body 直接是字节。
     let body = fast_page::body(&page)?;

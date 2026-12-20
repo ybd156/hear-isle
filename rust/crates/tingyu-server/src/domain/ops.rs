@@ -376,6 +376,7 @@ impl Ops {
                 "fnosCompat" => s.fnos_compat = truthy(val),
                 "fnosShowOnlinePlaylists" => s.fnos_show_online_playlists = truthy(val),
                 "fnosShowOnlineCharts" => s.fnos_show_online_charts = truthy(val),
+                "chartsInLibrary" => s.charts_in_library = truthy(val),
                 "fnosChartsInLibrary" => s.fnos_charts_in_library = truthy(val),
                 "fnosCachePlayed" => s.fnos_cache_played = truthy(val),
                 "lxAutoUpdate" => s.lx_auto_update = truthy(val),
@@ -801,6 +802,51 @@ mod tests {
         off.insert("lxOnly".to_string(), json!(false));
         assert!(!ops.update_settings(&off).expect("关闭 lxOnly").lx_only);
         assert!(!Db::open(&dir).expect("重开库").settings().lx_only);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 榜单曲目入库的两个开关（服务端 chartsInLibrary / 飞牛客户端 fnosChartsInLibrary）
+    /// 必须各自进白名单、独立生效并落盘。
+    #[test]
+    fn update_settings_persists_charts_in_library_switches() {
+        let dir = std::env::temp_dir().join(format!(
+            "tingyu-ops-charts-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let db = Arc::new(Db::open(&dir).expect("开库"));
+        let scanner = Arc::new(Scanner::new(db.clone(), dir.join("lyrics")));
+        let ops = Ops::new(db.clone(), scanner, &dir);
+
+        // 默认都为 true；只关服务端开关时飞牛开关保持 true。
+        let mut body = Map::new();
+        body.insert("chartsInLibrary".to_string(), json!(false));
+        let saved = ops.update_settings(&body).expect("保存服务端开关");
+        assert!(!saved.charts_in_library, "chartsInLibrary 必须被白名单接受");
+        assert!(saved.fnos_charts_in_library, "两个开关互相独立");
+        let persisted = Db::open(&dir).expect("重开库").settings();
+        assert!(!persisted.charts_in_library);
+        assert!(persisted.fnos_charts_in_library);
+
+        // 再关飞牛开关，服务端开关保持 false；随后单独打开服务端开关不影响飞牛。
+        let mut fnos_off = Map::new();
+        fnos_off.insert("fnosChartsInLibrary".to_string(), json!(false));
+        let saved = ops.update_settings(&fnos_off).expect("关闭飞牛开关");
+        assert!(!saved.charts_in_library);
+        assert!(!saved.fnos_charts_in_library);
+
+        let mut server_on = Map::new();
+        server_on.insert("chartsInLibrary".to_string(), json!(true));
+        let saved = ops.update_settings(&server_on).expect("打开服务端开关");
+        assert!(saved.charts_in_library);
+        assert!(!saved.fnos_charts_in_library);
+        let persisted = Db::open(&dir).expect("重开库").settings();
+        assert!(persisted.charts_in_library);
+        assert!(!persisted.fnos_charts_in_library);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

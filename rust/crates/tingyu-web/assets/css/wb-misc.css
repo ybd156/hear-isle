@@ -545,14 +545,16 @@ html[data-theme="dark"] .ty-shell .wb-m-now-bg::after {
     min-height: 0;
 }
 
-/* 播放控制整行：进度条 + 按钮独立于两列卡片，横跨整行并居中限宽 */
+/* 播放控制整行：进度条 + 按钮独立于两列卡片；卡片与上方两栏同宽（1240）对齐，
+   内部进度条与按钮行保持 760 限宽居中 */
 .ty-shell .wb-m-now-ctl {
     grid-column: 1 / -1;
     display: flex;
     flex-direction: column;
+    align-items: center;
     gap: 10px;
     width: 100%;
-    max-width: 760px;
+    max-width: 1240px;
     min-width: 0;
     margin: 0 auto;
     padding: clamp(12px, 1.4vw, 16px) clamp(14px, 1.5vw, 18px);
@@ -562,12 +564,47 @@ html[data-theme="dark"] .ty-shell .wb-m-now-bg::after {
 .ty-shell .wb-m-now-ctl .wb-m-now-seek,
 .ty-shell .wb-m-now-ctl .wb-m-now-btns {
     width: 100%;
+    max-width: 760px;
     min-width: 0;
+    margin-inline: auto;
     box-sizing: border-box;
 }
 
 .ty-shell .wb-m-now-ctl .wb-m-now-btns {
     justify-content: center;
+}
+
+/* 控制条内的独立入口（音源 / 音质搜索）：独占一行居中，不与按钮行/音量滑块抢宽 */
+.ty-shell .wb-m-now-ctl .wb-m-now-ctl-extra {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    width: 100%;
+    max-width: 760px;
+    min-width: 0;
+    margin-inline: auto;
+    box-sizing: border-box;
+}
+
+.ty-shell .wb-m-now-ctl .wb-m-now-ctl-extra .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    min-height: 30px;
+    padding: 0 14px;
+    border-radius: 999px;
+    font-size: 12px;
+    white-space: nowrap;
+}
+
+.ty-shell .wb-m-now-ctl .wb-m-now-ctl-extra .btn .ico,
+.ty-shell .wb-m-now-ctl .wb-m-now-ctl-extra .btn svg {
+    width: 13px;
+    height: 13px;
+    flex: none;
 }
 
 /* 玻璃卡片基底（左播放卡 + 右歌词卡 + 播放控制条共用） */
@@ -1562,6 +1599,30 @@ html[data-theme="dark"] .ty-shell .wb-m-now-ctl {
 .ty-shell .wb-m-now .wb-m-now-rate-ctl .wb-m-now-off {
     min-width: 68px;
     padding: 0 10px;
+}
+
+/* 点倍率胶囊弹出的直接输入框：沿用胶囊外观，隐藏数字箭头，窄屏不撑破 */
+.ty-shell .wb-m-now .wb-m-now-rate-ctl .wb-m-now-off.wb-m-now-rate-input {
+    width: 68px;
+    min-width: 68px;
+    padding: 0 6px;
+    box-sizing: border-box;
+    text-align: center;
+    outline: none;
+    -moz-appearance: textfield;
+    appearance: textfield;
+    cursor: text;
+}
+
+.ty-shell .wb-m-now .wb-m-now-rate-ctl .wb-m-now-off.wb-m-now-rate-input:focus {
+    color: var(--accent);
+    box-shadow: var(--shadow-1), 0 0 0 2px var(--accent-ring);
+}
+
+.ty-shell .wb-m-now .wb-m-now-rate-input::-webkit-outer-spin-button,
+.ty-shell .wb-m-now .wb-m-now-rate-input::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
 }
 
 /* 空态 */
@@ -3957,6 +4018,81 @@ html[data-theme="dark"] .ty-shell .wb-m-now-ctl {
     padding: 0 16px;
     border-radius: 999px;
     font-size: 12.5px;
+}
+
+/* 搜相似弹窗：音源 / 音质筛选 chips（沿用主题变量，窄屏自动换行不溢出） */
+.ty-shell .wb-m-now .wb-ls-filters {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+}
+
+.ty-shell .wb-m-now .wb-ls-flt-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    min-width: 0;
+}
+
+.ty-shell .wb-m-now .wb-ls-flt-label {
+    flex: none;
+    padding-top: 4px;
+    font-size: 11.5px;
+    line-height: 1.4;
+    color: var(--muted);
+    white-space: nowrap;
+}
+
+.ty-shell .wb-m-now .wb-ls-chips {
+    display: flex;
+    flex: 1 1 auto;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+}
+
+.ty-shell .wb-m-now .wb-ls-chip {
+    flex: none;
+    height: 26px;
+    padding: 0 11px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--content-secondary, var(--content));
+    font-size: 12px;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background .15s ease, border-color .15s ease, color .15s ease;
+}
+
+.ty-shell .wb-m-now .wb-ls-chip:hover {
+    background: var(--accent-wash);
+    color: var(--content);
+}
+
+.ty-shell .wb-m-now .wb-ls-chip.on {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+}
+
+html.dark .ty-shell .wb-m-now .wb-ls-chip,
+html[data-theme="dark"] .ty-shell .wb-m-now .wb-ls-chip {
+    background: color-mix(in srgb, var(--surface-raised, var(--surface)) 55%, transparent);
+}
+
+html.dark .ty-shell .wb-m-now .wb-ls-chip:hover,
+html[data-theme="dark"] .ty-shell .wb-m-now .wb-ls-chip:hover {
+    background: var(--accent-wash);
+}
+
+html.dark .ty-shell .wb-m-now .wb-ls-chip.on,
+html[data-theme="dark"] .ty-shell .wb-m-now .wb-ls-chip.on {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
 }
 
 .ty-shell .wb-m-now .wb-ls-status {

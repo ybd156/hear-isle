@@ -520,7 +520,26 @@ pub fn Fnos() -> impl IntoView {
                     </p>
                 </div>
                 <div class="ty-field">
-                    <label for="st-fnos-charts-in-library">"榜单曲目加入歌曲库"</label>
+                    <label for="st-charts-in-library">"服务端歌曲库收录榜单曲目"</label>
+                    <input id="st-charts-in-library"
+                        type="checkbox"
+                        prop:checked=move || s.settings.get().charts_in_library
+                        on:change=move |ev| {
+                            let on = event_target_checked(&ev);
+                            settings_logic::save_keyed_msg(
+                                s,
+                                "chartsInLibrary",
+                                serde_json::json!({ "chartsInLibrary": on }),
+                                "已保存，即时生效",
+                            );
+                        }
+                    />
+                    <p class="hint">
+                        "控制网页端歌曲库列表是否显示榜单曲目；关闭后榜单照常展示和播放，只是不显示在网页端歌曲库列表中（飞牛音乐 App 不受影响）。"
+                    </p>
+                </div>
+                <div class="ty-field">
+                    <label for="st-fnos-charts-in-library">"飞牛客户端歌曲库收录榜单曲目"</label>
                     <input id="st-fnos-charts-in-library"
                         type="checkbox"
                         prop:checked=move || s.settings.get().fnos_charts_in_library
@@ -535,7 +554,7 @@ pub fn Fnos() -> impl IntoView {
                         }
                     />
                     <p class="hint">
-                        "开启后，打开过的在线榜单里的曲目会出现在歌曲库列表里；关闭后榜单照常展示和播放，但不会写进歌曲库。"
+                        "控制飞牛音乐 App 的歌曲库列表是否显示榜单曲目；关闭后榜单照常展示和播放，只是不显示在飞牛音乐 App 的歌曲库列表中（网页端不受影响）。"
                     </p>
                 </div>
             </section>

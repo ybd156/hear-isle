@@ -1,9 +1,9 @@
 //! 首页：资料库概览（Workbench 重做）。
 //!
-//! 布局自上而下：页头「资料库」+ 操作（全部曲目 / 随机漫游）→ 统计条
-//! （曲目 / 专辑 / 艺术家 / 继续听）→「最近播放」「最常听」两列并排的紧凑表格
-//! （窄屏单列）→「继续听」紧凑表格 → 按 `prefs::home_cards_shown()` 顺序与显隐
-//! 渲染的「漫游 / 收藏 / 最近添加」→ 折叠的系统状态面板（仅管理员）。
+//! 布局自上而下：页头「资料库」+ 操作（全部曲目 / 随机漫游）→ 紧凑统计条
+//! （曲目 / 专辑 / 艺术家）→「听歌记录」卡片（最近播放 / 最常听 标签切换，
+//! 单表、无内部滚动条）→「继续听」卡片 → 按 `prefs::home_cards_shown()` 顺序与显隐
+//! 渲染的「漫游 / 收藏 / 最近添加」卡片 → 折叠的系统状态面板（仅管理员）。
 //!
 //! 数据全部来自现成接口：`/api/stats`、`/api/stats/recent`、`/api/stats/top?window=30d`、
 //! 最近专辑、以及 t122 落盘的队列前 6 首；首页不做任何统计计算。
@@ -28,6 +28,9 @@ use crate::views::ErrLine;
 
 /// 「最近播放」「最常听」各取多少行（紧凑表格一屏能扫完的量）
 const STAT_N: usize = 12;
+/// 「听歌记录」卡片首屏最多展示多少行（接口仍取 12 条，这里只截断渲染，
+/// 避免首页被长表格撑长、出现内部滚动条）
+const SHOW_N: usize = 8;
 /// 「继续听」取上次队列前几首
 const CONTINUE_N: usize = 6;
 /// 指标刷新间隔。30 秒够看出「是不是卡住了」，又不至于把 /api/system/metrics
@@ -204,6 +207,7 @@ fn StatTable(items: RwSignal<Vec<StatItem>>, #[prop(into)] label: String) -> imp
                         items
                             .get()
                             .into_iter()
+                            .take(SHOW_N)
                             .map(|it| stat_row(it, s))
                             .collect_view()
                     }}
@@ -257,6 +261,8 @@ pub fn Home() -> impl IntoView {
     let order = RwSignal::new(prefs::home_cards_shown());
     // 「系统状态」默认折叠：它不是日常要看的东西，展开一次就记住（组件生命周期内）
     let metrics_open = RwSignal::new(false);
+    // 「听歌记录」当前标签：recent = 最近播放，top = 最常听（近 30 天）
+    let tab = RwSignal::new("recent");
 
     Effect::new(move |_| {
         let _ = s.reload.get();
@@ -352,7 +358,7 @@ pub fn Home() -> impl IntoView {
 
     let added_card = move || {
         view! {
-            <section class="ty-sec">
+            <section class="ty-sec wb-h-card">
                 <div class="ty-sec-head">
                     <h2>"最近添加"</h2>
                     <a class="link" href="#/albums?sort=recent">"全部"</a>
@@ -391,7 +397,7 @@ pub fn Home() -> impl IntoView {
 
     let fav_card = move || {
         view! {
-            <section class="ty-sec">
+            <section class="ty-sec wb-h-card">
                 <div class="ty-sec-head">
                     <h2>"收藏"</h2>
                     <a class="link" href="#/favorites">"全部"</a>
@@ -422,36 +428,38 @@ pub fn Home() -> impl IntoView {
 
     let roam_card = move || {
         view! {
-            <section class="ty-sec">
-                <div class="ty-sec-head">
-                    <h2>"漫游"</h2>
-                    <span class="meta">"换一种听法"</span>
-                </div>
-                <div class="ty-toolbar">
-                    <button
-                        class="ty-btn primary"
-                        type="button"
-                        on:click=move |_| library::shuffle_library(s)
-                    >
-                        <Icon name="i-swap" />
-                        "随机播全部"
-                    </button>
-                    <button
-                        class="ty-btn"
-                        type="button"
-                        on:click=move |_| navigate("#/tracks")
-                    >
-                        <Icon name="i-music" />
-                        "全部歌曲"
-                    </button>
-                    <button
-                        class="ty-btn ghost"
-                        type="button"
-                        on:click=move |_| navigate("#/artists")
-                    >
-                        <Icon name="i-artist" />
-                        "歌手"
-                    </button>
+            <section class="ty-sec wb-h-card wb-h-roam">
+                <div class="wb-h-roam-row">
+                    <div class="wb-h-roam-txt">
+                        <h2>"漫游"</h2>
+                        <span class="meta">"换一种听法"</span>
+                    </div>
+                    <div class="ty-toolbar">
+                        <button
+                            class="ty-btn primary"
+                            type="button"
+                            on:click=move |_| library::shuffle_library(s)
+                        >
+                            <Icon name="i-swap" />
+                            "随机播全部"
+                        </button>
+                        <button
+                            class="ty-btn"
+                            type="button"
+                            on:click=move |_| navigate("#/tracks")
+                        >
+                            <Icon name="i-music" />
+                            "全部歌曲"
+                        </button>
+                        <button
+                            class="ty-btn ghost"
+                            type="button"
+                            on:click=move |_| navigate("#/artists")
+                        >
+                            <Icon name="i-artist" />
+                            "歌手"
+                        </button>
+                    </div>
                 </div>
             </section>
         }
@@ -498,33 +506,88 @@ pub fn Home() -> impl IntoView {
             </header>
             <ErrLine err=err />
 
-            // 统计条：曲库规模 + 继续听数量（样式沿用 workbench.css 的 .ty-stat-row）
-            <section class="ty-stat-row" aria-label="曲库统计">
-                <div class="ty-stat">
+            // 曲库规模：紧凑一行（继续听数量由下方「继续听」区块表达，不再重复）
+            <section class="wb-h-stats" aria-label="曲库统计">
+                <div class="wb-h-stat">
                     <span class="num">{move || stats.get().tracks}</span>
                     <span class="lbl">"歌曲"</span>
                 </div>
-                <div class="ty-stat">
+                <div class="wb-h-stat">
                     <span class="num">{move || stats.get().albums}</span>
                     <span class="lbl">"专辑"</span>
                 </div>
-                <div class="ty-stat">
+                <div class="wb-h-stat">
                     <span class="num">{move || stats.get().artists}</span>
                     <span class="lbl">"歌手"</span>
                 </div>
-                <div class="ty-stat">
-                    <span class="num">{move || cont.get().len()}</span>
-                    <span class="lbl">"继续听"</span>
-                </div>
             </section>
 
-            // ── 最近播放 / 最常听：两列并排紧凑表格，窄屏单列 ──────────────
-            <div class="wb-h-pair">
-                <section class="ty-sec">
-                    <div class="ty-sec-head">
-                        <h2>"最近播放"</h2>
-                        <a class="link" href="#/history">"播放历史"</a>
+            // ── 听歌记录：最近播放 / 最常听 合并为一张卡片，标签切换 ──────────
+            <section class="ty-sec wb-h-card wb-h-listen">
+                <div class="ty-sec-head wb-h-listen-head">
+                    <div class="wb-h-tabs" role="tablist" aria-label="听歌记录">
+                        <button
+                            class="wb-h-tab"
+                            class:on=move || tab.get() == "recent"
+                            type="button"
+                            role="tab"
+                            aria-selected=move || if tab.get() == "recent" { "true" } else { "false" }
+                            on:click=move |_| tab.set("recent")
+                        >
+                            "最近播放"
+                        </button>
+                        <button
+                            class="wb-h-tab"
+                            class:on=move || tab.get() == "top"
+                            type="button"
+                            role="tab"
+                            aria-selected=move || if tab.get() == "top" { "true" } else { "false" }
+                            on:click=move |_| tab.set("top")
+                        >
+                            "最常听"
+                        </button>
                     </div>
+                    <Show
+                        when=move || tab.get() == "recent"
+                        fallback=move || view! { <span class="meta">"近 30 天"</span> }
+                    >
+                        <a class="link" href="#/history">"播放历史"</a>
+                    </Show>
+                </div>
+                <Show
+                    when=move || tab.get() == "recent"
+                    fallback=move || {
+                        view! {
+                            <Show
+                                when=move || !top.get().is_empty()
+                                fallback=move || {
+                                    if loading.get() {
+                                        view! { <Skel rows=6 /> }.into_any()
+                                    } else {
+                                        view! {
+                                            <div class="empty state-view wb-h-empty">
+                                                <p class="hint">"近 30 天还没什么播放记录"</p>
+                                                <div class="ty-actions">
+                                                    <button
+                                                        class="ty-btn ghost"
+                                                        type="button"
+                                                        on:click=move |_| library::shuffle_library(s)
+                                                    >
+                                                        <Icon name="i-swap" />
+                                                        "随机漫游"
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        }
+                                        .into_any()
+                                    }
+                                }
+                            >
+                                <StatTable items=top label="最常听" />
+                            </Show>
+                        }
+                    }
+                >
                     <Show
                         when=move || !recents.get().is_empty()
                         fallback=move || {
@@ -545,45 +608,11 @@ pub fn Home() -> impl IntoView {
                     >
                         <StatTable items=recents label="最近播放" />
                     </Show>
-                </section>
-
-                <section class="ty-sec">
-                    <div class="ty-sec-head">
-                        <h2>"最常听"</h2>
-                        <span class="meta">"近 30 天"</span>
-                    </div>
-                    <Show
-                        when=move || !top.get().is_empty()
-                        fallback=move || {
-                            if loading.get() {
-                                view! { <Skel rows=6 /> }.into_any()
-                            } else {
-                                view! {
-                                    <div class="empty state-view wb-h-empty">
-                                        <p class="hint">"近 30 天还没什么播放记录"</p>
-                                        <div class="ty-actions">
-                                            <button
-                                                class="ty-btn ghost"
-                                                type="button"
-                                                on:click=move |_| library::shuffle_library(s)
-                                            >
-                                                <Icon name="i-swap" />
-                                                "随机漫游"
-                                            </button>
-                                        </div>
-                                    </div>
-                                }
-                                .into_any()
-                            }
-                        }
-                    >
-                        <StatTable items=top label="最常听" />
-                    </Show>
-                </section>
-            </div>
+                </Show>
+            </section>
 
             // ── 继续听：上次队列（曲名 / 艺术家 / 专辑 / 时长）──────────────
-            <section class="ty-sec">
+            <section class="ty-sec wb-h-card">
                 <div class="ty-sec-head">
                     <h2>"继续听"</h2>
                     <span class="meta">"上次听到的队列"</span>

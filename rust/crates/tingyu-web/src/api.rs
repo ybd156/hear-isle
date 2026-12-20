@@ -407,7 +407,10 @@ pub struct Settings {
     /// 飞牛（fnOS）兼容层是否把在线榜单展示给客户端。
     #[serde(rename = "fnosShowOnlineCharts")]
     pub fnos_show_online_charts: bool,
-    /// 榜单登记进来的在线曲目是否进入「歌曲库」列表。
+    /// 服务端（网页端）歌曲库列表是否收录榜单曲目。
+    #[serde(rename = "chartsInLibrary")]
+    pub charts_in_library: bool,
+    /// 飞牛客户端歌曲库列表是否收录榜单曲目。
     #[serde(rename = "fnosChartsInLibrary")]
     pub fnos_charts_in_library: bool,
     /// 是否在服务端缓存飞牛 App 播放过的在线歌曲真实音频。

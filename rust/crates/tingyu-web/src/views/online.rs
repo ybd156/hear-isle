@@ -26,7 +26,12 @@ const SEARCH_LIMIT: i64 = 200;
 /// 在线歌单/榜单详情页每页条数。
 /// 详情页走服务端分页（`/api/online/playlist/tracks`）：每页只拉这么多首，
 /// 不再一次把整张歌单拉下来（源站单次上限 1000 首，超长歌单会被截断）。
-const PL_PAGE_SIZE: usize = 100;
+/// 1000+ 首的大歌单翻页时，100 行 DOM 一次性销毁/重建会造成明显卡顿；
+/// 降到 50 行/页把单页渲染量减半（服务端分页上限 500，50 条/页仍兼容）。
+const PL_PAGE_SIZE: usize = 50;
+/// 「下载全部 / 保存为歌单 / 收藏」批量拉取整单时每批条数：
+/// 与展示页大小解耦，保持 100 条/批，避免整单被拆成过多小请求。
+const PL_BULK_PAGE_SIZE: usize = 100;
 /// 在线用户搜索每页条数（服务端默认 20，上限 50）。
 const USER_PAGE_SIZE: usize = 20;
 /// 用户歌单列表每页条数（服务端默认 30，上限 100）。
@@ -162,7 +167,7 @@ fn same_page(
 /// 详情页「下载全部 / 保存为歌单 / 收藏」需要整单曲目：分页接口可用时把剩余页拉齐；
 /// 旧服务端没有分页接口（或榜单 id 不能分页）时回退到整单 `chart`。
 async fn fetch_all_tracks(source: &str, id: &str) -> Result<Vec<OnlineItem>, String> {
-    let first = match api::online_playlist_tracks(source, id, PL_PAGE_SIZE, 0).await {
+    let first = match api::online_playlist_tracks(source, id, PL_BULK_PAGE_SIZE, 0).await {
         Ok(p) => p,
         Err(_) => {
             let c = online::chart(source, id).await?;
@@ -175,7 +180,7 @@ async fn fetch_all_tracks(source: &str, id: &str) -> Result<Vec<OnlineItem>, Str
     let mut offset = out.len();
     // 安全上限：防止源站 has_more 恒为 true 时无限翻页
     while more && offset > 0 && offset < 5000 {
-        let p = api::online_playlist_tracks(source, id, PL_PAGE_SIZE, offset).await?;
+        let p = api::online_playlist_tracks(source, id, PL_BULK_PAGE_SIZE, offset).await?;
         let n = p.items.len();
         out.extend(p.items);
         offset += n;
@@ -459,7 +464,7 @@ fn play_online(it: &OnlineItem) {
 /// 服务端在搜索结果里就带回了 `quality`（`320k` / `flac` / `999k`…）与 `ext`
 /// （`mp3` / `flac`…），所以**搜索前不需要用户先选音质**：能不能给、给多大，
 /// 搜出来就知道。两个字段都空时返回空串 —— 不写「未知」占位，宁可不显示。
-fn quality_label(it: &OnlineItem) -> String {
+pub(crate) fn quality_label(it: &OnlineItem) -> String {
     let q = it.quality.trim();
     let ext = it.ext.trim().trim_start_matches('.').to_ascii_uppercase();
     let q_low = q.to_ascii_lowercase();
@@ -646,19 +651,16 @@ fn OnlineRow(
     #[prop(default = String::new())] quality: String,
 ) -> impl IntoView {
     let s = store();
+    // 整行只保留一份 `StoredValue<OnlineItem>`：各按钮点击时再取出克隆，
+    // 不再每个按钮各复制一整份 item（省掉每行 3 份全字段 clone）。
     let it = StoredValue::new(item.clone());
-    let it_dl = item.clone();
-    let it_add = item.clone();
-    let it_fav = item.clone();
     let fmt = format.clone();
     let qul2 = quality.clone();
     // 点击即入队播放后，解析交给 `/api/online/preview` 在后台完成；
     // `quality` 参数留给调用方（下载/偏好）保持一致，这里不再前置 await。
     let cover = img_src(&item.cover);
     let dur = fmt_dur(item.duration_s);
-    let dur_flag = dur.clone();
     let qtext = quality_label(&item);
-    let qflag = qtext.clone();
     let album = item.album.clone();
     let album_tip = album.clone();
     let seq = if idx > 0 {
@@ -709,12 +711,10 @@ fn OnlineRow(
             </div>
             <div class="oas-row-album" title=album_tip>{album}</div>
             <div class="oas-row-dur">
-                <Show when=move || !dur_flag.is_empty() fallback=|| ()>
-                    <span class="oas-row-durv">{dur.clone()}</span>
-                </Show>
-                <Show when=move || !qflag.is_empty() fallback=|| ()>
-                    <span class="oas-q" title="搜索结果给出的音质">{qtext.clone()}</span>
-                </Show>
+                {(!dur.is_empty())
+                    .then(|| view! { <span class="oas-row-durv">{dur.clone()}</span> })}
+                {(!qtext.is_empty())
+                    .then(|| view! { <span class="oas-q" title="搜索结果给出的音质">{qtext.clone()}</span> })}
             </div>
             <div class="oas-row-src">
                 <span class="oas-src-tag" title=item.source.clone()>
@@ -742,7 +742,7 @@ fn OnlineRow(
                     aria-label="收藏"
                     on:click=move |ev| {
                         ev.stop_propagation();
-                        let it = it_fav.clone();
+                        let it = it.get_value();
                         spawn_local(async move {
                             let src = it.source.clone();
                             match api::online_playlist_favorite("", "", &src, &[it]).await {
@@ -769,7 +769,7 @@ fn OnlineRow(
                     on:click=move |ev| {
                         ev.stop_propagation();
                         s.pl_pick.set(None);
-                        s.pl_pick_online.set(Some(vec![it_add.clone()]));
+                        s.pl_pick_online.set(Some(vec![it.get_value()]));
                     }
                 >
                     <Icon name="i-plus" />
@@ -783,7 +783,7 @@ fn OnlineRow(
                         ev.stop_propagation();
                         let f = fmt.clone();
                         let q = qul2.clone();
-                        online::download(s, &it_dl, &f, &q);
+                        online::download(s, &it.get_value(), &f, &q);
                     }
                 >
                     <Icon name="i-download" />
@@ -2523,6 +2523,10 @@ pub fn OnlinePlaylistPage(
     let loading = RwSignal::new(cached_page.is_none() && cached_chart.is_none());
     let refreshing = RwSignal::new(false);
     let pl_page = RwSignal::new(1usize);
+    // 当前列表实际展示的是第几页（行序号按它算）：翻页过渡期间旧页仍可见，序号不提前跳页。
+    let shown_page = RwSignal::new(1usize);
+    // 翻页过渡态：保留旧页内容，表格轻变淡 + 顶部细进度条，不用整块「加载中…」替换。
+    let page_busy = RwSignal::new(false);
     // 回退模式：旧服务端没有 `/api/online/playlist/tracks`（或榜单 id 不能分页）时，
     // 回退到整单 `chart`，在本地分页；分页条始终只有 `Pager` 这一套。
     let legacy = RwSignal::new(Option::<api::OnlineChart>::None);
@@ -2533,9 +2537,18 @@ pub fn OnlinePlaylistPage(
     let src_sv = StoredValue::new(source.clone());
     let id_sv = StoredValue::new(id.clone());
     let key_sv = StoredValue::new(cache_key);
+    // 请求序号：翻页/刷新时递增；旧请求回来发现序号已变就丢弃，
+    // 避免快速翻页时上一页的响应覆盖当前页。
+    let req_token = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    // 上一次 Effect 触发时的 (页码, reload 计数)，用来区分「普通翻页」和「全局刷新」。
+    let last_trigger = std::rc::Rc::new(std::cell::Cell::new(None::<(usize, u32)>));
+    // 正在预取的下一页 offset，避免重复发请求。
+    let prefetching = std::rc::Rc::new(std::cell::RefCell::new(
+        std::collections::HashSet::<usize>::new(),
+    ));
 
     // 把一页曲目写进信号：与当前渲染内容相同就不 set（避免重绘/滚动跳动）。
-    let apply_page = move |p: &api::OnlinePlaylistTracksPage| {
+    let apply_page = move |page: usize, p: &api::OnlinePlaylistTracksPage| {
         if !same_page(
             &name.get_untracked(),
             &cover.get_untracked(),
@@ -2552,6 +2565,7 @@ pub fn OnlinePlaylistPage(
             total.set(if p.total > 0 { p.total as usize } else { p.items.len() });
             items.set(p.items.clone());
         }
+        shown_page.set(page);
     };
     // 回退模式：整单 chart 写进 `legacy`，页码超出范围时收回来。
     let apply_chart = move |c: &api::OnlineChart| {
@@ -2569,11 +2583,50 @@ pub fn OnlinePlaylistPage(
         }
     };
 
+    // 预取下一页：当前页就绪后后台请求下一页写入 TRACKS_CACHE，翻页即中缓存。
+    let prefetch_page = {
+        let prefetching = prefetching.clone();
+        std::rc::Rc::new(move |page: usize| {
+            if page < 2 || legacy.get_untracked().is_some() {
+                return;
+            }
+            let offset = (page - 1) * PL_PAGE_SIZE;
+            let t = total.get_untracked();
+            if t > 0 && offset >= t {
+                return;
+            }
+            let source = src_sv.get_value();
+            let id = id_sv.get_value();
+            if page_cache_get(&source, &id, offset).is_some() {
+                return;
+            }
+            if !prefetching.borrow_mut().insert(offset) {
+                return;
+            }
+            let prefetching = prefetching.clone();
+            spawn_local(async move {
+                let res =
+                    api::online_playlist_tracks(&source, &id, PL_PAGE_SIZE, offset).await;
+                if let Ok(p) = res {
+                    if !p.items.is_empty() {
+                        page_cache_put(&source, &id, offset, p);
+                    }
+                }
+                prefetching.borrow_mut().remove(&offset);
+            });
+        })
+    };
+    let prefetch_for_load = prefetch_page.clone();
+    let token_for_load = req_token.clone();
+
     // 曲目走服务端分页：每页 `PL_PAGE_SIZE` 首（`/api/online/playlist/tracks`），
     // 不再整单拉全量；该接口失败时回退旧服务端/榜单的整单 `chart` 接口。
     // `fresh=false`：先用页缓存立即渲染，再后台静默请求刷新（内容相同不 set）；
     // `fresh=true`：用户点「刷新」时才传 `fresh=1` 跳过服务端缓存并回填。
     let load_page = std::rc::Rc::new(move |fresh: bool| {
+        // 两个 Rc 克隆成本地值再移入各自的 async 块，保证闭包本身是 Fn 可重复调用
+        let token_ctl = token_for_load.clone();
+        let prefetch_ctl = prefetch_for_load.clone();
         let source = src_sv.get_value();
         let id = id_sv.get_value();
         let key = key_sv.get_value();
@@ -2584,10 +2637,16 @@ pub fn OnlinePlaylistPage(
             if !fresh {
                 return;
             }
+            let token = token_ctl.get().wrapping_add(1);
+            token_ctl.set(token);
             refreshing.set(true);
             err.set(String::new());
             spawn_local(async move {
-                match online::chart_fresh(&source, &id).await {
+                let res = online::chart_fresh(&source, &id).await;
+                if token_ctl.get() != token {
+                    return;
+                }
+                match res {
                     Ok(nc) => {
                         CHART_CACHE.with(|cache| {
                             cache.borrow_mut().insert(key.clone(), nc.clone());
@@ -2606,6 +2665,9 @@ pub fn OnlinePlaylistPage(
             });
             return;
         }
+        // 每次真正发请求都换一个序号：快速翻页时旧响应一律丢弃
+        let token = token_ctl.get().wrapping_add(1);
+        token_ctl.set(token);
         let had_data = !items.get_untracked().is_empty() || !name.get_untracked().is_empty();
         if !had_data {
             loading.set(true);
@@ -2620,16 +2682,24 @@ pub fn OnlinePlaylistPage(
             } else {
                 api::online_playlist_tracks(&source, &id, PL_PAGE_SIZE, offset).await
             };
+            // 响应回来时页面已经变了（或又发起了新请求）：丢弃这份过期结果
+            if token_ctl.get() != token {
+                return;
+            }
             match res {
                 Ok(p) => {
                     page_cache_put(&source, &id, offset, p.clone());
-                    apply_page(&p);
+                    apply_page(page, &p);
                     let pages = page_count(total.get_untracked(), PL_PAGE_SIZE);
                     if pl_page.get_untracked() > pages {
                         pl_page.set(pages);
                     }
                     if !err.get_untracked().is_empty() {
                         err.set(String::new());
+                    }
+                    // 当前页就绪后后台预取下一页（有下一页时）
+                    if p.has_more {
+                        prefetch_ctl(page + 1);
                     }
                 }
                 Err(e) => {
@@ -2639,6 +2709,9 @@ pub fn OnlinePlaylistPage(
                     } else {
                         online::chart(&source, &id).await
                     };
+                    if token_ctl.get() != token {
+                        return;
+                    }
                     match chart_res {
                         Ok(c) => {
                             CHART_CACHE.with(|cache| {
@@ -2654,8 +2727,17 @@ pub fn OnlinePlaylistPage(
                             // 两个接口都失败：有缓存时的后台静默刷新不打断页面；无缓存或手动刷新才报错
                             let has_data = !items.get_untracked().is_empty()
                                 || !name.get_untracked().is_empty();
+                            let msg = if e2.trim().is_empty() { e } else { e2 };
                             if !has_data || fresh {
-                                err.set(if e2.trim().is_empty() { e } else { e2 });
+                                err.set(msg);
+                            } else {
+                                // 翻页目标加载失败：退回仍在展示的那一页，避免页码/序号与列表错位
+                                if pl_page.get_untracked() == page
+                                    && shown_page.get_untracked() != page
+                                {
+                                    pl_page.set(shown_page.get_untracked());
+                                }
+                                crate::state::toast_err(&format!("加载第 {page} 页失败：{msg}"));
                             }
                         }
                     }
@@ -2664,29 +2746,63 @@ pub fn OnlinePlaylistPage(
             if loading.get_untracked() {
                 loading.set(false);
             }
+            if page_busy.get_untracked() {
+                page_busy.set(false);
+            }
             if fresh {
                 refreshing.set(false);
             }
         });
     });
-    // 进页 / 切页 / 全局刷新：先用该页缓存即时渲染；没有缓存的页先清掉旧页内容并进 loading，
-    // 避免「页码变了、行还是上一页的」。
+    // 进页 / 切页 / 全局刷新：
+    // - 目标页有前端缓存（上次浏览或后台预取）→ 直接切换，不等待网络；
+    // - 没有缓存 → 保留旧页内容，只置轻量过渡态（表格变淡 + 顶部细进度条），
+    //   等新页数据到了再一次性替换（序号按实际展示页 shown_page 计算，过渡期间不跳号）。
     {
         let load = load_page.clone();
+        let prefetch = prefetch_page.clone();
+        let token = req_token.clone();
         Effect::new(move |_| {
-            let _ = s.reload.get();
+            let reload = s.reload.get();
             let page = pl_page.get().max(1);
             let offset = (page - 1) * PL_PAGE_SIZE;
-            if legacy.get_untracked().is_none() {
-                if let Some(p) = page_cache_get(&src_sv.get_value(), &id_sv.get_value(), offset) {
-                    apply_page(&p);
-                } else if page != 1 || items.get_untracked().is_empty() {
-                    // 首次进入且已有旧整单缓存占位（items 非空）时不闪清
-                    items.set(Vec::new());
-                    loading.set(true);
-                }
+            let prev = last_trigger.get();
+            last_trigger.set(Some((page, reload)));
+            let is_first = prev.is_none();
+            let page_changed = prev.map(|(p, _)| p != page).unwrap_or(false);
+            let reload_changed = prev.map(|(_, r)| r != reload).unwrap_or(false);
+            if (page_changed || reload_changed) && refreshing.get_untracked() {
+                // 刷新还没回来页面就切走/触发了新的全局刷新：放弃这次刷新态，旧请求响应会被序号丢弃
+                refreshing.set(false);
             }
-            load(false);
+            if legacy.get_untracked().is_some() {
+                load(false);
+                return;
+            }
+            if let Some(p) = page_cache_get(&src_sv.get_value(), &id_sv.get_value(), offset) {
+                // 缓存命中：先让还在路上的上一页请求失效，再直接切到缓存页
+                token.set(token.get().wrapping_add(1));
+                apply_page(page, &p);
+                if page_busy.get_untracked() {
+                    page_busy.set(false);
+                }
+                if loading.get_untracked() {
+                    loading.set(false);
+                }
+                if is_first || reload_changed {
+                    // 首次进入 / 全局刷新：后台静默更新当前页（内容相同不 set）
+                    load(false);
+                } else if p.has_more {
+                    // 普通翻页命中缓存：不重复请求当前页，继续预取下一页
+                    prefetch(page + 1);
+                }
+            } else {
+                // 目标页没缓存：不清空旧列表，只进入轻量过渡态
+                if !items.get_untracked().is_empty() || !name.get_untracked().is_empty() {
+                    page_busy.set(true);
+                }
+                load(false);
+            }
         });
     }
     let load_refresh = load_page.clone();
@@ -2710,7 +2826,8 @@ pub fn OnlinePlaylistPage(
                 })
                 .collect_view();
         }
-        let cur = pl_page.get().max(1);
+        // 序号按「实际展示的那一页」算：翻页过渡期间旧页仍可见，不提前跳到新页起始序号
+        let cur = shown_page.get().max(1);
         let start = (cur - 1) * PL_PAGE_SIZE;
         items
             .get()
@@ -2943,6 +3060,11 @@ pub fn OnlinePlaylistPage(
                 </div>
             </header>
             <ErrLine err=err />
+            <Show when=move || page_busy.get() fallback=|| ()>
+                <div class="oas-pl-progress" role="status" aria-label="正在加载这一页">
+                    <span class="oas-pl-progress-bar"></span>
+                </div>
+            </Show>
             <Show when=move || loading.get() fallback=|| ()>
                 <Spinner />
             </Show>
@@ -2951,7 +3073,7 @@ pub fn OnlinePlaylistPage(
                     when=move || !items.get().is_empty()
                     fallback=|| view! { <Empty text="这个歌单没有曲目" /> }
                 >
-                    <div class="oas-table">
+                    <div class="oas-table" class:is-page-busy=move || page_busy.get()>
                         <div class="oas-thead" role="row">
                             <span class="oas-th-no">"#"</span>
                             <span class="oas-th-cover"></span>
@@ -2966,7 +3088,7 @@ pub fn OnlinePlaylistPage(
                 </Show>
             </Show>
             <Show when=move || !loading.get() && !err.get().is_empty() && !items.get().is_empty() fallback=|| ()>
-                <div class="oas-table">
+                <div class="oas-table" class:is-page-busy=move || page_busy.get()>
                     <div class="oas-thead" role="row">
                         <span class="oas-th-no">"#"</span>
                         <span class="oas-th-cover"></span>
