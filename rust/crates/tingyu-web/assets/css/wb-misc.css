@@ -555,6 +555,7 @@ html[data-theme="dark"] .ty-shell .wb-m-now-bg::after {
     max-width: 760px;
     min-width: 0;
     margin: 0 auto;
+    padding: clamp(12px, 1.4vw, 16px) clamp(14px, 1.5vw, 18px);
     box-sizing: border-box;
 }
 
@@ -569,9 +570,10 @@ html[data-theme="dark"] .ty-shell .wb-m-now-bg::after {
     justify-content: center;
 }
 
-/* 玻璃卡片基底（左播放卡 + 右歌词卡共用） */
+/* 玻璃卡片基底（左播放卡 + 右歌词卡 + 播放控制条共用） */
 .ty-shell .wb-m-now-left,
-.ty-shell .wb-m-now-lyr {
+.ty-shell .wb-m-now-lyr,
+.ty-shell .wb-m-now-ctl {
     position: relative;
     min-width: 0;
     border: 1px solid var(--line);
@@ -589,8 +591,10 @@ html[data-theme="dark"] .ty-shell .wb-m-now-bg::after {
 
 html.dark .ty-shell .wb-m-now-left,
 html.dark .ty-shell .wb-m-now-lyr,
+html.dark .ty-shell .wb-m-now-ctl,
 html[data-theme="dark"] .ty-shell .wb-m-now-left,
-html[data-theme="dark"] .ty-shell .wb-m-now-lyr {
+html[data-theme="dark"] .ty-shell .wb-m-now-lyr,
+html[data-theme="dark"] .ty-shell .wb-m-now-ctl {
     background: color-mix(in srgb, var(--surface-raised) 68%, transparent);
     box-shadow:
         0 28px 64px -26px rgba(0, 0, 0, .68),
@@ -4052,4 +4056,60 @@ html[data-theme="dark"] .ty-shell .wb-m-now-lyr {
     padding: 0 14px;
     border-radius: 999px;
     font-size: 12.5px;
+}
+
+/* 搜相似歌曲弹窗：列表滚动区 + 分页条 */
+.ty-shell .wb-m-now .wb-ls-panel .wb-ls-list {
+    flex: 1 1 auto;
+    max-height: min(46vh, 380px);
+}
+
+.ty-shell .wb-m-now .wb-sim-pager {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding-top: 8px;
+    border-top: 1px solid var(--line);
+}
+
+.ty-shell .wb-m-now .wb-sim-pg-info {
+    font-size: 11.5px;
+    color: var(--muted);
+}
+
+.ty-shell .wb-m-now .wb-sim-pg-btns {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+}
+
+.ty-shell .wb-m-now .wb-sim-pg-btn {
+    min-width: 28px;
+    height: 28px;
+    padding: 0 9px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--content);
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.ty-shell .wb-m-now .wb-sim-pg-btn:hover:not(:disabled) {
+    background: var(--accent-wash);
+}
+
+.ty-shell .wb-m-now .wb-sim-pg-btn:disabled {
+    opacity: .45;
+    cursor: default;
+}
+
+.ty-shell .wb-m-now .wb-sim-pg-btn.on {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
 }

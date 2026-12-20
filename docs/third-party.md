@@ -1,6 +1,6 @@
 # 第三方组件与许可证
 
-本仓库自己的代码按 [LICENSE](LICENSE) 的 **PolyForm Noncommercial 1.0.0** 发布（禁止商业使用）。下面是它依赖、打包或调用到的第三方组件，各自许可以对方为准。
+本仓库自己的代码按 [LICENSE](../LICENSE) 的 **PolyForm Noncommercial 1.0.0** 发布（禁止商业使用）。下面是它依赖、打包或调用到的第三方组件，各自许可以对方为准。
 
 ## 静态链接进二进制的 Rust crate
 
@@ -51,7 +51,7 @@ Node 由用户自备（`TINGYU_NODE`）。也可编译 `--features lx-rquickjs` 
 - **各音乐平台公开接口**：由 `tingyu-sources`（自研的 HTTP 客户端）与用户自行导入的 LX 脚本调用；
   仓库不打包任何平台的客户端或 SDK。
 - **飞牛（FNOS）官方 App 协议**：按公开可观测的请求/响应形状实现，仓库不含其客户端代码；
-  参考用的 Dart 源码副本在 `docs/reference/fnos-app/`（仅供阅读，不参与构建）。
+  参考用的 Dart 源码副本在 `reference/fnos-app/`（仅供阅读，不参与构建）。
 
 ## 历史说明
 
@@ -64,6 +64,6 @@ Noncommercial 1.0.0，不允许随产物分发）。Rust 版改为自研 `tingyu
 - 本仓库自己的代码是 **PolyForm Noncommercial 1.0.0**：自用、研究、教学、非营利组织内部使用可以；
   任何商业用途都要书面授权（销售、付费托管/SaaS、随商业产品分发、变现都算）。
 - 静态链接的第三方 crate 全部 permissive（MIT/Apache/Unicode-3.0/Zlib/Unlicense/ISC 等），逐 crate 见
-  `docs/licenses.md`；它们不阻碍上述限制，也不会因为它们放宽它。
+  `licenses.md`；它们不阻碍上述限制，也不会因为它们放宽它。
 - **你自备的 ffmpeg（GPL-2.0-or-later）与用户导入的 LX 脚本**仍受各自许可约束。
 - 仓库里不放曲库、口令、密钥、cookie（见 `.gitignore`）。

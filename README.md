@@ -256,7 +256,7 @@ pwsh ../tools/verify/run-e2e.ps1          # 端到端验收（自建 target、�
 | [`docs/security.md`](docs/security.md) | 安全审计、鉴权与越权对照 |
 | [`docs/performance.md`](docs/performance.md) | 性能基线（冷启、扫描、分页、并发、在线与 LX 后端） |
 | [`docs/ui.md`](docs/ui.md) · [`docs/ux-audit.md`](docs/ux-audit.md) | 前端巡检、UI/UX 验收记录与已知限制 |
-| [`docs/licenses.md`](docs/licenses.md) · [`THIRD-PARTY.md`](THIRD-PARTY.md) | 第三方依赖与许可清单 |
+| [`docs/licenses.md`](docs/licenses.md) · [`docs/third-party.md`](docs/third-party.md) | 第三方依赖与许可清单 |
 | [`rust/docs/api-contract.md`](rust/docs/api-contract.md) | `/api/*` 接口契约（Rust 侧唯一验收基准） |
 
 ---
@@ -266,7 +266,7 @@ pwsh ../tools/verify/run-e2e.ps1          # 端到端验收（自建 target、�
 本仓库代码采用 **[PolyForm Noncommercial License 1.0.0](LICENSE)**（SPDX：`PolyForm-Noncommercial-1.0.0`）：
 自用、研究、教学、非营利组织内部使用均可；**任何商业用途都需要版权持有人的书面许可**（销售、付费托管/SaaS、随商业产品分发、变现等）。
 
-第三方组件适用各自条款，逐 crate 清单见 [`docs/licenses.md`](docs/licenses.md)，说明见 [`THIRD-PARTY.md`](THIRD-PARTY.md)。ffmpeg（GPL-2.0-or-later）与 Node.js 不随仓库分发，由用户自备。
+第三方组件适用各自条款，逐 crate 清单见 [`docs/licenses.md`](docs/licenses.md)，说明见 [`docs/third-party.md`](docs/third-party.md)。ffmpeg（GPL-2.0-or-later）与 Node.js 不随仓库分发，由用户自备。
 
 ---
 

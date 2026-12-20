@@ -160,6 +160,9 @@ pub struct Store {
     /// player.rs 维护：load_current 置 true；当前出声元素的
     /// playing/canplay/ended/error/pause 或停止播放时置 false。
     pub loading: RwSignal<bool>,
+    /// 本轮加载的开始时刻（`js_sys::Date::now()` 毫秒时间戳，0 = 未在加载）。
+    /// 播放页与底栏的「已等 Ns」都从这里算，多处显示保持一致。
+    pub loading_since: RwSignal<f64>,
     pub pos: RwSignal<f64>,
     pub dur: RwSignal<f64>,
     pub volume: RwSignal<f64>,
@@ -225,6 +228,7 @@ impl Store {
             qindex: RwSignal::new(-1),
             playing: RwSignal::new(false),
             loading: RwSignal::new(false),
+            loading_since: RwSignal::new(0.0),
             pos: RwSignal::new(0.0),
             dur: RwSignal::new(0.0),
             volume: RwSignal::new(vol.clamp(0.0, 1.0)),
@@ -258,8 +262,20 @@ impl Store {
         }
     }
 
-    pub fn toast(&self, msg: impl Into<String>) {
-        self.toast.set(Some(msg.into()));
+    /// 开始一轮加载：记下开始时刻并点亮 `loading`。
+    /// 播放页与底栏的「已等 Ns」都读 `loading_since`，两处计时一致。
+    pub fn begin_loading(&self) {
+        self.loading_since.set(js_sys::Date::now());
+        self.loading.set(true);
+    }
+
+    /// 结束加载：熄灭 `loading` 并清掉开始时刻。
+    pub fn end_loading(&self) {
+        self.loading_since.set(0.0);
+        self.loading.set(false);
+    }
+
+    pub fn toast(&self, msg: impl Into<String>) {        self.toast.set(Some(msg.into()));
         let t = self.toast;
         leptos::task::spawn_local(async move {
             gloo_timers::future::TimeoutFuture::new(2200).await;
@@ -415,7 +431,7 @@ impl Store {
         self.queue.set(Vec::new());
         self.qindex.set(-1);
         self.playing.set(false);
-        self.loading.set(false);
+        self.end_loading();
         crate::player::discard_prefetch();
         if let Some(a) = crate::player::audio() {
             a.pause().ok();
@@ -508,7 +524,7 @@ pub fn force_logout() {
         s.queue.set(Vec::new());
         s.qindex.set(-1);
         s.playing.set(false);
-        s.loading.set(false);
+        s.end_loading();
         crate::player::discard_prefetch();
         if let Some(a) = crate::player::audio() {
             a.pause().ok();

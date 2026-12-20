@@ -1,11 +1,11 @@
 # 参与贡献
 
-感谢你愿意改进听屿。请先阅读本指南与 [行为准则](CODE_OF_CONDUCT.md)。
+感谢你愿意改进听屿。请先阅读本指南与 [行为准则](code-of-conduct.md)。
 
 ## 报告问题
 
 - 通过仓库的 Issue 模板提交 Bug 或功能建议，尽量写清版本、部署方式（本机 / Docker / 飞牛 NAS）、复现步骤与日志。
-- 安全问题请按 [安全说明](docs/security.md) 中的方式私下反馈。不要在公开 Issue 中粘贴口令、Token、私网地址或曲库隐私信息。
+- 安全问题请按 [安全说明](security.md) 中的方式私下反馈。不要在公开 Issue 中粘贴口令、Token、私网地址或曲库隐私信息。
 
 ## 开发环境
 
@@ -60,4 +60,4 @@ pwsh -File tools\verify\run-e2e.ps1
 
 ## 许可
 
-本项目以 [PolyForm Noncommercial License 1.0.0](LICENSE) 授权。提交 Pull Request 即表示你同意以相同许可发布你的贡献，并确认你有权提交这些代码。
+本项目以 [PolyForm Noncommercial License 1.0.0](../LICENSE) 授权。提交 Pull Request 即表示你同意以相同许可发布你的贡献，并确认你有权提交这些代码。

@@ -37,15 +37,25 @@ pub fn LoadingHint(
     #[prop(into)] active: Signal<bool>,
     #[prop(into)] detail: Signal<String>,
 ) -> impl IntoView {
+    let s = store();
     let secs = RwSignal::new(0u64);
+    // 已等秒数统一从 Store::loading_since 算：播放页与底栏各挂一份 LoadingHint，
+    // 共用同一个开始时刻，两处显示保持一致。
+    let calc = move || {
+        let since = s.loading_since.get_untracked();
+        if since <= 0.0 {
+            return 0u64;
+        }
+        ((js_sys::Date::now() - since) / 1000.0).floor().max(0.0) as u64
+    };
     Effect::new(move |_| {
         if !active.get() {
             secs.set(0);
             return;
         }
-        secs.set(0);
+        secs.set(calc());
         let handle = set_interval_with_handle(
-            move || secs.update(|n| *n += 1),
+            move || secs.set(calc()),
             std::time::Duration::from_secs(1),
         );
         on_cleanup(move || {

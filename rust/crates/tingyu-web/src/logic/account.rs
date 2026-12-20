@@ -39,7 +39,7 @@ pub fn login(s: Store, user: String, pw: String) {
                 s.queue.set(Vec::new());
                 s.qindex.set(-1);
                 s.playing.set(false);
-                s.loading.set(false);
+                s.end_loading();
                 crate::player::discard_prefetch();
                 if let Some(a) = crate::player::audio() {
                     a.pause().ok();
@@ -83,7 +83,7 @@ pub fn logout(s: Store) {
         s.queue.set(Vec::new());
         s.qindex.set(-1);
         s.playing.set(false);
-        s.loading.set(false);
+        s.end_loading();
         crate::player::discard_prefetch();
         if let Some(a) = crate::player::audio() {
             a.pause().ok();

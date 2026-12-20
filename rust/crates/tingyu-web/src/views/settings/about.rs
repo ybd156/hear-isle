@@ -307,7 +307,7 @@ pub fn About() -> impl IntoView {
                     </a>
                 </div>
                 <p class="dim small">
-                    "代码采用 PolyForm Noncommercial License 1.0.0（非商业用途）；第三方组件许可见仓库 THIRD-PARTY.md。"
+                    "代码采用 PolyForm Noncommercial License 1.0.0（非商业用途）；第三方组件许可见仓库 docs/third-party.md。"
                 </p>
             </section>
         </div>

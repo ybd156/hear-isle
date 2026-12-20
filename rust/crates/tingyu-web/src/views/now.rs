@@ -19,6 +19,44 @@ use crate::player;
 use crate::state::{store, PlayMode};
 use crate::util::{current_hash, fmt_dur, navigate, track_cover, ss_del, ss_get, ss_set};
 
+/// 搜相似歌曲弹窗每页显示的候选数。
+const SIM_PAGE_SIZE: usize = 8;
+
+/// 搜索结果总页数（空结果也按 1 页计，页码始终从 1 开始）。
+fn sim_total_pages(len: usize) -> usize {
+    ((len + SIM_PAGE_SIZE - 1) / SIM_PAGE_SIZE).max(1)
+}
+
+/// 页码按钮窗口：最多 7 个连续页码，当前页尽量居中。
+fn sim_page_window(page: usize, total: usize) -> Vec<usize> {
+    const MAX_BUTTONS: usize = 7;
+    if total <= MAX_BUTTONS {
+        return (1..=total).collect();
+    }
+    let current = page.clamp(1, total);
+    let mut start = current.saturating_sub(MAX_BUTTONS / 2);
+    let max_start = total - MAX_BUTTONS + 1;
+    if start > max_start {
+        start = max_start;
+    }
+    if start < 1 {
+        start = 1;
+    }
+    (start..start + MAX_BUTTONS).collect()
+}
+
+/// 解析失败原因可能很长（含 URL/换行），压成弹窗里一行可读的短句。
+fn short_sim_error(err: &str) -> String {
+    let flat = err.split_whitespace().collect::<Vec<_>>().join(" ");
+    const MAX_CHARS: usize = 80;
+    if flat.chars().count() <= MAX_CHARS {
+        return flat;
+    }
+    let mut out: String = flat.chars().take(MAX_CHARS).collect();
+    out.push('…');
+    out
+}
+
 /// 把当前在线曲目还原成 `OnlineItem`，供下载队列复用现有入队接口。
 fn track_as_online_item(t: &Track) -> OnlineItem {
     OnlineItem {
@@ -204,6 +242,47 @@ pub fn NowPage() -> impl IntoView {
     let sim_last_id = RwSignal::new(String::new());
     // 搜索请求代次：换歌/重新搜索后，迟到的旧响应一律丢弃。
     let sim_gen = RwSignal::new(0u32);
+    // 分页：1 基；搜索成功 / 换歌 / 打开弹窗时回到第 1 页。
+    let sim_page = RwSignal::new(1usize);
+    // 解析失败自动弹窗时显示的提示文案；手动打开弹窗 / 换歌时清空。
+    let sim_banner = RwSignal::new(String::new());
+    // 已自动提示过解析失败的 track_id：同一首只自动弹一次，换歌时重置。
+    let sim_err_shown = RwSignal::new(String::new());
+
+    let sim_total = move || sim_total_pages(sim_items.get().len());
+    let sim_cur_page = move || sim_page.get().clamp(1, sim_total());
+    let sim_page_items = move || {
+        let all = sim_items.get();
+        let total = sim_total_pages(all.len());
+        let page = sim_page.get().clamp(1, total);
+        all.into_iter()
+            .skip((page - 1) * SIM_PAGE_SIZE)
+            .take(SIM_PAGE_SIZE)
+            .collect::<Vec<_>>()
+    };
+    let sim_pg_info = move || {
+        format!(
+            "第 {} / {} 页 · 共 {} 条",
+            sim_cur_page(),
+            sim_total(),
+            sim_items.get().len()
+        )
+    };
+    let sim_page_nums = move || sim_page_window(sim_cur_page(), sim_total());
+    let sim_status_err = move || !sim_err.get().trim().is_empty();
+    let sim_status_msg = move || {
+        let err = sim_err.get();
+        if !err.trim().is_empty() {
+            return err;
+        }
+        if sim_loading.get() && sim_items.get().is_empty() {
+            return "正在各平台搜索…".to_string();
+        }
+        if sim_done.get() && sim_items.get().is_empty() {
+            return "没有搜到同名歌曲，换个关键词试试。".to_string();
+        }
+        String::new()
+    };
 
     let run_sim = move || {
         let q = sim_q.get_untracked().trim().to_string();
@@ -224,6 +303,7 @@ pub fn NowPage() -> impl IntoView {
             match res {
                 Ok(res) => {
                     sim_items.set(res.items);
+                    sim_page.set(1);
                     sim_loading.set(false);
                     sim_done.set(true);
                 }
@@ -244,6 +324,11 @@ pub fn NowPage() -> impl IntoView {
         if sim_suppress.get_untracked() {
             sim_suppress.set(false);
             if let Some(t) = cur_t {
+                if sim_last_id.get_untracked() != t.id {
+                    sim_banner.set(String::new());
+                    sim_err_shown.set(String::new());
+                    sim_page.set(1);
+                }
                 sim_last_id.set(t.id);
             }
             return;
@@ -254,6 +339,9 @@ pub fn NowPage() -> impl IntoView {
             return;
         }
         sim_last_id.set(id);
+        sim_banner.set(String::new());
+        sim_err_shown.set(String::new());
+        sim_page.set(1);
         let q = format!("{} {}", t.title.trim(), t.artist.trim());
         let q = q.trim().to_string();
         sim_q.set(q.clone());
@@ -267,12 +355,48 @@ pub fn NowPage() -> impl IntoView {
         }
     });
 
+    // 当前在线曲目解析失败：自动打开搜相似弹窗，带入「歌名 歌手」重搜可替换版本。
+    // 同一 track_id 只自动提示一次；手动打开 / 换歌会清掉提示与记录。
+    Effect::new(move |_| {
+        let _ = (s.queue.get(), s.qindex.get());
+        let Some(t) = s.current() else { return };
+        if !crate::util::is_online_track(&t) {
+            return;
+        }
+        let Some(ni) = s.now_info.get() else { return };
+        if ni.track_id != t.id || ni.pending {
+            return;
+        }
+        let Some(err) = ni.error.as_deref() else { return };
+        if sim_err_shown.get_untracked() == t.id {
+            return;
+        }
+        let q = format!("{} {}", t.title.trim(), t.artist.trim());
+        let q = q.trim().to_string();
+        let short = short_sim_error(err);
+        let short = if short.is_empty() {
+            "未知错误".to_string()
+        } else {
+            short
+        };
+        sim_err_shown.set(t.id.clone());
+        sim_banner.set(format!("没能解析到可播放的音源：{short}"));
+        sim_q.set(q.clone());
+        sim_open.set(true);
+        sim_page.set(1);
+        if !q.is_empty() {
+            run_sim();
+        }
+    });
+
     let toggle_sim = move |_| {
         let opening = !sim_open.get_untracked();
         sim_open.set(opening);
         if !opening {
             return;
         }
+        sim_banner.set(String::new());
+        sim_page.set(1);
         if sim_q.get_untracked().trim().is_empty() {
             if let Some(t) = cur() {
                 let q = format!("{} {}", t.title.trim(), t.artist.trim());
@@ -521,103 +645,6 @@ pub fn NowPage() -> impl IntoView {
                                 <span>"搜相似歌曲"</span>
                             </button>
                         </div>
-                        <Show when=move || sim_open.get()>
-                            <div class="wb-m-sim">
-                                <div class="wb-m-sim-bar">
-                                    <input
-                                        class="wb-m-sim-inp"
-                                        type="text"
-                                        placeholder="歌名 歌手"
-                                        prop:value=sim_q
-                                        on:input=move |ev| sim_q.set(event_target_value(&ev))
-                                        on:keydown=move |ev| {
-                                            if ev.key() == "Enter" {
-                                                run_sim();
-                                            }
-                                        }
-                                    />
-                                    <button
-                                        class="btn small"
-                                        disabled=move || sim_loading.get()
-                                        on:click=move |_| run_sim()
-                                    >
-                                        {move || if sim_loading.get() { "搜索中…" } else { "搜索" }}
-                                    </button>
-                                </div>
-                                <Show when=move || !sim_err.get().trim().is_empty()>
-                                    <p class="wb-m-sim-msg err">{move || sim_err.get()}</p>
-                                </Show>
-                                <Show when=move || sim_loading.get() && sim_items.get().is_empty()>
-                                    <p class="wb-m-sim-msg">"正在各平台搜索…"</p>
-                                </Show>
-                                <Show when=move || {
-                                    sim_done.get()
-                                        && sim_items.get().is_empty()
-                                        && sim_err.get().trim().is_empty()
-                                }>
-                                    <p class="wb-m-sim-msg">"没有搜到同名歌曲，换个关键词试试。"</p>
-                                </Show>
-                                <div class="wb-m-sim-list">
-                                    <For
-                                        each=move || sim_items.get()
-                                        key=|it: &OnlineItem| sim_key(it)
-                                        let:item
-                                    >
-                                        {
-                                            let row_key = sim_key(&item);
-                                            let row_key_on = row_key.clone();
-                                            let row_key_btn = row_key.clone();
-                                            let row_key_txt = row_key;
-                                            view! {
-                                                <div
-                                                    class="wb-m-sim-row"
-                                                    class:on=move || cur_sim_key() == row_key_on
-                                                >
-                                                    <div class="wb-m-sim-main">
-                                                        <span class="wb-m-sim-name">
-                                                            {item.name.clone()}
-                                                        </span>
-                                                        <span class="wb-m-sim-sub">
-                                                            {format!("{} · {}", item.singer, item.album)}
-                                                        </span>
-                                                    </div>
-                                                    <span class="wb-m-sim-src">
-                                                        {crate::source::label(&item.source)}
-                                                    </span>
-                                                    <span class="wb-m-sim-q">{item.quality.clone()}</span>
-                                                    <button
-                                                        class="btn ghost small wb-m-sim-try"
-                                                        class:on=move || cur_sim_key() == row_key_btn
-                                                        title="用主播放器播放这条候选（替换当前正在播放的曲目）"
-                                                        on:click={
-                                                            let it = item.clone();
-                                                            move |_| toggle_preview(it.clone())
-                                                        }
-                                                    >
-                                                        {move || {
-                                                            if cur_sim_key() == row_key_txt {
-                                                                "暂停"
-                                                            } else {
-                                                                "试听"
-                                                            }
-                                                        }}
-                                                    </button>
-                                                    <button
-                                                        class="btn small"
-                                                        on:click={
-                                                            let it = item.clone();
-                                                            move |_| replace_with(it.clone())
-                                                        }
-                                                    >
-                                                        "替换"
-                                                    </button>
-                                                </div>
-                                            }
-                                        }
-                                    </For>
-                                </div>
-                            </div>
-                        </Show>
                         <Show when=is_online fallback=|| ()>
                             <div class="wb-m-now-actions">
                                 <button
@@ -799,6 +826,180 @@ pub fn NowPage() -> impl IntoView {
                             </div>
                         </div>
                     </div>
+
+                    <Show when=move || sim_open.get()>
+                        <div
+                            class="wb-ls-mask"
+                            role="presentation"
+                            on:click=move |_| sim_open.set(false)
+                        >
+                            <div
+                                class="wb-ls-panel"
+                                role="dialog"
+                                aria-modal="true"
+                                aria-label="搜索相似歌曲"
+                                on:click=|ev| ev.stop_propagation()
+                            >
+                                <div class="wb-ls-head">
+                                    <strong class="wb-ls-title">"搜索相似歌曲"</strong>
+                                    <button
+                                        type="button"
+                                        class="wb-ls-close"
+                                        aria-label="关闭"
+                                        on:click=move |_| sim_open.set(false)
+                                    >
+                                        "×"
+                                    </button>
+                                </div>
+                                <Show when=move || !sim_banner.get().trim().is_empty()>
+                                    <p class="wb-ls-status err" role="alert">
+                                        {move || sim_banner.get()}
+                                    </p>
+                                </Show>
+                                <div class="wb-ls-form">
+                                    <input
+                                        class="wb-ls-input"
+                                        type="search"
+                                        aria-label="歌曲搜索关键词"
+                                        placeholder="歌名 歌手"
+                                        prop:value=sim_q
+                                        on:input=move |ev| sim_q.set(event_target_value(&ev))
+                                        on:keydown=move |ev| {
+                                            if ev.key() == "Enter" {
+                                                run_sim();
+                                            }
+                                        }
+                                    />
+                                    <button
+                                        type="button"
+                                        class="btn primary wb-ls-go"
+                                        disabled=move || sim_loading.get()
+                                        on:click=move |_| run_sim()
+                                    >
+                                        {move || if sim_loading.get() { "搜索中…" } else { "搜索" }}
+                                    </button>
+                                </div>
+                                <p class="wb-ls-status" class:err=move || sim_status_err()>
+                                    {move || sim_status_msg()}
+                                </p>
+                                <div class="wb-ls-list">
+                                    <For
+                                        each=move || sim_page_items()
+                                        key=|it: &OnlineItem| sim_key(it)
+                                        let:item
+                                    >
+                                        {
+                                            let row_key = sim_key(&item);
+                                            let row_key_on = row_key.clone();
+                                            let row_key_btn = row_key.clone();
+                                            let row_key_txt = row_key;
+                                            view! {
+                                                <div
+                                                    class="wb-m-sim-row"
+                                                    class:on=move || cur_sim_key() == row_key_on
+                                                >
+                                                    <div class="wb-m-sim-main">
+                                                        <span class="wb-m-sim-name">
+                                                            {item.name.clone()}
+                                                        </span>
+                                                        <span class="wb-m-sim-sub">
+                                                            {format!("{} · {}", item.singer, item.album)}
+                                                        </span>
+                                                    </div>
+                                                    <span class="wb-m-sim-src">
+                                                        {crate::source::label(&item.source)}
+                                                    </span>
+                                                    <span class="wb-m-sim-q">{item.quality.clone()}</span>
+                                                    <button
+                                                        class="btn ghost small wb-m-sim-try"
+                                                        class:on=move || cur_sim_key() == row_key_btn
+                                                        title="用主播放器播放这条候选（替换当前正在播放的曲目）"
+                                                        on:click={
+                                                            let it = item.clone();
+                                                            move |_| toggle_preview(it.clone())
+                                                        }
+                                                    >
+                                                        {move || {
+                                                            if cur_sim_key() == row_key_txt {
+                                                                "暂停"
+                                                            } else {
+                                                                "试听"
+                                                            }
+                                                        }}
+                                                    </button>
+                                                    <button
+                                                        class="btn small"
+                                                        on:click={
+                                                            let it = item.clone();
+                                                            move |_| replace_with(it.clone())
+                                                        }
+                                                    >
+                                                        "替换"
+                                                    </button>
+                                                </div>
+                                            }
+                                        }
+                                    </For>
+                                </div>
+                                <Show when=move || !sim_items.get().is_empty()>
+                                    <nav class="wb-sim-pager" aria-label="搜索结果分页">
+                                        <span class="wb-sim-pg-info">
+                                            {move || sim_pg_info()}
+                                        </span>
+                                        <div class="wb-sim-pg-btns">
+                                            <button
+                                                type="button"
+                                                class="wb-sim-pg-btn"
+                                                disabled=move || sim_cur_page() <= 1
+                                                on:click=move |_| {
+                                                    sim_page.update(|p| {
+                                                        *p = p.saturating_sub(1).max(1);
+                                                    });
+                                                }
+                                            >
+                                                "上一页"
+                                            </button>
+                                            <For
+                                                each=move || sim_page_nums()
+                                                key=|p: &usize| *p
+                                                let:page
+                                            >
+                                                <button
+                                                    type="button"
+                                                    class="wb-sim-pg-btn"
+                                                    class:on=move || sim_cur_page() == page
+                                                    aria-current=move || {
+                                                        if sim_cur_page() == page {
+                                                            "page"
+                                                        } else {
+                                                            "false"
+                                                        }
+                                                    }
+                                                    on:click=move |_| sim_page.set(page)
+                                                >
+                                                    {page}
+                                                </button>
+                                            </For>
+                                            <button
+                                                type="button"
+                                                class="wb-sim-pg-btn"
+                                                disabled=move || sim_cur_page() >= sim_total()
+                                                on:click=move |_| {
+                                                    let total =
+                                                        sim_total_pages(sim_items.get_untracked().len());
+                                                    sim_page.update(|p| {
+                                                        *p = (*p + 1).min(total);
+                                                    });
+                                                }
+                                            >
+                                                "下一页"
+                                            </button>
+                                        </div>
+                                    </nav>
+                                </Show>
+                            </div>
+                        </div>
+                    </Show>
                 </div>
             </Show>
         </div>
