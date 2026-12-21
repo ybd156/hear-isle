@@ -208,8 +208,27 @@ impl Playback {
             .map_err(|_| StreamError::Unreadable)?;
         let len = meta.len();
         let mime = crate::util::mime_for_ext(&track.format);
+        // 内容版本：mtime（秒+纳秒）+ 文件大小。文件被替换后 ETag 必然变化，
+        // 客户端带旧 If-Range 来续传时会拿到完整 200，而不是新旧文件拼接。
+        let etag = {
+            let (secs, nanos) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos()))
+                .unwrap_or((0, 0));
+            format!("\"{secs:x}-{nanos:x}-{len:x}\"")
+        };
+        let if_range = opts.if_range.trim();
+        let range_hdr = if if_range.is_empty() || if_range == etag {
+            opts.range.as_str()
+        } else {
+            ""
+        };
         let mut builder = Response::builder().header(header::CONTENT_TYPE, mime);
         builder = builder.header(header::ACCEPT_RANGES, "bytes");
+        builder = builder.header(header::CACHE_CONTROL, "no-store");
+        builder = builder.header(header::ETAG, etag);
         if opts.download {
             let name = format!(
                 "{} - {}{}",
@@ -232,7 +251,7 @@ impl Playback {
             builder = builder.header(header::CONTENT_DISPOSITION, disp);
         }
 
-        let range = parse_range(&opts.range, len);
+        let range = parse_range(range_hdr, len);
         let (start, end) = match range {
             Ok(Some((s, e))) => (s, e),
             Ok(None) => (0, len.saturating_sub(1)),
@@ -245,7 +264,7 @@ impl Playback {
                 return Ok(resp);
             }
         };
-        let partial = !opts.range.trim().is_empty() && len > 0;
+        let partial = !range_hdr.trim().is_empty() && len > 0;
         if partial {
             builder = builder
                 .status(StatusCode::PARTIAL_CONTENT)

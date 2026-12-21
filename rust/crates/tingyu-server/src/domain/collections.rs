@@ -256,11 +256,13 @@ impl Collections {
             return None;
         };
         let mut added = 0usize;
+        let mut seen: std::collections::HashSet<String> =
+            p.track_ids.iter().cloned().collect();
         for tid in ids {
             if tid.trim().is_empty() {
                 continue;
             }
-            if !p.track_ids.iter().any(|x| x == tid) {
+            if seen.insert(tid.clone()) {
                 p.track_ids.push(tid.clone());
                 added += 1;
             }
@@ -414,22 +416,35 @@ impl Collections {
     /// 批量登记在线虚拟曲目（榜单一次 50–100 首）：只建一次索引、只存一次盘。
     /// 返回与入参同序的曲目 id（无效项跳过）。
     pub fn register_virtual_tracks(&self, vs: &[VirtualTrack]) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        self.register_virtual_tracks_aligned(vs)
+            .into_iter()
+            .flatten()
+            .filter(|id| seen.insert(id.clone()))
+            .collect()
+    }
+
+    /// 与 [`Self::register_virtual_tracks`] 同一批量写入，但返回值与入参**逐项对齐**：
+    /// 无效项为 `None`，重复项返回同一个 id（不会因为去重而丢失位置）。
+    /// 歌单导入需要按原顺序回填每首歌的 id，靠位置对齐避免逐首查库。
+    pub fn register_virtual_tracks_aligned(
+        &self,
+        vs: &[VirtualTrack],
+    ) -> Vec<Option<String>> {
         let now = crate::util::now_unix();
-        let mut ids: Vec<String> = Vec::new();
+        let mut ids: Vec<Option<String>> = Vec::with_capacity(vs.len());
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut changed = false;
         for v in vs {
             let Some((id, t)) = Self::virtual_track_row(v, now) else {
+                ids.push(None);
                 continue;
             };
-            if !seen.insert(id.clone()) {
-                continue;
-            }
-            if self.db.track(&id).is_none() {
+            if seen.insert(id.clone()) && self.db.track(&id).is_none() {
                 self.db.upsert_track(t);
                 changed = true;
             }
-            ids.push(id);
+            ids.push(Some(id));
         }
         if changed {
             self.db.reindex_and_save();

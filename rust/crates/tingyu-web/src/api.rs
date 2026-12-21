@@ -2403,8 +2403,8 @@ fn online_tracks_json(tracks: &[OnlineItem]) -> Vec<Value> {
 }
 
 /// 服务端单次 `playlist.import` / `playlist.favorite` 的曲目上限
-/// （`core_backend::PLAYLIST_IMPORT_MAX = 200`，超过会被整单拒绝）。
-pub const ONLINE_IMPORT_CHUNK: usize = 200;
+/// （`core_backend::PLAYLIST_IMPORT_MAX = 2000`，超过会被整单拒绝）。
+pub const ONLINE_IMPORT_CHUNK: usize = 2000;
 
 /// 收藏一批在线曲目（`on: true` 幂等：重复点不会把已收藏的取消掉）。
 /// 超过 [`ONLINE_IMPORT_CHUNK`] 时按批调用并汇总 `added` / `removed`。

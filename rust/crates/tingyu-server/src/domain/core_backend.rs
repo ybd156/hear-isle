@@ -245,7 +245,9 @@ lx.send(lx.EVENT_NAMES.inited, { openDevTools: false, sources });
 //     终态由 `state.rs` 的订阅者调 [`backfill_after_download`] 置 done/failed。
 
 /// 一次导入最多的曲目数（与 `/api/online/download/batch` 的上限对齐）。
-const PLAYLIST_IMPORT_MAX: usize = 200;
+/// 单次歌单导入/收藏的曲目上限。批量登记已改为一次落盘，放大到 2000
+/// （超长歌单前端按 `ONLINE_IMPORT_CHUNK` 分块），避免 1100 首被拆成多次请求。
+const PLAYLIST_IMPORT_MAX: usize = 2000;
 
 /// `import.get` 查不到作业时的提示。
 const IMPORT_GET_NOT_WIRED: &str =
@@ -1684,11 +1686,10 @@ impl CoreBackend {
         let target = format!("{}{pid}", pending::TARGET_PLAYLIST);
         let download_all = req.get("download").and_then(Value::as_bool).unwrap_or(false);
         let now = crate::util::now_unix();
-        let mut ids: Vec<String> = Vec::with_capacity(tracks.len());
+        let ids = import_local_ids(&coll, deps.db.as_ref(), &tracks)?;
         let mut pendings: Vec<Pending> = Vec::with_capacity(tracks.len());
-        for (v, url_hint) in &tracks {
-            let local = import_local_id(&coll, deps.db.as_ref(), v)?;
-            ids.push(local.clone());
+        for (i, (v, url_hint)) in tracks.iter().enumerate() {
+            let local = ids[i].clone();
             let mut pr = pending::PendingRequest::new(&v.source, &v.id, &v.name, &target);
             pr.singer = v.singer.clone();
             pr.album = v.album.clone();
@@ -1740,22 +1741,27 @@ impl CoreBackend {
         let deps = self.deps.as_ref().ok_or_else(|| IMPORT_NO_DEPS.to_string())?;
         let coll = Collections::new(deps.db.clone());
         let explicit = req.get("on").and_then(Value::as_bool);
+        let ids = import_local_ids(&coll, deps.db.as_ref(), &tracks)?;
         let (mut added, mut removed) = (0i64, 0i64);
-        let mut ids = Vec::with_capacity(tracks.len());
-        for (v, _) in &tracks {
-            let local = import_local_id(&coll, deps.db.as_ref(), v)?;
-            let on = match explicit {
-                Some(on) => on,
-                None => !coll.is_favorite(&user, &local),
-            };
-            if coll.set_favorite(&user, &local, on) {
+        {
+            // 一次写锁 + 一次落盘（旧实现逐首 toggle_favorite，每首整库写盘）。
+            let mut g = deps.db.write();
+            let now = crate::util::now_unix();
+            let map = g.data.favorites_by_user.entry(user.clone()).or_default();
+            for local in &ids {
+                let on = match explicit {
+                    Some(on) => on,
+                    None => !map.contains_key(local),
+                };
                 if on {
-                    added += 1
-                } else {
-                    removed += 1
+                    if !map.contains_key(local) {
+                        map.insert(local.clone(), now);
+                        added += 1;
+                    }
+                } else if map.remove(local).is_some() {
+                    removed += 1;
                 }
             }
-            ids.push(local);
         }
         deps.db.save();
         Ok(json!({
@@ -1956,20 +1962,54 @@ fn import_playlist(
     Ok(coll.create(&name, owner, &[])?.id)
 }
 
-/// 曲目入库：已有同源同 id 的本地曲目就复用，否则登记成虚拟 Track。
+/// 批量曲目入库：已有同源同 id 的本地曲目就复用，其余一次性登记成虚拟 Track。
 ///
-/// 返回的 id 一定会进歌单 —— 所以「导入成功」不需要等下载（下载只是把
-/// 虚拟曲目升级成真实文件）。
-fn import_local_id(coll: &Collections, db: &Db, v: &VirtualTrack) -> Result<String, String> {
-    if let Some(t) = db
-        .tracks()
-        .into_iter()
-        .find(|t| t.online_source == v.source && t.online_id == v.id)
-    {
-        return Ok(t.id);
+/// 旧实现每首 `db.tracks()` 克隆全库 + `register_virtual_track` 逐首重建索引并写盘，
+/// 1100 首歌会触发 1100 次整库落盘；这里改为「一次读全库建映射 + 一批登记 + 一次落盘」。
+fn import_local_ids(
+    coll: &Collections,
+    db: &Db,
+    tracks: &[(VirtualTrack, String)],
+) -> Result<Vec<String>, String> {
+    use std::collections::HashMap;
+    let existing: HashMap<(String, String), String> = db.with_tracks(|ts| {
+        let mut m: HashMap<(String, String), String> = HashMap::new();
+        for t in ts {
+            let src = t.online_source.trim();
+            let oid = t.online_id.trim();
+            if src.is_empty() || oid.is_empty() {
+                continue;
+            }
+            m.entry((src.to_ascii_lowercase(), oid.to_string()))
+                .or_insert_with(|| t.id.clone());
+        }
+        m
+    });
+    let mut out: Vec<Option<String>> = Vec::with_capacity(tracks.len());
+    let mut missing: Vec<VirtualTrack> = Vec::new();
+    let mut missing_pos: Vec<usize> = Vec::new();
+    for (i, (v, _)) in tracks.iter().enumerate() {
+        let key = (v.source.trim().to_ascii_lowercase(), v.id.trim().to_string());
+        if let Some(id) = existing.get(&key) {
+            out.push(Some(id.clone()));
+        } else {
+            out.push(None);
+            missing.push(v.clone());
+            missing_pos.push(i);
+        }
     }
-    coll.register_virtual_track(v)
-        .ok_or_else(|| format!("曲目入库失败：{}:{}", v.source, v.id))
+    if !missing.is_empty() {
+        let got = coll.register_virtual_tracks_aligned(&missing);
+        for (pos, id) in missing_pos.into_iter().zip(got) {
+            out[pos] = id;
+        }
+    }
+    out.into_iter()
+        .enumerate()
+        .map(|(i, id)| {
+            id.ok_or_else(|| format!("曲目入库失败：{}:{}", tracks[i].0.source, tracks[i].0.id))
+        })
+        .collect()
 }
 
 /// 下载终态后回填导入作业（三环之二）。
@@ -5211,6 +5251,41 @@ lx.send(lx.EVENT_NAMES.inited, { status: true, sources });
             .await
             .expect_err("没有写权限");
         assert!(e.contains("没有权限"), "{e}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 千首歌单一次导入：所有曲目都要进歌单（旧实现逐首重建索引 + 落盘，
+    /// 前端 30s 超时后只留下部分曲目）。
+    #[tokio::test]
+    async fn import_large_playlist_keeps_all_tracks() {
+        let (b, dir, db) = backend("import-large", true).await;
+        let db = db.expect("deps 里有库");
+        let tracks: Vec<Value> = (0..1109)
+            .map(|i| {
+                json!({
+                    "source": "wy",
+                    "id": format!("bulk-{i}"),
+                    "name": format!("批量曲目 {i}"),
+                    "singer": "批量歌手",
+                })
+            })
+            .collect();
+        let job = b
+            .playlist_import(&json!({
+                "user": "u1",
+                "name": "千首歌单",
+                "tracks": tracks,
+            }))
+            .await
+            .expect("千首歌单导入不该失败");
+        assert_eq!(job["state"], "done", "{job}");
+        assert_eq!(job["total"], 1109);
+        assert_eq!(job["added"], 1109);
+        let pid = job["playlistId"].as_str().unwrap_or("").to_string();
+        let p = db.playlist(&pid).expect("歌单要落库");
+        assert_eq!(p.track_ids.len(), 1109, "歌单里不能只进一部分曲目");
+        assert_eq!(db.tracks().len(), 1109, "虚拟曲目要全部登记");
 
         let _ = std::fs::remove_dir_all(dir);
     }

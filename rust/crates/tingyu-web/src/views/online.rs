@@ -29,7 +29,8 @@ const SEARCH_PAGE_SIZE: usize = 30;
 /// 搜索请求条数：服务端 `/api/online/search` 与流式接口都把 limit clamp 到 1..200。
 const SEARCH_LIMIT: i64 = 200;
 /// 歌单卡片「收藏 / 保存」的兜底超时：超时复位按钮并允许重试，避免一直卡在「保存中…」。
-const CARD_OP_TIMEOUT_MS: u32 = 30_000;
+/// 千首歌单的拉取 + 批量入库可能超过 30s，给足 180s；真正完成后计时器会立即取消。
+const CARD_OP_TIMEOUT_MS: u32 = 180_000;
 /// 在线歌单/榜单详情页的每页条数由用户偏好决定（`crate::prefs::page_size()`，10/20/30/50/100）。
 /// 详情页走服务端分页（`/api/online/playlist/tracks`）：每页只拉一页，
 /// 不再一次把整张歌单拉下来（源站单次上限 1000 首，超长歌单会被截断）。
@@ -279,10 +280,10 @@ pub fn download_online_playlist_all(source: String, id: String, format: String, 
 /// 分页接口不可用（源不支持 / 旧服务端）时回退整单接口。
 async fn fetch_playlist_all(source: &str, id: &str) -> Result<Vec<OnlineItem>, String> {
     const CARD_FETCH_LIMIT: usize = 500;
-    // 收敛上限：最多 10 页（5000 首）且总耗时不超过 25s；超限就带着已取到的曲目收手，
-    // 不让卡片按钮一直卡在「收藏中… / 保存中…」。
+    // 收敛上限：最多 10 页（5000 首）且总耗时不超过 120s；超限才带着已取到的曲目收手。
+    // 千首歌单要翻 3 页（每页 500 首，源站补齐详情需多次请求），25s 会半途截断。
     const CARD_FETCH_MAX_PAGES: usize = 10;
-    const CARD_FETCH_MAX_MS: f64 = 25_000.0;
+    const CARD_FETCH_MAX_MS: f64 = 120_000.0;
     let started_at = js_sys::Date::now();
     let mut out: Vec<OnlineItem> = Vec::new();
     let mut offset = 0usize;

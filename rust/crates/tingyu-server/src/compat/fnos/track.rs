@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{Query, State};
-use axum::http::{header, HeaderMap};
+use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
 use tingyu_core::{Artist, Track};
@@ -424,7 +424,12 @@ pub async fn stream(
                     if !url.is_empty() {
                         // 开关打开时后台缓存音频并回写真实技术信息（不阻塞 302）。
                         super::cache::spawn_cache(&st, &track, url.to_string());
-                        return axum::response::Redirect::temporary(url).into_response();
+                        let mut resp = axum::response::Redirect::temporary(url).into_response();
+                        resp.headers_mut().insert(
+                            header::CACHE_CONTROL,
+                            HeaderValue::from_static("no-store"),
+                        );
+                        return resp;
                     }
                 }
                 return envelope::fail(envelope::CODE_INTERNAL, "online url unavailable");
@@ -655,9 +660,17 @@ pub async fn audio_info(
         return envelope::unauthorized();
     };
     let guid = crate::util::q_first(&q, &["guid", "trackGUID", "trackGuid", "id"]);
-    let Some(t) = st.lib.track(guid.trim()) else {
+    let Some(mut t) = st.lib.track(guid.trim()) else {
         return envelope::fail(envelope::CODE_NOT_FOUND, "曲目不存在");
     };
+    // 文件在服务端被替换后（即使还没重扫），audio-info 返回最新的 updatedAt/size；
+    // 客户端据此判断缓存过期，配合带版本号的 streamUrl 重新取流。
+    if let Some((secs, _nanos, size)) = stream_stamp(&st, &t) {
+        t.mtime = secs;
+        if size > 0 {
+            t.size = size;
+        }
+    }
     let lossless = is_lossless_format(&t.format);
     // Go 里 `data.track.audioSpec`（`compatTrackObj` 951）和 `data.audioSpec`
     // （`compatAudioInfo` 1128）调的是**同一个** `compatAudioSpec`，所以这里
@@ -669,8 +682,51 @@ pub async fn audio_info(
         "track": track,
         "audioSpec": audio_spec(&t),
         "lossless": lossless,
-        "streamUrl": format!("/music/api/v1/track/stream?guid={}", t.id),
+        "streamUrl": stream_url(&st, &t),
     }))
+}
+
+/// 文件内容版本印记（mtime 秒、纳秒、大小）。文件不存在返回 None。
+fn path_stamp(path: &str) -> Option<(i64, u32, i64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let (secs, nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    Some((secs as i64, nanos, meta.len() as i64))
+}
+
+/// 该曲目实际会被流出的文件版本（与 `stream` 的优先级一致）：
+/// 本地文件 / 在线曲目映射的已下载文件 / 飞牛缓存文件。
+fn stream_stamp(st: &AppState, t: &Track) -> Option<(i64, u32, i64)> {
+    if let Some(local) = st.play.local_for_online(t) {
+        if let Some(stamp) = path_stamp(&local.path) {
+            return Some(stamp);
+        }
+    }
+    if let Some(p) = st.play.local_path(t) {
+        if let Some(stamp) = path_stamp(&p.to_string_lossy()) {
+            return Some(stamp);
+        }
+    }
+    if let Some(p) = super::cache::cached_path(st, &t.id) {
+        if let Some(stamp) = path_stamp(&p.to_string_lossy()) {
+            return Some(stamp);
+        }
+    }
+    None
+}
+
+/// `audio-info` 返回的播放地址：带内容版本 `v=<mtime>-<size>`。
+/// 服务端替换音频后版本变化，客户端即使按 URL 缓存也会重新取流。
+fn stream_url(st: &AppState, t: &Track) -> String {
+    let mut url = format!("/music/api/v1/track/stream?guid={}", t.id);
+    if let Some((secs, nanos, size)) = stream_stamp(st, t) {
+        url.push_str(&format!("&v={secs}-{nanos}-{size}"));
+    }
+    url
 }
 
 /// `POST /track/delete`：`{guid, trackGUIDs[], isPermanent, deleteFiles}`。
