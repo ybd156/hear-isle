@@ -680,7 +680,8 @@ impl CoreBackend {
         let scripts = engine.store.list().map(|v| v.len()).unwrap_or(0);
         let (running, base, can_start) = engine.host_status();
         let backend = engine.backend();
-        let node = node_version().await;
+        let node_bin = engine.effective_node_path();
+        let node = node_version(&node_bin).await;
         let enabled = self.lx_sources();
 
         let mut missing: Vec<String> = Vec::new();
@@ -705,8 +706,11 @@ impl CoreBackend {
             hints.push(format!("已启用的 LX 源：{}", enabled.join(",")));
         }
         if can_start && node.is_none() {
-            missing.push("Node：PATH 里找不到 node，脚本宿主起不来".to_string());
-            hints.push("装 Node.js，或用 TINGYU_NODE 指向 node 可执行文件".to_string());
+            missing.push("Node：找不到可用的 node，脚本宿主起不来".to_string());
+            hints.push(
+                "到 设置 → 依赖工具 一键安装 Node.js，或用 TINGYU_NODE 指向 node 可执行文件"
+                    .to_string(),
+            );
         }
         // 宿主脚本现在是四级解析 + 内嵌兜底（见 `lx::host_script`），正常永远不会缺；
         // 只有「数据目录不可写且临时目录也写不进去」才会走到这里，如实报解析路径。
@@ -796,6 +800,7 @@ impl CoreBackend {
 
         // 3) 宿主：嵌入式不用管，node 后端缺 node 就只能报出来
         let (running, base, can_start) = engine.host_status();
+        let node_bin = engine.effective_node_path();
         if !can_start {
             installed.push(format!(
                 "lx-backend：{}（进程内宿主，不需要子进程）",
@@ -803,8 +808,11 @@ impl CoreBackend {
             ));
         } else if running {
             installed.push(format!("node-host：已在运行（{}）", base.unwrap_or_default()));
-        } else if node_version().await.is_none() {
-            skipped.push("node-host：PATH 里没有 node（装 Node.js 或设 TINGYU_NODE）".to_string());
+        } else if node_version(&node_bin).await.is_none() {
+            skipped.push(
+                "node-host：找不到可用的 node（到设置 → 依赖工具一键安装 Node.js，或设 TINGYU_NODE）"
+                    .to_string(),
+            );
         } else if !hs.installed() {
             // 四级解析都落空（数据目录与临时目录都不可写）。先自检文件在不在，
             // 比拉起一个必然失败的子进程干净。
@@ -1867,13 +1875,13 @@ impl CoreBackend {
     }
 }
 
-/// 问一次 `node --version`；`TINGYU_NODE` 覆盖规则与 `lx/node.rs` 一致。
+/// 问一次 `node --version`。`bin` 来自 `LxEngine::cfg.node_path`，已经按
+/// 「`TINGYU_NODE` → `<data>/tools/node` → PATH」解析过，与 `NodeBackend` 同源。
 ///
 /// `setup` 需要它来判断「node 后端到底能不能起」。没有 node 是正常环境
 /// （嵌入式后端就不需要），所以失败一律折成 `None`，不向上抛错。
-async fn node_version() -> Option<String> {
-    let bin = std::env::var("TINGYU_NODE").unwrap_or_else(|_| "node".to_string());
-    let out = tokio::process::Command::new(&bin)
+async fn node_version(bin: &str) -> Option<String> {
+    let out = tokio::process::Command::new(bin)
         .arg("--version")
         .output()
         .await

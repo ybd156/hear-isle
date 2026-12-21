@@ -645,6 +645,18 @@
     background: var(--signal-wash);
 }
 
+.ty-row.ty-tool-row {
+    flex-wrap: wrap;
+    row-gap: 2px;
+}
+
+.ty-tool-err {
+    flex-basis: 100%;
+    color: var(--signal);
+    font-size: 0.75rem;
+    overflow-wrap: anywhere;
+}
+
 .ty-crumbs {
     display: flex;
     align-items: center;

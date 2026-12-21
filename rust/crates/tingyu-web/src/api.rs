@@ -1775,6 +1775,11 @@ pub async fn tools_install() -> Result<Value, String> {
     post_empty("/api/tools/install").await
 }
 
+/// 一键安装 Node.js LTS 到 `<data>/tools/node`（供 LX node 后端自动使用）。
+pub async fn tools_install_node() -> Result<Value, String> {
+    post_empty("/api/tools/install?tool=node").await
+}
+
 pub async fn trash() -> Result<TrashResp, String> {
     get("/api/trash").await
 }

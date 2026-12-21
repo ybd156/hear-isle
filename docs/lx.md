@@ -59,6 +59,9 @@ CWD 里根本没有这个目录，node 后端必然 `spawn` 失败。现在第 2
 
 `auto` 是默认值：先试内嵌，装载失败或脚本用到内嵌不支持的能力才降级到 node（§3）。
 Docker 镜像默认设置 `TINGYU_LX_BACKEND=embedded`，且不再携带 Node.js。
+需要外部 node 兜底时，可在 设置 → 依赖工具 一键安装当前平台 Node.js LTS
+（落到 `<data>/tools/node`，LX node 后端自动发现，无需重启）；`TINGYU_NODE`
+或自定义 `cfg.node_path` 仍优先。
 
 > 社区新版聚合脚本（多接口并发 `lx.request` + `Promise`）在内嵌引擎里常见
 > `Error blocking on a promise resulted in a dead lock` / 超时；同一脚本切

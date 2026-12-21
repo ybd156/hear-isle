@@ -16,6 +16,7 @@ pub mod setup_api;
 pub mod share;
 pub mod stats_api;
 pub mod system_api;
+pub mod tool_install;
 pub mod web_meta;
 
 use std::collections::HashMap;

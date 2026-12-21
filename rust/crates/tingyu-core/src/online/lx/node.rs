@@ -12,6 +12,7 @@
 
 use std::collections::VecDeque;
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -207,6 +208,8 @@ impl HostChild {
 pub struct NodeBackend {
     http: Client,
     node: String,
+    /// 数据目录：`node` 仍是默认占位值时，用它动态发现 `<data>/tools/node`。
+    node_data_dir: Option<PathBuf>,
     host_script: String,
     port: u16,
     extra_args: Vec<String>,
@@ -229,6 +232,7 @@ impl NodeBackend {
                 .build()
                 .unwrap_or_else(|_| Client::new()),
             node: node.into(),
+            node_data_dir: None,
             host_script: host_script.into(),
             port,
             extra_args: Vec::new(),
@@ -245,6 +249,28 @@ impl NodeBackend {
         self
     }
 
+    /// 登记数据目录，用于在默认 `"node"` 占位值下动态发现设置页安装的
+    /// `<data>/tools/node`（安装完成后无需重启后端）。
+    pub fn with_node_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.node_data_dir = Some(dir.into());
+        self
+    }
+
+    /// 当前实际应使用的 node 路径：显式路径优先；默认 `"node"` 时每次动态查
+    /// `<data>/tools/node`，找不到再交给 PATH。
+    pub fn resolved_node(&self) -> String {
+        let configured = self.node.trim();
+        if !configured.is_empty() && configured != "node" {
+            return self.node.clone();
+        }
+        if let Some(dir) = &self.node_data_dir {
+            if let Some(p) = super::local_node_path(dir) {
+                return p.to_string_lossy().to_string();
+            }
+        }
+        self.node.clone()
+    }
+
     /// 登记一个「脚本沙箱允许读取」的目录（幂等）。
     pub fn with_read_dir(mut self, dir: impl AsRef<std::path::Path>) -> Self {
         let abs = absolute(dir.as_ref());
@@ -256,14 +282,14 @@ impl NodeBackend {
 
     /// 本后端用的是哪个权限开关（`None` = 没做进程沙箱），供状态/报告展示。
     pub fn sandbox_flag(&self) -> Option<String> {
-        permission_flag(&self.node)
+        permission_flag(&self.resolved_node())
     }
 
     /// 宿主进程的沙箱参数：`<flag> --allow-fs-read=host 目录 --allow-fs-read=脚本目录…`。
     ///
     /// 一条都探测不到就返回空 —— 此时**启动日志里已有一条 WARN**，不会静默降级。
-    fn sandbox_args(&self) -> Vec<String> {
-        let Some(flag) = permission_flag(&self.node) else {
+    fn sandbox_args(&self, node: &str) -> Vec<String> {
+        let Some(flag) = permission_flag(node) else {
             return Vec::new();
         };
         let mut args = vec![flag];
@@ -386,10 +412,11 @@ impl NodeBackend {
 
     /// 拉起宿主（调用方须持 `start_lock`）。
     async fn spawn_locked(&self) -> OnlineResult<String> {
-        let mut cmd = Command::new(&self.node);
+        let node = self.resolved_node();
+        let mut cmd = Command::new(&node);
         // 权限开关是 node 自己的选项，必须排在脚本路径**之前**，否则会被当成
         // 脚本参数透传给宿主（= 等于没加沙箱）。
-        for a in self.sandbox_args() {
+        for a in self.sandbox_args(&node) {
             cmd.arg(a);
         }
         cmd.arg(&self.host_script)
@@ -411,7 +438,7 @@ impl NodeBackend {
                 ErrKind::Unsupported,
                 format!(
                     "启动 LX 宿主失败（node={} host={}）：{e}",
-                    self.node, self.host_script
+                    node, self.host_script
                 ),
             )
         })?;
@@ -503,7 +530,7 @@ impl NodeBackend {
         if let Ok(mut base) = self.base.lock() {
             *base = Some(listen.clone());
         }
-        tracing::info!(listen = %listen, node = %self.node, "LX node 宿主已就绪");
+        tracing::info!(listen = %listen, node = %self.resolved_node(), "LX node 宿主已就绪");
         Ok(listen)
     }
 
@@ -784,6 +811,32 @@ mod tests {
         assert!(s.ends_with('…'));
         assert_eq!(s.chars().count(), 301);
         assert_eq!(snippet(" short "), "short");
+    }
+
+    #[test]
+    fn resolved_node_discovers_tools_dir_dynamically() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let data = std::env::temp_dir().join(format!(
+            "tingyu-node-dyn-{}-{stamp}",
+            std::process::id()
+        ));
+        let backend = NodeBackend::new("node", "host.mjs", 0).with_node_dir(&data);
+        assert_eq!(backend.resolved_node(), "node");
+        let node_dir = data.join("tools").join("node");
+        let (parent, exe) = if cfg!(windows) {
+            (node_dir.clone(), node_dir.join("node.exe"))
+        } else {
+            (node_dir.join("bin"), node_dir.join("bin").join("node"))
+        };
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::write(&exe, b"x").unwrap();
+        assert_eq!(backend.resolved_node(), exe.to_string_lossy().to_string());
+        let explicit = NodeBackend::new("custom-node", "host.mjs", 0).with_node_dir(&data);
+        assert_eq!(explicit.resolved_node(), "custom-node");
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[tokio::test]

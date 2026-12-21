@@ -244,6 +244,40 @@ impl LxConfig {
     }
 }
 
+/// 在一个 Node 解压目录里定位可执行文件。
+///
+/// 官方归档解压后：Windows 是根目录 `node.exe`；Linux/macOS 是 `bin/node`。
+/// 也兼容直接平铺在根目录的 `node`（手工挂载的绿色版常见）。
+pub fn node_binary_in(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut candidates = vec![dir.join("bin").join("node"), dir.join("node")];
+    if cfg!(windows) {
+        candidates.insert(0, dir.join("node.exe"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// 设置页一键安装落盘的 Node（`<data>/tools/node`）。
+pub fn local_node_path(data_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    node_binary_in(&data_dir.join("tools").join("node"))
+}
+
+/// 解析 LX node 后端的可执行文件。
+///
+/// 优先级：显式指定（`TINGYU_NODE` / 非默认 `cfg.node_path`）→
+/// `<data>/tools/node` 一键安装目录 → 原样返回 `"node"`（交给 PATH）。
+pub fn resolve_node_path(
+    explicit: Option<&str>,
+    data_dir: Option<&std::path::Path>,
+) -> String {
+    if let Some(v) = explicit.map(str::trim).filter(|v| !v.is_empty()) {
+        return v.to_string();
+    }
+    if let Some(p) = data_dir.and_then(local_node_path) {
+        return p.to_string_lossy().to_string();
+    }
+    "node".to_string()
+}
+
 /// LX 引擎：脚本库 + 后端 + 直链记忆。
 pub struct LxEngine {
     pub store: Arc<LxStore>,
@@ -301,6 +335,22 @@ impl LxEngine {
         if let Some(note) = &resolved.note {
             tracing::warn!(note = %note, "LX 宿主脚本解析有回退");
         }
+        // Node 可执行文件同样只在这里定一次真值：显式（TINGYU_NODE 或自定义
+        // cfg.node_path）优先，其次设置页一键安装的 `<data>/tools/node`，最后 PATH。
+        let env_node = std::env::var("TINGYU_NODE")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let explicit_node = env_node.or_else(|| {
+            (cfg.node_path.trim() != "node" && !cfg.node_path.trim().is_empty())
+                .then(|| cfg.node_path.clone())
+        });
+        cfg.node_path = resolve_node_path(explicit_node.as_deref(), Some(&data_dir));
+        if let Some(p) = local_node_path(&data_dir) {
+            if cfg.node_path == p.to_string_lossy() {
+                tracing::info!(node = %cfg.node_path, "LX 使用设置页安装的 Node");
+            }
+        }
 
         let http = Client::builder()
             .user_agent(fetch::LX_UA)
@@ -318,7 +368,8 @@ impl LxEngine {
             // `lx/scripts/`，校验临时文件在 `lx/tmp/`（对齐 Go 的 lxRegisterReadDir）。
             _ => Some(
                 node::NodeBackend::new(cfg.node_path.clone(), cfg.host_script.clone(), cfg.port)
-                    .with_read_dir(store.dir()),
+                    .with_read_dir(store.dir())
+                    .with_node_dir(data_dir.clone()),
             ),
         };
         // 进程内后端：特性编进来、且配置要它（embedded/auto）时才装。
@@ -343,6 +394,25 @@ impl LxEngine {
             flights: Flight::new(),
             script_cooldown: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// 当前实际应使用的 Node 路径：显式路径优先；默认 `"node"` 时动态查
+    /// `<data>/tools/node`，让设置页一键安装后无需重启即可被发现。
+    pub fn effective_node_path(&self) -> String {
+        let configured = self.cfg.node_path.trim();
+        if !configured.is_empty() && configured != "node" {
+            return self.cfg.node_path.clone();
+        }
+        let data_dir = self
+            .store
+            .dir()
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| self.store.dir().to_path_buf());
+        if let Some(p) = local_node_path(&data_dir) {
+            return p.to_string_lossy().to_string();
+        }
+        self.cfg.node_path.clone()
     }
 
     /// 注入一个进程内引擎（测试用，或将来接 rquickjs 时用）。
@@ -679,6 +749,36 @@ mod tests {
         assert_eq!(LxBackend::Auto.as_str(), "auto");
         assert_eq!(LxBackend::Embedded.as_str(), "embedded");
         assert_eq!(LxBackend::Node.as_str(), "node");
+    }
+
+    #[test]
+    fn resolve_node_path_prefers_explicit_then_tools_dir() {
+        let dir = tmp_dir("noderes");
+        // 没有 tools/node 时回落 PATH 的 "node"。
+        assert_eq!(resolve_node_path(None, Some(&dir)), "node");
+        // 显式指定优先于本地安装目录。
+        assert_eq!(
+            resolve_node_path(Some(" /opt/node/bin/node "), Some(&dir)),
+            "/opt/node/bin/node"
+        );
+        let node_dir = dir.join("tools").join("node");
+        let (parent, exe) = if cfg!(windows) {
+            (node_dir.clone(), node_dir.join("node.exe"))
+        } else {
+            (node_dir.join("bin"), node_dir.join("bin").join("node"))
+        };
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::write(&exe, b"x").unwrap();
+        assert_eq!(local_node_path(&dir), Some(exe.clone()));
+        assert_eq!(
+            resolve_node_path(None, Some(&dir)),
+            exe.to_string_lossy().to_string()
+        );
+        assert_eq!(
+            resolve_node_path(Some("explicit-node"), Some(&dir)),
+            "explicit-node"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

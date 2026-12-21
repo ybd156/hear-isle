@@ -165,10 +165,10 @@ cargo build --release -p tingyu-server
 | 组件 | 是否必需 | 用途 | 缺失时的表现 |
 |---|---|---|---|
 | ffmpeg | 可选 | 转码（APE/WMA/DSF 等）、HLS 会话、内嵌封面 | 网页只能播浏览器原生格式；HLS/转码接口报错并给出提示 |
-| node ≥ 20 | 可选 | 洛雪（LX）自定义脚本的外部 JS 宿主兜底 | Docker 镜像已不带 Node.js；内嵌引擎即可跑大多数脚本，设置页显示「可选」 |
+| node ≥ 20 | 可选 | 洛雪（LX）自定义脚本的外部 JS 宿主兜底 | Docker 镜像已不带 Node.js；内嵌引擎即可跑大多数脚本；需要外部 node 时可在 设置 → 依赖工具 一键安装（落到 `<data>/tools/node`） |
 | 内嵌 JS 引擎 | 编译期可选（Docker 镜像默认开启） | 用 `--features lx-rquickjs` 在进程内跑 LX 脚本，免 node | 未开启则走 node；两套后端协议等价，差异见 [`docs/lx.md`](docs/lx.md) |
 
-> Docker 镜像不随附 ffmpeg（GPL）与 Node.js，LX 脚本由进程内嵌的 rquickjs 引擎执行。设置页可把 ffmpeg 安装到 `<data>/tools`，该目录不在自动探测路径内：设置 `SY_FFMPEG=/data/tools/ffmpeg` 或软链到 `/usr/local/bin/ffmpeg`。
+> Docker 镜像不随附 ffmpeg（GPL）与 Node.js，LX 脚本由进程内嵌的 rquickjs 引擎执行。设置页可把 ffmpeg 安装到 `<data>/tools`，该目录不在自动探测路径内：设置 `SY_FFMPEG=/data/tools/ffmpeg` 或软链到 `/usr/local/bin/ffmpeg`。Node.js 可在 设置 → 依赖工具 一键安装到 `<data>/tools/node`，LX 的 node 后端会自动发现，无需重启；也支持 `TINGYU_NODE` 显式指定。
 
 ---
 

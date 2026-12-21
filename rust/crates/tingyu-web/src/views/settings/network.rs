@@ -65,6 +65,45 @@ pub fn Network() -> impl IntoView {
         reload();
     });
 
+    // 安装进行中时每 1.5s 拉一次 /api/tools，直到 ffmpeg/node 都不再 installing。
+    // `watching` 保证同一时刻只有一个轮询任务（tools 每次更新都会触发 Effect）。
+    let watching = RwSignal::new(false);
+    Effect::new(move |_| {
+        let busy = tools
+            .get()
+            .map(|t| t.ffmpeg.installing || t.node.installing)
+            .unwrap_or(false);
+        if busy && !watching.get_untracked() {
+            watching.set(true);
+            spawn_local(async move {
+                let mut fails: u32 = 0;
+                loop {
+                    // 网络抖动时退避重试，避免安装状态永远停在“安装中…”。
+                    let wait = if fails == 0 {
+                        1500
+                    } else {
+                        (1500u32 << fails.min(3)).min(12_000)
+                    };
+                    gloo_timers::future::TimeoutFuture::new(wait).await;
+                    match api::tools().await {
+                        Ok(v) => {
+                            fails = 0;
+                            let still = v.ffmpeg.installing || v.node.installing;
+                            tools.set(Some(v));
+                            if !still {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            fails = fails.saturating_add(1);
+                        }
+                    }
+                }
+                watching.set(false);
+            });
+        }
+    });
+
     let urls = move || {
         net.get()
             .map(|n| {
@@ -96,27 +135,79 @@ pub fn Network() -> impl IntoView {
             .unwrap_or_default()
     };
 
-    let tool_row = move |label: &'static str, t: Option<api::ToolInfo>| {
+    let tool_row = move |label: &'static str, t: Option<api::ToolInfo>, install_node: bool| {
         let Some(t) = t else {
             return view! { <div class="ty-row"><span class="name">{label}</span></div> }.into_any();
         };
         let ok = t.installed;
         let optional = t.optional;
+        let installing = t.installing;
+        let error = t.error.clone();
         let path = if t.path.is_empty() { t.note.clone() } else { t.path.clone() };
         let version = t.version.clone();
-        let status = if ok {
+        let status = if installing {
+            view! { <span class="tag">"安装中…"</span> }.into_any()
+        } else if ok {
             view! { <span class="tag ok">"已安装"</span> }.into_any()
         } else if optional {
             view! { <span class="tag">"可选"</span> }.into_any()
         } else {
             view! { <span class="tag bad">"未安装"</span> }.into_any()
         };
+        let action = if install_node {
+            view! {
+                <div class="ty-actions">
+                    <button
+                        class="ty-btn ghost small"
+                        disabled=move || installing
+                        on:click=move |_| {
+                            if installing {
+                                return;
+                            }
+                            tools.update(|t| {
+                                if let Some(t) = t {
+                                    t.node.installing = true;
+                                    t.node.error.clear();
+                                }
+                            });
+                            spawn_local(async move {
+                                match api::tools_install_node().await {
+                                    Ok(_) => crate::state::toast("正在后台安装 Node.js…"),
+                                    Err(e) => {
+                                        tools.update(|t| {
+                                            if let Some(t) = t {
+                                                t.node.installing = false;
+                                            }
+                                        });
+                                        crate::state::toast_err(&e);
+                                    }
+                                }
+                            });
+                        }
+                    >
+                        <Icon name="i-download" />
+                        {if installing {
+                            "安装中…"
+                        } else if ok {
+                            "重新安装"
+                        } else {
+                            "安装"
+                        }}
+                    </button>
+                </div>
+            }
+            .into_any()
+        } else {
+            ().into_any()
+        };
         view! {
-            <div class="ty-row">
+            <div class="ty-row ty-tool-row">
                 <span class="name">{label}</span>
                 {status}
                 <span class="dim">{version}</span>
                 <span class="dim small">{path}</span>
+                {action}
+                {(!error.is_empty()).then(|| view! { <span class="ty-tool-err">{error}</span> })}
             </div>
         }
         .into_any()
@@ -248,22 +339,42 @@ pub fn Network() -> impl IntoView {
                     <h2>"依赖工具"</h2>
                     <button
                         class="ty-btn ghost"
+                        disabled=move || tools.get().map(|t| t.ffmpeg.installing).unwrap_or(false)
                         on:click=move |_| {
+                            tools.update(|t| {
+                                if let Some(t) = t {
+                                    t.ffmpeg.installing = true;
+                                    t.ffmpeg.error.clear();
+                                }
+                            });
                             spawn_local(async move {
                                 match api::tools_install().await {
                                     Ok(_) => crate::state::toast("正在后台安装…"),
-                                    Err(e) => crate::state::toast_err(&e),
+                                    Err(e) => {
+                                        tools.update(|t| {
+                                            if let Some(t) = t {
+                                                t.ffmpeg.installing = false;
+                                            }
+                                        });
+                                        crate::state::toast_err(&e);
+                                    }
                                 }
                             });
                         }
                     >
                         <Icon name="i-download" />
-                        "一键安装"
+                        {move || {
+                            if tools.get().map(|t| t.ffmpeg.installing).unwrap_or(false) {
+                                "FFmpeg 安装中…"
+                            } else {
+                                "一键安装"
+                            }
+                        }}
                     </button>
                 </div>
                 <div class="ty-list">
-                    {move || tool_row("FFmpeg", tools.get().map(|t| t.ffmpeg))}
-                    {move || tool_row("Node.js", tools.get().map(|t| t.node))}
+                    {move || tool_row("FFmpeg", tools.get().map(|t| t.ffmpeg), false)}
+                    {move || tool_row("Node.js", tools.get().map(|t| t.node), true)}
                 </div>
             </section>
 
