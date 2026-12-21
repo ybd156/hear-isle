@@ -590,6 +590,15 @@ impl LxEngine {
                 return Err(e);
             }
         };
+        // 正文没变就不必重新探测声明：每小时自动更新对 60 个脚本逐个装载会
+        // 白白占用内嵌引擎，还可能因为单个慢脚本把后面的探测全拖到超时。
+        let path = self.store.script_path(&entry.id);
+        let old = std::fs::read_to_string(&path).unwrap_or_default();
+        if old.trim() == body.trim() {
+            self.store.mark_checked(&entry.id, store::now_secs());
+            let latest = self.store.get(&entry.id)?.unwrap_or(entry);
+            return Ok((latest, false));
+        }
         // 声明探测失败不阻塞更新：正文照样换，源声明保留旧的（别把源清空）。
         let decl = match self.list_script(None, Some(&body)).await {
             Ok(d) => Some(d),

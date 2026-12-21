@@ -220,20 +220,20 @@
     position: relative;
 }
 
-/* 触发按钮：轻量 ghost 胶囊，和「全部歌曲 / 随机漫游」并排在最右 */
+/* 触发按钮：纯图标圆按钮（不占标题栏宽度），和「全部歌曲 / 随机漫游」并排在最右 */
 .ty-shell .ty-btn.wb-h-metrics-btn {
-    gap: 6px;
+    width: 32px;
+    min-width: 32px;
+    justify-content: center;
+    gap: 0;
     height: 32px;
     min-height: 32px;
-    padding: 0 12px;
+    padding: 0;
     border: 1px solid var(--line);
     border-radius: var(--r-pill);
     background: transparent;
     color: var(--content-secondary);
-    font-size: 12.5px;
-    font-weight: 500;
     line-height: 1;
-    white-space: nowrap;
     transition: background-color var(--dur-1) var(--ease),
         border-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
 }
@@ -256,22 +256,10 @@
 }
 
 .ty-shell .wb-h-metrics-btn > .ico {
-    width: 14px;
-    height: 14px;
-    flex: 0 0 14px;
+    width: 15px;
+    height: 15px;
+    flex: 0 0 15px;
     color: currentColor;
-}
-
-.ty-shell .wb-h-metrics-title {
-    font-weight: 600;
-    color: var(--content);
-}
-
-.ty-shell .wb-h-metrics-up {
-    font-family: var(--font-num);
-    font-size: var(--fs-caption);
-    font-variant-numeric: tabular-nums;
-    color: var(--content-secondary);
 }
 
 /* 透明遮罩：点浮层外部任意位置收起。层级 29 低于浮层（30）与播放条（--z-player: 40） */
@@ -431,13 +419,6 @@
 
     .ty-shell .wb-h-metric:nth-child(-n + 2) {
         border-top: 0;
-    }
-}
-
-/* 窄屏：胶囊里只留图标 +「系统状态」，uptime 隐藏，避免按钮过宽把页头挤乱 */
-@media (max-width: 520px) {
-    .ty-shell .wb-h-metrics-up {
-        display: none;
     }
 }
 

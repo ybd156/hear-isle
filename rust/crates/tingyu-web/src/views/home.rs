@@ -374,9 +374,16 @@ pub fn Home() -> impl IntoView {
                         <button
                             class="ty-btn ghost wb-h-metrics-btn"
                             type="button"
+                            aria-label="系统状态"
                             aria-haspopup="true"
                             aria-expanded=move || if metrics_open.get() { "true" } else { "false" }
                             aria-controls="wb-h-metrics-pop"
+                            title=move || {
+                                metrics
+                                    .get()
+                                    .map(|m| format!("系统状态 · 运行 {}", fmt_uptime(m.uptime_sec)))
+                                    .unwrap_or_else(|| "系统状态".to_string())
+                            }
                             on:click=move |_| metrics_open.update(|v| *v = !*v)
                             on:keydown=move |ev| {
                                 if ev.key() == "Escape" && metrics_open.get_untracked() {
@@ -386,15 +393,6 @@ pub fn Home() -> impl IntoView {
                             }
                         >
                             <Icon name="i-info" />
-                            <span class="wb-h-metrics-title">"系统状态"</span>
-                            <span class="wb-h-metrics-up">
-                                {move || {
-                                    metrics
-                                        .get()
-                                        .map(|m| format!("uptime {}", fmt_uptime(m.uptime_sec)))
-                                        .unwrap_or_default()
-                                }}
-                            </span>
                         </button>
                         <Show when=move || metrics_open.get()>
                             // 透明遮罩：点浮层外部任意位置收起（不用读 DOM，避开 wasm debug 下的 trap）；

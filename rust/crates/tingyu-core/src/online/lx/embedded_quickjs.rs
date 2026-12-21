@@ -46,6 +46,10 @@ use super::host_api::HostRequest;
 /// 单条命令的等待上限。取链本身有 budget，这里只防「工作线程卡死」。
 const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// 脚本装载（含 inited 前的网络初始化）的超时。以前装载无限期占住工作线程，
+/// 一个卡住的脚本就会让后面所有声明探测依次排到 60s 才超时。
+const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// 脚本首次装载的宽限期：不少 LX 脚本在装载/`inited` 阶段会做版本检查、取 IP 等
 /// 网络请求（实测星海音乐源约 5s）。装载耗时不能算进取链的尝试超时，否则脚本
 /// 每次都在「刚装好就被外层超时杀掉」，表现成所有自定义源全部超时。
@@ -132,6 +136,7 @@ enum Cmd {
     Load {
         name: String,
         code: String,
+        timeout_ms: u64,
         reply: Sender<Result<Option<Value>, String>>,
         cancel: Arc<AtomicBool>,
     },
@@ -199,6 +204,15 @@ impl RquickjsBackend {
     }
 
     fn call_load(&self, name: &str, code: &str) -> Result<Option<Value>, String> {
+        self.call_load_with(name, code, LOAD_TIMEOUT)
+    }
+
+    fn call_load_with(
+        &self,
+        name: &str,
+        code: &str,
+        timeout: Duration,
+    ) -> Result<Option<Value>, String> {
         let tx = self.channel()?;
         let (rtx, rrx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -206,6 +220,7 @@ impl RquickjsBackend {
         tx.send(Cmd::Load {
             name: name.to_string(),
             code: code.to_string(),
+            timeout_ms: timeout.as_millis().min(u64::MAX as u128) as u64,
             reply: rtx,
             cancel,
         })
@@ -369,6 +384,7 @@ fn worker(rx: Receiver<Cmd>) {
             Cmd::Load {
                 name,
                 code,
+                timeout_ms,
                 reply,
                 cancel,
             } => {
@@ -383,7 +399,8 @@ fn worker(rx: Receiver<Cmd>) {
                     let _ = reply.send(Ok(inited));
                     continue;
                 }
-                match ProbeSession::load(&code) {
+                let limit = Duration::from_millis(timeout_ms.max(1));
+                match ProbeSession::load_with_timeout(&code, Some(limit)) {
                     Ok(s) => {
                         let inited = s.inited();
                         // 装载后再推一轮：有些脚本把源声明放在 setTimeout 里。
@@ -560,6 +577,20 @@ lx.on(lx.EVENT_NAMES.request, () => Promise.resolve('x'));
         assert!(be.inited().is_none());
         // 失败后还能装载正常脚本（工作线程没被毒死）
         be.load("mini.js", MINI).expect("recover");
+        assert!(be.inited().is_some());
+    }
+
+    /// 回归：装载超时必须打断脚本并释放工作线程，不能把后面的装载探测全堵死。
+    #[test]
+    fn slow_load_times_out_without_blocking_next_load() {
+        let be = RquickjsBackend::new();
+        let started = std::time::Instant::now();
+        let err = be
+            .call_load_with("hang.js", "while (true) {}", Duration::from_millis(300))
+            .unwrap_err();
+        assert!(err.contains("超时"), "应返回超时错误：{err}");
+        assert!(started.elapsed() < Duration::from_secs(3), "超时没有打断装载");
+        be.load("mini.js", MINI).expect("工作线程应还能装载");
         assert!(be.inited().is_some());
     }
 

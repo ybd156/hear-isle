@@ -761,6 +761,11 @@ fn connect_out(a: &AudioNode, b: &AudioNode, out: u32) -> Result<(), JsValue> {
     a.connect_with_audio_node_and_output(b, out).map(|_| ())
 }
 
+/// 连到目标节点的指定输入端口（ChannelMergerNode 的左右声道要用 input 0/1）。
+fn connect_in(a: &AudioNode, b: &AudioNode, input: u32) -> Result<(), JsValue> {
+    a.connect_with_audio_node_and_output_and_input(b, 0, input).map(|_| ())
+}
+
 fn connect_param(a: &AudioNode, p: &AudioParam) -> Result<(), JsValue> {
     a.connect_with_audio_param(p)
 }
@@ -888,8 +893,8 @@ fn build_engine() -> Result<Engine, JsValue> {
     connect(&w_inv_s, &w_side_r)?;
     connect(&w_side_r, &w_out_r)?;
     connect(&w_mid, &w_out_r)?;
-    connect_out(&w_out_l, &w_merge, 0)?;
-    connect_out(&w_out_r, &w_merge, 1)?;
+    connect_in(&w_out_l, &w_merge, 0)?;
+    connect_in(&w_out_r, &w_merge, 1)?;
     // 空间支路（panner 先不接，surround > 0 时再接上省 CPU）
     connect(&w_merge, &s_dry)?;
     connect(&s_dry, &master)?;
