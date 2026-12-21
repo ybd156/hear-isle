@@ -11,7 +11,7 @@ name: image
 # ⚠ 验证状态：这份配置只在 Windows 本机做语法/顺序复核，**没有在 CI runner 上实跑过**
 #   （本机 docker daemon 未启动，也没有 GitHub Actions 运行权限）。等价的本地验证：
 #     - 前端：cd rust/crates/tingyu-web && trunk build --release
-#     - 后端：cargo build --release -p tingyu-server --locked        # Windows 上产出 tingyu.exe
+#     - 后端：cargo build --release -p tingyu-server --locked --features lx-rquickjs
 #     - 镜像：docker buildx build --platform linux/amd64 --target runtime -t tingyu:local docker
 #   想在 Windows 上产出 **linux** 二进制（需要一次交叉编译环境）：
 #     cargo install cross --locked && cross build --release -p tingyu-server --target x86_64-unknown-linux-gnu
@@ -120,7 +120,7 @@ jobs:
         working-directory: rust
         run: |
           set -euo pipefail
-          # --features lx-rquickjs：把进程内 JS 引擎编进去（LX 脚本默认走它，镜像里还要 node 兜底）。
+          # --features lx-rquickjs：把进程内 JS 引擎编进去（镜像不再携带 Node.js）。
           # 这条开关改变了「auto 后端」的实际行为，所以镜像必须与它一致 —— 别在这里省掉。
           cargo build --release --locked -p tingyu-server --features lx-rquickjs 2>&1 | tee /tmp/cargo-build.log
 

@@ -26,7 +26,7 @@
 #
 # 两种构建方式：
 #   A) 已有 linux/amd64 二进制（CI 走这条，秒级，与 Go 版命令行一致）：
-#        cargo build --release -p tingyu-server --locked
+#        cargo build --release -p tingyu-server --locked --features lx-rquickjs
 #        cp rust/target/release/tingyu docker/tingyu-linux-amd64
 #        docker buildx build --platform linux/amd64 --target runtime -t tingyu:local docker
 #   B) 源码多阶段构建（不想在本机装 Rust；在**仓库根**执行，默认 target）：
@@ -78,7 +78,7 @@ RUN set -eu; \
       echo "web dist 就绪：$(ls -1 crates/tingyu-web/dist | tr '\n' ' ')"; \
     fi
 
-RUN cargo build --release --locked -p tingyu-server
+RUN cargo build --release --locked -p tingyu-server --features lx-rquickjs
 
 # ── 运行时公共层 ────────────────────────────────────────────────────────────────
 FROM debian:bookworm-slim AS runtime-base
@@ -94,20 +94,17 @@ RUN set -eux; \
     mkdir -p /app /data /music; \
     chown -R 10001:10001 /app /data /music
 
-# 洛雪（LX）第三方脚本是 JS。本二进制默认把 rquickjs 编进去（CI 传 --features lx-rquickjs），
-# auto 后端优先用进程内引擎；但脚本一旦用到引擎没实现的接口（crypto.aes / wasm 之类），
-# auto 会回落到 node 子进程 —— 所以镜像里仍然放一份 node 作为兜底，否则那些脚本只能报错。
-# 只拷 node 本体（~110 MB），不要 npm/corepack 那一堆。
-FROM node:24-bookworm-slim AS nodebin
-FROM runtime-base AS runtime-base-with-node
-COPY --from=nodebin /usr/local/bin/node /usr/local/bin/node
-RUN /usr/local/bin/node --version
+# 洛雪（LX）第三方脚本由进程内嵌的 rquickjs 引擎执行（`--features lx-rquickjs`），
+# 镜像不再携带 Node.js（少 ~110 MB）。脚本若用到内嵌引擎未实现的接口
+# （crypto.aes / zlib / wasm 等），会得到明确的引擎缺口错误；需要兼容这类脚本时，
+# 可自行挂载 node 并设 `TINGYU_LX_BACKEND=node`。
 
 # SY_LIBRARY 只为兼容旧 compose/旧文档；Rust 侧实际生效的是 SY_MUSIC_DIR。
 ENV SY_DATA=/data \
     SY_MUSIC_DIR=/music \
     SY_LIBRARY=/music \
     SY_ADDR=:52100 \
+    TINGYU_LX_BACKEND=embedded \
     TZ=Asia/Shanghai
 
 WORKDIR /app
@@ -119,14 +116,14 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
     CMD wget -qO- http://127.0.0.1:52100/healthz || exit 1
 
 # ── 出口 1：装载预先编译好的二进制（CI 默认走这条）────────────────────────────────
-FROM runtime-base-with-node AS runtime
+FROM runtime-base AS runtime
 ARG TINGYU_BIN=tingyu-linux-amd64
 COPY --chmod=0755 ${TINGYU_BIN} /usr/local/bin/tingyu
 USER app
 ENTRYPOINT ["/usr/local/bin/tingyu"]
 
 # ── 出口 2：源码多阶段构建的产物（`docker build -f docker/Dockerfile .`）────────────
-FROM runtime-base-with-node AS from-source
+FROM runtime-base AS from-source
 COPY --chmod=0755 --from=builder /src/target/release/tingyu /usr/local/bin/tingyu
 USER app
 ENTRYPOINT ["/usr/local/bin/tingyu"]

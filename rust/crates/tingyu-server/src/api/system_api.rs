@@ -319,7 +319,8 @@ pub async fn tools(
             "installed": !node.is_empty(),
             "path": node,
             "version": tool_version(&node, "-v"),
-            "note": "洛雪自定义源脚本要靠 node 跑；内置源不需要",
+            "optional": true,
+            "note": "可选：进程内嵌引擎已能跑大部分洛雪脚本；只有用到内嵌未实现接口的脚本才需要外部 node",
         },
     })))
 }

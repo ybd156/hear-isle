@@ -31,18 +31,19 @@ cd rust && cargo metadata --locked --format-version 1 | jq -r '.packages[] | sel
 | 组件 | 来源 | 许可证 | 说明 |
 |---|---|---|---|
 | Debian bookworm-slim | 官方镜像 | 各包各自许可 | 运行时基础层（仅含 glibc、ca-certificates、tzdata 等最小集） |
-| 本仓库二进制 | `rust/` 构建产物 | PolyForm-Noncommercial-1.0.0 | 静态链接上述 crate；前端 wasm 已内嵌 |
+| 本仓库二进制 | `rust/` 构建产物 | PolyForm-Noncommercial-1.0.0 | 静态链接上述 crate 与 rquickjs / QuickJS（MIT）；前端 wasm 已内嵌 |
 
 ## 不打包、由用户自备的
 
 | 组件 | 许可证 | 用途 | 缺少时的表现 |
 |---|---|---|---|
 | ffmpeg | **GPL-2.0-or-later**（个别构建为 LGPL） | 转码、HLS 会话、内嵌封面 | 只能播浏览器原生格式；相关接口报错并提示安装 |
-| Node.js ≥ 20 | MIT | 跑洛雪（LX）自定义脚本的 JS 宿主 | 只用内置源时不需要；设置页显示未安装 |
+| Node.js ≥ 20 | MIT | 洛雪（LX）自定义脚本的外部 JS 宿主（可选兜底） | 不用外部 node；内嵌引擎即可跑大多数脚本，设置页显示「可选」 |
 | 用户导入的 LX 脚本 | 各自作者声明 | 自定义取链逻辑 | 不影响内置源 |
 
-仓库**不分发** ffmpeg 与 Node 的可执行文件：ffmpeg 由用户装到 `<数据目录>/tools/ffmpeg` 或系统 PATH，
-Node 由用户自备（`TINGYU_NODE`）。也可编译 `--features lx-rquickjs` 用进程内 QuickJS（MIT）代替 Node。
+仓库**不分发** ffmpeg 与 Node 的可执行文件：ffmpeg 由用户装到 `<数据目录>/tools/ffmpeg` 或系统 PATH；
+LX 脚本默认由 `--features lx-rquickjs` 编入的进程内 QuickJS 引擎执行，Docker 镜像也不再携带 Node。
+只有脚本用到内嵌未实现的接口（crypto.aes / zlib / wasm 等）时，才需自行提供 Node 并设 `TINGYU_NODE`。
 
 ## 只调接口、不含源码的
 

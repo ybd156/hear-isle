@@ -101,14 +101,20 @@ pub fn Network() -> impl IntoView {
             return view! { <div class="ty-row"><span class="name">{label}</span></div> }.into_any();
         };
         let ok = t.installed;
+        let optional = t.optional;
         let path = if t.path.is_empty() { t.note.clone() } else { t.path.clone() };
         let version = t.version.clone();
+        let status = if ok {
+            view! { <span class="tag ok">"已安装"</span> }.into_any()
+        } else if optional {
+            view! { <span class="tag">"可选"</span> }.into_any()
+        } else {
+            view! { <span class="tag bad">"未安装"</span> }.into_any()
+        };
         view! {
             <div class="ty-row">
                 <span class="name">{label}</span>
-                <Show when=move || ok fallback=|| view! { <span class="tag bad">"未安装"</span> }>
-                    <span class="tag ok">"已安装"</span>
-                </Show>
+                {status}
                 <span class="dim">{version}</span>
                 <span class="dim small">{path}</span>
             </div>

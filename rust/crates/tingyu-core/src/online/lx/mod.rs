@@ -375,6 +375,11 @@ impl LxEngine {
     /// 宿主是懒启动的：`running=false` 只意味着「还没取过链」，不是坏了。
     /// `can_start` 区分「能起但没起」和「这个后端就不需要宿主」。
     pub fn host_status(&self) -> (bool, Option<String>, bool) {
+        // 主后端是进程内嵌时没有独立宿主：即使 `auto` 仍保留了 node 回落对象，
+        // 自检也不应把「没装 node」报成阻塞项（node 只是可选兜底）。
+        if self.backend() == "embedded" {
+            return (false, None, false);
+        }
         match self.node.as_ref() {
             Some(n) => (n.is_running(), n.base_url(), true),
             None => (true, None, false),

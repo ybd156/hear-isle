@@ -165,10 +165,10 @@ cargo build --release -p tingyu-server
 | 组件 | 是否必需 | 用途 | 缺失时的表现 |
 |---|---|---|---|
 | ffmpeg | 可选 | 转码（APE/WMA/DSF 等）、HLS 会话、内嵌封面 | 网页只能播浏览器原生格式；HLS/转码接口报错并给出提示 |
-| node ≥ 20 | 可选 | 跑洛雪（LX）自定义脚本的 JS 宿主 | 只用内置源时完全不需要；设置页里 LX 段落显示未安装 |
-| 内嵌 JS 引擎 | 编译期可选 | 用 `--features lx-rquickjs` 在进程内跑 LX 脚本，免 node | 未开启则走 node；两套后端协议等价，差异见 [`docs/lx.md`](docs/lx.md) |
+| node ≥ 20 | 可选 | 洛雪（LX）自定义脚本的外部 JS 宿主兜底 | Docker 镜像已不带 Node.js；内嵌引擎即可跑大多数脚本，设置页显示「可选」 |
+| 内嵌 JS 引擎 | 编译期可选（Docker 镜像默认开启） | 用 `--features lx-rquickjs` 在进程内跑 LX 脚本，免 node | 未开启则走 node；两套后端协议等价，差异见 [`docs/lx.md`](docs/lx.md) |
 
-> Docker 镜像不随附 ffmpeg（GPL）。设置页可把 ffmpeg 安装到 `<data>/tools`，该目录不在自动探测路径内：设置 `SY_FFMPEG=/data/tools/ffmpeg` 或软链到 `/usr/local/bin/ffmpeg`。
+> Docker 镜像不随附 ffmpeg（GPL）与 Node.js，LX 脚本由进程内嵌的 rquickjs 引擎执行。设置页可把 ffmpeg 安装到 `<data>/tools`，该目录不在自动探测路径内：设置 `SY_FFMPEG=/data/tools/ffmpeg` 或软链到 `/usr/local/bin/ffmpeg`。
 
 ---
 
@@ -266,7 +266,7 @@ pwsh ../tools/verify/run-e2e.ps1          # 端到端验收（自建 target、�
 本仓库代码采用 **[PolyForm Noncommercial License 1.0.0](LICENSE)**（SPDX：`PolyForm-Noncommercial-1.0.0`）：
 自用、研究、教学、非营利组织内部使用均可；**任何商业用途都需要版权持有人的书面许可**（销售、付费托管/SaaS、随商业产品分发、变现等）。
 
-第三方组件适用各自条款，逐 crate 清单见 [`docs/licenses.md`](docs/licenses.md)，说明见 [`docs/third-party.md`](docs/third-party.md)。ffmpeg（GPL-2.0-or-later）与 Node.js 不随仓库分发，由用户自备。
+第三方组件适用各自条款，逐 crate 清单见 [`docs/licenses.md`](docs/licenses.md)，说明见 [`docs/third-party.md`](docs/third-party.md)。ffmpeg（GPL-2.0-or-later）与 Node.js 不随仓库分发，由用户自备；Docker 镜像只包含静态链接的内嵌 JS 引擎（rquickjs / QuickJS，MIT）。
 
 ---
 

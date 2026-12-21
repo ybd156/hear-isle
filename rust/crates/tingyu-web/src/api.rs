@@ -687,6 +687,8 @@ pub struct ToolInfo {
     pub error: String,
     pub url: String,
     pub note: String,
+    /// 可选工具（如 Node.js）：未安装不算缺失，只提示。
+    pub optional: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

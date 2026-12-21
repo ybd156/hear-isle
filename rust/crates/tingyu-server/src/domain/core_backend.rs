@@ -638,6 +638,10 @@ impl CoreBackend {
     /// `/api/lx/host/start`：立刻拉起宿主，不必等第一次取链。
     async fn lx_host_start(&self) -> Result<Value, String> {
         let engine = self.core.lx.as_ref();
+        if engine.backend() == "embedded" {
+            // 进程内嵌引擎没有独立宿主，随服务常驻，视为已就绪。
+            return Ok(json!({ "ok": true, "base": "" }));
+        }
         let (running, base, can_start) = engine.host_status();
         if running {
             return Ok(json!({ "ok": true, "base": base.unwrap_or_default() }));
