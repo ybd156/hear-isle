@@ -81,6 +81,7 @@ struct SearchCache {
     stream_errs: Vec<(String, String, String)>,
     done: Option<(usize, i64, bool)>,
     errors: Vec<String>,
+    page: usize,
 }
 
 fn run_search() {
@@ -1035,6 +1036,16 @@ pub fn Online() -> impl IntoView {
             if term.is_empty() {
                 return;
             }
+            // 把当前搜索词写回地址栏（replaceState，不新增历史）：这样从歌单详情
+            // 返回 / 浏览器后退时仍带着 `?q=`，挂载时能从 LAST_SEARCH 快照恢复；
+            // 侧栏重新点「在线」进入的是不带 q 的 `#/online`，不会自动回填旧词。
+            if let Ok(history) = crate::util::win().history() {
+                let _ = history.replace_state_with_url(
+                    &wasm_bindgen::JsValue::NULL,
+                    "",
+                    Some(&format!("#/online?q={}", enc(&term))),
+                );
+            }
             // 记下上次搜索关键词（详情页「返回」已不再用它拼 `?q=`，避免自动回填旧词）。
             crate::util::ss_set(SEARCH_Q_KEY, &term);
             hist_record(&term);
@@ -1130,6 +1141,7 @@ pub fn Online() -> impl IntoView {
                                 stream_errs: stream_errs.get_untracked(),
                                 done: done.get_untracked(),
                                 errors: errors.get_untracked(),
+                                page: page.get_untracked(),
                             });
                         });
                     }
@@ -1170,6 +1182,7 @@ pub fn Online() -> impl IntoView {
                                             stream_errs: Vec::new(),
                                             done: Some((its.len(), 0, false)),
                                             errors: errors.get_untracked(),
+                                            page: page.get_untracked(),
                                         });
                                     });
                                 }
@@ -1280,7 +1293,7 @@ pub fn Online() -> impl IntoView {
                         stream_errs.set(c.stream_errs);
                         done.set(c.done);
                         errors.set(c.errors);
-                        page.set(1);
+                        page.set(c.page.max(1));
                         return true;
                     }
                 }
@@ -1477,7 +1490,17 @@ pub fn Online() -> impl IntoView {
             .into_iter()
             .enumerate()
             .map(|(i, (src, it))| {
-                let href = format!("#/online/pl/{}?source={}", enc(&it.id), enc(&src));
+                let term = kw.get_untracked().trim().to_string();
+                let href = if term.is_empty() {
+                    format!("#/online/pl/{}?source={}", enc(&it.id), enc(&src))
+                } else {
+                    format!(
+                        "#/online/pl/{}?source={}&from=online&q={}",
+                        enc(&it.id),
+                        enc(&src),
+                        enc(&term)
+                    )
+                };
                 let creator = it
                     .rest
                     .get("creator")
@@ -1774,7 +1797,17 @@ pub fn Online() -> impl IntoView {
             .into_iter()
             .enumerate()
             .map(|(i, p)| {
-                let href = format!("#/online/pl/{}?source={}", enc(&p.id), enc(&src));
+                let term = kw.get_untracked().trim().to_string();
+                let href = if term.is_empty() {
+                    format!("#/online/pl/{}?source={}", enc(&p.id), enc(&src))
+                } else {
+                    format!(
+                        "#/online/pl/{}?source={}&from=online&q={}",
+                        enc(&p.id),
+                        enc(&src),
+                        enc(&term)
+                    )
+                };
                 let creator = p.creator.clone();
                 let meta = if creator.trim().is_empty() {
                     format!("{} 首", p.track_count)
@@ -3502,13 +3535,20 @@ pub fn OnlinePlaylistPage(
         });
     };
     // 返回去向按来源判定：榜单卡片带 `from=charts` 进来就回榜单；
-    // 其它（在线搜索进入 / 直接打开）回在线页，且不带 `?q=`，避免自动填回上次关键词。
-    let from_charts = is_from_charts(&crate::util::current_hash());
-    let (back_href, back_title) = if from_charts {
-        ("#/charts", "返回榜单")
+    // 从在线搜索结果带 `from=online&q=<词>` 进来，返回时带回关键词让在线页
+    // 从 LAST_SEARCH 快照恢复结果；直接打开则回不带 q 的在线页。
+    let detail_hash = crate::util::current_hash();
+    let from_charts = is_from_charts(&detail_hash);
+    let from_online = hash_query_value(&detail_hash, "from") == Some("online");
+    let back_q = hash_query_value(&detail_hash, "q").unwrap_or("").to_string();
+    let back_href: String = if from_charts {
+        "#/charts".to_string()
+    } else if from_online && !back_q.trim().is_empty() {
+        format!("#/online?q={}", back_q.trim())
     } else {
-        ("#/online", "返回在线搜索")
+        "#/online".to_string()
     };
+    let back_title = if from_charts { "返回榜单" } else { "返回在线搜索" };
     // 创建者头像加载失败标记：头像地址变化时重置，失败回退占位图标。
     let creator_ava_failed = RwSignal::new(false);
     Effect::new(move |_| {

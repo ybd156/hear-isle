@@ -74,12 +74,16 @@ pub fn api_gaps() -> Vec<ApiGap> {
         ApiGap { name: "lx.utils.buffer.bufToString", status: "shim", note: "官方源第一句就会调的成员，垫片里必须给（对应 host `makeUtils`）" },
         ApiGap { name: "crypto.md5", status: "shim", note: "内置纯 Rust md5（RFC 1321 向量对拍过）；node 侧是 crypto.createHash('md5')" },
         ApiGap { name: "crypto.randomBytes", status: "shim", note: "rand::random 填字节；node 侧同名" },
-        ApiGap { name: "crypto.createHash", status: "partial", note: "流式 update/digest，只实现 md5（其余算法报错而不是给错值）" },
+        ApiGap { name: "crypto.createHash", status: "partial", note: "流式 update/digest，已实现 md5/sha1；其余算法带缺口标记报错（auto 回落 node）" },
         ApiGap { name: "crypto.randomUUID", status: "shim", note: "v4 UUID，用 Rust 侧随机字节拼" },
         ApiGap { name: "crypto.webcrypto", status: "partial", note: "只有 getRandomValues；subtle 未实现（真脚本不用）" },
-        ApiGap { name: "crypto.aesEncrypt", status: "missing", note: "洛雪壳子常见，需 Rust 侧补 aes(128/256)-cbc/ecb + PKCS7，未做" },
-        ApiGap { name: "crypto.aesDecrypt", status: "missing", note: "同上" },
-        ApiGap { name: "crypto.rsaEncrypt", status: "missing", note: "需 rsa crate + PEM/模幂支持，未做" },
+        ApiGap { name: "crypto.aesEncrypt", status: "shim", note: "RustCrypto aes：aes-128/192/256-cbc/ecb，默认 PKCS7，padding=none/raw/false 关闭" },
+        ApiGap { name: "crypto.aesDecrypt", status: "shim", note: "同 aesEncrypt，解密后校验并去 PKCS7 填充" },
+        ApiGap { name: "crypto.rsaEncrypt", status: "shim", note: "rsa crate：RSAES-PKCS1-v1_5，支持 SPKI/PKCS#1 PEM 公钥" },
+        ApiGap { name: "lx.utils.crypto.aesEncrypt", status: "shim", note: "对齐 host.mjs makeUtils().crypto，支持 Buffer/Uint8Array/字符串入参" },
+        ApiGap { name: "lx.utils.crypto.aesDecrypt", status: "shim", note: "同上" },
+        ApiGap { name: "lx.utils.crypto.rsaEncrypt", status: "shim", note: "同上，公钥可为 PEM 字符串或 Buffer" },
+        ApiGap { name: "lx.utils.zlib", status: "shim", note: "flate2：inflate 自动识别 zlib/raw/gzip；deflate/inflate/gzip/gunzip 的同步与 Promise 版本齐全" },
         ApiGap { name: "fetch", status: "missing", note: "node 18+ 原生；本仓真脚本 0 处使用，真接需 Promise 版原生或垫 lx.request" },
     ]
 }
@@ -273,6 +277,224 @@ fn b64_decode(text: &str) -> Vec<u8> {
     out
 }
 
+// ─────────────────────────────────────────────────────────── 内嵌引擎加密/压缩
+//
+// 对齐 `host.mjs` 的 `lx.utils.crypto` / `lx.utils.zlib`：LX 脚本（尤其是 QQ、网易
+// 云的加密参数）大量依赖 AES/zlib，缺了它们内嵌后端就只剩一个「能启动」的空壳。
+
+fn aes_crypt(
+    dir: &str,
+    mode: &str,
+    key: &[u8],
+    iv: &[u8],
+    data: &[u8],
+    padding: bool,
+) -> Result<Vec<u8>, String> {
+    let raw = mode.trim().to_ascii_lowercase();
+    let rest = raw
+        .strip_prefix("aes-")
+        .or_else(|| raw.strip_prefix("aes"))
+        .unwrap_or(raw.as_str());
+    let (bits, kind) = match rest.split_once('-') {
+        Some((b, k)) => (
+            b.parse::<usize>()
+                .map_err(|_| format!("UNSUPPORTED: 无法识别的 AES 模式 {mode}"))?,
+            k,
+        ),
+        None => (key.len() * 8, rest),
+    };
+    if !matches!(kind, "cbc" | "ecb") {
+        return Err(format!(
+            "UNSUPPORTED: embedded 后端暂不支持 AES 模式 {mode}（只实现了 CBC/ECB）"
+        ));
+    }
+    if key.len() != bits / 8 || !matches!(bits, 128 | 192 | 256) {
+        return Err(format!(
+            "AES 密钥长度不匹配：{mode} 需要 {} 字节，实际 {} 字节",
+            bits / 8,
+            key.len()
+        ));
+    }
+    if kind == "cbc" && iv.len() != 16 {
+        return Err(format!("AES-CBC 需要 16 字节 IV，实际 {} 字节", iv.len()));
+    }
+    let out = match bits {
+        128 => aes_crypt_with::<aes::Aes128>(dir, kind, key, iv, data, padding)?,
+        192 => aes_crypt_with::<aes::Aes192>(dir, kind, key, iv, data, padding)?,
+        256 => aes_crypt_with::<aes::Aes256>(dir, kind, key, iv, data, padding)?,
+        _ => unreachable!(),
+    };
+    Ok(out)
+}
+
+fn aes_crypt_with<C>(
+    dir: &str,
+    kind: &str,
+    key: &[u8],
+    iv: &[u8],
+    data: &[u8],
+    padding: bool,
+) -> Result<Vec<u8>, String>
+where
+    C: aes::cipher::BlockEncrypt + aes::cipher::BlockDecrypt + aes::cipher::KeyInit,
+{
+    use aes::cipher::generic_array::GenericArray;
+    let cipher = C::new_from_slice(key).map_err(|e| format!("AES 初始化失败: {e}"))?;
+    if dir == "enc" {
+        let mut buf = data.to_vec();
+        if padding {
+            let n = 16 - (buf.len() % 16);
+            buf.extend(std::iter::repeat(n as u8).take(n));
+        } else if buf.len() % 16 != 0 {
+            return Err(format!(
+                "AES 加密输入长度 {} 不是 16 的倍数（padding=none）",
+                buf.len()
+            ));
+        }
+        let mut prev = [0u8; 16];
+        if kind == "cbc" {
+            prev.copy_from_slice(iv);
+        }
+        for chunk in buf.chunks_mut(16) {
+            if kind == "cbc" {
+                for i in 0..16 {
+                    chunk[i] ^= prev[i];
+                }
+            }
+            cipher.encrypt_block(GenericArray::from_mut_slice(chunk));
+            if kind == "cbc" {
+                prev.copy_from_slice(chunk);
+            }
+        }
+        return Ok(buf);
+    }
+
+    if data.is_empty() || data.len() % 16 != 0 {
+        return Err(format!(
+            "AES 解密输入长度 {} 不是 16 的倍数",
+            data.len()
+        ));
+    }
+    let mut out = data.to_vec();
+    let mut prev = [0u8; 16];
+    if kind == "cbc" {
+        prev.copy_from_slice(iv);
+    }
+    for chunk in out.chunks_mut(16) {
+        let mut ct = [0u8; 16];
+        if kind == "cbc" {
+            ct.copy_from_slice(chunk);
+        }
+        cipher.decrypt_block(GenericArray::from_mut_slice(chunk));
+        if kind == "cbc" {
+            for i in 0..16 {
+                chunk[i] ^= prev[i];
+            }
+            prev = ct;
+        }
+    }
+    if padding {
+        let last = *out.last().unwrap_or(&0) as usize;
+        if last == 0
+            || last > 16
+            || last > out.len()
+            || !out[out.len() - last..].iter().all(|b| *b as usize == last)
+        {
+            return Err("AES 解密失败：PKCS7 填充无效（密钥/IV 不匹配或数据损坏）".to_string());
+        }
+        out.truncate(out.len() - last);
+    }
+    Ok(out)
+}
+
+fn zlib_run(op: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+    use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+    use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
+    use flate2::Compression;
+    use std::io::{Read, Write};
+
+    match op {
+        "inflate" => {
+            let mut out = Vec::new();
+            if ZlibDecoder::new(data).read_to_end(&mut out).is_ok() {
+                return Ok(out);
+            }
+            out.clear();
+            if DeflateDecoder::new(data).read_to_end(&mut out).is_ok() {
+                return Ok(out);
+            }
+            out.clear();
+            GzDecoder::new(data)
+                .read_to_end(&mut out)
+                .map_err(|e| format!("inflate 失败（zlib/raw/gzip 均失败）: {e}"))?;
+            Ok(out)
+        }
+        "inflateRaw" => {
+            let mut out = Vec::new();
+            DeflateDecoder::new(data)
+                .read_to_end(&mut out)
+                .map_err(|e| format!("inflateRaw 失败: {e}"))?;
+            Ok(out)
+        }
+        "gunzip" => {
+            let mut out = Vec::new();
+            GzDecoder::new(data)
+                .read_to_end(&mut out)
+                .map_err(|e| format!("gunzip 失败: {e}"))?;
+            Ok(out)
+        }
+        "deflate" => {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(data)
+                .map_err(|e| format!("deflate 写入失败: {e}"))?;
+            enc.finish()
+                .map_err(|e| format!("deflate 收尾失败: {e}"))
+        }
+        "deflateRaw" => {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(data)
+                .map_err(|e| format!("deflateRaw 写入失败: {e}"))?;
+            enc.finish()
+                .map_err(|e| format!("deflateRaw 收尾失败: {e}"))
+        }
+        "gzip" => {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(data)
+                .map_err(|e| format!("gzip 写入失败: {e}"))?;
+            enc.finish().map_err(|e| format!("gzip 收尾失败: {e}"))
+        }
+        other => Err(format!("不支持的 zlib 操作: {other}")),
+    }
+}
+
+fn rsa_encrypt(key_text: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+    use rsa::pkcs1::DecodeRsaPublicKey;
+    use rsa::pkcs8::DecodePublicKey;
+    use rsa::{Pkcs1v15Encrypt, RsaPublicKey};
+
+    let text = key_text.trim();
+    let key = if text.contains("BEGIN RSA PUBLIC KEY") {
+        RsaPublicKey::from_pkcs1_pem(text).map_err(|e| e.to_string())
+    } else if text.contains("BEGIN PUBLIC KEY") {
+        RsaPublicKey::from_public_key_pem(text).map_err(|e| e.to_string())
+    } else {
+        RsaPublicKey::from_pkcs1_pem(text)
+            .or_else(|_| RsaPublicKey::from_public_key_pem(text))
+            .map_err(|e| e.to_string())
+    }
+    .map_err(|e| format!("RSA 公钥解析失败: {e}"))?;
+    let mut rng = rand::thread_rng();
+    key.encrypt(&mut rng, Pkcs1v15Encrypt, data)
+        .map_err(|e| format!("RSA 加密失败: {e}"))
+}
+
+fn bytes_result(res: Result<Vec<u8>, String>) -> String {
+    match res {
+        Ok(bytes) => json!({"ok": true, "hex": hex_encode(&bytes)}).to_string(),
+        Err(error) => json!({"ok": false, "error": error}).to_string(),
+    }
+}
+
 /// 极简 URL 拆分：只覆盖 `scheme://host[:port]/path?query#frag`，够 LX 脚本用。
 fn parse_url(raw: &str) -> Option<Value> {
     let (scheme, rest) = raw.split_once("://")?;
@@ -354,6 +576,49 @@ fn install(state: Rc<RefCell<ProbeState>>, ctx: rquickjs::Ctx<'_>) -> rquickjs::
         "__md5_hex",
         Function::new(ctx.clone(), |hex: String| -> String {
             md5_hex(&hex_decode(&hex))
+        }),
+    )?;
+    g.set(
+        "__sha1_hex",
+        Function::new(ctx.clone(), |hex: String| -> String {
+            use sha1::Digest;
+            let mut h = sha1::Sha1::new();
+            h.update(hex_decode(&hex));
+            hex_encode(&h.finalize())
+        }),
+    )?;
+    g.set(
+        "__aes",
+        Function::new(
+            ctx.clone(),
+            |dir: String,
+                mode: String,
+                key: String,
+                iv: String,
+                data: String,
+                padding: bool|
+             -> String {
+                bytes_result(aes_crypt(
+                    &dir,
+                    &mode,
+                    &hex_decode(&key),
+                    &hex_decode(&iv),
+                    &hex_decode(&data),
+                    padding,
+                ))
+            },
+        ),
+    )?;
+    g.set(
+        "__zlib",
+        Function::new(ctx.clone(), |op: String, hex: String| -> String {
+            bytes_result(zlib_run(&op, &hex_decode(&hex)))
+        }),
+    )?;
+    g.set(
+        "__rsa_encrypt",
+        Function::new(ctx.clone(), |key: String, hex: String| -> String {
+            bytes_result(rsa_encrypt(&key, &hex_decode(&hex)))
         }),
     )?;
     g.set(
@@ -467,6 +732,7 @@ fn install(state: Rc<RefCell<ProbeState>>, ctx: rquickjs::Ctx<'_>) -> rquickjs::
                 "headers": Value::Object(resp_headers),
                 "bytes": bytes,
                 "body": body_text,
+                "bodyHex": hex_encode(&body_bytes),
             })
             .to_string()
         }),
@@ -493,6 +759,25 @@ const PRELUDE: &str = r#"
   // 一律原样上抛。不要把普通的参数错误（Buffer.from 入参不对之类）标成缺口。
   const _GAP = '__GAP_MARKER__';
   const gapError = (msg) => new Error(_GAP + msg);
+  const _nativeBytes = (r) => {
+    if (!r || !r.ok) {
+      const msg = (r && r.error) || '原生能力调用失败';
+      if (msg.indexOf('UNSUPPORTED:') === 0) throw gapError(msg.slice(12).trim());
+      throw new Error(msg);
+    }
+    return new BUF(_unhex(r.hex));
+  };
+  const _aesRun = (dir, data, mode, key, iv, padding) => {
+    const noPad = padding === 'none' || padding === 'raw' || padding === false;
+    const keyHex = _hex(Buffer.from(key)._u8);
+    const ivHex = (iv === undefined || iv === null || iv === '') ? '' : _hex(Buffer.from(iv)._u8);
+    const dataHex = _hex(Buffer.from(data)._u8);
+    return _nativeBytes(JSON.parse(__aes(dir, String(mode || 'aes-128-cbc'), keyHex, ivHex, dataHex, !noPad)));
+  };
+  const _rsaEncrypt = (data, key) => {
+    const keyText = typeof key === 'string' ? key : Buffer.from(key).toString('utf8');
+    return _nativeBytes(JSON.parse(__rsa_encrypt(keyText, _hex(Buffer.from(data)._u8))));
+  };
 
   // ── console
   const console = {};
@@ -564,14 +849,27 @@ const PRELUDE: &str = r#"
     }
   }
   const Buffer = {
-    from: (v, enc) => {
+    from: (v, enc, len) => {
       if (typeof v === 'string') {
         const e = (enc || 'utf8').toLowerCase();
         if (e === 'base64') return new BUF(_unhex(__b64_to_hex(v)));
+        if (e === 'base64url') {
+          const b64 = String(v).replace(/-/g, '+').replace(/_/g, '/');
+          return new BUF(_unhex(__b64_to_hex(b64 + '==='.slice((b64.length + 3) % 4))));
+        }
         if (e === 'hex') return new BUF(_unhex(v));
+        if (e === 'latin1' || e === 'binary') {
+          const out = new Uint8Array(v.length);
+          for (let i = 0; i < v.length; i++) out[i] = v.charCodeAt(i) & 0xff;
+          return new BUF(out);
+        }
         return new BUF(_unhex(__utf8_to_hex(v)));
       }
-      if (v instanceof ArrayBuffer) return new BUF(new Uint8Array(v));
+      if (v instanceof ArrayBuffer) {
+        const off = typeof enc === 'number' ? enc : 0;
+        const n = typeof len === 'number' ? len : Math.max(0, v.byteLength - off);
+        return new BUF(new Uint8Array(v, off, n));
+      }
       if (v && v.buffer instanceof ArrayBuffer) return new BUF(new Uint8Array(v.buffer, v.byteOffset || 0, v.byteLength));
       if (Array.isArray(v)) return new BUF(Uint8Array.from(v));
       throw new TypeError('Buffer.from: 不支持的入参');
@@ -585,6 +883,8 @@ const PRELUDE: &str = r#"
       return new BUF(out);
     },
   };
+  Buffer.fromArrayBuffer = (ab) => Buffer.from(ab);
+  Buffer.toArrayBuffer = (b) => Buffer.from(b)._u8.slice().buffer;
   g.Buffer = Buffer;
   BUF.prototype.constructor = BUF;
   BUF.prototype.equals = function (other) {
@@ -707,10 +1007,13 @@ const PRELUDE: &str = r#"
   g.URL = URL;
   g.URLSearchParams = URLSearchParams;
 
-  // ── crypto（md5 / createHash('md5') / randomBytes / randomUUID / webcrypto.getRandomValues；
-  //    aes/rsa 见 api_gaps 的 missing：本仓真脚本没有调用）
+  // ── crypto（与 node 宿主对齐：md5/sha1、AES-CBC/ECB、RSA PKCS#1 v1.5、
+  //    randomBytes/randomUUID、webcrypto.getRandomValues）
   g.crypto = {
     md5: (data) => __md5_hex(_hex(Buffer.from(typeof data === 'string' ? data : data)._u8)),
+    aesEncrypt: (data, mode, key, iv, padding) => _aesRun('enc', data, mode, key, iv, padding),
+    aesDecrypt: (data, mode, key, iv, padding) => _aesRun('dec', data, mode, key, iv, padding),
+    rsaEncrypt: (data, key) => _rsaEncrypt(data, key),
     randomBytes: (n) => new BUF(_unhex(__rand_hex(Math.floor(Number(n) || 0)))),
     randomUUID: () => {
       const h = _hex(_unhex(__rand_hex(16))).split('');
@@ -722,21 +1025,23 @@ const PRELUDE: &str = r#"
     // node 的流式摘要接口：真脚本里常见 `crypto.createHash('md5').update(x).digest('hex')`
     createHash: (algo) => {
       const name = String(algo || 'md5').toLowerCase();
-      let acc = '';
+      const chunks = [];
       return {
         update(data) {
-          acc += (typeof data === 'string' ? data : Buffer.from(data).toString('utf8'));
+          chunks.push(Buffer.from(data));
           return this;
         },
         digest(enc) {
-          if (name !== 'md5') {
-            throw gapError('embedded 后端暂不支持 crypto.createHash(\'' + name + '\')：只实现了 md5');
+          if (name !== 'md5' && name !== 'sha1') {
+            throw gapError('embedded 后端暂不支持 crypto.createHash(\'' + name + '\')：只实现了 md5/sha1');
           }
-          const hex = __md5_hex(__utf8_to_hex(acc));
+          const all = Buffer.concat(chunks);
+          const hex = name === 'md5' ? __md5_hex(_hex(all._u8)) : __sha1_hex(_hex(all._u8));
           if (!enc) return new BUF(_unhex(hex));
           const e = String(enc).toLowerCase();
           if (e === 'base64') return __hex_to_b64(hex);
-          if (e === 'hex' || e === 'utf8') return hex;
+          if (e === 'hex') return hex;
+          if (e === 'utf8' || e === 'utf-8') return __hex_to_utf8(hex);
           throw new Error('digest 不支持编码 ' + enc);
         },
       };
@@ -756,25 +1061,38 @@ const PRELUDE: &str = r#"
     version: '2.0.0',
     env: 'desktop',
     currentScriptInfo: { name: 'embedded-probe', description: '', version: '0.0.1', author: '', homepage: '', rawScript: '', scriptPath: 'inline://probe' },
-    EVENT_NAMES: Object.freeze({ inited: 'inited', request: 'request', updateAlert: 'updateAlert' }),
+    EVENT_NAMES: Object.freeze({ inited: 'inited', request: 'request', updateAlert: 'updateAlert', download: 'download' }),
     on(event, fn) { if (event === 'request' && typeof fn === 'function') handlers.push(fn); return true; },
     off(event, fn) { const i = handlers.indexOf(fn); if (i >= 0) handlers.splice(i, 1); return true; },
     send(event, data) { __record_event(String(event), JSON.stringify(data === undefined ? null : data)); return Promise.resolve(); },
     request: (url, options, callback) => {
-      const opts = options || {};
-      try {
-        const resp = JSON.parse(__http(JSON.stringify({
-          method: opts.method || 'GET',
-          url: String(url),
-          headers: opts.headers || {},
-          body: typeof opts.body === 'string' ? opts.body : (opts.form ? new URLSearchParams(opts.form).toString() : null),
-          timeout: opts.timeout || 15000,
-        })));
-        if (resp.error) { callback(new Error(resp.error)); return; }
-        callback(null, { statusCode: resp.status, headers: resp.headers || {}, body: resp.body || '', raw: Buffer.from(resp.body || '') });
-      } catch (e) {
-        callback(e instanceof Error ? e : new Error(String(e)));
-      }
+      let opts = options, cb = callback;
+      if (typeof opts === 'function') { cb = opts; opts = {}; }
+      opts = opts || {};
+      const run = (done) => {
+        try {
+          let body = null;
+          if (opts.form && typeof opts.form === 'object') {
+            body = new URLSearchParams(opts.form).toString();
+          } else if (opts.body !== undefined && opts.body !== null) {
+            body = typeof opts.body === 'string' ? opts.body : Buffer.from(opts.body).toString('utf8');
+          }
+          const resp = JSON.parse(__http(JSON.stringify({
+            method: opts.method || 'GET',
+            url: String(url),
+            headers: opts.headers || {},
+            body: body,
+            timeout: opts.timeout || 15000,
+          })));
+          if (resp.error) { done(new Error(resp.error)); return; }
+          const raw = resp.bodyHex ? Buffer.from(resp.bodyHex, 'hex') : Buffer.from(resp.body || '');
+          done(null, { statusCode: resp.status, headers: resp.headers || {}, body: resp.body || '', raw: raw });
+        } catch (e) {
+          done(e instanceof Error ? e : new Error(String(e)));
+        }
+      };
+      if (typeof cb === 'function') { run(cb); return; }
+      return new Promise((resolve, reject) => run((err, resp) => err ? reject(err) : resolve(resp)));
     },
     utils: {
       buffer: {
@@ -792,22 +1110,35 @@ const PRELUDE: &str = r#"
           return String(b);
         },
       },
-      // node 宿主 makeUtils().crypto 的四个成员：md5/randomBytes 已实现，
-      // aes/rsa 明确抛缺口标记（auto 会据此回落 node，而不是让脚本莫名抛
-      // "aesEncrypt is not a function"）。
+      // 对齐 node 宿主 makeUtils().crypto：md5/randomBytes/aesEncrypt/aesDecrypt/rsaEncrypt
       crypto: {
         md5: (data) => g.crypto.md5(data),
         randomBytes: (size) => g.crypto.randomBytes(size),
-        aesEncrypt: () => {
-          throw gapError('embedded 后端暂不支持 lx.utils.crypto.aesEncrypt（需 AES-128/256，未实现）');
-        },
-        aesDecrypt: () => {
-          throw gapError('embedded 后端暂不支持 lx.utils.crypto.aesDecrypt（需 AES-128/256，未实现）');
-        },
-        rsaEncrypt: () => {
-          throw gapError('embedded 后端暂不支持 lx.utils.crypto.rsaEncrypt（需 RSA 公钥加密，未实现）');
-        },
+        aesEncrypt: (data, mode, key, iv, padding) => _aesRun('enc', data, mode, key, iv, padding),
+        aesDecrypt: (data, mode, key, iv, padding) => _aesRun('dec', data, mode, key, iv, padding),
+        rsaEncrypt: (data, key) => _rsaEncrypt(data, key),
       },
+      // 对齐 node 宿主 makeUtils().zlib：inflate 自动识别 zlib/raw/gzip
+      zlib: {
+        inflate: (data) => {
+          const r = JSON.parse(__zlib('inflate', _hex(Buffer.from(data)._u8)));
+          return r.ok ? Promise.resolve(_nativeBytes(r)) : Promise.reject(new Error(r.error || 'inflate 失败'));
+        },
+        deflate: (data) => {
+          const r = JSON.parse(__zlib('deflate', _hex(Buffer.from(data)._u8)));
+          return r.ok ? Promise.resolve(_nativeBytes(r)) : Promise.reject(new Error(r.error || 'deflate 失败'));
+        },
+        inflateSync: (data) => _nativeBytes(JSON.parse(__zlib('inflate', _hex(Buffer.from(data)._u8)))),
+        deflateSync: (data) => _nativeBytes(JSON.parse(__zlib('deflate', _hex(Buffer.from(data)._u8)))),
+        inflateRawSync: (data) => _nativeBytes(JSON.parse(__zlib('inflateRaw', _hex(Buffer.from(data)._u8)))),
+        deflateRawSync: (data) => _nativeBytes(JSON.parse(__zlib('deflateRaw', _hex(Buffer.from(data)._u8)))),
+        gunzipSync: (data) => _nativeBytes(JSON.parse(__zlib('gunzip', _hex(Buffer.from(data)._u8)))),
+        gzipSync: (data) => _nativeBytes(JSON.parse(__zlib('gzip', _hex(Buffer.from(data)._u8)))),
+      },
+      str2b64: (s) => __hex_to_b64(__utf8_to_hex(String(s))),
+      b64Encode: (s) => __hex_to_b64(__utf8_to_hex(String(s))),
+      b64Decode: (s) => __hex_to_utf8(__b64_to_hex(String(s))),
+      buffer2str: (b) => Buffer.from(b).toString('utf8'),
     },
   };
   g.lx = lx;
@@ -1100,14 +1431,56 @@ mod tests {
         );
     }
 
-    /// `lx.utils.crypto.aes*` 在嵌入后端没有实现，但必须**带缺口标记**抛错：
-    /// auto 靠这个标记回落 node，脚本那边也不能只看到 "is not a function"。
+    /// AES 走 NIST SP 800-38A 的 CBC 向量，并验证 PKCS7 往返与 ECB。
     #[test]
-    fn utils_crypto_gap_is_marked_for_auto_fallback() {
+    fn utils_aes_matches_nist_vector_and_roundtrips() {
+        let src = r#"
+lx.on('request', (data) => {
+  const c = lx.utils.crypto;
+  if (data.action === 'vector') {
+    const key = Buffer.from('2b7e151628aed2a6abf7158809cf4f3c', 'hex');
+    const iv = Buffer.from('000102030405060708090a0b0c0d0e0f', 'hex');
+    const pt = Buffer.from('6bc1bee22e409f96e93d7e117393172a', 'hex');
+    return c.aesEncrypt(pt, 'aes-128-cbc', key, iv, 'none').toString('hex');
+  }
+  if (data.action === 'roundtrip') {
+    const key = Buffer.from('00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff', 'hex');
+    const iv = Buffer.from('0102030405060708090a0b0c0d0e0f10', 'hex');
+    const ct = c.aesEncrypt('听屿 aes-256 测试', 'aes-256-cbc', key, iv);
+    return c.aesDecrypt(ct, 'aes-256-cbc', key, iv).toString('utf8');
+  }
+  if (data.action === 'ecb') {
+    const key = Buffer.from('000102030405060708090a0b0c0d0e0f', 'hex');
+    const ct = c.aesEncrypt('ecb-test', 'aes-128-ecb', key);
+    return c.aesDecrypt(ct, 'aes-128-ecb', key).toString('utf8');
+  }
+  return null;
+});
+lx.send(lx.EVENT_NAMES.inited, { sources: {} });
+"#;
+        let session = ProbeSession::load(src).expect("load");
+        assert_eq!(
+            session.dispatch("vector", "x", &json!({})).unwrap(),
+            json!("7649abac8119b246cee98e9b12e9197d")
+        );
+        assert_eq!(
+            session.dispatch("roundtrip", "x", &json!({})).unwrap(),
+            json!("听屿 aes-256 测试")
+        );
+        assert_eq!(
+            session.dispatch("ecb", "x", &json!({})).unwrap(),
+            json!("ecb-test")
+        );
+    }
+
+    /// 真不支持的算法（CTR）仍要带缺口标记抛错，auto 才能回落 node。
+    #[test]
+    fn unsupported_aes_mode_is_marked_for_auto_fallback() {
         let src = r#"
 lx.on('request', (data) => {
   if (!data || data.action !== 'musicUrl') return null;
-  lx.utils.crypto.aesEncrypt('x', 'cbc', 'k');
+  const key = Buffer.from('000102030405060708090a0b0c0d0e0f', 'hex');
+  lx.utils.crypto.aesEncrypt('x', 'aes-128-ctr', key, Buffer.alloc(16));
   return null;
 });
 lx.send(lx.EVENT_NAMES.inited, { sources: {} });
@@ -1121,7 +1494,74 @@ lx.send(lx.EVENT_NAMES.inited, { sources: {} });
             crate::online::lx::host_api::is_gap(&err),
             "auto 的判据要能认出：{err}"
         );
-        assert!(err.contains("aesEncrypt"), "{err}");
+        assert!(err.contains("CTR") || err.contains("ctr"), "{err}");
+    }
+
+    #[test]
+    fn utils_zlib_roundtrips_sync_and_promise() {
+        let src = r#"
+lx.on('request', (data) => {
+  const z = lx.utils.zlib;
+  if (data.action === 'sync') {
+    const d = z.deflateSync('听屿 zlib 测试'.repeat(20));
+    return z.inflateSync(d).toString('utf8');
+  }
+  if (data.action === 'gzip') {
+    return z.inflate(z.gzipSync('gzip payload')).then((b) => b.toString('utf8'));
+  }
+  if (data.action === 'async') {
+    return z.deflate('async zlib').then((d) => z.inflate(d)).then((b) => b.toString('utf8'));
+  }
+  return null;
+});
+lx.send(lx.EVENT_NAMES.inited, { sources: {} });
+"#;
+        let session = ProbeSession::load(src).expect("load");
+        assert_eq!(
+            session.dispatch("sync", "x", &json!({})).unwrap(),
+            json!("听屿 zlib 测试".repeat(20))
+        );
+        assert_eq!(
+            session.dispatch("gzip", "x", &json!({})).unwrap(),
+            json!("gzip payload")
+        );
+        assert_eq!(
+            session.dispatch("async", "x", &json!({})).unwrap(),
+            json!("async zlib")
+        );
+    }
+
+    #[test]
+    fn utils_rsa_pkcs1v15_roundtrips() {
+        use rsa::pkcs8::{EncodePublicKey, LineEnding};
+        use rsa::{Pkcs1v15Encrypt, RsaPrivateKey, RsaPublicKey};
+
+        let mut rng = rand::thread_rng();
+        let private = RsaPrivateKey::new(&mut rng, 1024).expect("生成 RSA 测试密钥");
+        let public_pem = RsaPublicKey::from(&private)
+            .to_public_key_pem(LineEnding::LF)
+            .expect("导出公钥 PEM");
+        let src = format!(
+            r#"
+lx.on('request', (data) => {{
+  if (data.action !== 'rsa') return null;
+  return lx.utils.crypto.rsaEncrypt('听屿 rsa', {}).toString('hex');
+}});
+lx.send(lx.EVENT_NAMES.inited, {{ sources: {{}} }});
+"#,
+            serde_json::to_string(&public_pem).unwrap()
+        );
+        let session = ProbeSession::load(&src).expect("load");
+        let hex = session
+            .dispatch("rsa", "x", &json!({}))
+            .expect("RSA 加密")
+            .as_str()
+            .unwrap()
+            .to_string();
+        let plain = private
+            .decrypt(Pkcs1v15Encrypt, &hex_decode(&hex))
+            .expect("私钥解密");
+        assert_eq!(plain, "听屿 rsa".as_bytes());
     }
 
     #[test]

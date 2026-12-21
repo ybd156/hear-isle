@@ -43,7 +43,7 @@ cd rust && cargo metadata --locked --format-version 1 | jq -r '.packages[] | sel
 
 仓库**不分发** ffmpeg 与 Node 的可执行文件：ffmpeg 由用户装到 `<数据目录>/tools/ffmpeg` 或系统 PATH；
 LX 脚本默认由 `--features lx-rquickjs` 编入的进程内 QuickJS 引擎执行，Docker 镜像也不再携带 Node。
-只有脚本用到内嵌未实现的接口（crypto.aes / zlib / wasm 等）时，才需自行提供 Node 并设 `TINGYU_NODE`。
+内嵌引擎已原生支持 AES/RSA(PKCS#1 v1.5)/zlib/Buffer 互转等常用接口；只有脚本用到尚未实现的接口（如 OAEP、wasm）时，才需自行提供 Node 并设 `TINGYU_NODE`。
 
 ## 只调接口、不含源码的
 

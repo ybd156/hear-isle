@@ -28,6 +28,10 @@ tingyu-sources = { path = "../tingyu-sources" }
 
 # 内嵌 JS 引擎（实验，feature = "lx-rquickjs" 才编译；见 online/lx/embedded_probe.rs）。
 rquickjs = { version = "0.15", optional = true }
+# 内嵌引擎的宿主能力：AES / zlib / RSA。只在 lx-rquickjs 打开时编译。
+aes = { version = "0.8", optional = true }
+flate2 = { version = "1", optional = true }
+rsa = { version = "0.9", features = ["pem"], optional = true }
 
 [features]
 default = []
@@ -35,4 +39,4 @@ default = []
 # 用 rquickjs 在进程内跑 LX 脚本（**探测/实验**，默认关闭）。
 # 打开它同时需要 reqwest 的阻塞客户端（lx.request 的同步垫片），
 # 生产链路仍走 node 后端，不受影响。
-lx-rquickjs = ["dep:rquickjs", "reqwest/blocking"]
+lx-rquickjs = ["dep:rquickjs", "dep:aes", "dep:flate2", "dep:rsa", "reqwest/blocking"]

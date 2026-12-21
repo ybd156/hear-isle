@@ -95,9 +95,9 @@ RUN set -eux; \
     chown -R 10001:10001 /app /data /music
 
 # 洛雪（LX）第三方脚本由进程内嵌的 rquickjs 引擎执行（`--features lx-rquickjs`），
-# 镜像不再携带 Node.js（少 ~110 MB）。脚本若用到内嵌引擎未实现的接口
-# （crypto.aes / zlib / wasm 等），会得到明确的引擎缺口错误；需要兼容这类脚本时，
-# 可自行挂载 node 并设 `TINGYU_LX_BACKEND=node`。
+# 镜像不再携带 Node.js（少 ~110 MB）。脚本若用到内嵌引擎尚未实现的接口
+# （如 OAEP、wasm 等），会得到明确的 `engine-unsupported:` 缺口错误并可在 auto 下降级；
+# 需要兼容这类脚本时，可自行挂载 node 并设 `TINGYU_LX_BACKEND=node`。
 
 # SY_LIBRARY 只为兼容旧 compose/旧文档；Rust 侧实际生效的是 SY_MUSIC_DIR。
 ENV SY_DATA=/data \

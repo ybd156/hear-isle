@@ -194,7 +194,7 @@ node host.mjs <script? 可省> --serve --port <port> --host 127.0.0.1
 
 ## 6. 脚本里能用的 `lx.*`（node 与内嵌的差异表）
 
-| API | node（`host.mjs`） | 进程内嵌（`host_api.rs` 的 prelude） | 备注 |
+| API | node（`host.mjs`） | 进程内嵌（`embedded_probe.rs` 的 prelude） | 备注 |
 |---|---|---|---|
 | `lx.version` | `"2.0.0"` | 同 | LX 生态版本，脚本用它判兼容 |
 | `lx.env` | `"desktop"` | 同 | **恒为 desktop**，没有浏览器/移动端分支 |
@@ -202,19 +202,19 @@ node host.mjs <script? 可省> --serve --port <port> --host 127.0.0.1
 | `lx.EVENT_NAMES` | `{inited, request, updateAlert}`（**3 个**） | 多一个 **`download`**（4 个，`host_api.rs:29`） | 内嵌多出来的那个不影响旧脚本；**写脚本时不要依赖它** |
 | `lx.on(evt, fn)` / `lx.off(evt, fn?)` | 有 | 有 | 同一事件多个监听，按注册顺序调用 |
 | `lx.send(evt, data)` | 有 | 有 | 只允许 `inited`/`request`/`updateAlert` 方向 |
-| `lx.request(url, opts?, cb?)` | fetch 实现，回调 `(err, resp, body)` + 返回 Promise | **同一形态**（原生回调驱动，`host_api.rs:475-507`） | `resp = {statusCode, headers, body}`，`body` 是字符串；**不自动解析 JSON**，要自己 `JSON.parse` |
+| `lx.request(url, opts?, cb?)` | fetch 实现，回调 `(err, resp, body)` + 返回 Promise | 同一形态，另支持 `form`/对象 `body`、无回调返回 Promise、`raw` 时给 `bodyHex` | `resp = {statusCode, headers, body}`，`body` 是字符串；**不自动解析 JSON**，要自己 `JSON.parse` |
 | `lx.utils.buffer.from` | 有 | 有 | — |
 | `lx.utils.buffer.bufToString` | 有 | 有 | 内嵌比 node 多这一个便捷方法 |
 | `lx.utils.buffer.concat` | 有 | 有 | — |
 | `lx.utils.buffer.isBuffer` | 有 | 有 | — |
-| `lx.utils.buffer.fromArrayBuffer` | 有 | **无** | 需要时用 `from(new Uint8Array(ab))` 兜 |
-| `lx.utils.buffer.toArrayBuffer` | 有 | **无** | 同上，反向自己转 |
+| `lx.utils.buffer.fromArrayBuffer` | 有 | 有 | 支持 `(ab, byteOffset, length)` |
+| `lx.utils.buffer.toArrayBuffer` | 有 | 有 | 返回 ArrayBuffer 的对应切片 |
 | `lx.utils.crypto.md5` | 有 | 有 | 返回 hex 字符串 |
 | `lx.utils.crypto.randomBytes(n)` | 有 | 有 | 返回 Buffer |
-| `lx.utils.crypto.aesEncrypt` | 有 | **抛错**（`host_api.rs:530`） | 消息是「embedded 后端暂不支持 lx.utils.crypto.aesEncrypt（将降级到 node 后端）」——但**消息里没有降级标记**，`auto` 下实际不会自动降级（见 D12） |
-| `lx.utils.crypto.aesDecrypt` | 有 | **不存在** | 同上（直接 `undefined`，脚本调用会 TypeError——这也是"降级"信号） |
-| `lx.utils.crypto.rsaEncrypt` | 有（只支持 PKCS#1 v1.5） | **抛 `unsupported`** | 不支持 OAEP |
-| `lx.utils.zlib.inflate` / `deflate` | 有（返回 Promise，另有 `*Sync`） | **没有 `zlib`**（全目录 0 命中） | 用到的脚本一律降级 node |
+| `lx.utils.crypto.aesEncrypt` | 有 | 有 | AES-128/192/256，CBC/ECB，PKCS7（可传 `padding: "none"` 关闭），支持 hex/base64 输出 |
+| `lx.utils.crypto.aesDecrypt` | 有 | 有 | 同上，解密后校验 PKCS7 填充 |
+| `lx.utils.crypto.rsaEncrypt` | 有（只支持 PKCS#1 v1.5） | 有（PKCS#1 v1.5） | 支持 SPKI / PKCS#1 公钥 PEM；不支持 OAEP |
+| `lx.utils.zlib.inflate` / `deflate` | 有（返回 Promise，另有 `*Sync`） | 有（Promise + `*Sync`） | 支持 inflate/deflate/gzip/gunzip，含 `inflateRawSync`/`deflateRawSync` |
 | `lx.utils.str2b64` | — | 有（内嵌额外提供） | Go 时代补的便捷方法，保持兼容 |
 
 **"不支持"怎么表达**：约定是引擎侧抛带 `engine-unsupported:` 前缀的错（或含 `unsupported feature` /
@@ -222,11 +222,9 @@ node host.mjs <script? 可省> --serve --port <port> --host 127.0.0.1
 据此记一次降级并让本次请求改走 node。反过来，脚本自己抛的 `source not supported` / `源不支持` 被**显式排除**在降级判据之外
 （t57 用真脚本踩到过这个坑）。
 
-> **现状缺口（D12）**：内嵌 prelude 的 `unsupported()`（`host_api.rs:304-307`）抛的是
-> 「embedded 后端暂不支持 …（将降级到 node 后端）」，文里没有 `engine-unsupported:`，也不匹配上面任何一个短语
-> → **`auto` 下用到 `aesEncrypt`/`rsaEncrypt` 的脚本会直接失败，不会自动降级**。
-> 修法二选一（都只需一行）：① 把 prelude 的消息改成 `engine-unsupported: lx.utils.crypto.<name>`；
-> ② 在 `is_unsupported` 里加 `"embedded 后端暂不支持"` 这一条。修前请把本节当生产事实看。
+> **D12 已修复**：内嵌 prelude 的 `unsupported()` 现在会抛带 `engine-unsupported:` 前缀的错误，
+> `auto` 下遇到确实未实现的能力（如不支持的 AES 模式、OAEP、wasm）会记一次降级并改走 node。
+> AES/RSA/zlib 与 Buffer 互转已在内嵌引擎原生实现，不再走降级。
 
 ---
 
@@ -303,18 +301,18 @@ node host.mjs <script? 可省> --serve --port <port> --host 127.0.0.1
 
 | # | 差异 | 影响 | 处理 |
 |---|---|---|---|
-| D1 | 内嵌无 `zlib`、无 `aesDecrypt`、`aesEncrypt`/`rsaEncrypt` 抛错、buffer 少 `fromArrayBuffer`/`toArrayBuffer` | 用到这些的脚本在 `auto`/`embedded` 下都会**直接失败**（原因见 D12） | 要跑这类脚本，显式设 `TINGYU_LX_BACKEND=node` |
+| D1 | 内嵌已补 `zlib`、`aesEncrypt`/`aesDecrypt`/`rsaEncrypt`、buffer `fromArrayBuffer`/`toArrayBuffer` | 常用脚本不再因这些能力缺失失败 | 仅 OAEP、`aes-*-ctr`、wasm 等未实现能力会带 `engine-unsupported:` 降级到 node |
 | D2 | `lx.EVENT_NAMES` 内嵌 4 个（多 `download`），node 3 个 | 无（多出来不会有害） | 写脚本时按 3 个写 |
 | D3 | `local` 源 key：host.mjs 接受，Rust `types.rs` 丢弃 | 声明了 `local` 的脚本会少一个源 | 本仓库不用 `local`；本地曲库走扫描而不是 LX |
 | D4 | 版本号三个口径：`host.mjs` 的 `HOST_VERSION='0.1.0'`（宿主自身）、`LX_VERSION='2.0.0'`（LX 生态）、Rust `types.rs:17` 的 `HOST_VERSION="2.0.0"` | 容易误读 | 脚本里判断兼容性请用 `lx.version`（=LX_VERSION），不要用宿主版本 |
 | D5 | Rust 不走 CLI 模式 | 无 | CLI 只用于人工排查（§4） |
-| D6 | 无代理池/无 `hmac`/`sha1`/`sha256`、`rsaEncrypt` 只有 PKCS#1 v1.5、`lx.env` 恒 `desktop` | 个别脚本需要自己做实现 | 明确不做（保持宿主小）；需要时在脚本里纯 JS 实现 |
+| D6 | 无代理池/无 `hmac`/`sha256`、`rsaEncrypt` 只有 PKCS#1 v1.5、`lx.env` 恒 `desktop` | 个别脚本需要自己做实现 | `createHash` 支持 md5/sha1；其余按需纯 JS 实现 |
 | D7 | `openDevTools` 只记录不执行 | 无 | — |
 | D8 | 搜索不在 LX 协议内（没有 `musicSearch`） | `--action` 只有三值 | 搜索走 `/api/online/search`（`tingyu-sources` 内嵌源） |
 | D9 | 沙箱挡不住 `setTimeout` 死循环 | 极端脚本可能卡住一次请求 | 靠 `attempt_timeout`/`request-timeout` 兜 |
 | D10 | 内嵌 prelude 与 `host.mjs` 是两份代码 | 可能漂移 | 改任一侧都要跑 `cargo test -p tingyu-core --features lx-rquickjs`，并同步 §6 表 |
 | D11 | node 后端**没有**用 `node --permission` 拉起宿主（Go 时代有），脚本逃出 `vm` 后仍可能触及文件系统/子进程 | 单机自用无碍；多租户/不可信脚本场景是真实风险 | 要收紧：给 `node.rs` 的 spawn 加 `--permission` + `--allow-fs-read=<脚本目录>`（Node 20 需配 `--experimental-permission`），并在 §12 补一条检查 |
-| D12 | **降级判据与内嵌报错文案不一致**：prelude 抛「embedded 后端暂不支持 …（将降级到 node 后端）」，但 `is_unsupported` 只认 `engine-unsupported:`/`unsupported feature`/`not implemented`/`该特性不支持`/`不支持的特性` → 能力缺口**不会**自动降级（`host_api.rs:304-307` vs `host.rs:107-119`） | `auto` 模式下用到 crypto/zlib 的脚本直接失败；注释与文档都写了"会降级"，实际不会——排查时会误判成脚本问题 | 二选一改一行：prelude 消息加 `engine-unsupported:` 前缀，或 `is_unsupported` 增加匹配；改完更新本节与 §6 备注 |
+| D12 | 已修复：内嵌能力缺口统一抛 `engine-unsupported:`，`auto` 下会真正降级到 node | 无 | 新增能力缺口时沿用该前缀 |
 
 ---
 
