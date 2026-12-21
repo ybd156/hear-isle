@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod app;
+pub mod audio_fx;
 pub mod components;
 pub mod keys;
 pub mod logic;

@@ -5,6 +5,7 @@
 
 pub mod assets;
 pub mod auth_api;
+pub mod changelog_api;
 pub mod collections_api;
 pub mod fnos_cache_api;
 pub mod library_api;
@@ -41,6 +42,8 @@ pub fn router() -> Router<St> {
         // 初次运行引导：无需登录，只在全新安装的待引导状态可用。
         .route("/api/setup/state", get(setup_api::state))
         .route("/api/setup/init", post(setup_api::init))
+        // 更新记录：公开只读，内嵌 CHANGELOG.md，按日期分组。
+        .route("/api/changelog", get(changelog_api::changelog))
         .route("/api/auth/login", post(auth_api::login))
         .route("/api/auth/logout", post(auth_api::logout))
         .route("/api/auth/me", get(auth_api::me))
@@ -251,9 +254,10 @@ pub fn router() -> Router<St> {
         .route("/api/lx/scripts/:id/test", post(online_api::lx_scripts_test))
         .route("/api/lx/scripts/:id/update", post(online_api::lx_scripts_update))
         .route("/api/lx/scripts/update", post(online_api::lx_scripts_update_all))
-        .route("/api/lx/order", post(online_api::lx_order))
-        .route("/api/lx/host/start", post(online_api::lx_host_start))
-        .route("/api/lx/status", get(online_api::lx_status))
+.route("/api/lx/order", post(online_api::lx_order))
+.route("/api/lx/host/start", post(online_api::lx_host_start))
+.route("/api/lx/compat-check", post(online_api::lx_compat_check))
+.route("/api/lx/status", get(online_api::lx_status))
         .route("/api/lx/routing", get(online_api::lx_routing))
         .route("/api/lx/search", post(online_api::lx_search))
         .route("/api/lx/play", post(online_api::lx_play))

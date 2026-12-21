@@ -21,6 +21,7 @@
 //! 「引擎跑不了」伪装成「node 成功」，后端语义全变，排障成本极高。
 
 pub mod embedded;
+pub mod compat;
 #[cfg(feature = "lx-rquickjs")]
 pub mod embedded_quickjs;
 #[cfg(feature = "lx-rquickjs")]
@@ -47,14 +48,18 @@ use crate::online::link::DirectPolicy;
 use crate::online::stream::StreamClient;
 
 pub use host_script::{HostScript, HostSource};
+pub use compat::{
+    CompatItem, CompatReport, CompatRequest, CompatStatus, CompatSummary, NodeCompare,
+};
 pub use resolve::{link_for, LinkQuery, LxHost};
 pub use store::{
     EnabledScript, LxStat, LxStore, RoutingScript, RoutingSource, ScriptEntry, ScriptUpdateItem,
     ScriptUpdateReport, ROUTING_PLATFORMS,
 };
 pub use types::{
-    join_singer, music_aliases, normalize_quality, pick_quality, source_key, LxAction, LxItem,
-    MusicAliases, MusicInfo, ScriptDecl, ScriptMeta, ScriptSource,
+    canonical_source, declared_key_for, is_builtin_source, join_singer, music_aliases,
+    normalize_quality, pick_quality, source_key, source_label, LxAction, LxItem, MusicAliases,
+    MusicInfo, ScriptDecl, ScriptMeta, ScriptSource,
 };
 
 /// 宿主默认单脚本超时。

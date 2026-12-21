@@ -1654,6 +1654,17 @@ pub fn NowPage() -> impl IntoView {
                                 </label>
                                 <button
                                     type="button"
+                                    class="btn ghost small wb-m-now-fxbtn"
+                                    class:on=move || crate::audio_fx::open_sig().get() || crate::audio_fx::cfg_sig().get().enabled
+                                    title="音效 / 均衡器 / 全景声"
+                                    aria-label="音效与均衡器"
+                                    on:click=move |_| crate::audio_fx::toggle_open()
+                                >
+                                    <Icon name="i-sparkle" />
+                                    <span>"音效"</span>
+                                </button>
+                                <button
+                                    type="button"
                                     class="btn ghost small wb-m-now-srcbtn"
                                     class:on=move || swap_open.get()
                                     title="换源 / 其他版本（按平台/音质搜索其他版本）"

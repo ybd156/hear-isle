@@ -697,6 +697,9 @@ pub struct LxScripts {
     pub scripts: Vec<LxScript>,
     pub sources: Vec<String>,
     pub host: LxHost,
+    /// 当前实际生效的宿主后端：`embedded`（进程内嵌引擎）| `node`。
+    /// 老服务端不带这个键 → 空串，由 `/api/online/setup` 的 `host.backend` 兜底。
+    pub backend: String,
 }
 
 /// `/api/online/setup` 自检结果（服务端 `core_backend::setup`）。真机形状：
@@ -781,6 +784,12 @@ pub struct LxScript {
     /// 脚本入库时间；core 的 `ScriptEntry` 用的键是 `addedAt`（不是 `createdAt`）。
     #[serde(rename = "addedAt")]
     pub added_at: i64,
+    /// 脚本正文最近一次落盘（首次导入 / 在线更新成功）的 unix 秒。
+    #[serde(deserialize_with = "de_ts")]
+    pub mtime: i64,
+    /// 上一次在线检查/自动更新尝试的 unix 秒（失败也会刷新）。
+    #[serde(rename = "checkedAt", deserialize_with = "de_ts")]
+    pub checked_at: i64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -795,6 +804,9 @@ pub struct LxSourceDecl {
 pub struct LxStat {
     pub ok: i64,
     pub fail: i64,
+    /// 最后一次成败统计的 unix 秒（0 = 从未调用）。
+    #[serde(deserialize_with = "de_ts")]
+    pub at: i64,
 }
 
 /// 时间戳字段的宽松反序列化：服务端不同版本给 i64 秒、数字字符串或 null，
@@ -1957,6 +1969,13 @@ pub async fn lx_import(pack: &Value) -> Result<Value, String> {
     post("/api/lx/scripts/import", pack).await
 }
 
+/// 脚本兼容性自检（POST /api/lx/compat-check）：逐个把已安装脚本放进内嵌引擎装载，
+/// 读取 inited 声明，返回每个脚本的 status（ok / needs_node / load_failed / unsupported）、
+/// 原因、耗时与声明源；可选 `{offset, limit}` 分页、`{ids}` 只查指定脚本。
+pub async fn lx_compat_check(body: &Value) -> Result<Value, String> {
+    post("/api/lx/compat-check", body).await
+}
+
 // ---- 在线 ----
 
 pub async fn online_health() -> Result<Value, String> {
@@ -2745,4 +2764,32 @@ pub async fn logout_all() -> Result<Value, String> {
 
 pub async fn logout() -> Result<Value, String> {
     post_empty("/api/auth/logout").await
+}
+
+// ---------------------------------------------------------------- 更新记录
+
+/// 更新记录里某一天的改动分组（`GET /api/changelog` 的 `entries[]`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ChangelogEntry {
+    /// `YYYY-MM-DD`
+    pub date: String,
+    /// 当天修改条数（服务端给；缺失时前端回退为 `changes.len()`）
+    pub count: usize,
+    /// 逐条改动内容
+    pub changes: Vec<String>,
+}
+
+/// `GET /api/changelog` 响应：版本号、项目地址、按日期倒序的更新记录。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ChangelogResp {
+    pub version: String,
+    pub repo: String,
+    pub entries: Vec<ChangelogEntry>,
+}
+
+/// 拉取更新记录（公开接口、无需登录）。失败由调用方静默处理，不弹 toast。
+pub async fn changelog() -> Result<ChangelogResp, String> {
+    get_any::<ChangelogResp>("/api/changelog").await
 }

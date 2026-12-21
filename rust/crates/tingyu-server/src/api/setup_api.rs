@@ -64,7 +64,7 @@ pub async fn state(State(st): State<St>) -> Result<Response, ApiError> {
         "adminName": admin_name(&st),
         "urls": urls,
         "port": port,
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": crate::config::VERSION,
         "dataDir": st.cfg.data_dir.to_string_lossy(),
     })))
 }

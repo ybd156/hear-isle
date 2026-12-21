@@ -302,6 +302,114 @@
     margin-top: 8px;
 }
 
+/* ---------- 3.1 详情页加载骨架（state_view::DetailSkeleton） ----------
+   第 4 批反馈：「歌单详情等页面加载解析时先空白像被拉下来，然后又拉上去」。
+   骨架不再是一列 36px 横条，而是与真实内容**同构**的两个根节点：
+     header.wb-l-hero.wb-l-hero-skel（168px 封面 + 文案行 + 操作）
+     div.tracks-wrap.wb-l-tracks-skel（32px 表头 + rows 行曲目）
+   它们直接作为 `.ty-page`（flex column + gap）的子项，间距、封面尺寸、行高、
+   表头高度、按钮高度全部复用上面已有的真实规则；这里只给「文字行 / 按钮 /
+   表格单元格」的扫光块定宽高。骨架换成真实内容时头部与表格起点不动，
+   不会整页被撑高再弹回。宽度取 min(px, %)：宽屏近似真实标题/元信息长度，
+   窄屏自动收窄不溢出。 */
+
+.ty-shell .wb-l-hero-skel .wb-l-skel-cover {
+    width: 100%;
+    height: 100%;
+    border-radius: inherit;
+}
+
+.ty-shell .wb-l-skel-line {
+    display: block;
+    border-radius: 4px;
+}
+
+.ty-shell .wb-l-skel-eyebrow {
+    width: 40px;
+    height: 15px; /* 真实 eyebrow：11px × line-height 1.4 ≈ 15.4px */
+}
+
+.ty-shell .wb-l-skel-title {
+    width: min(300px, 56%);
+    height: 28px; /* 真实 h1：22px × 1.25 = 27.5px */
+}
+
+.ty-shell .wb-l-skel-meta {
+    width: min(220px, 44%);
+    height: 19px; /* 真实 meta：12.5px × 1.55 ≈ 19.4px；与上行的 2px 间距并入高度差不补 margin */
+}
+
+.ty-shell .wb-l-skel-btn {
+    width: 88px;
+    height: var(--hit); /* 与 .ty-btn 同高：30px / 触屏 36px */
+    border-radius: var(--r-pill);
+}
+
+.ty-shell .wb-l-skel-btn-ghost {
+    width: 104px;
+}
+
+/* 曲目表骨架：.tracks-wrap 已给边框 / 圆角 / 底色，这里补表头与行 */
+.ty-shell .wb-l-tracks-skel {
+    overflow: hidden;
+}
+
+.ty-shell .wb-l-skel-thead {
+    height: 32px; /* 真实 thead th：height:32px + 1px 下边框 */
+    border-bottom: 1px solid var(--line-strong);
+    border-radius: var(--r-sm) var(--r-sm) 0 0;
+    background: var(--surface-sunken);
+}
+
+.ty-shell .wb-l-skel-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    height: var(--row-h); /* 真实 tbody tr：height:var(--row-h) */
+    padding: 0 12px;
+}
+
+.ty-shell .wb-l-skel-row + .wb-l-skel-row {
+    border-top: 1px solid var(--line); /* 与 td{border-top} 一致；第一行不加（表头已有下边框） */
+}
+
+.ty-shell .wb-l-skel-cell {
+    display: block;
+    height: 12px;
+    border-radius: 4px;
+}
+
+.ty-shell .wb-l-skel-idx {
+    flex: 0 0 18px;
+    width: 18px;
+}
+
+.ty-shell .wb-l-skel-titlecell {
+    flex: 1 1 auto;
+    max-width: 32%;
+}
+
+.ty-shell .wb-l-skel-artist {
+    flex: 0 1 16%;
+    min-width: 48px;
+}
+
+.ty-shell .wb-l-skel-dur {
+    flex: 0 0 36px;
+    width: 36px;
+    margin-left: auto;
+}
+
+/* 行长错落一点，看起来像真实列表而不是等宽条纹 */
+.ty-shell .wb-l-skel-row:nth-child(3n) .wb-l-skel-titlecell { max-width: 24%; }
+.ty-shell .wb-l-skel-row:nth-child(3n + 1) .wb-l-skel-titlecell { max-width: 29%; }
+
+@media (max-width: 760px) {
+    .ty-shell .wb-l-skel-title {
+        height: 22px; /* 窄屏真实 h1：18px × 1.25 = 22.5px */
+    }
+}
+
 /* ---------- 4. 曲库页：搜索 / 类型 / 文件夹 ---------- */
 
 .ty-shell .wb-l-genres {

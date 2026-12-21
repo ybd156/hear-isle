@@ -12,7 +12,7 @@ use crate::online::stream::LinkMeta;
 
 use super::host_api::{HostRequest, HostResponse};
 use super::resolve::{link_for, BoxFut, LinkQuery, LxHost};
-use super::types::ScriptSource;
+use super::types::{canonical_source, declared_key_for, ScriptSource};
 use super::{EnabledScript, LxBackend, LxEngine};
 
 impl LxHost for LxEngine {
@@ -21,11 +21,9 @@ impl LxHost for LxEngine {
     }
 
     fn source_decl(&self, script_id: &str, source: &str) -> Option<ScriptSource> {
-        self.store
-            .get(script_id)
-            .ok()
-            .flatten()
-            .and_then(|e| e.sources.get(source).cloned())
+        let entry = self.store.get(script_id).ok().flatten()?;
+        let key = declared_key_for(&entry.sources, source)?;
+        entry.sources.get(&key).cloned()
     }
 
     fn invoke<'a>(
@@ -189,7 +187,7 @@ fn annotate_backend_hint(msg: String) -> String {
 
 impl LxEngine {
     fn script_cooldown_key(source: &str, script_id: &str) -> String {
-        let src = super::types::source_key(source).unwrap_or(source);
+        let src = canonical_source(source);
         format!("{src}\u{0}{}", script_id.trim())
     }
 
@@ -458,6 +456,7 @@ lx.on('request', (source, action, info) => {})
             id: "s1".into(),
             name: "甲".into(),
             path: path.to_string_lossy().to_string(),
+            source: "wy".into(),
             rank: 1,
             rate: 0.5,
         };
@@ -555,6 +554,7 @@ lx.send(lx.EVENT_NAMES.inited, {
             id: "s1".into(),
             name: "甲".into(),
             path: path.to_string_lossy().to_string(),
+            source: "wy".into(),
             rank: 1,
             rate: 0.5,
         };

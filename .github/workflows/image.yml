@@ -24,6 +24,8 @@ on:
     paths:
       - "rust/**"
       - "docker/**"          # 主镜像 Dockerfile / compose
+      - "VERSION"            # 展示版本号（服务端 include_str! 内嵌）
+      - "CHANGELOG.md"       # 更新记录（/api/changelog 内嵌）
       - ".github/workflows/image.yml"
   workflow_dispatch:
 

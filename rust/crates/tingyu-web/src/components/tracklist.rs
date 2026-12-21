@@ -3,7 +3,7 @@ use leptos::prelude::*;
 use crate::api::Track;
 use crate::components::icons::Icon;
 use crate::state::{store, Store};
-use crate::util::{fmt_dur, track_cover};
+use crate::util::{fmt_dur, track_artist, track_cover, track_title};
 
 /// 多选态控制（由曲库页注入；`None` = 这个列表不支持多选）。
 ///
@@ -12,14 +12,6 @@ use crate::util::{fmt_dur, track_cover};
 pub struct PickCtl {
     pub on: RwSignal<bool>,
     pub picked: RwSignal<std::collections::HashSet<String>>,
-}
-
-fn artist_of(t: &Track) -> String {
-    if t.artist.is_empty() {
-        t.album_artist.clone()
-    } else {
-        t.artist.clone()
-    }
 }
 
 fn del_track(s: Store, t: Track) {
@@ -155,13 +147,9 @@ fn TrackRow(
     let id_playing = id.clone();
     let cover = track_cover(&track);
     let cover_empty = cover.is_empty();
-    let title = if track.title.is_empty() {
-        track.path.clone()
-    } else {
-        track.title.clone()
-    };
+    let title = track_title(&track);
     let album = track.album.clone();
-    let artist = artist_of(&track);
+    let artist = track_artist(&track);
     let dur = fmt_dur(track.duration as f64);
     // 源那一列：本地曲目留空（本地就没有「源」这回事），在线曲目显示中文源名。
     let src_text = if track.online_source.is_empty() {

@@ -6,11 +6,11 @@ use std::collections::HashMap;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
-use crate::api::PlaylistDetail;
+use crate::api::{PlaylistDetail, Track};
 use crate::components::cards::tags_of;
 use crate::components::icons::{BrandDot, Icon};
 use crate::components::pager::Pager;
-use crate::components::state_view::{self, StateView};
+use crate::components::state_view::{self, SkeletonKind, StateView};
 use crate::components::tracklist::TrackTable;
 use crate::logic::{library, playlists};
 use crate::state::store;
@@ -46,6 +46,33 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
     let dl_done = RwSignal::new(0usize);
     let dl_total = RwSignal::new(0usize);
 
+    // `TrackTable` 收的是 `RwSignal<Vec<Track>>`，所以当前页的曲目放在 `shown` 里。
+    //
+    // 以前 `shown` 只靠一个 Effect 从 `tracks` 派生：数据到达后 `TrackTable` 先以
+    // 「空表」挂载，下一拍 Effect 才把行填进去 —— 中间那一帧表头下先露出空态文案，
+    // 紧接着整张表长出来（加载解析时页面再跳一下）。现在数据到达的同一段同步代码里
+    // 先把 `shown` 写好再发布 `tracks`，`TrackTable` 一挂载就是有行的；
+    // `view_key` 记下这次写入对应的 (page, per)，翻页 Effect 只在两者真的变了才重写。
+    let shown = RwSignal::new(Vec::new());
+    let view_key = StoredValue::new((0usize, 0usize));
+    let apply_page = move |all: &[Track]| {
+        let ps = per.get_untracked().max(1);
+        let pg = page.get_untracked().max(1);
+        let start = (pg - 1) * ps;
+        view_key.set_value((pg, ps));
+        shown.set(all.iter().skip(start).take(ps).cloned().collect::<Vec<_>>());
+    };
+    let apply_tracks = move |list: Vec<Track>| {
+        // 先按新数据把页码收进合法范围、把当前页写好，再发布 `tracks`。
+        let ps = per.get_untracked().max(1);
+        let max = ((list.len() + ps - 1) / ps).max(1);
+        if page.get_untracked() > max {
+            page.set(max);
+        }
+        apply_page(&list);
+        tracks.set(list);
+    };
+
     Effect::new(move |_| {
         let gen = s.reload.get();
         let id = id_sv.get_value();
@@ -57,7 +84,7 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
         });
         if let Some(v) = cached {
             err.set(String::new());
-            tracks.set(v.tracks.clone());
+            apply_tracks(v.tracks.clone());
             detail.set(Some(v));
             loading.set(false);
             return;
@@ -74,7 +101,7 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
                         m.insert(id.clone(), (gen, v.clone()));
                     });
                     err.set(String::new());
-                    tracks.set(v.tracks.clone());
+                    apply_tracks(v.tracks.clone());
                     detail.set(Some(v));
                 }
                 Err(e) => err.set(e),
@@ -157,14 +184,17 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
             "全部下载".to_string()
         }
     };
-    // `TrackTable` 收的是 `RwSignal<Vec<Track>>`，所以这里用信号 + Effect 切片，
-    // 而不是派生一个 `Signal`（类型对不上）。
-    let shown = RwSignal::new(Vec::new());
+    // 翻页 / 改每页条数时重算当前页。数据到达那一路已经在 `apply_tracks` 里同步写过
+    // `shown`（`view_key` 就是那次写入的 (page, per)），这里只在页码或每页条数真的
+    // 变了才重写，避免同一份数据被写两遍、整张表被重建一次。
     Effect::new(move |_| {
-        let all = tracks.get();
         let ps = per.get().max(1);
-        let start = (page.get().max(1) - 1) * ps;
-        shown.set(all.into_iter().skip(start).take(ps).collect::<Vec<_>>());
+        let pg = page.get().max(1);
+        if view_key.get_value() == (pg, ps) {
+            return;
+        }
+        let _ = tracks.get();
+        apply_page(&tracks.get_untracked());
     });
     // 换歌单 / 重新加载后曲目变少时，页码可能超出范围，回到第一页。
     Effect::new(move |_| {
@@ -195,7 +225,7 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
                     <span>"歌单"</span>
                 </a>
             </div>
-            <StateView state=vs rows=6 />
+            <StateView state=vs rows=8 skeleton=SkeletonKind::Detail />
             <Show when=move || has_detail() fallback=|| ()>
                 <header class="wb-l-hero">
                     <div class="wb-l-hero-cover">

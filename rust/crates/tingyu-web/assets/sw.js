@@ -42,6 +42,7 @@ const SHELL = [
   '/css/lx-sources.css',
   '/css/online-page.css',
   '/css/workbench.css',
+  '/css/wb-tables.css',
   '/css/wb-home.css',
   '/css/wb-library.css',
   '/css/wb-misc.css',

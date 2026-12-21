@@ -39,7 +39,7 @@ pub fn label(src: &str) -> String {
     // 左边是「服务端 / LX 脚本可能给出的 key」，一律小写比较：
     // 全名（netease…）来自内置源，短码（wy/kg/kw/mg/tx）来自 LX 自定义源，
     // 线上实例就是拿短码当 key 的，只认全名会把 `kw` 直接怼到界面上。
-    let known: [(&str, &str); 19] = [
+    let known: [(&str, &str); 24] = [
         ("netease", "网易云"),
         ("wy", "网易云"),
         ("kugou", "酷狗"),
@@ -48,6 +48,7 @@ pub fn label(src: &str) -> String {
         ("mg", "咪咕"),
         ("qs", "汽水音乐"),
         ("soda", "汽水音乐"),
+        ("qishui", "汽水音乐"),
         ("kuwo", "酷我"),
         ("kw", "酷我"),
         ("qq", "QQ 音乐"),
@@ -55,6 +56,10 @@ pub fn label(src: &str) -> String {
         ("tencent", "QQ 音乐"),
         ("bilibili", "哔哩哔哩"),
         ("bili", "哔哩哔哩"),
+        ("xmly", "喜马拉雅"),
+        ("kuaishou", "快手"),
+        ("youtube", "YouTube"),
+        ("qmkg", "全民 K 歌"),
         ("download", "已下载"),
         ("lx", "LX 自定义源"),
         ("custom", "LX 自定义源"),
@@ -129,6 +134,15 @@ mod tests {
         // 兜底：宁可露出 key，也不假装认识（否则排查时看不出是哪个源）。
         assert_eq!(label("acme-music"), "acme-music");
         assert_eq!(label("WY2"), "WY2");
+    }
+
+    #[test]
+    fn extra_lx_platforms_have_labels() {
+        assert_eq!(label("qishui"), "汽水音乐");
+        assert_eq!(label("xmly"), "喜马拉雅");
+        assert_eq!(label("kuaishou"), "快手");
+        assert_eq!(label("youtube"), "YouTube");
+        assert_eq!(label("qmkg"), "全民 K 歌");
     }
 
     #[test]

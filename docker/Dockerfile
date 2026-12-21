@@ -48,6 +48,8 @@ FROM ${RUST_IMAGE} AS builder
 # 容器里必须用环境变量盖掉，否则产物会落到 /src/rust/D:/AItool/...
 ENV CARGO_TARGET_DIR=/src/target
 WORKDIR /src/rust
+# 版本号与更新记录在仓库根目录，服务端用 include_str! 内嵌，源码构建时要一起带入。
+COPY VERSION CHANGELOG.md /src/
 COPY rust/ /src/rust/
 
 # ── 前端 dist 守卫（必须在 cargo 之前）────────────────────────────────────────────

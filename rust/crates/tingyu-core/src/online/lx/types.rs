@@ -32,6 +32,89 @@ pub fn source_key(raw: &str) -> Option<&'static str> {
     })
 }
 
+/// 任意源 key 的平台归一化：内置 5 源、汽水音乐、脚本常见的额外平台
+/// （哔哩哔哩/喜马拉雅/快手/YouTube/全民K歌）都归到同一个平台 key。
+/// 未知 key 只做去空白 + 小写，保留脚本自己的声明。
+pub fn canonical_source(raw: &str) -> String {
+    let s = raw.trim().to_lowercase();
+    if s.is_empty() {
+        return s;
+    }
+    let compact: String = s
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+        .collect();
+    let hit = match compact.as_str() {
+        "kw" | "kuwo" | "酷我" => "kw",
+        "kg" | "kugou" | "酷狗" => "kg",
+        "tx" | "qq" | "qqmusic" | "qq音乐" | "tencent" => "tx",
+        "wy" | "netease" | "163" | "网易" | "网易云" | "网易云音乐" => "wy",
+        "mg" | "migu" | "咪咕" => "mg",
+        "qs" | "qishui" | "soda" | "sodamusic" | "douyin" | "抖音" | "汽水" | "汽水音乐" => "qs",
+        "bili" | "bilibili" | "b站" | "哔哩哔哩" => "bili",
+        "xmly" | "ximalaya" | "喜马拉雅" => "xmly",
+        "kuaishou" | "ks" | "快手" => "kuaishou",
+        "youtube" | "yt" | "油管" => "youtube",
+        "qmkg" | "quanminkge" | "全民k歌" => "qmkg",
+        _ => return s,
+    };
+    hit.to_string()
+}
+
+/// 平台 key → 友好的展示名。未知 key 原样返回，宁可露出 key 也不隐藏。
+pub fn source_label(key: &str) -> String {
+    match canonical_source(key).as_str() {
+        "wy" => "网易云音乐".to_string(),
+        "tx" => "QQ音乐".to_string(),
+        "kw" => "酷我".to_string(),
+        "kg" => "酷狗".to_string(),
+        "mg" => "咪咕".to_string(),
+        "qs" => "汽水音乐".to_string(),
+        "bili" => "哔哩哔哩".to_string(),
+        "xmly" => "喜马拉雅".to_string(),
+        "kuaishou" => "快手".to_string(),
+        "youtube" => "YouTube".to_string(),
+        "qmkg" => "全民K歌".to_string(),
+        _ => key.trim().to_string(),
+    }
+}
+
+/// 不依赖脚本声明、始终展示/可启用的平台：内置 5 源 + 汽水音乐。
+pub fn is_builtin_source(key: &str) -> bool {
+    matches!(canonical_source(key).as_str(), "kw" | "kg" | "tx" | "wy" | "mg" | "qs")
+}
+
+/// 在脚本声明的源表里找到 `raw` 对应的「脚本实际声明的 key」。
+///
+/// 匹配顺序：原样 → 忽略大小写 → 平台归一后精确命中 → 平台归一后首个命中。
+/// 调用脚本时必须传这个实际 key（脚本声明的是 `qishui` 就传 `qishui`）。
+pub fn declared_key_for(
+    sources: &std::collections::BTreeMap<String, ScriptSource>,
+    raw: &str,
+) -> Option<String> {
+    let want = raw.trim();
+    if want.is_empty() {
+        return None;
+    }
+    if let Some((k, _)) = sources.get_key_value(want) {
+        return Some(k.clone());
+    }
+    if let Some((k, _)) = sources
+        .iter()
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(want))
+    {
+        return Some(k.clone());
+    }
+    let canonical = canonical_source(want);
+    if let Some((k, _)) = sources.get_key_value(&canonical) {
+        return Some(k.clone());
+    }
+    sources
+        .keys()
+        .find(|k| canonical_source(k) == canonical)
+        .cloned()
+}
+
 /// 质量归一化：脚本里的写法五花八门，统一到四档。
 pub fn normalize_quality(raw: &str) -> Option<&'static str> {
     let s = raw.trim().to_lowercase().replace([' ', '-', '_'], "");
@@ -380,6 +463,44 @@ mod tests {
         assert_eq!(source_key("qq音乐"), Some("tx"));
         assert_eq!(source_key("kugou"), Some("kg"));
         assert_eq!(source_key("spotify"), None);
+    }
+
+    #[test]
+    fn canonical_source_covers_extra_platforms_and_aliases() {
+        assert_eq!(canonical_source("qq音乐"), "tx");
+        assert_eq!(canonical_source("qs"), "qs");
+        assert_eq!(canonical_source("qishui"), "qs");
+        assert_eq!(canonical_source("soda"), "qs");
+        assert_eq!(canonical_source("汽水音乐"), "qs");
+        assert_eq!(canonical_source("bilibili"), "bili");
+        assert_eq!(canonical_source("哔哩哔哩"), "bili");
+        assert_eq!(canonical_source("ximalaya"), "xmly");
+        assert_eq!(canonical_source("ks"), "kuaishou");
+        assert_eq!(canonical_source("yt"), "youtube");
+        assert_eq!(canonical_source("quanminkge"), "qmkg");
+        assert_eq!(canonical_source("  BiliBili "), "bili");
+        assert_eq!(canonical_source("spotify"), "spotify");
+        assert_eq!(canonical_source("   "), "");
+        assert_eq!(source_label("bili"), "哔哩哔哩");
+        assert_eq!(source_label("qs"), "汽水音乐");
+        assert_eq!(source_label("youtube"), "YouTube");
+        assert_eq!(source_label("qmkg"), "全民K歌");
+        assert_eq!(source_label("spotify"), "spotify");
+        assert!(is_builtin_source("qs"));
+        assert!(!is_builtin_source("bili"));
+    }
+
+    #[test]
+    fn declared_key_for_prefers_script_actual_key() {
+        let mut sources = std::collections::BTreeMap::new();
+        for k in ["qishui", "bilibili", "wy"] {
+            sources.insert(k.to_string(), ScriptSource::default());
+        }
+        assert_eq!(declared_key_for(&sources, "qs").as_deref(), Some("qishui"));
+        assert_eq!(declared_key_for(&sources, "soda").as_deref(), Some("qishui"));
+        assert_eq!(declared_key_for(&sources, "bili").as_deref(), Some("bilibili"));
+        assert_eq!(declared_key_for(&sources, "wy").as_deref(), Some("wy"));
+        assert_eq!(declared_key_for(&sources, "spotify"), None);
     }
 
     #[test]

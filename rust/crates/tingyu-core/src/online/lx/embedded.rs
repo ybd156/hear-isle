@@ -56,6 +56,22 @@ pub trait JsRuntime: Send + Sync {
     fn inited(&self) -> Option<Value> {
         None
     }
+
+    /// 带硬超时的「装载探针」：只装载脚本并回读 `inited`，不派发任何请求。
+    ///
+    /// 成功返回 `inited` 载荷（脚本没发 inited 时为 `None`）；失败返回可读错误，
+    /// 超时错误必须带「超时」字样，供兼容性自检分类（`needs_node` / `load_failed`）。
+    /// 默认实现忽略超时（占位实现与测试桩用）；内嵌引擎覆盖它做中断级超时。
+    fn probe_load(
+        &self,
+        script_name: &str,
+        code: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Option<Value>, String> {
+        let _ = timeout;
+        self.load(script_name, code)?;
+        Ok(self.inited())
+    }
 }
 
 /// 内嵌后端是否可用，以及不可用的原因。

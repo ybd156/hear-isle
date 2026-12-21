@@ -493,6 +493,25 @@ pub fn track_cover(t: &crate::api::Track) -> String {
     }
 }
 
+/// 曲目显示名：标题为空时退回文件路径（不显示空白行）。
+/// 全站曲目表 / 紧凑表 / 队列统一走这里，避免各页各写一份回落逻辑。
+pub fn track_title(t: &crate::api::Track) -> String {
+    if t.title.is_empty() {
+        t.path.clone()
+    } else {
+        t.title.clone()
+    }
+}
+
+/// 曲目显示歌手：artist 为空时退回 album_artist。
+pub fn track_artist(t: &crate::api::Track) -> String {
+    if t.artist.is_empty() {
+        t.album_artist.clone()
+    } else {
+        t.artist.clone()
+    }
+}
+
 /// 封面 `<img>` 是否「已载完但解码失败」（404 / 裂图）。
 /// 只认 `complete == true && naturalWidth <= 0`：刚切曲换了 `src` 还在路上时
 /// `complete == false`，此时不能判成坏图——否则点歌后封面会先闪成占位图。

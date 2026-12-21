@@ -31,7 +31,8 @@ const EVENT_NAMES = Object.freeze({
   request: 'request',
   updateAlert: 'updateAlert',
 });
-const SOURCE_KEYS = ['kw', 'kg', 'tx', 'wy', 'mg', 'local'];
+// 源 key 不再写死白名单：LX 脚本可以声明任意平台（汽水/哔哩哔哩/喜马拉雅…），
+// 宿主只按脚本 inited 事件里实际声明的 sources 派发。
 const ACTIONS = ['musicUrl', 'lyric', 'pic'];
 const QUALITYS = ['128k', '320k', 'flac', 'flac24bit'];
 
@@ -593,17 +594,17 @@ async function loadInstance({
   // 规范化 sources
   const normSources = {};
   for (const [k, v] of Object.entries(sources || {})) {
-    if (!SOURCE_KEYS.includes(k)) {
-      log(`[${tag}] 忽略未知 source key: ${k}（仅支持 ${SOURCE_KEYS.join('/')}）`);
+    const key = typeof k === 'string' ? k.trim() : '';
+    if (!key) {
       continue;
     }
     if (!v || typeof v !== 'object') continue;
     const actions = Array.isArray(v.actions) ? v.actions.filter((a) => ACTIONS.includes(a)) : [];
     const qualitys = Array.isArray(v.qualitys) ? v.qualitys.filter((q) => QUALITYS.includes(q)) : [];
-    normSources[k] = {
-      name: typeof v.name === 'string' && v.name ? v.name : k,
-      actions: k === 'local' ? actions : actions.filter((a) => a === 'musicUrl' || a === 'lyric' || a === 'pic'),
-      qualitys: k === 'local' ? [] : qualitys,
+    normSources[key] = {
+      name: typeof v.name === 'string' && v.name ? v.name : key,
+      actions: key === 'local' ? actions : actions.filter((a) => a === 'musicUrl' || a === 'lyric' || a === 'pic'),
+      qualitys: key === 'local' ? [] : qualitys,
     };
   }
 

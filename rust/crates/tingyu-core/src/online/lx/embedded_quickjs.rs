@@ -155,6 +155,15 @@ enum Cmd {
         reply: Sender<Result<Value, String>>,
         cancel: Arc<AtomicBool>,
     },
+    /// 兼容性自检的隔离探针：新开一个会话装载脚本、只回读 `inited` 就丢弃，
+    /// 不替换工作线程上常驻的生产会话（坏脚本/超时脚本不污染取链状态）。
+    Probe {
+        name: String,
+        code: String,
+        timeout_ms: u64,
+        reply: Sender<Result<Option<Value>, String>>,
+        cancel: Arc<AtomicBool>,
+    },
     Shutdown,
 }
 
@@ -252,6 +261,30 @@ impl RquickjsBackend {
         }
         Ok(out)
     }
+
+    /// 隔离探针：只装载 + 回读 `inited`，带硬超时（QuickJS 中断打断）。
+    fn call_probe(
+        &self,
+        name: &str,
+        code: &str,
+        timeout: Duration,
+    ) -> Result<Option<Value>, String> {
+        let tx = self.channel()?;
+        let (rtx, rrx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _guard = CancelGuard(cancel.clone());
+        tx.send(Cmd::Probe {
+            name: name.to_string(),
+            code: code.to_string(),
+            timeout_ms: timeout.as_millis().min(u64::MAX as u128) as u64,
+            reply: rtx,
+            cancel,
+        })
+        .map_err(|_| "内嵌引擎线程已退出".to_string())?;
+        let wait = (timeout + LOAD_GRACE).min(REPLY_TIMEOUT);
+        rrx.recv_timeout(wait)
+            .map_err(|_| format!("内嵌引擎装载超时（{}ms）", timeout.as_millis().max(1)))?
+    }
 }
 
 impl Default for RquickjsBackend {
@@ -295,6 +328,15 @@ impl JsRuntime for RquickjsBackend {
 
     fn inited(&self) -> Option<Value> {
         self.inited.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn probe_load(
+        &self,
+        script_name: &str,
+        code: &str,
+        timeout: Duration,
+    ) -> Result<Option<Value>, String> {
+        self.call_probe(script_name, code, timeout)
     }
 
     fn load_and_invoke(
@@ -422,6 +464,21 @@ fn worker(rx: Receiver<Cmd>) {
                         let _ = job.reply.send(Err(e));
                     }
                 }
+            }
+            Cmd::Probe {
+                name: _name,
+                code,
+                timeout_ms,
+                reply,
+                cancel,
+            } => {
+                if cancel.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let limit = Duration::from_millis(timeout_ms.max(1));
+                let out = ProbeSession::load_with_timeout(&code, Some(limit))
+                    .map(|s| s.inited());
+                let _ = reply.send(out);
             }
             Cmd::Shutdown => break,
         }

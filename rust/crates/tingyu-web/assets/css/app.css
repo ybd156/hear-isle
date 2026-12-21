@@ -206,6 +206,9 @@
        否则 overflow-y:auto 仍不产生滚动条。 */
     min-height: 0;
     overflow-y: auto;
+    /* 第 4 批反馈：骨架 → 数据替换时页面高度变化会让滚动条出现/消失，内容区宽度
+       随之左右抖一下。永久预留滚动条槽位，滚动条有无都不改变内容宽度。 */
+    scrollbar-gutter: stable;
     /* 底部避让播放条：高度/间隙都在 tokens.css 里算好（--player-clearance），
        含 --player-inset，浮条抬高（安全区）时避让量同步变大。 */
     padding: var(--sp-6) var(--sp-6) var(--player-clearance);

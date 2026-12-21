@@ -21,6 +21,7 @@ use tingyu_core::model::Pending;
 use tingyu_core::online::charts;
 use tingyu_core::online::pending;
 use tingyu_core::online::lx::types::SOURCE_KEYS;
+use tingyu_core::online::lx::{canonical_source, ScriptEntry};
 use tingyu_core::online::lx_health;
 use tingyu_core::online::search::{collect as search_collect, SearchRequest};
 use tingyu_core::online::{Budget, DownloadRequest, Online as CoreOnline, PlayRequest};
@@ -296,7 +297,7 @@ impl CoreBackend {
         };
         Ok(json!({
             "scripts": scripts,
-            "sources": lx_script_sources(),
+            "sources": lx_script_sources_for(&scripts),
             "host": {
                 "running": running,
                 "base": base.unwrap_or_default(),
@@ -509,13 +510,9 @@ impl CoreBackend {
             if let Some(map) = item.get("enabled").and_then(Value::as_object) {
                 for (raw_src, v) in map {
                     let on = v.as_bool().unwrap_or(false);
-                    let Some(key) = tingyu_core::online::lx::source_key(raw_src) else {
-                        continue;
-                    };
-                    if !entry.sources.contains_key(key) {
-                        continue;
-                    }
-                    let _ = engine.store.set_enabled(&entry.id, key, on);
+                    // 额外平台（哔哩哔哩/喜马拉雅/快手/YouTube/全民K歌…）与别名
+                    // （qs/qishui/soda）都交给 store 解析成脚本实际声明的 key。
+                    let _ = engine.store.set_enabled(&entry.id, raw_src, on);
                 }
             }
         }
@@ -661,6 +658,22 @@ impl CoreBackend {
             }
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    /// `/api/lx/compat-check`：脚本兼容性自检（装载级探针，不解析歌曲、不取链）。
+    ///
+    /// body 可带 `{ids?, timeoutMs?, concurrency?, probeNode?, offset?, limit?}`；
+    /// 返回 `{items, summary, backend, embeddedAvailable, nodeAvailable,
+    /// nodeChecked, timeoutMs, elapsedMs, total, offset, limit, truncated}`。
+    async fn lx_compat_check(&self, req: &Value) -> Result<Value, String> {
+        let engine = self.core.lx.as_ref();
+        let request: tingyu_core::online::lx::CompatRequest =
+            serde_json::from_value(req.clone()).unwrap_or_default();
+        let report = engine
+            .compat_check(&request)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_value(&report).map_err(|e| e.to_string())
     }
 
     /// `/api/online/setup`：在线源自检（Rust 独有的路由，Go 版没有）。
@@ -1860,17 +1873,27 @@ impl CoreBackend {
 
     /// 有启用中脚本的源；LX 侧只能在这些源上取链。
     fn lx_sources(&self) -> Vec<String> {
-        SOURCE_KEYS
-            .iter()
+        let store = &self.core.lx.store;
+        let mut candidates: Vec<String> = SOURCE_KEYS.iter().map(|k| k.to_string()).collect();
+        candidates.push("qs".to_string());
+        if let Ok(entries) = store.list() {
+            for entry in entries {
+                for raw in entry.sources.keys().chain(entry.enabled.keys()) {
+                    let canonical = canonical_source(raw);
+                    if !canonical.is_empty() && !candidates.contains(&canonical) {
+                        candidates.push(canonical);
+                    }
+                }
+            }
+        }
+        candidates
+            .into_iter()
             .filter(|k| {
-                self.core
-                    .lx
-                    .store
+                store
                     .enabled_for(k)
                     .map(|v| !v.is_empty())
                     .unwrap_or(false)
             })
-            .map(|k| (*k).to_string())
             .collect()
     }
 }
@@ -3940,13 +3963,33 @@ fn search_sources() -> Vec<&'static str> {
 }
 
 /// `/api/lx/scripts` 的 `sources` 字段：LX 路由的 5 个平台 + 直连新源（汽水音乐）。
-fn lx_script_sources() -> Vec<&'static str> {
-    let mut keys: Vec<&'static str> = SOURCE_KEYS.to_vec();
+fn lx_script_sources() -> Vec<String> {
+    lx_script_sources_for(&[])
+}
+
+/// 固定 5 平台 + 汽水音乐 + 所有脚本声明的额外平台（规范 key 去重、字典序）。
+fn lx_script_sources_for(scripts: &[ScriptEntry]) -> Vec<String> {
+    let mut keys: Vec<String> = SOURCE_KEYS.iter().map(|k| k.to_string()).collect();
     if tingyu_sources::SUPPORTED_KEYS.contains(&tingyu_sources::KEY_QS)
-        && !keys.contains(&tingyu_sources::KEY_QS)
+        && !keys.iter().any(|k| k == tingyu_sources::KEY_QS)
     {
-        keys.push(tingyu_sources::KEY_QS);
+        keys.push(tingyu_sources::KEY_QS.to_string());
     }
+    let mut extras: Vec<String> = Vec::new();
+    for script in scripts {
+        for raw in script.sources.keys() {
+            let canonical = canonical_source(raw);
+            if canonical.is_empty()
+                || keys.contains(&canonical)
+                || extras.contains(&canonical)
+            {
+                continue;
+            }
+            extras.push(canonical);
+        }
+    }
+    extras.sort();
+    keys.extend(extras);
     keys
 }
 
@@ -4154,6 +4197,7 @@ impl OnlineBackend for CoreBackend {
                 "lx.scripts.update.all" => self.lx_update_all().await,
                 "lx.order" => self.lx_order(req),
                 "lx.host.start" => self.lx_host_start().await,
+                "lx.compat.check" => self.lx_compat_check(req).await,
                 // 流式搜索是 HTTP 层语义（边搜边吐 NDJSON），拿不到 `Stream` 的地方
                 // 只能走非流式 `search` —— 明确报路，别偷偷降级成一次性 JSON。
                 "search.stream" => Err(SEARCH_STREAM_IS_HTTP_LAYER.to_string()),
@@ -5509,14 +5553,53 @@ mod tests_charts {
         let keys = search_sources();
         assert!(keys.contains(&"qs"), "汽水音乐应出现在搜索源列表：{keys:?}");
         let lx = lx_script_sources();
-        assert!(lx.contains(&"qs"), "汽水音乐应出现在 /api/lx/scripts 源列表：{lx:?}");
+        assert!(
+            lx.iter().any(|k| k == "qs"),
+            "汽水音乐应出现在 /api/lx/scripts 源列表：{lx:?}"
+        );
         // LX 原有 5 个平台保持不变
         for k in ["wy", "tx", "kw", "kg", "mg"] {
-            assert!(lx.contains(&k), "缺 LX 源 {k}：{lx:?}");
+            assert!(lx.iter().any(|x| x == k), "缺 LX 源 {k}：{lx:?}");
         }
         assert_eq!(tingyu_sources::normalize_source("汽水音乐"), Some("qs"));
         assert_eq!(tingyu_sources::alias_of("qs"), "soda");
         assert_eq!(tingyu_sources::key_label("qs"), "汽水音乐");
+    }
+
+    #[test]
+    fn lx_script_sources_include_declared_extra_platforms() {
+        let mut entry = ScriptEntry::default();
+        for k in [
+            "bilibili",
+            "qishui",
+            "xmly",
+            "kuaishou",
+            "youtube",
+            "qmkg",
+        ] {
+            entry.sources.insert(k.to_string(), Default::default());
+        }
+        let keys = lx_script_sources_for(&[entry]);
+        for k in [
+            "wy",
+            "tx",
+            "kw",
+            "kg",
+            "mg",
+            "qs",
+            "bili",
+            "xmly",
+            "kuaishou",
+            "youtube",
+            "qmkg",
+        ] {
+            assert!(keys.iter().any(|x| x == k), "缺源 {k}：{keys:?}");
+        }
+        assert_eq!(
+            keys.iter().filter(|x| *x == "qs").count(),
+            1,
+            "qishui 应归一到 qs，不重复"
+        );
     }
 
     #[test]
@@ -6914,6 +6997,7 @@ mod dispatch_table_tests {
         "lx.scripts.update.all",
         "lx.order",
         "lx.host.start",
+        "lx.compat.check",
         // 搜索 / 试听 / 增强
         "search.stream",
         "preview",

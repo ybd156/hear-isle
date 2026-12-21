@@ -7,6 +7,7 @@ use leptos::task::spawn_local;
 
 use crate::api::{self, Album, Artist, FolderResp, RootItem, Track};
 use crate::components::cards::{AlbumCard, ArtistCard, CardPick};
+use crate::components::compact_table::CompactTrackTable;
 use crate::components::icons::Icon;
 use crate::components::pager::Pager;
 use crate::components::state_view::{self, StateView};
@@ -496,6 +497,11 @@ pub fn Tracks() -> impl IntoView {
         let per = page_size.get().max(1);
         let pages = ((all.len() + per - 1) / per).max(1);
         let p = page.get().clamp(1, pages);
+        // 删歌 / 换每页条数后当前页可能越界：把 page 收回有效范围，
+        // 避免分页条显示「第 1 页」而 page 信号仍停在旧页。
+        if p != page.get_untracked() {
+            page.set(p);
+        }
         let start = (p - 1) * per;
         let end = (start + per).min(all.len());
         shown.set(all[start..end].to_vec());
@@ -685,13 +691,21 @@ pub fn Favorites() -> impl IntoView {
     let tracks = RwSignal::new(Vec::<Track>::new());
     let err = RwSignal::new(String::new());
     let loading = RwSignal::new(true);
+    // 请求代次：reload 连发时只采纳最新一次结果，避免慢响应把列表盖回旧值。
+    let req_gen = RwSignal::new(0u64);
 
     Effect::new(move |_| {
         let _ = s.reload.get();
+        let my = req_gen.get_untracked().wrapping_add(1);
+        req_gen.set(my);
         loading.set(true);
         err.set(String::new());
         spawn_local(async move {
-            match library::favorites().await {
+            let r = library::favorites().await;
+            if req_gen.get_untracked() != my {
+                return;
+            }
+            match r {
                 Ok(v) => tracks.set(v),
                 Err(e) => err.set(e),
             }
@@ -733,14 +747,22 @@ pub fn History() -> impl IntoView {
     let tracks = RwSignal::new(Vec::<Track>::new());
     let err = RwSignal::new(String::new());
     let loading = RwSignal::new(true);
+    // 请求代次：切歌（history_rev）与 reload 连发时只采纳最新一次结果。
+    let req_gen = RwSignal::new(0u64);
 
     Effect::new(move |_| {
         let _ = s.reload.get();
         let _ = s.history_rev.get();
+        let my = req_gen.get_untracked().wrapping_add(1);
+        req_gen.set(my);
         loading.set(true);
         err.set(String::new());
         spawn_local(async move {
-            match library::history(200).await {
+            let r = library::history(200).await;
+            if req_gen.get_untracked() != my {
+                return;
+            }
+            match r {
                 Ok(v) => tracks.set(v),
                 Err(e) => err.set(e),
             }
@@ -768,7 +790,8 @@ pub fn History() -> impl IntoView {
             </div>
             <StateView state=vs rows=8 />
             <Show when=move || vs.get().is_ready() fallback=|| ()>
-                <TrackTable tracks=tracks />
+                // 与首页「最近播放 / 继续听」同一张紧凑表（曲名含封面/格式/来源 chip、歌手、专辑、时长）
+                <CompactTrackTable tracks=tracks label="最近播放" />
             </Show>
         </div>
     }
@@ -788,19 +811,31 @@ pub fn Folders(
     let loading = RwSignal::new(true);
     let root_sv = StoredValue::new(root.clone());
     let path_sv = StoredValue::new(path.clone());
+    // 请求代次：快速切目录 / reload 连发时只采纳最新一次（roots + folders 两次请求都受它保护）。
+    let req_gen = RwSignal::new(0u64);
 
     Effect::new(move |_| {
         let _ = s.reload.get();
+        let my = req_gen.get_untracked().wrapping_add(1);
+        req_gen.set(my);
         loading.set(true);
         err.set(String::new());
         let root = root_sv.get_value();
         let path = path_sv.get_value();
         spawn_local(async move {
-            match api::roots().await {
+            let r = api::roots().await;
+            if req_gen.get_untracked() != my {
+                return;
+            }
+            match r {
                 Ok(v) => roots.set(v.items),
                 Err(e) => err.set(e),
             }
-            match api::folders(&root, &path).await {
+            let r = api::folders(&root, &path).await;
+            if req_gen.get_untracked() != my {
+                return;
+            }
+            match r {
                 Ok(v) => cur.set(Some(v)),
                 Err(e) => err.set(e),
             }

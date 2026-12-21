@@ -23,7 +23,10 @@ use serde::{Deserialize, Serialize};
 use crate::infra::atomicfile::write_file_atomic;
 use crate::online::error::{ErrKind, OnlineError, OnlineResult};
 
-use super::types::{source_key, ScriptDecl, ScriptSource, SOURCE_KEYS};
+use super::types::{
+    canonical_source, declared_key_for, is_builtin_source, source_label, ScriptDecl, ScriptSource,
+    SOURCE_KEYS,
+};
 
 const INDEX_FILE: &str = "index.json";
 const SCRIPTS_DIR: &str = "scripts";
@@ -99,12 +102,16 @@ pub struct ScriptEntry {
 }
 
 impl ScriptEntry {
-    /// 补齐 5 个源 key，让「没声明的源」也有确定的 false/0 语义。
+    /// 补齐内置 5 源 + 汽水音乐 + 脚本声明的所有源 key，
+    /// 让「没声明的源」也有确定的 false/0 语义，同时不丢额外平台。
     pub fn normalize(&mut self) {
-        for key in SOURCE_KEYS {
-            self.enabled.entry(key.to_string()).or_insert(false);
-            self.rank.entry(key.to_string()).or_insert(0);
-            self.stats.entry(key.to_string()).or_default();
+        let mut keys: Vec<String> = SOURCE_KEYS.iter().map(|k| k.to_string()).collect();
+        keys.push("qs".to_string());
+        keys.extend(self.sources.keys().cloned());
+        for key in keys {
+            self.enabled.entry(key.clone()).or_insert(false);
+            self.rank.entry(key.clone()).or_insert(0);
+            self.stats.entry(key).or_default();
         }
     }
 
@@ -174,6 +181,8 @@ pub struct EnabledScript {
     pub id: String,
     pub name: String,
     pub path: String,
+    /// 脚本实际声明的源 key（别名归一后仍传这个，如 `qishui`）。
+    pub source: String,
     pub rank: i32,
     pub rate: f64,
 }
@@ -209,8 +218,8 @@ pub struct RoutingScript {
 /// `/api/lx/routing` 里单个平台（sources 数组元素）。
 #[derive(Debug, Clone, Serialize)]
 pub struct RoutingSource {
-    pub source: &'static str,
-    pub platform: &'static str,
+    pub source: String,
+    pub platform: String,
     /// 是否有原生解析器（由调用方按 registry 支持列表标出）。
     pub native: bool,
     pub scripts: Vec<RoutingScript>,
@@ -392,26 +401,26 @@ impl LxStore {
 
     /// 开关某个源。
     pub fn set_enabled(&self, id: &str, source: &str, on: bool) -> OnlineResult<ScriptEntry> {
-        let key = source_key(source)
-            .ok_or_else(|| OnlineError::new(ErrKind::Validation, format!("未知源 {source}")))?;
         let mut guard = self.write()?;
         let idx = guard
             .iter()
             .position(|s| s.id == id.trim())
             .ok_or_else(|| OnlineError::not_found(format!("脚本 {} 不存在", id.trim())))?;
+        let key = resolve_source_key(&guard[idx], source)
+            .ok_or_else(|| OnlineError::new(ErrKind::Validation, format!("未知源 {source}")))?;
         let snapshot = guard[idx].clone();
         // 排名要在拿可变借用之前算好：next_rank 需要读整张表。
-        let next = if on && snapshot.rank_of(key) <= 0 {
-            Some(next_rank(&guard, key, snapshot.id.as_str()))
+        let next = if on && snapshot.rank_of(&key) <= 0 {
+            Some(next_rank(&guard, &key, snapshot.id.as_str()))
         } else {
             None
         };
         {
             let entry = &mut guard[idx];
             entry.normalize();
-            entry.enabled.insert(key.to_string(), on);
+            entry.enabled.insert(key.clone(), on);
             if let Some(next) = next {
-                entry.rank.insert(key.to_string(), next);
+                entry.rank.insert(key, next);
             }
         }
         if let Err(e) = self.save_locked(&guard) {
@@ -423,13 +432,12 @@ impl LxStore {
 
     /// 某个源上启用中的脚本，按 `lx_before` 排好序；文件缺失的跳过。
     pub fn enabled_for(&self, source: &str) -> OnlineResult<Vec<EnabledScript>> {
-        let key = source_key(source).unwrap_or(source);
         let guard = self.read()?;
         let mut out: Vec<(EnabledScript, &ScriptEntry)> = Vec::new();
         for entry in guard.iter() {
-            if !entry.is_enabled(key) {
+            let Some((declared, data_key)) = enabled_keys_for(entry, source) else {
                 continue;
-            }
+            };
             let path = self.script_path(&entry.id);
             if !path.exists() {
                 continue;
@@ -439,13 +447,14 @@ impl LxStore {
                     id: entry.id.clone(),
                     name: entry.name.clone(),
                     path: path.to_string_lossy().to_string(),
-                    rank: entry.rank_of(key),
-                    rate: entry.stat_of(key).rate(),
+                    source: declared,
+                    rank: entry.rank_of(&data_key),
+                    rate: entry.stat_of(&data_key).rate(),
                 },
                 entry,
             ));
         }
-        out.sort_by(|(a, ea), (b, eb)| before(ea, eb, key, a, b));
+        out.sort_by(|(a, ea), (b, eb)| before(a, b, ea, eb));
         Ok(out.into_iter().map(|(s, _)| s).collect())
     }
 
@@ -461,23 +470,55 @@ impl LxStore {
         fixed_order: bool,
     ) -> OnlineResult<Vec<RoutingSource>> {
         let guard = self.read()?;
-        let mut out = Vec::with_capacity(ROUTING_PLATFORMS.len());
-        for (key, platform) in ROUTING_PLATFORMS {
+        // 固定 5 平台 + 汽水音乐 + 所有脚本声明的额外平台（按规范 key 去重、字典序）。
+        let mut platforms: Vec<(String, String)> = ROUTING_PLATFORMS
+            .iter()
+            .map(|(k, p)| (k.to_string(), p.to_string()))
+            .collect();
+        platforms.push(("qs".to_string(), "汽水音乐".to_string()));
+        let mut extras: Vec<String> = Vec::new();
+        for entry in guard.iter() {
+            for raw in entry.sources.keys() {
+                let canonical = canonical_source(raw);
+                if canonical.is_empty()
+                    || platforms.iter().any(|(k, _)| k == &canonical)
+                    || extras.contains(&canonical)
+                {
+                    continue;
+                }
+                extras.push(canonical);
+            }
+        }
+        extras.sort();
+        for key in extras {
+            platforms.push((key.clone(), source_label(&key)));
+        }
+        let mut out = Vec::with_capacity(platforms.len());
+        for (key, platform) in platforms {
             let mut on: Vec<(RoutingScript, &ScriptEntry, EnabledScript)> = Vec::new();
             let mut off: Vec<RoutingScript> = Vec::new();
             for entry in guard.iter() {
                 // 只列**声明了**该平台的脚本（含未启用的）。
-                if !entry.sources.contains_key(key) {
+                let Some(declared) = declared_key_for(&entry.sources, &key) else {
                     continue;
-                }
-                let st = entry.stat_of(key);
+                };
+                let data_key = if entry.is_enabled(&declared) {
+                    declared.clone()
+                } else {
+                    enabled_keys_for(entry, &key)
+                        .map(|(_, dk)| dk)
+                        .unwrap_or_else(|| declared.clone())
+                };
+                let enabled = entry.is_enabled(&data_key);
+                let st = entry.stat_of(&data_key);
+                let rank = entry.rank_of(&data_key);
                 let rate = (st.rate() * 1000.0).round() / 1000.0;
                 let script = RoutingScript {
                     id: entry.id.clone(),
                     name: entry.name.clone(),
                     version: entry.version.clone(),
-                    enabled: entry.is_enabled(key),
-                    rank: entry.rank_of(key),
+                    enabled,
+                    rank,
                     ok: st.ok,
                     fail: st.fail,
                     rate,
@@ -488,7 +529,8 @@ impl LxStore {
                         id: entry.id.clone(),
                         name: entry.name.clone(),
                         path: String::new(),
-                        rank: entry.rank_of(key),
+                        source: declared,
+                        rank,
                         rate: st.rate(),
                     };
                     on.push((script, entry, es));
@@ -504,7 +546,7 @@ impl LxStore {
                     ra.cmp(&rb).then_with(|| a.id.cmp(&b.id))
                 });
             } else {
-                on.sort_by(|(_, ea, sa), (_, eb, sb)| before(ea, eb, key, sa, sb));
+                on.sort_by(|(_, ea, sa), (_, eb, sb)| before(sa, sb, ea, eb));
             }
             let mut scripts: Vec<RoutingScript> = on
                 .into_iter()
@@ -521,9 +563,9 @@ impl LxStore {
             });
             scripts.extend(off);
             out.push(RoutingSource {
+                native: native_sources.contains(&key.as_str()),
                 source: key,
                 platform,
-                native: native_sources.contains(&key),
                 scripts,
             });
         }
@@ -535,10 +577,20 @@ impl LxStore {
     /// 重排会**清空该源的成功率统计**：用户手工调序等于宣布「以我的顺序为准」，
     /// 留着旧统计会让新顺序立刻被旧成功率打乱。
     pub fn set_order(&self, source: &str, ids: &[String]) -> OnlineResult<Vec<ScriptEntry>> {
-        let key = source_key(source)
-            .ok_or_else(|| OnlineError::new(ErrKind::Validation, format!("未知源 {source}")))?;
         let mut guard = self.write()?;
         let snapshot = guard.clone();
+        let canonical = canonical_source(source);
+        let known = !canonical.is_empty()
+            && (is_builtin_source(&canonical)
+                || guard
+                    .iter()
+                    .any(|s| declared_key_for(&s.sources, source).is_some()));
+        if !known {
+            return Err(OnlineError::new(
+                ErrKind::Validation,
+                format!("未知源 {source}"),
+            ));
+        }
 
         let mut wanted: Vec<String> = Vec::new();
         for raw in ids {
@@ -550,10 +602,10 @@ impl LxStore {
                 .iter()
                 .find(|s| s.id == id)
                 .ok_or_else(|| OnlineError::not_found(format!("脚本 {id} 不存在")))?;
-            if !entry.is_enabled(key) {
+            if enabled_keys_for(entry, source).is_none() {
                 return Err(OnlineError::new(
                     ErrKind::Validation,
-                    format!("脚本 {id} 在 {key} 上未启用，不能参与排序"),
+                    format!("脚本 {id} 在 {canonical} 上未启用，不能参与排序"),
                 ));
             }
             wanted.push(id);
@@ -562,33 +614,44 @@ impl LxStore {
         // 先按用户给的顺序排，未列出的按原有 lx_before 接在后面
         let mut rest: Vec<ScriptEntry> = guard
             .iter()
-            .filter(|s| s.is_enabled(key) && !wanted.contains(&s.id))
+            .filter(|s| enabled_keys_for(s, source).is_some() && !wanted.contains(&s.id))
             .cloned()
             .collect();
         rest.sort_by(|a, b| {
+            let (sa, ka) = enabled_keys_for(a, source).unwrap_or_default();
+            let (sb, kb) = enabled_keys_for(b, source).unwrap_or_default();
             let ea = EnabledScript {
                 id: a.id.clone(),
                 name: a.name.clone(),
                 path: String::new(),
-                rank: a.rank_of(key),
-                rate: a.stat_of(key).rate(),
+                source: sa,
+                rank: a.rank_of(&ka),
+                rate: a.stat_of(&ka).rate(),
             };
             let eb = EnabledScript {
                 id: b.id.clone(),
                 name: b.name.clone(),
                 path: String::new(),
-                rank: b.rank_of(key),
-                rate: b.stat_of(key).rate(),
+                source: sb,
+                rank: b.rank_of(&kb),
+                rate: b.stat_of(&kb).rate(),
             };
-            before(a, b, key, &ea, &eb)
+            before(&ea, &eb, a, b)
         });
         let tail: Vec<String> = rest.into_iter().map(|s| s.id).collect();
         wanted.extend(tail);
 
         for (i, id) in wanted.iter().enumerate() {
             if let Some(entry) = guard.iter_mut().find(|s| &s.id == id) {
-                entry.rank.insert(key.to_string(), (i + 1) as i32);
-                entry.stats.insert(key.to_string(), LxStat::default());
+                let Some((declared, data_key)) = enabled_keys_for(entry, source) else {
+                    continue;
+                };
+                // 旧索引把开关记在别名（如 qs）上时，顺手迁到脚本实际声明的 key。
+                if data_key != declared {
+                    entry.enabled.insert(declared.clone(), true);
+                }
+                entry.rank.insert(declared.clone(), (i + 1) as i32);
+                entry.stats.insert(declared, LxStat::default());
             }
         }
         if let Err(e) = self.save_locked(&guard) {
@@ -596,17 +659,16 @@ impl LxStore {
             return Err(e);
         }
         let mut out = guard.clone();
-        out.retain(|s| s.is_enabled(key));
-        out.sort_by_key(|s| s.rank_of(key));
+        out.retain(|s| enabled_keys_for(s, source).is_some());
+        out.sort_by_key(|s| {
+            let declared = resolve_source_key(s, source).unwrap_or_default();
+            s.rank_of(&declared)
+        });
         Ok(out)
     }
 
     /// 记一次成功/失败（写盘失败只记日志，不影响本次播放）。
     pub fn record_result(&self, id: &str, source: &str, ok: bool) {
-        let key = match source_key(source) {
-            Some(k) => k,
-            None => return,
-        };
         let mut guard = match self.write() {
             Ok(g) => g,
             Err(_) => return,
@@ -614,14 +676,17 @@ impl LxStore {
         let Some(entry) = guard.iter_mut().find(|s| s.id == id.trim()) else {
             return;
         };
-        let mut st = entry.stat_of(key);
+        let Some(key) = resolve_source_key(entry, source) else {
+            return;
+        };
+        let mut st = entry.stat_of(&key);
         if ok {
             st.ok += 1;
         } else {
             st.fail += 1;
         }
         st.at = now_secs();
-        entry.stats.insert(key.to_string(), st);
+        entry.stats.insert(key.clone(), st);
         if let Err(e) = self.save_locked(&guard) {
             tracing::warn!(error = %e, script = id, source = key, "记录 LX 脚本结果失败");
         }
@@ -732,10 +797,42 @@ impl LxStore {
     }
 }
 
+/// 把调用方给的 source 解析成脚本实际声明的 key；未声明但属于内置平台时用规范 key。
+fn resolve_source_key(entry: &ScriptEntry, source: &str) -> Option<String> {
+    if let Some(key) = declared_key_for(&entry.sources, source) {
+        return Some(key);
+    }
+    let canonical = canonical_source(source);
+    if is_builtin_source(&canonical) {
+        Some(canonical)
+    } else {
+        None
+    }
+}
+
+/// 某个源上该脚本是否启用；返回（脚本实际声明的 key，开关/统计实际所在的 key）。
+fn enabled_keys_for(entry: &ScriptEntry, source: &str) -> Option<(String, String)> {
+    let declared = resolve_source_key(entry, source)?;
+    if entry.is_enabled(&declared) {
+        return Some((declared.clone(), declared));
+    }
+    let canonical = canonical_source(&declared);
+    entry
+        .enabled
+        .iter()
+        .find(|(k, on)| **on && canonical_source(k) == canonical)
+        .map(|(k, _)| (declared, k.clone()))
+}
+
 /// 排序：成功率高的在前，其次用户排序权，最后加入时间早的在前。
-fn before(a: &ScriptEntry, b: &ScriptEntry, key: &str, ea: &EnabledScript, eb: &EnabledScript) -> std::cmp::Ordering {
-    let ra = a.stat_of(key).rate();
-    let rb = b.stat_of(key).rate();
+fn before(
+    ea: &EnabledScript,
+    eb: &EnabledScript,
+    a: &ScriptEntry,
+    b: &ScriptEntry,
+) -> std::cmp::Ordering {
+    let ra = ea.rate;
+    let rb = eb.rate;
     match rb.partial_cmp(&ra) {
         Some(std::cmp::Ordering::Equal) | None => {}
         Some(other) => return other,
@@ -1164,10 +1261,11 @@ mod tests {
         }
 
         let srcs = store.routing(&["wy", "kw"], false).unwrap();
-        let keys: Vec<&str> = srcs.iter().map(|s| s.source).collect();
-        assert_eq!(keys, vec!["wy", "tx", "kw", "kg", "mg"]);
+        let keys: Vec<&str> = srcs.iter().map(|s| s.source.as_str()).collect();
+        assert_eq!(keys, vec!["wy", "tx", "kw", "kg", "mg", "qs"]);
         assert!(srcs[0].native && !srcs[1].native);
         assert_eq!(srcs[0].platform, "网易云音乐");
+        assert_eq!(srcs[5].platform, "汽水音乐");
 
         let wy = &srcs[0].scripts;
         // 启用脚本按 rate 降序：b(0.8) → d(0.5，rank 4) → c(0.143)
@@ -1210,5 +1308,82 @@ mod tests {
         ids.sort();
         assert_eq!(kg[0].id, ids[0]);
         assert_eq!(kg[1].id, ids[1]);
+    }
+
+    #[test]
+    fn extra_sources_accept_aliases_and_appear_in_routing() {
+        let tmp = TempDir::new("extras");
+        let store = LxStore::open(&tmp.path()).unwrap();
+        let e = store
+            .add(
+                "x",
+                Some("多平台"),
+                Some(&decl_for(&[
+                    "bilibili",
+                    "qishui",
+                    "xmly",
+                    "kuaishou",
+                    "youtube",
+                    "qmkg",
+                ])),
+            )
+            .unwrap();
+
+        // 额外平台用规范 key 或别名开启都落到脚本实际声明的 key 上。
+        let on = store.set_enabled(&e.id, "bili", true).unwrap();
+        assert!(on.is_enabled("bilibili"));
+        assert_eq!(on.rank_of("bilibili"), 1);
+        store.set_enabled(&e.id, "soda", true).unwrap();
+        store.set_enabled(&e.id, "喜马拉雅", true).unwrap();
+        store.set_enabled(&e.id, "ks", true).unwrap();
+        store.set_enabled(&e.id, "yt", true).unwrap();
+        store.set_enabled(&e.id, "全民k歌", true).unwrap();
+
+        // enabled_for 接受别名/中文名，返回脚本实际声明的 key。
+        let bili = store.enabled_for("bilibili").unwrap();
+        assert_eq!(bili.len(), 1);
+        assert_eq!(bili[0].source, "bilibili");
+        let qs = store.enabled_for("qs").unwrap();
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0].source, "qishui", "调用脚本要传实际声明的 key");
+        let qs_alias = store.enabled_for("汽水音乐").unwrap();
+        assert_eq!(qs_alias[0].source, "qishui");
+        assert_eq!(store.enabled_for("xmly").unwrap()[0].source, "xmly");
+
+        // 统计也记到实际声明的 key 上。
+        store.record_result(&e.id, "qs", true);
+        let got = store.get(&e.id).unwrap().unwrap();
+        assert_eq!(got.stat_of("qishui").ok, 1);
+        assert_eq!(got.stat_of("qs").ok, 0, "不再写到别名 key");
+
+        // routing 动态包含额外平台，且 qs 不因声明 qishui 而重复。
+        let srcs = store.routing(&[], false).unwrap();
+        let keys: Vec<&str> = srcs.iter().map(|s| s.source.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "wy", "tx", "kw", "kg", "mg", "qs", "bili", "kuaishou", "qmkg", "xmly", "youtube"
+            ]
+        );
+        let qs_lane = srcs.iter().find(|s| s.source == "qs").unwrap();
+        assert_eq!(qs_lane.platform, "汽水音乐");
+        assert_eq!(qs_lane.scripts.len(), 1);
+        assert!(qs_lane.scripts[0].enabled);
+        assert_eq!(qs_lane.scripts[0].ok, 1);
+        let bili_lane = srcs.iter().find(|s| s.source == "bili").unwrap();
+        assert_eq!(bili_lane.platform, "哔哩哔哩");
+        assert_eq!(bili_lane.scripts[0].id, e.id);
+        let yt_lane = srcs.iter().find(|s| s.source == "youtube").unwrap();
+        assert_eq!(yt_lane.platform, "YouTube");
+
+        // set_order 支持额外平台（规范 key 与脚本声明 key 都认）。
+        let out = store.set_order("bilibili", &[e.id.clone()]).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].rank_of("bilibili"), 1);
+        assert!(store.set_order("spotify", &[]).is_err());
+
+        // 关闭同样走别名。
+        store.set_enabled(&e.id, "qishui", false).unwrap();
+        assert!(store.enabled_for("qs").unwrap().is_empty());
     }
 }

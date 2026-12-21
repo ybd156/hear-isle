@@ -15,7 +15,8 @@
 //! * **统计**：成功/失败都记，脚本自己会沉浮（排序权用成功率）。
 //!
 //! 超时**不计入失败统计**：网络慢不该让脚本背锅，否则一次网络抖动就能把
-//! 好脚本压到队尾。
+//! 好脚本压到队尾；但超时会进短冷却，让后续「廉价快试」先绕开它，
+//! 全量阶段仍会重新尝试（不丢脚本）。
 
 use std::future::Future;
 use std::pin::Pin;
@@ -42,6 +43,9 @@ pub const ERR_TIMEOUT: &str = "自定义源超时";
 pub const ERR_NO_BUDGET: &str = "取链预算用完";
 /// 预算低于这个值就不再开新一波。
 pub const MIN_WAVE_BUDGET: Duration = Duration::from_millis(500);
+/// 早退宽限：某个脚本成功后，最多再等这么久让序号更小的脚本返回；
+/// 超过就立即采用当前最优成功结果，不再陪慢脚本等满单脚本超时（默认 8s）。
+pub const EARLY_RETURN_GRACE: Duration = Duration::from_millis(250);
 
 /// 取链所需的宿主能力。抽成 trait 是为了让调度逻辑能脱离 JS 引擎单测。
 pub trait LxHost: Send + Sync {
@@ -75,7 +79,7 @@ pub trait LxHost: Send + Sync {
         false
     }
 
-    /// 记一次脚本失败冷却（只对真正计入失败统计的失败调用；超时不算）。
+    /// 记一次脚本短冷却（明确失败与超时都算；超时仍不计入失败统计）。
     fn cool_script(&self, _script_id: &str, _source: &str) {}
 
     /// 直链码率门槛（kbps，`0` = 不判）。
@@ -178,7 +182,7 @@ pub async fn link_for(
     // 声明里没写 musicUrl 的脚本：不调用、不计失败统计、不进冷却，直接从池里
     // 剔除并把原因记进错误明细（用户核对「为什么没试某个脚本」时能看到）。
     let mut skipped: Vec<String> = Vec::new();
-    scripts.retain(|s| match host.source_decl(&s.id, &q.source) {
+    scripts.retain(|s| match host.source_decl(&s.id, &s.source) {
         Some(decl) if !decl.supports(LxAction::MusicUrl) => {
             skipped.push(format!(
                 "{}（{}）未声明 musicUrl，未尝试",
@@ -204,7 +208,7 @@ pub async fn link_for(
     // 的全量补位，都必须把每个脚本真正试一遍（廉价阶段失败的脚本在全量阶段要重试）。
     let cheap_mode = q.cheap && !q.top_only;
     if cheap_mode {
-        scripts.retain(|s| !host.script_cooling(&s.id, &q.source));
+        scripts.retain(|s| !host.script_cooling(&s.id, &s.source));
         if scripts.is_empty() {
             return Err(OnlineError::network(format!(
                 "{} 的自定义源脚本刚失败过，稍后再试（{} 秒内不重复尝试）",
@@ -269,7 +273,17 @@ pub async fn link_for(
         let mut resolved = vec![false; wave.len()];
         let mut lowest_pending = 0usize;
         let mut cut_by_budget = false;
+        // 早退宽限的截止时间：第一次拿到成功结果时设置，之后最多再等
+        // EARLY_RETURN_GRACE，让序号更小（优先）的 pending 脚本有机会返回。
+        let mut grace_deadline: Option<tokio::time::Instant> = None;
         loop {
+            let grace = async {
+                match grace_deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            let mut grace_hit = false;
             let next = tokio::select! {
                 biased;
                 got = futs.next() => got,
@@ -277,7 +291,15 @@ pub async fn link_for(
                     cut_by_budget = true;
                     None
                 }
+                _ = grace => {
+                    grace_hit = true;
+                    None
+                }
             };
+            if grace_hit {
+                // 宽限内没有更靠前的成功返回：采用当前最优成功，直接收口。
+                break;
+            }
             let Some((offset, script, got)) = next else {
                 if cut_by_budget {
                     let pending = resolved.iter().filter(|done| !**done).count();
@@ -302,7 +324,7 @@ pub async fn link_for(
             }
             match got {
                 Ok(link) => {
-                    host.record(&script.id, &q.source, true);
+                    host.record(&script.id, &script.source, true);
                     let meets = actual_tier(&link.ext, link.kbps as f64)
                         .map(|t| t >= want)
                         .unwrap_or(true);
@@ -314,17 +336,22 @@ pub async fn link_for(
                         best_degraded = Some(link);
                     }
                 }
-                Err((msg, count)) => {
-                    if count {
-                        host.record(&script.id, &q.source, false);
-                        host.cool_script(&script.id, &q.source);
+                Err(fail) => {
+                    if fail.count {
+                        host.record(&script.id, &script.source, false);
                     }
-                    errors.push(msg);
+                    if fail.cool {
+                        host.cool_script(&script.id, &script.source);
+                    }
+                    errors.push(fail.msg);
                 }
             }
             if let Some((bo, _)) = best.as_ref() {
                 if lowest_pending > *bo {
                     break;
+                }
+                if grace_deadline.is_none() {
+                    grace_deadline = Some(tokio::time::Instant::now() + EARLY_RETURN_GRACE);
                 }
             }
         }
@@ -404,40 +431,65 @@ fn better_link(cand: &Link, cur: Option<&Link>) -> bool {
     }
 }
 
-/// 试一个脚本。`Err((原因, 是否计入失败统计))`。
+/// 一次脚本尝试的失败信息。
+#[derive(Debug)]
+struct ScriptFailure {
+    msg: String,
+    /// 是否计入失败统计（超时/取消不计入，避免网络慢把好脚本压到队尾）。
+    count: bool,
+    /// 是否进短冷却（明确失败与超时都进；取消不进）。
+    cool: bool,
+}
+
+impl ScriptFailure {
+    fn failed(msg: String) -> Self {
+        ScriptFailure {
+            msg,
+            count: true,
+            cool: true,
+        }
+    }
+}
+
+/// 试一个脚本。
 async fn try_script(
     host: &dyn LxHost,
     script: &EnabledScript,
     q: &LinkQuery,
     timeout: Duration,
     budget: &Budget,
-) -> Result<Link, (String, bool)> {
+) -> Result<Link, ScriptFailure> {
     let label = format!("{}（{}）", script.name, script.id);
 
     // 声明里没写 musicUrl 的源：正常情况下已在 link_for 里剔出池子；这里兜底
     // 防止别处直接调用时误算成脚本失败（不计失败统计、不进冷却）。
-    if let Some(decl) = host.source_decl(&script.id, &q.source) {
+    let script_source = script.source.as_str();
+    if let Some(decl) = host.source_decl(&script.id, script_source) {
         if !decl.supports(LxAction::MusicUrl) {
-            return Err((format!("{label} 未声明 musicUrl"), false));
+            return Err(ScriptFailure {
+                msg: format!("{label} 未声明 musicUrl"),
+                count: false,
+                cool: false,
+            });
         }
     }
 
     let quality = {
         let declared = host
-            .source_decl(&script.id, &q.source)
+            .source_decl(&script.id, script_source)
             .map(|d| d.qualitys)
             .unwrap_or_default();
         pick_quality(&declared, &q.quality)
     };
 
-    let aliases = music_aliases(&q.source, &q.id);
+    let aliases = music_aliases(script_source, &q.id);
     let info = MusicInfo {
-        source: q.source.clone(),
+        source: script_source.to_string(),
         name: q.name.clone(),
         album_name: q.album.clone(),
         interval: q.duration,
         singer: join_singer(&[q.singer.clone()]),
-        id: music_id(&q.source, &[q.id.as_str()]),
+        id: music_id(script_source, &[q.id.as_str()]),
         // 各源脚本读的字段名不同（kg 读 hash、tx/wy/kw/mg 读 songmid），
         // 同一个源内 id 要摆到脚本期望的名字下，见 `music_aliases` 的说明。
         // 值只来自 search/source 层已有的 `Song.id`，这里不发新请求、不补造字段。
@@ -452,7 +504,7 @@ async fn try_script(
     let req = HostRequest {
         script: Some(script.path.clone()),
         code: None,
-        source: q.source.clone(),
+        source: script_source.to_string(),
         action: LxAction::MusicUrl.as_str().to_string(),
         quality: quality.clone(),
         // LX 协议里脚本的 musicUrl 处理器收到的是 `{ type, musicInfo }`，
@@ -470,12 +522,15 @@ async fn try_script(
 
     let resp = host.invoke(script, req, timeout).await.map_err(|e| {
         let count = !matches!(e.kind(), ErrKind::Budget | ErrKind::Cancelled);
+        // 超时（Budget）是脚本不可用信号：进短冷却，让后续廉价快试先绕开；
+        // 但仍不计入失败统计。取消不是脚本的错，不冷却。
+        let cool = matches!(e.kind(), ErrKind::Budget);
         let msg = if matches!(e.kind(), ErrKind::Budget) {
             format!("{label} {ERR_TIMEOUT}")
         } else {
             format!("{label} {}", e.message())
         };
-        (msg, count)
+        ScriptFailure { msg, count, cool }
     })?;
 
     if !resp.ok {
@@ -484,17 +539,17 @@ async fn try_script(
         } else {
             resp.stage.as_str()
         };
-        return Err((
-            format!("{label} [{stage_name}] {}", empty_hint(&resp.error)),
-            true,
-        ));
+        return Err(ScriptFailure::failed(format!(
+            "{label} [{stage_name}] {}",
+            empty_hint(&resp.error)
+        )));
     }
 
     let url = resp
         .result
         .as_ref()
         .and_then(result_url)
-        .ok_or_else(|| (format!("{label} 没有返回可用的直链"), true))?;
+        .ok_or_else(|| ScriptFailure::failed(format!("{label} 没有返回可用的直链")))?;
 
     // 带上来源（`kw`/`tx`…）：拒绝原因要能直接告诉用户是哪家给的直链，
     // 否则「码率 < 门槛」这类判据在 30 个源里无从定位（t117）。
@@ -517,7 +572,7 @@ async fn try_script(
     match host.check_playable(&url, q.duration, budget).await {
         Ok(meta) => {
             if let Some(reason) = verdict(&meta) {
-                return Err((format!("{label} {origin}{reason}"), true));
+                return Err(ScriptFailure::failed(format!("{label} {origin}{reason}")));
             }
             Ok(Link {
                 url,
@@ -533,7 +588,7 @@ async fn try_script(
             if let Some(mirrored) = mirror_url(&url) {
                 if let Ok(meta) = host.check_playable(&mirrored, q.duration, budget).await {
                     if let Some(reason) = verdict(&meta) {
-                        return Err((format!("{label} {origin}{reason}"), true));
+                        return Err(ScriptFailure::failed(format!("{label} {origin}{reason}")));
                     }
                     return Ok(Link {
                         url: mirrored,
@@ -546,7 +601,10 @@ async fn try_script(
                     });
                 }
             }
-            Err((format!("{label} {origin}{}", first.message()), true))
+            Err(ScriptFailure::failed(format!(
+                "{label} {origin}{}",
+                first.message()
+            )))
         }
     }
 }
@@ -570,6 +628,7 @@ mod tests {
             id: id.to_string(),
             name: name.to_string(),
             path: path.to_string(),
+            source: "wy".to_string(),
             rank: 1,
             rate: 0.5,
         }
@@ -587,6 +646,8 @@ mod tests {
         cooling: Mutex<Vec<String>>,
         /// 模拟超时/预算耗尽的脚本 id（invoke 直接返回 ErrKind::Budget）。
         timeouts: Mutex<Vec<String>>,
+        /// 模拟慢脚本：script_id → invoke 返回前的等待时间（可被早退取消）。
+        delays: Mutex<BTreeMap<String, Duration>>,
         /// 所有 invoke 都挂起不返回（由外层 tokio::time::timeout 判超时）。
         hang: bool,
         /// 每次 invoke 收到的 `info` 原文（验协议形状用）
@@ -607,6 +668,7 @@ mod tests {
                 invokes: Mutex::new(Vec::new()),
                 cooling: Mutex::new(Vec::new()),
                 timeouts: Mutex::new(Vec::new()),
+                delays: Mutex::new(BTreeMap::new()),
                 hang: false,
                 infos: Mutex::new(Vec::new()),
                 floor: 0.0,
@@ -634,6 +696,12 @@ mod tests {
         fn timeout(self, id: &str) -> Self {
             if let Ok(mut v) = self.timeouts.lock() {
                 v.push(id.to_string());
+            }
+            self
+        }
+        fn delay(self, id: &str, d: Duration) -> Self {
+            if let Ok(mut v) = self.delays.lock() {
+                v.insert(id.to_string(), d);
             }
             self
         }
@@ -674,6 +742,14 @@ mod tests {
                 }
                 if let Ok(mut v) = self.infos.lock() {
                     v.push(req.info.clone().unwrap_or(serde_json::Value::Null));
+                }
+                let delay = self
+                    .delays
+                    .lock()
+                    .ok()
+                    .and_then(|v| v.get(&script.id).copied());
+                if let Some(d) = delay {
+                    tokio::time::sleep(d).await;
                 }
                 if self.hang {
                     // 与真实 LxEngine 同构：挂到单脚本超时后返回 Budget 超时错误。
@@ -992,7 +1068,10 @@ mod tests {
     /// 退回「裸 MusicInfo」时脚本侧 `info.musicInfo` 会是 undefined，直链永远取不到。
     #[tokio::test]
     async fn music_url_request_uses_protocol_info_shape() {
-        let host = FakeHost::new(vec![script("s1", "甲", "/a.js")]).reply("s1", "https://a.test/1.mp3");
+        let mut kg_script = script("s1", "甲", "/a.js");
+        kg_script.source = "kg".to_string();
+        let host =
+            FakeHost::new(vec![kg_script]).reply("s1", "https://a.test/1.mp3");
         let cfg = LxConfig::default();
         let budget = Budget::new(Duration::from_secs(10));
 
@@ -1018,6 +1097,9 @@ mod tests {
         );
 
         // kw：源内 id 是 rid，脚本读 musicInfo.songmid
+        let mut kw_script = script("s1", "甲", "/a.js");
+        kw_script.source = "kw".to_string();
+        let host = FakeHost::new(vec![kw_script]).reply("s1", "https://a.test/1.mp3");
         let kw = LinkQuery::new("kw", "228908", "晴天", "周杰伦");
         link_for(&host, &cfg, &kw, &budget).await.unwrap();
         let infos = host.infos();
@@ -1130,7 +1212,7 @@ mod tests {
 
     /// 真实超时场景：56 个脚本每个都挂到单脚本超时（1.5s 下限）才失败，
     /// 两波 32+24 共约 3s，4s 预算内必须把第二波 24 个也真正 invoke 完，
-    /// 且超时不计失败统计、不进冷却。
+    /// 且超时不计失败统计（但进短冷却，供后续廉价阶段跳过）。
     #[tokio::test]
     async fn all_56_scripts_survive_real_timeouts_across_two_waves() {
         let scripts: Vec<EnabledScript> = (0..56)
@@ -1159,7 +1241,11 @@ mod tests {
             "第二波最后一个脚本 s55 必须被尝试：{invokes:?}"
         );
         assert!(host.records().is_empty(), "超时不记失败统计：{:?}", host.records());
-        assert!(host.cooling.lock().unwrap().is_empty(), "超时不进冷却");
+        assert_eq!(
+            host.cooling.lock().unwrap().len(),
+            56,
+            "超时脚本应全部进短冷却（全量阶段仍已重试完所有脚本）"
+        );
         let msg = err.message();
         assert!(!msg.contains("未尝试"), "预算足够时不该有未尝试：{msg}");
         assert!(msg.contains("超时"), "{msg}");
@@ -1186,9 +1272,9 @@ mod tests {
         assert!(host.invokes().is_empty());
     }
 
-    /// 超时/预算类失败不计入失败统计、不进冷却；脚本明确报错才冷却。
+    /// 超时不计入失败统计，但进短冷却；脚本明确报错既计统计也冷却。
     #[tokio::test]
-    async fn timeout_failure_does_not_cool_or_record_failure() {
+    async fn timeout_cools_but_does_not_record_failure_statistics() {
         let host = FakeHost::new(vec![script("s1", "甲", "/a.js"), script("s2", "乙", "/b.js")])
             .timeout("s1")
             .reply("s2", "https://a.test/2.flac");
@@ -1196,7 +1282,7 @@ mod tests {
         let budget = Budget::new(Duration::from_secs(10));
         let link = link_for(&host, &cfg, &q(), &budget).await.unwrap();
         assert_eq!(link.script_id, "s2");
-        assert!(!host.script_cooling("s1", "wy"), "超时不该让脚本进冷却");
+        assert!(host.script_cooling("s1", "wy"), "超时应让脚本进短冷却");
         assert!(
             !host.records().contains(&("s1".to_string(), false)),
             "超时不该记失败统计：{:?}",
@@ -1258,5 +1344,107 @@ mod tests {
             elapsed >= Duration::from_millis(700) && elapsed < Duration::from_millis(1300),
             "应在 800ms 预算附近收口，而不是等满单脚本超时：{elapsed:?}"
         );
+    }
+
+    /// 超时脚本进短冷却：后续廉价快试跳过它；全量阶段仍会重新尝试它（不丢脚本）。
+    #[tokio::test]
+    async fn timeout_script_is_cooled_cheap_skips_but_full_retries() {
+        let host = FakeHost::new(vec![script("s1", "甲", "/a.js"), script("s2", "乙", "/b.js")])
+            .timeout("s1")
+            .reply("s2", "https://a.test/2.flac");
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(10));
+        let first = link_for(&host, &cfg, &q().cheap(), &budget)
+            .await
+            .expect("s2 应接管");
+        assert_eq!(first.script_id, "s2");
+        assert!(host.script_cooling("s1", "wy"), "超时脚本应进短冷却");
+        assert!(
+            !host.records().contains(&("s1".to_string(), false)),
+            "超时不记失败统计：{:?}",
+            host.records()
+        );
+        assert_eq!(
+            host.invokes().iter().filter(|i| i.starts_with("s1:")).count(),
+            1
+        );
+
+        // 换一首的廉价快试：冷却中的 s1 被跳过，只调用 s2。
+        let q2 = LinkQuery::new("wy", "456", "另一首", "某人").with_duration(200);
+        let budget = Budget::new(Duration::from_secs(10));
+        link_for(&host, &cfg, &q2.clone().cheap(), &budget).await.unwrap();
+        assert_eq!(
+            host.invokes().iter().filter(|i| i.starts_with("s1:")).count(),
+            1,
+            "冷却中的超时脚本不该在廉价阶段被重打：{:?}",
+            host.invokes()
+        );
+
+        // 全量阶段：冷却不挡路，s1 必须重新尝试。
+        let budget = Budget::new(Duration::from_secs(10));
+        link_for(&host, &cfg, &q2, &budget).await.unwrap();
+        assert_eq!(
+            host.invokes().iter().filter(|i| i.starts_with("s1:")).count(),
+            2,
+            "全量阶段必须重试冷却中的脚本：{:?}",
+            host.invokes()
+        );
+    }
+
+    /// 早退：序号 1 的脚本成功、序号 0 的脚本很慢时，只等 EARLY_RETURN_GRACE
+    /// 就采用成功结果，不陪慢脚本等满单脚本超时。
+    #[tokio::test]
+    async fn early_exit_returns_best_success_without_waiting_slow_lower_script() {
+        assert!(EARLY_RETURN_GRACE >= Duration::from_millis(150));
+        assert!(EARLY_RETURN_GRACE <= Duration::from_millis(300));
+        let host = FakeHost::new(vec![script("s0", "甲", "/a.js"), script("s1", "乙", "/b.js")])
+            .delay("s0", Duration::from_secs(5))
+            .reply("s0", "https://a.test/0.flac")
+            .reply("s1", "https://a.test/1.flac");
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(10));
+        let started = std::time::Instant::now();
+        let link = link_for(&host, &cfg, &q(), &budget).await.unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(link.script_id, "s1", "应采用已成功的 s1");
+        assert_eq!(link.url, "https://a.test/1.flac");
+        assert!(
+            elapsed >= EARLY_RETURN_GRACE - Duration::from_millis(30),
+            "至少应等一个短宽限：{elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "不该等慢脚本满 5s/8s：{elapsed:?}"
+        );
+    }
+
+    /// 宽限内序号更小的脚本返回成功：仍按「序号小的优先」采用它。
+    #[tokio::test]
+    async fn earlier_script_returning_within_grace_still_wins() {
+        let host = FakeHost::new(vec![script("s0", "甲", "/a.js"), script("s1", "乙", "/b.js")])
+            .delay("s0", Duration::from_millis(20))
+            .reply("s0", "https://a.test/0.flac")
+            .reply("s1", "https://a.test/1.flac");
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(10));
+        let link = link_for(&host, &cfg, &q(), &budget).await.unwrap();
+        assert_eq!(link.script_id, "s0", "宽限内更靠前的成功结果应胜出");
+        assert_eq!(link.url, "https://a.test/0.flac");
+    }
+
+    /// 已成功的 s1 不会被随后返回的 s0 慢失败覆盖。
+    #[tokio::test]
+    async fn slow_failure_after_success_does_not_overwrite_result() {
+        let host = FakeHost::new(vec![script("s0", "甲", "/a.js"), script("s1", "乙", "/b.js")])
+            .delay("s0", Duration::from_millis(60))
+            .fail("s0", "request", "接口 403")
+            .reply("s1", "https://a.test/1.flac");
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(10));
+        let link = link_for(&host, &cfg, &q(), &budget).await.unwrap();
+        assert_eq!(link.script_id, "s1");
+        assert_eq!(link.url, "https://a.test/1.flac");
+        assert!(host.records().contains(&("s0".to_string(), false)));
+        assert!(host.records().contains(&("s1".to_string(), true)));
     }
 }

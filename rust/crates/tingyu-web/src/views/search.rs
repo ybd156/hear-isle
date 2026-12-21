@@ -31,9 +31,14 @@ pub fn SearchPage(#[prop(into, default = String::new())] q: String) -> impl Into
     let tracks = RwSignal::new(Vec::new());
     let hist = RwSignal::new(crate::search_hist::list());
 
+    // 请求代次：只采纳最新一次搜索的结果。连续输入 / 提交新词时，先发出的慢请求
+    // 回来不能把新结果盖回旧词（也不能在清空搜索后把旧结果重新标成 done）。
+    let req_gen = RwSignal::new(0u64);
     Effect::new(move |_| {
         let _ = s.reload.get();
         let term = kw.get();
+        let my = req_gen.get_untracked().wrapping_add(1);
+        req_gen.set(my);
         if term.trim().is_empty() {
             err.set(String::new());
             loading.set(false);
@@ -44,7 +49,11 @@ pub fn SearchPage(#[prop(into, default = String::new())] q: String) -> impl Into
         err.set(String::new());
         loading.set(true);
         spawn_local(async move {
-            match crate::api::search(&crate::search_hist::norm(&term)).await {
+            let r = crate::api::search(&crate::search_hist::norm(&term)).await;
+            if req_gen.get_untracked() != my {
+                return;
+            }
+            match r {
                 Ok(v) => {
                     tracks.set(v.tracks.clone());
                     res.set(v);

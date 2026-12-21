@@ -525,6 +525,9 @@
     min-width: 0;
     overflow-y: auto;
     overflow-x: hidden;
+    /* 第 4 批反馈：加载骨架换成真实内容时页面高度会变，滚动条出现/消失会让内容区
+       宽度跳一下。永久预留滚动条槽位（无滚动条时不占宽、有滚动条时也不挤压内容）。 */
+    scrollbar-gutter: stable;
     padding: 20px 28px calc(var(--player-h) + var(--player-inset) + 24px);
     background: var(--surface);
     color: var(--content);
@@ -3475,4 +3478,208 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
     width: 100%;
     height: 100%;
     object-fit: cover;
+}
+
+/* ==========================================================================
+   「发现更新」弹窗（t13）：版本号 + 日期分组 + 当天修改条数 + 逐条改动
+   ========================================================================== */
+
+.wb-update-modal .wb-update-card {
+    max-width: 560px;
+    max-height: min(84vh, 760px);
+}
+
+.wb-update-head b {
+    font-size: 15px;
+    font-weight: 650;
+}
+
+.wb-update-body {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 14px 16px;
+}
+
+.wb-update-loading {
+    padding: 18px 0;
+    text-align: center;
+    color: var(--content-secondary);
+    font-size: 13px;
+}
+
+.wb-update-hero {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    min-width: 0;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--accent-soft);
+}
+
+.wb-update-ver {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+}
+
+.wb-update-ver-tag {
+    flex: none;
+    font-size: 12px;
+    color: var(--content-secondary);
+}
+
+.wb-update-ver-num {
+    min-width: 0;
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    line-height: 1.2;
+    color: var(--accent);
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+}
+
+.wb-update-repo {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+    font-size: 12px;
+    color: var(--accent);
+    text-decoration: none;
+    white-space: nowrap;
+}
+
+.wb-update-repo:hover {
+    text-decoration: underline;
+}
+
+.wb-update-repo .ico {
+    width: 14px;
+    height: 14px;
+}
+
+.wb-update-list {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+}
+
+.wb-update-day {
+    min-width: 0;
+}
+
+.wb-update-day-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--line);
+}
+
+.wb-update-date {
+    font-size: 13px;
+    font-weight: 650;
+    color: var(--content);
+    font-variant-numeric: tabular-nums;
+}
+
+.wb-update-count {
+    flex: none;
+    padding: 1px 8px;
+    border-radius: var(--r-pill);
+    background: var(--surface-sunken);
+    color: var(--content-secondary);
+    font-size: 12px;
+    white-space: nowrap;
+}
+
+.wb-update-changes {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin: 8px 0 0;
+    padding-left: 1.15em;
+    font-size: 13px;
+    line-height: 1.55;
+    color: var(--content);
+}
+
+.wb-update-changes li {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+
+.wb-update-changes li::marker {
+    color: var(--accent);
+}
+
+.wb-update-empty {
+    margin: 4px 0;
+}
+
+.wb-update-foot {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 8px;
+}
+
+.wb-update-foot .wb-update-ok {
+    margin-left: auto;
+}
+
+/* 关于页版本行里的「查看更新记录」入口 */
+.ty-shell .ty-btn.wb-update-open-btn {
+    flex: none;
+    margin-left: auto;
+    color: var(--accent);
+}
+
+.ty-shell .ty-btn.wb-update-open-btn:hover {
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+
+@media (max-width: 520px) {
+    .wb-update-modal {
+        padding: 10px;
+    }
+
+    .wb-update-modal .wb-update-card {
+        max-width: 100%;
+        max-height: min(86vh, 760px);
+    }
+
+    .wb-update-body {
+        padding: 12px;
+    }
+
+    .wb-update-hero {
+        padding: 8px 10px;
+    }
+
+    .wb-update-ver-num {
+        font-size: 19px;
+    }
+
+    .wb-update-foot .btn,
+    .wb-update-foot .ty-btn {
+        flex: 1 1 auto;
+    }
+
+    .wb-update-foot .wb-update-ok {
+        margin-left: 0;
+    }
 }

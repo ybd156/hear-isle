@@ -1,0 +1,358 @@
+/* wb-tables.css —— 共享紧凑表格体系（.wb-h-table / .wb-h-table-cont / .wb-h-table-stat / .wb-dl-table）。
+ *
+ * 从 wb-home.css 抽出来的共享样式：首页「继续听 / 最近播放 / 最常听 / 收藏」、最近播放页
+ * （components/compact_table.rs）、下载记录表（views/downloads.rs）都用这一套表壳、列轨道、
+ * 行交互、28px 封面与格式/码率/来源 chip；页面不再各写一份。
+ *
+ * 加载顺序：workbench.css 之后、wb-home.css / wb-library.css 之前（见 index.html）。
+ * 选择器统一 .ty-shell 作用域 + .wb-h-table 前缀，优先级高于 ios.css 的 .tracks 网格默认值。
+ *
+ * 目录：
+ *   1. 表壳 / 列轨道 / 行高 / 行交互 / 曲名格 / chip / 次要列
+ *   2. 窄屏（≤640px）列收起
+ *   3. 下载记录表（8 列 + 响应式收起）
+ */
+
+/* ==========================================================================
+   1. 紧凑表格（复用 .tracks，仅收列宽 / 行交互 / 封面尺寸）
+   ========================================================================== */
+
+.ty-shell .wb-h-wrap {
+    max-height: none;
+    overflow: hidden;
+}
+
+.ty-shell .wb-h-table {
+    table-layout: fixed;
+}
+
+/* ios.css 把 .tracks 行改成 display:grid（默认 5 列轨道），colgroup 在 grid 行上无效。
+   紧凑表只有 4 列（下载表 8 列），必须用更高优先级的选择器给行指定各自轨道，否则首列
+   会落进 52px 的默认列，歌名只剩 4 个字。 */
+.ty-shell .wb-h-table.wb-h-table-stat thead tr,
+.ty-shell .wb-h-table.wb-h-table-stat tbody tr {
+    grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) minmax(0, 1.1fr) 64px;
+}
+
+.ty-shell .wb-h-table.wb-h-table-cont thead tr,
+.ty-shell .wb-h-table.wb-h-table-cont tbody tr {
+    grid-template-columns: minmax(0, 2.2fr) minmax(0, 1.1fr) minmax(0, 1.3fr) 56px;
+}
+
+/* 继续听 / 统计表行：曲名 + 副信息（格式 / 码率 / 来源）两行，统一 44px 行高，
+   28px 封面垂直居中；统计表没有副信息的行也保持同高，切换标签时表格不跳。 */
+.ty-shell .wb-h-table.wb-h-table-cont tbody tr,
+.ty-shell .wb-h-table.wb-h-table-stat tbody tr {
+    height: 44px;
+}
+
+/* 小封面 28px（基础 .row-cover 为 24px，紧凑表行高允许放到 28px） */
+.ty-shell .wb-h-table .row-cover {
+    flex: 0 0 28px;
+    width: 28px;
+    height: 28px;
+    border-radius: 3px;
+}
+
+.ty-shell .wb-h-table tbody tr.wb-h-row {
+    cursor: pointer;
+}
+
+.ty-shell .wb-h-table tbody tr.wb-h-row:focus-visible {
+    outline: 2px solid var(--accent-ring);
+    outline-offset: -2px;
+}
+
+.ty-shell .wb-h-table tbody tr.wb-h-row:hover .wb-h-c-title .tt-txt,
+.ty-shell .wb-h-table tbody tr.wb-h-row:hover .wb-h-c-title .tt-name {
+    color: var(--accent);
+}
+
+/* 标题列：封面 + 曲名（单行省略）+ 可选副信息行（格式 / 码率 / 来源标签） */
+.ty-shell .wb-h-table .wb-h-c-title .tt {
+    gap: 8px;
+}
+
+.ty-shell .wb-h-table .wb-h-c-title .tt-txt {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--content);
+    font-weight: 500;
+    white-space: normal;
+}
+
+.ty-shell .wb-h-table .wb-h-c-title .tt-name {
+    display: block;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--content);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.35;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* 副信息行：小号标签 chip，单行不换行，放不下就裁掉末尾，绝不撑破列宽 */
+.ty-shell .wb-h-table .wb-h-meta {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    overflow: hidden;
+    line-height: 1;
+    white-space: nowrap;
+}
+
+.ty-shell .wb-h-table .wb-h-chip {
+    display: inline-flex;
+    align-items: center;
+    flex: 0 0 auto;
+    height: 16px;
+    padding: 0 5px;
+    border: 1px solid var(--line);
+    border-radius: 3px;
+    background: var(--surface-sunken);
+    color: var(--content-secondary);
+    font-family: var(--font-ui);
+    font-size: 10.5px;
+    font-weight: 500;
+    line-height: 1;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+}
+
+.ty-shell .wb-h-table .wb-h-chip.fmt {
+    font-family: var(--font-num);
+    letter-spacing: 0.04em;
+}
+
+.ty-shell .wb-h-table .wb-h-chip.src {
+    border-color: transparent;
+    background: var(--accent-wash);
+    color: var(--accent);
+}
+
+.ty-shell .wb-h-table td.wb-h-c-artist,
+.ty-shell .wb-h-table td.wb-h-c-album {
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* 次数列：等宽数字右对齐（font-num 已由 .tracks td.num 提供，这里补字重/颜色） */
+.ty-shell .wb-h-table td.wb-h-c-plays,
+.ty-shell .wb-h-table td.wb-h-c-dur {
+    color: var(--content-secondary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.ty-shell .wb-h-table td.wb-h-c-plays {
+    color: var(--content);
+    font-weight: 500;
+}
+
+/* ==========================================================================
+   2. 窄屏（≤640px）：收起「专辑」列（曲名 + 歌手/时长 + 末列）
+   ========================================================================== */
+
+@media (max-width: 640px) {
+    .ty-shell .wb-h-table.wb-h-table-stat thead tr,
+    .ty-shell .wb-h-table.wb-h-table-stat tbody tr {
+        grid-template-columns: minmax(0, 1fr) minmax(0, 32%) 64px;
+    }
+
+    .ty-shell .wb-h-table-stat .wb-h-c-album {
+        display: none;
+    }
+
+    .ty-shell .wb-h-table.wb-h-table-cont thead tr,
+    .ty-shell .wb-h-table.wb-h-table-cont tbody tr {
+        grid-template-columns: minmax(0, 1fr) minmax(0, 32%) 48px;
+    }
+
+    .ty-shell .wb-h-table-cont .wb-h-c-album {
+        display: none;
+    }
+}
+
+/* ==========================================================================
+   3. 下载记录表（反馈第 11 项：复用紧凑 .tracks + .wb-h-table 表格体系）
+   8 列：歌曲 / 歌手 / 专辑 / 来源平台 / 大小 / 时间 / 状态 / 操作
+   ========================================================================== */
+
+.ty-shell .wb-dl-wrap {
+    max-height: min(62vh, 620px);
+}
+
+.ty-shell .wb-h-table.wb-dl-table thead tr,
+.ty-shell .wb-h-table.wb-dl-table tbody tr {
+    grid-template-columns:
+        minmax(0, 2.4fr) minmax(0, 1fr) minmax(0, 1.2fr)
+        88px 76px 132px 64px 88px;
+}
+
+.ty-shell .wb-h-table.wb-dl-table tbody tr {
+    height: 46px;
+}
+
+.ty-shell .wb-h-table.wb-dl-table tbody td {
+    line-height: 1.4;
+}
+
+/* 歌名列：28px 封面 + 曲名 + 副信息（格式 chip / 来源 chip / 失败原因） */
+.ty-shell .wb-h-table.wb-dl-table .wb-dl-c-title .row-cover.wb-dl-cover {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--content-secondary);
+}
+
+.ty-shell .wb-h-table.wb-dl-table .wb-dl-c-title .row-cover.wb-dl-cover .ico {
+    width: 15px;
+    height: 15px;
+}
+
+.ty-shell .wb-h-table.wb-dl-table td.wb-dl-c-artist,
+.ty-shell .wb-h-table.wb-dl-table td.wb-dl-c-album {
+    color: var(--content-secondary);
+}
+
+.ty-shell .wb-h-table.wb-dl-table td.wb-dl-c-time {
+    font-family: var(--font-num);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: var(--content-secondary);
+}
+
+/* 来源平台列：chip 放不下就省略，不撑破 88px 轨道 */
+.ty-shell .wb-h-table.wb-dl-table td.wb-dl-c-src .wb-h-chip {
+    display: inline-block;
+    max-width: 100%;
+    overflow: hidden;
+    line-height: 16px;
+    text-overflow: ellipsis;
+    vertical-align: middle;
+}
+
+/* 窄屏时在歌名下方补一个来源 chip（来源列收起后不丢信息） */
+.ty-shell .wb-h-table.wb-dl-table .wb-dl-meta-src {
+    display: none;
+}
+
+/* 失败原因：跟在 chip 后面，单行省略 */
+.ty-shell .wb-h-table.wb-dl-table .wb-dl-err {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--danger-ink, #A8321F);
+    font-size: 11px;
+    line-height: 16px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* 状态列：完成 / 失败 chip */
+.ty-shell .wb-h-table.wb-dl-table td.wb-dl-c-state .tag {
+    height: 20px;
+    padding: 0 7px;
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+}
+
+/* 操作列：重试 / 复制路径 / 删除（沿用 .tracks td.act 的基础规则） */
+.ty-shell .wb-h-table.wb-dl-table td.wb-dl-c-acts {
+    padding-right: 8px;
+}
+
+.ty-shell .wb-h-table.wb-dl-table td.wb-dl-c-acts .icon-btn .ico {
+    width: 15px;
+    height: 15px;
+}
+
+.ty-shell .wb-dl-foot {
+    display: flex;
+    justify-content: center;
+    margin-top: 10px;
+}
+
+.ty-shell .wb-dl-foot.hidden {
+    display: none;
+}
+
+/* 首屏骨架：沿用 .sk-list / .sk，只是加高贴合 46px 行高 */
+.ty-shell .wb-dl-sk-list {
+    gap: 6px;
+}
+
+.ty-shell .wb-dl-sk {
+    height: 40px;
+    border-radius: var(--r-sm);
+}
+
+.ty-shell .wb-dl-empty {
+    margin-top: 4px;
+}
+
+/* ≤1500px：收起「专辑」列（7 列） */
+@media (max-width: 1500px) {
+    .ty-shell .wb-h-table.wb-dl-table thead tr,
+    .ty-shell .wb-h-table.wb-dl-table tbody tr {
+        grid-template-columns:
+            minmax(0, 2.4fr) minmax(0, 1fr)
+            88px 76px 132px 64px 88px;
+    }
+
+    .ty-shell .wb-h-table.wb-dl-table .wb-dl-c-album {
+        display: none;
+    }
+}
+
+/* ≤1360px：再收起「来源平台」列，来源 chip 移到歌名下方（6 列） */
+@media (max-width: 1360px) {
+    .ty-shell .wb-h-table.wb-dl-table thead tr,
+    .ty-shell .wb-h-table.wb-dl-table tbody tr {
+        grid-template-columns:
+            minmax(0, 2.4fr) minmax(0, 1fr)
+            76px 132px 64px 88px;
+    }
+
+    .ty-shell .wb-h-table.wb-dl-table .wb-dl-c-src {
+        display: none;
+    }
+
+    .ty-shell .wb-h-table.wb-dl-table .wb-dl-meta-src {
+        display: inline-flex;
+    }
+}
+
+/* ≤900px：收起「歌手」「大小」（4 列） */
+@media (max-width: 900px) {
+    .ty-shell .wb-h-table.wb-dl-table thead tr,
+    .ty-shell .wb-h-table.wb-dl-table tbody tr {
+        grid-template-columns: minmax(0, 1fr) 120px 56px 76px;
+    }
+
+    .ty-shell .wb-h-table.wb-dl-table .wb-dl-c-artist,
+    .ty-shell .wb-h-table.wb-dl-table .wb-dl-c-size {
+        display: none;
+    }
+}
+
+/* ≤640px：再收起「时间」（3 列） */
+@media (max-width: 640px) {
+    .ty-shell .wb-h-table.wb-dl-table thead tr,
+    .ty-shell .wb-h-table.wb-dl-table tbody tr {
+        grid-template-columns: minmax(0, 1fr) 56px 76px;
+    }
+
+    .ty-shell .wb-h-table.wb-dl-table .wb-dl-c-time {
+        display: none;
+    }
+}

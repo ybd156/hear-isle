@@ -436,6 +436,14 @@ impl Store {
             self.pl_pick_online.set(None);
             return true;
         }
+        // 「发现更新」弹窗：开着时 Esc 先关它
+        if crate::components::update_modal::close_if_open() {
+            return true;
+        }
+        // 音效面板是浮层：开着时 Esc 先关它
+        if crate::audio_fx::close_panel_if_open() {
+            return true;
+        }
         if matches!(self.route.get_untracked(), Route::Now)
             && self.now_side_open.get_untracked()
         {

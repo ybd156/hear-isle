@@ -2616,11 +2616,11 @@ dependencies = [
 
 [[package]]
 name = "tingyu-cli"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "tingyu-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "flate2",
@@ -2643,7 +2643,7 @@ dependencies = [
 
 [[package]]
 name = "tingyu-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2674,7 +2674,7 @@ dependencies = [
 
 [[package]]
 name = "tingyu-sources"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "rand 0.8.8",
@@ -2687,7 +2687,7 @@ dependencies = [
 
 [[package]]
 name = "tingyu-web"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "console_error_panic_hook",
  "gloo-net",

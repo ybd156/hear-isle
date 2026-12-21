@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::online::error::OnlineResult;
 
 use crate::online::lx::store::{now_secs, LxStore, ScriptEntry};
-use crate::online::lx::types::SOURCE_KEYS;
+use crate::online::lx::types::{canonical_source, SOURCE_KEYS};
 
 /// 采样少于此数不做结论（避免新脚本被一次失败打死）。
 pub const MIN_SAMPLES: i64 = 5;
@@ -164,11 +164,11 @@ pub fn script_health(entry: &ScriptEntry, now: i64) -> ScriptHealth {
     let mut enabled_count = 0i32;
     let mut dead_count = 0i32;
 
-    // 固定遍历 5 个源 key，报告顺序稳定（前端不用排序）
-    for key in SOURCE_KEYS {
-        let st = entry.stat_of(key);
-        let enabled = entry.is_enabled(key);
-        let dead = enabled && entry.dead_recent(key, now);
+    // 内置 5 源 + 汽水音乐 + 脚本声明的额外源；同平台别名优先用脚本实际声明的 key。
+    for key in health_keys(entry) {
+        let st = entry.stat_of(&key);
+        let enabled = entry.is_enabled(&key);
+        let dead = enabled && entry.dead_recent(&key, now);
         let status = classify(st.ok, st.fail, dead);
         if enabled {
             enabled_count += 1;
@@ -179,14 +179,14 @@ pub fn script_health(entry: &ScriptEntry, now: i64) -> ScriptHealth {
         ok += st.ok;
         fail += st.fail;
         pairs.push(PairHealth {
-            source: key.to_string(),
+            source: key.clone(),
             ok: st.ok,
             fail: st.fail,
             total: st.total(),
             rate: st.rate(),
             at: st.at,
             enabled,
-            rank: entry.rank_of(key),
+            rank: entry.rank_of(&key),
             dead,
             status,
         });
@@ -216,6 +216,50 @@ pub fn script_health(entry: &ScriptEntry, now: i64) -> ScriptHealth {
         status,
         pairs,
     }
+}
+
+/// 健康报告里的源 key 顺序：内置 5 源 + 汽水音乐 + 额外源。
+///
+/// 脚本声明了别名（如 `qishui`）时用脚本实际声明的 key 替换同平台的内置占位，
+/// 这样统计/开关读到的就是真实存储 key；脚本没声明的额外开关也照样纳入。
+fn health_keys(entry: &ScriptEntry) -> Vec<String> {
+    let mut keys: Vec<String> = SOURCE_KEYS.iter().map(|k| k.to_string()).collect();
+    keys.push("qs".to_string());
+    let mut replaced: Vec<usize> = Vec::new();
+    for raw in entry.sources.keys() {
+        let canonical = canonical_source(raw);
+        if canonical.is_empty() {
+            continue;
+        }
+        if let Some(pos) = keys.iter().position(|k| canonical_source(k) == canonical) {
+            if keys[pos] == canonical && raw != &keys[pos] && !replaced.contains(&pos) {
+                keys[pos] = raw.clone();
+                replaced.push(pos);
+            } else if !keys.contains(raw) {
+                keys.push(raw.clone());
+            }
+        } else if !keys.contains(raw) {
+            keys.push(raw.clone());
+        }
+    }
+    for raw in entry
+        .enabled
+        .keys()
+        .chain(entry.stats.keys())
+        .chain(entry.rank.keys())
+    {
+        let canonical = canonical_source(raw);
+        if canonical.is_empty() {
+            continue;
+        }
+        if !keys
+            .iter()
+            .any(|k| k == raw || canonical_source(k) == canonical)
+        {
+            keys.push(raw.clone());
+        }
+    }
+    keys
 }
 
 /// 整库报告。
@@ -368,12 +412,34 @@ mod tests {
     }
 
     #[test]
+    fn extra_source_and_alias_use_declared_key() {
+        let now = 100_000;
+        let mut e = entry("a", "甲");
+        e.sources.insert("bilibili".into(), Default::default());
+        e.sources.insert("qishui".into(), Default::default());
+        let e = with_stat(e, "qishui", 5, 0, now - 10);
+        let h = script_health(&e, now);
+        let qs = h.pairs.iter().find(|p| p.source == "qishui").expect("qishui 声明 key");
+        assert!(qs.enabled);
+        assert_eq!(qs.ok, 5);
+        assert!(h.pairs.iter().all(|p| p.source != "qs"), "别名占位被声明 key 替换");
+        let bili = h.pairs.iter().find(|p| p.source == "bilibili").expect("额外源要进健康报告");
+        assert!(!bili.enabled);
+        assert_eq!(h.pairs.len(), SOURCE_KEYS.len() + 1 + 1, "5 内置 + 汽水 + bilibili");
+        assert_eq!(h.enabled_count, 1);
+    }
+
+    #[test]
     fn idle_when_no_samples() {
         let e = entry("a", "甲");
         let h = script_health(&e, 1000);
         assert_eq!(h.status, HealthStatus::Idle);
         assert_eq!(h.enabled_count, 0);
-        assert_eq!(h.pairs.len(), SOURCE_KEYS.len(), "5 个源都要出现");
+        assert_eq!(
+            h.pairs.len(),
+            SOURCE_KEYS.len() + 1,
+            "5 个内置源 + 汽水音乐都要出现"
+        );
         assert!(h.pairs.iter().all(|p| p.status == HealthStatus::Idle));
     }
 

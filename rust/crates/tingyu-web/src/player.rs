@@ -112,6 +112,48 @@ fn same(a: &HtmlAudioElement, b: &HtmlAudioElement) -> bool {
     js_sys::Object::is(&ja, &jb)
 }
 
+/// 重建主 `<audio>` 元素：音效链检测到无输出（疑似被浏览器判定为跨域静音）并回退直通时用。
+/// 旧元素已被 `createMediaElementSource` 永久接入音频图、无法脱离图恢复出声；换一个全新元素
+/// 并把播放状态（当前曲目、进度、播放中）接过去，才能恢复有声。
+pub fn rebuild_audio_element() {
+    let Some(s) = crate::state::try_store() else { return };
+    let Some(old) = audio() else { return };
+    let src = old.current_src();
+    if src.trim().is_empty() {
+        return;
+    }
+    let t = old.current_time();
+    let was_playing = !old.paused();
+    let vol = old.volume();
+    let rate = old.playback_rate();
+    let _ = old.pause();
+    let Ok(el) = crate::util::doc().create_element("audio") else { return };
+    let Ok(new_el) = el.dyn_into::<HtmlAudioElement>() else { return };
+    let _ = new_el.set_attribute("id", AUDIO_ID);
+    let _ = new_el.set_attribute("preload", "metadata");
+    let _ = new_el.set_attribute("playsinline", "");
+    new_el.set_volume(vol);
+    let _ = new_el.set_playback_rate(rate);
+    if let Some(track) = s.current() {
+        if t.is_finite() && t > 0.5 {
+            RESTORE_SEEK.with(|c| *c.borrow_mut() = Some((track.id.clone(), t)));
+        }
+    }
+    AUDIO.with(|c| *c.borrow_mut() = Some(new_el.clone()));
+    if let Some(parent) = old.parent_node() {
+        let _ = parent.replace_child(&new_el, &old);
+    } else if let Some(body) = crate::util::doc().body() {
+        let _ = body.append_child(&new_el);
+    }
+    crate::audio_fx::forget_element(&old);
+    bind_events(&new_el, s);
+    new_el.set_src(&src);
+    let _ = new_el.load();
+    if was_playing {
+        let _ = new_el.play();
+    }
+}
+
 /// 事件处理器只认「当前出声」的那个元素：另一个在预取/静置时也会发事件，
 /// 不加这道闸门就会出现「备用元素的 timeupdate 把进度改回 0」这类串台。
 fn is_active(a: &HtmlAudioElement) -> bool {
@@ -220,6 +262,7 @@ fn aux_audio(s: Store) -> Option<HtmlAudioElement> {
             }
             a.set_volume(if s.muted.get_untracked() { 0.0 } else { s.volume.get_untracked() });
             bind_events(&a, s);
+            crate::audio_fx::attach_element(&a);
             *c.borrow_mut() = Some(a);
         }
         c.borrow().clone()
@@ -251,6 +294,8 @@ pub fn init(s: Store) {
     }
     // 空间有限：Media Session 动作绑定
     bind_media_actions(s);
+    // 音效：上次开着的话懒建 Web Audio 引擎并接上当前 <audio>（默认关闭 = 完全不碰音频管线）
+    crate::audio_fx::init_from_prefs();
 }
 
 /// 给一个 `<audio>` 挂全套播放事件。主元素与预取元素挂同一套，
@@ -567,6 +612,7 @@ fn swap_to_prefetched(s: Store, aux: HtmlAudioElement, ni: i32) {
         let _ = aux.load();
         dbg_count("pf_fallback");
     }
+    crate::audio_fx::on_track_loaded(&aux.current_src());
     let _ = aux.play();
     s.playing.set(true);
     s.end_loading();
@@ -589,6 +635,7 @@ fn swap_to_prefetched(s: Store, aux: HtmlAudioElement, ni: i32) {
         leptos::task::spawn_local(async move {
             gloo_timers::future::TimeoutFuture::new(400).await;
             if aux2.paused() {
+                crate::audio_fx::resume_if_enabled();
                 let _ = aux2.play();
             }
         });
@@ -937,6 +984,7 @@ pub fn restore_current(s: Store, pos: f64) {
         a.set_src(&play_src(&t));
         let _ = a.load();
         let _ = a.pause();
+    crate::audio_fx::on_track_loaded(&play_src(&t));
     s.playing.set(false);
     s.end_loading();
     s.dur.set(t.duration as f64);
@@ -1012,6 +1060,7 @@ pub fn load_current(s: Store) {
     let _ = a.pause();
     a.set_src(&play_src(&t));
     let _ = a.load();
+    crate::audio_fx::on_track_loaded(&play_src(&t));
     s.pos.set(0.0);
     s.dur.set(t.duration as f64);
     let want_id = t.id.clone();
@@ -1096,6 +1145,7 @@ pub fn toggle(s: Store) {
             if a.ready_state() < 3 {
                 s.begin_loading();
             }
+            crate::audio_fx::resume_if_enabled();
             let _ = a.play();
         }
     } else {
@@ -1241,6 +1291,7 @@ pub fn advance(s: Store, auto: bool) {
     if auto && s.mode.get_untracked() == PlayMode::One {
         seek(s, 0.0);
         if let Some(a) = audio() {
+            crate::audio_fx::resume_if_enabled();
             let _ = a.play();
         }
         return;

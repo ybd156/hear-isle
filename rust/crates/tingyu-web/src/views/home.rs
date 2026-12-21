@@ -3,7 +3,8 @@
 //! 布局自上而下：页头「资料库」+ 操作（全部曲目 / 随机漫游）→ 紧凑统计条
 //! （曲目 / 专辑 / 艺术家）→「听歌记录」卡片（最近播放 / 最常听 标签切换，
 //! 单表、无内部滚动条）→「继续听」卡片 → 按 `prefs::home_cards_shown()` 顺序与显隐
-//! 渲染的「漫游 / 收藏 / 最近添加」卡片 → 折叠的系统状态面板（仅管理员）。
+//! 渲染的「漫游 / 收藏 / 最近添加」卡片。系统状态（仅管理员）收进页头右上角的
+//! 紧凑入口，点开后在右上角浮层里看指标，不再占首页底部一整块。
 //!
 //! 数据全部来自现成接口：`/api/stats`、`/api/stats/recent`、`/api/stats/top?window=30d`、
 //! 最近专辑、以及 t122 落盘的队列前 6 首；首页不做任何统计计算。
@@ -18,12 +19,12 @@ use leptos::prelude::*;
 
 use crate::api::{Album, Metrics, StatItem, Stats, Track};
 use crate::components::cards::AlbumCard;
+use crate::components::compact_table::{CompactTrackTable, StatCompactTable};
 use crate::components::icons::Icon;
-use crate::components::tracklist::TrackTable;
 use crate::logic::library;
 use crate::prefs;
 use crate::state::store;
-use crate::util::{fmt_dur, navigate};
+use crate::util::navigate;
 use crate::views::ErrLine;
 
 /// 「最近播放」「最常听」各取多少行（紧凑表格一屏能扫完的量）
@@ -36,202 +37,6 @@ const CONTINUE_N: usize = 6;
 /// 指标刷新间隔。30 秒够看出「是不是卡住了」，又不至于把 /api/system/metrics
 /// 刷成热点（它的 `lx.hostRunning` 要探子进程，300ms 上限）。
 const METRICS_EVERY_MS: u32 = 30_000;
-
-/// 点一行统计曲目：按 id 取完整曲目后开播（沿用原统计卡的点击逻辑）。
-fn play_stat(it: StatItem, s: crate::state::Store) {
-    let id = it.id.clone();
-    leptos::task::spawn_local(async move {
-        if let Ok(t) = crate::api::track(&id).await {
-            library::play(s, vec![t], 0);
-        }
-    });
-}
-
-/// 统计表格的一行：28px 小封面（可选）+ 曲名（下方格式 / 码率 / 来源标签）/ 歌手 / 专辑 / 播放次数，整行点击即播。
-fn stat_row(it: StatItem, s: crate::state::Store) -> impl IntoView {
-    let title = if it.title.is_empty() {
-        "未知歌曲".to_string()
-    } else {
-        it.title.clone()
-    };
-    let artist = if it.artist.is_empty() {
-        "未知歌手".to_string()
-    } else {
-        it.artist.clone()
-    };
-    let artist_tip = artist.clone();
-    let album = if it.album.is_empty() {
-        "—".to_string()
-    } else {
-        it.album.clone()
-    };
-    let album_tip = album.clone();
-    let cover = it.cover.clone();
-    let has_cover = !cover.is_empty();
-    let plays = it.plays;
-    // 副信息标签：格式 / 码率 / 在线平台来源（与「继续听」同一套 chip，本地曲目没有来源标签）
-    let mut chips: Vec<(String, String)> = Vec::new();
-    let fmt = it.format.trim().to_ascii_uppercase();
-    if !fmt.is_empty() {
-        chips.push(("wb-h-chip fmt".to_string(), fmt));
-    }
-    if it.bitrate > 0 {
-        // 扫描器写入的是 kbps，旧数据可能是 bps，做一次归一（与检查器一致）
-        let kbps = if it.bitrate >= 10_000 {
-            (it.bitrate as f64 / 1000.0).round() as i64
-        } else {
-            it.bitrate as i64
-        };
-        if kbps > 0 {
-            chips.push(("wb-h-chip br".to_string(), format!("{kbps}kbps")));
-        }
-    }
-    let src = it.online_source.trim().to_string();
-    if !src.is_empty() {
-        chips.push(("wb-h-chip src".to_string(), crate::source::label(&src)));
-    }
-    let meta = (!chips.is_empty()).then(|| {
-        view! {
-            <span class="wb-h-meta">
-                {chips
-                    .into_iter()
-                    .map(|(cls, txt)| view! { <span class=cls>{txt}</span> })
-                    .collect_view()}
-            </span>
-        }
-    });
-    let tip = format!("{title} · 播放 {plays} 次");
-    let it_click = it.clone();
-    let it_key = it;
-    view! {
-        <tr
-            class="wb-h-row"
-            tabindex="0"
-            title=tip
-            on:click=move |_| play_stat(it_click.clone(), s)
-            on:keydown=move |ev| {
-                if ev.key() == "Enter" || ev.key() == " " {
-                    ev.prevent_default();
-                    play_stat(it_key.clone(), s);
-                }
-            }
-        >
-            <td class="wb-h-c-title">
-                <div class="tt">
-                    <Show when=move || has_cover fallback=|| ()>
-                        <span class="row-cover">
-                            <img src=cover.clone() alt="" loading="lazy" />
-                        </span>
-                    </Show>
-                    <span class="tt-txt">
-                        <span class="tt-name">{title.clone()}</span>
-                        {meta}
-                    </span>
-                </div>
-            </td>
-            <td class="wb-h-c-artist">
-                <span class="dim-2" title=artist_tip.clone()>
-                    {artist.clone()}
-                </span>
-            </td>
-            <td class="wb-h-c-album">
-                <span class="dim-2" title=album_tip.clone()>
-                    {album.clone()}
-                </span>
-            </td>
-            <td class="num wb-h-c-plays">{plays}</td>
-        </tr>
-    }
-}
-
-/// 「继续听」的一行：本地曲目对象，整行点击按列表内 idx 开播（保留原队列行为）。
-fn cont_row(t: Track, s: crate::state::Store, list: Vec<Track>, idx: usize) -> impl IntoView {
-    let title = if t.title.is_empty() {
-        t.path.clone()
-    } else {
-        t.title.clone()
-    };
-    let artist = if t.artist.is_empty() {
-        t.album_artist.clone()
-    } else {
-        t.artist.clone()
-    };
-    let artist_tip = artist.clone();
-    let album = t.album.clone();
-    let album_tip = album.clone();
-    let dur = fmt_dur(t.duration as f64);
-    let cover = crate::util::track_cover(&t);
-    // 副信息标签：格式 / 码率 / 在线平台来源（本地曲目没有来源标签）
-    let mut chips: Vec<(String, String)> = Vec::new();
-    let fmt = t.format.trim().to_ascii_uppercase();
-    if !fmt.is_empty() {
-        chips.push(("wb-h-chip fmt".to_string(), fmt));
-    }
-    if t.bitrate > 0 {
-        // 扫描器写入的是 kbps，旧数据可能是 bps，做一次归一（与检查器一致）
-        let kbps = if t.bitrate >= 10_000 {
-            (t.bitrate as f64 / 1000.0).round() as i64
-        } else {
-            t.bitrate
-        };
-        if kbps > 0 {
-            chips.push(("wb-h-chip br".to_string(), format!("{kbps}kbps")));
-        }
-    }
-    let src = t.online_source.trim().to_string();
-    if !src.is_empty() {
-        chips.push(("wb-h-chip src".to_string(), crate::source::label(&src)));
-    }
-    let meta = (!chips.is_empty()).then(|| {
-        view! {
-            <span class="wb-h-meta">
-                {chips
-                    .into_iter()
-                    .map(|(cls, txt)| view! { <span class=cls>{txt}</span> })
-                    .collect_view()}
-            </span>
-        }
-    });
-    let tip = format!("继续听：{title}");
-    let list_key = list.clone();
-    view! {
-        <tr
-            class="wb-h-row"
-            tabindex="0"
-            title=tip
-            on:click=move |_| library::play(s, list.clone(), idx)
-            on:keydown=move |ev| {
-                if ev.key() == "Enter" || ev.key() == " " {
-                    ev.prevent_default();
-                    library::play(s, list_key.clone(), idx);
-                }
-            }
-        >
-            <td class="wb-h-c-title">
-                <div class="tt">
-                    <span class="row-cover">
-                        <img src=cover alt="" loading="lazy" />
-                    </span>
-                    <span class="tt-txt">
-                        <span class="tt-name">{title}</span>
-                        {meta}
-                    </span>
-                </div>
-            </td>
-            <td class="wb-h-c-artist">
-                <span class="dim-2" title=artist_tip.clone()>
-                    {artist.clone()}
-                </span>
-            </td>
-            <td class="wb-h-c-album">
-                <span class="dim-2" title=album_tip.clone()>
-                    {album.clone()}
-                </span>
-            </td>
-            <td class="num wb-h-c-dur">{dur}</td>
-        </tr>
-    }
-}
 
 /// 加载骨架（.sk-list 样式来自 workbench.css）
 #[component]
@@ -271,65 +76,6 @@ fn NextStep(
     }
 }
 
-/// 「最近播放」/「最常听」共用的紧凑统计表。
-#[component]
-fn StatTable(items: RwSignal<Vec<StatItem>>, #[prop(into)] label: String) -> impl IntoView {
-    let s = store();
-    view! {
-        <div class="tracks-wrap wb-h-wrap">
-            <table class="tracks wb-h-table wb-h-table-stat" aria-label=label>
-                <thead>
-                    <tr>
-                        <th class="wb-h-c-title">"曲名"</th>
-                        <th class="wb-h-c-artist">"歌手"</th>
-                        <th class="wb-h-c-album">"专辑"</th>
-                        <th class="num wb-h-c-plays">"播放次数"</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {move || {
-                        items
-                            .get()
-                            .into_iter()
-                            .take(SHOW_N)
-                            .map(|it| stat_row(it, s))
-                            .collect_view()
-                    }}
-                </tbody>
-            </table>
-        </div>
-    }
-}
-
-/// 「继续听」紧凑表：封面 + 曲名 / 副信息标签 / 歌手 / 专辑 / 时长。
-#[component]
-fn ContTable(list: RwSignal<Vec<Track>>) -> impl IntoView {
-    let s = store();
-    let rows = move || {
-        let all = list.get();
-        all.clone()
-            .into_iter()
-            .enumerate()
-            .map(|(i, t)| cont_row(t, s, all.clone(), i))
-            .collect_view()
-    };
-    view! {
-        <div class="tracks-wrap wb-h-wrap">
-            <table class="tracks wb-h-table wb-h-table-cont" aria-label="继续听">
-                <thead>
-                    <tr>
-                        <th class="wb-h-c-title">"曲名"</th>
-                        <th class="wb-h-c-artist">"歌手"</th>
-                        <th class="wb-h-c-album">"专辑"</th>
-                        <th class="num wb-h-c-dur">"时长"</th>
-                    </tr>
-                </thead>
-                <tbody>{rows}</tbody>
-            </table>
-        </div>
-    }
-}
-
 #[component]
 pub fn Home() -> impl IntoView {
     let s = store();
@@ -348,16 +94,29 @@ pub fn Home() -> impl IntoView {
     // 「听歌记录」当前标签：recent = 最近播放，top = 最常听（近 30 天）
     let tab = RwSignal::new("recent");
 
+    // 请求代次：只采纳最新一次刷新的结果。reload 连发时旧批次既不能把新数据盖回旧值，
+    // 也不能提前把 loading 关掉（旧 Barrier 数满 5 就会回调，让骨架提前消失）。
+    let req_gen = RwSignal::new(0u64);
     Effect::new(move |_| {
         let _ = s.reload.get();
+        let my = req_gen.get_untracked().wrapping_add(1);
+        req_gen.set(my);
         loading.set(true);
         order.set(prefs::home_cards_shown());
         // 5 个请求互不依赖：并发发出，全部回来后关 loading。
         // 原来串行 await，任一接口慢都会把整页拖在「加载中」。
-        let bar = crate::logic::par::Barrier::new(5, move || loading.set(false));
+        let bar = crate::logic::par::Barrier::new(5, move || {
+            if req_gen.get_untracked() == my {
+                loading.set(false);
+            }
+        });
         let b = bar.clone();
         leptos::task::spawn_local(async move {
-            match crate::api::stats().await {
+            let r = crate::api::stats().await;
+            if req_gen.get_untracked() != my {
+                return;
+            }
+            match r {
                 Ok(v) => stats.set(v),
                 Err(e) => err.set(e),
             }
@@ -365,7 +124,11 @@ pub fn Home() -> impl IntoView {
         });
         let b = bar.clone();
         leptos::task::spawn_local(async move {
-            match library::albums("?sort=recent&limit=12").await {
+            let r = library::albums("?sort=recent&limit=12").await;
+            if req_gen.get_untracked() != my {
+                return;
+            }
+            match r {
                 Ok(v) => albums.set(v),
                 Err(e) => err.set(e),
             }
@@ -373,7 +136,11 @@ pub fn Home() -> impl IntoView {
         });
         let b = bar.clone();
         leptos::task::spawn_local(async move {
-            match crate::api::stats_top(STAT_N, "30d").await {
+            let r = crate::api::stats_top(STAT_N, "30d").await;
+            if req_gen.get_untracked() != my {
+                return;
+            }
+            match r {
                 Ok(v) => top.set(v),
                 Err(e) => err.set(e),
             }
@@ -381,12 +148,20 @@ pub fn Home() -> impl IntoView {
         });
         let b = bar.clone();
         leptos::task::spawn_local(async move {
-            cont.set(crate::persist::saved_tracks(CONTINUE_N).await);
+            let v = crate::persist::saved_tracks(CONTINUE_N).await;
+            if req_gen.get_untracked() != my {
+                return;
+            }
+            cont.set(v);
             b.finish();
         });
         let b = bar.clone();
         leptos::task::spawn_local(async move {
-            match library::favorites().await {
+            let r = library::favorites().await;
+            if req_gen.get_untracked() != my {
+                return;
+            }
+            match r {
                 Ok(v) => favs.set(v.into_iter().take(8).collect()),
                 Err(e) => err.set(e),
             }
@@ -395,14 +170,21 @@ pub fn Home() -> impl IntoView {
     });
 
     // 「最近播放」单独刷新：切歌上报历史后只重取这一块，不整页 loading。
+    let recent_gen = RwSignal::new(0u64);
     Effect::new(move |_| {
         let _ = s.reload.get();
         let _ = s.history_rev.get();
         if s.auth.get() != crate::state::Auth::LoggedIn {
             return;
         }
+        let my = recent_gen.get_untracked().wrapping_add(1);
+        recent_gen.set(my);
         leptos::task::spawn_local(async move {
-            match crate::api::stats_recent(STAT_N).await {
+            let r = crate::api::stats_recent(STAT_N).await;
+            if recent_gen.get_untracked() != my {
+                return;
+            }
+            match r {
                 Ok(v) => recents.set(v),
                 Err(e) => err.set(e),
             }
@@ -504,7 +286,8 @@ pub fn Home() -> impl IntoView {
                         }
                     }
                 >
-                    <TrackTable tracks=favs />
+                    // 首页卡片预览走紧凑表（与「继续听 / 最近播放」同一张表），完整操作留给收藏页
+                    <CompactTrackTable tracks=favs label="收藏" limit=6 />
                 </Show>
             </section>
         }
@@ -586,6 +369,98 @@ pub fn Home() -> impl IntoView {
                         <Icon name="i-swap" />
                         "随机漫游"
                     </button>
+                    // ── 系统状态（仅管理员 + 指标已到达才显示；右上角紧凑入口 + 浮层）──
+                    <Show when=move || s.admin.get() && metrics.get().is_some()>
+                        <button
+                            class="ty-btn ghost wb-h-metrics-btn"
+                            type="button"
+                            aria-haspopup="true"
+                            aria-expanded=move || if metrics_open.get() { "true" } else { "false" }
+                            aria-controls="wb-h-metrics-pop"
+                            on:click=move |_| metrics_open.update(|v| *v = !*v)
+                            on:keydown=move |ev| {
+                                if ev.key() == "Escape" && metrics_open.get_untracked() {
+                                    ev.prevent_default();
+                                    metrics_open.set(false);
+                                }
+                            }
+                        >
+                            <Icon name="i-info" />
+                            <span class="wb-h-metrics-title">"系统状态"</span>
+                            <span class="wb-h-metrics-up">
+                                {move || {
+                                    metrics
+                                        .get()
+                                        .map(|m| format!("uptime {}", fmt_uptime(m.uptime_sec)))
+                                        .unwrap_or_default()
+                                }}
+                            </span>
+                        </button>
+                        <Show when=move || metrics_open.get()>
+                            // 透明遮罩：点浮层外部任意位置收起（不用读 DOM，避开 wasm debug 下的 trap）；
+                            // z-index 低于浮层与播放条，不会挡住播放条。
+                            <div
+                                class="wb-h-metrics-scrim"
+                                aria-hidden="true"
+                                on:click=move |_| metrics_open.set(false)
+                            ></div>
+                            <div
+                                class="wb-h-metrics-pop"
+                                id="wb-h-metrics-pop"
+                                role="region"
+                                aria-label="系统状态指标"
+                                on:keydown=move |ev| {
+                                    if ev.key() == "Escape" {
+                                        ev.prevent_default();
+                                        metrics_open.set(false);
+                                    }
+                                }
+                            >
+                                <div class="wb-h-metrics-pop-head">
+                                    <span class="wb-h-metrics-pop-title">"系统状态"</span>
+                                    <span class="wb-h-metrics-pop-sub">"每 30 秒刷新"</span>
+                                </div>
+                                <div class="wb-h-metrics-grid">
+                                    {move || {
+                                        metrics
+                                            .get()
+                                            .map(|m| {
+                                                view! {
+                                                    <div class="wb-h-metric">
+                                                        <span class="lbl">"运行时长"</span>
+                                                        <span class="num">{fmt_uptime(m.uptime_sec)}</span>
+                                                    </div>
+                                                    <div class="wb-h-metric">
+                                                        <span class="lbl">"歌曲"</span>
+                                                        <span class="num">{m.tracks}</span>
+                                                    </div>
+                                                    <div class="wb-h-metric">
+                                                        <span class="lbl">"24 小时播放"</span>
+                                                        <span class="num">{m.plays24h}</span>
+                                                    </div>
+                                                    <div class="wb-h-metric">
+                                                        <span class="lbl">"HTTP p95"</span>
+                                                        <span class="num">{format!("{} ms", m.http.p95_ms)}</span>
+                                                    </div>
+                                                    <div class="wb-h-metric">
+                                                        <span class="lbl">"下载中"</span>
+                                                        <span class="num">{m.downloads.running}</span>
+                                                    </div>
+                                                    <div class="wb-h-metric">
+                                                        <span class="lbl">"LX 后端"</span>
+                                                        <span class="num">{m.lx.backend}</span>
+                                                    </div>
+                                                }
+                                                    .into_any()
+                                            })
+                                            .unwrap_or_else(|| {
+                                                view! { <div class="dim small">"暂无指标"</div> }.into_any()
+                                            })
+                                    }}
+                                </div>
+                            </div>
+                        </Show>
+                    </Show>
                 </div>
             </header>
             <ErrLine err=err />
@@ -667,7 +542,7 @@ pub fn Home() -> impl IntoView {
                                     }
                                 }
                             >
-                                <StatTable items=top label="最常听" />
+                                <StatCompactTable items=top label="最常听" limit=SHOW_N />
                             </Show>
                         }
                     }
@@ -690,7 +565,7 @@ pub fn Home() -> impl IntoView {
                             }
                         }
                     >
-                        <StatTable items=recents label="最近播放" />
+                        <StatCompactTable items=recents label="最近播放" limit=SHOW_N />
                     </Show>
                 </Show>
             </section>
@@ -719,75 +594,12 @@ pub fn Home() -> impl IntoView {
                         }
                     }
                 >
-                    <ContTable list=cont />
+                    // 与「最近播放」页共用同一张紧凑表（components/compact_table.rs）
+                    <CompactTrackTable tracks=cont label="继续听" />
                 </Show>
             </section>
 
             {sections}
-
-            // ── 系统状态（仅管理员，默认折叠）────────────────────────────
-            <Show when=move || s.admin.get() && metrics.get().is_some()>
-                <section class="ty-sec wb-h-metrics">
-                    <button
-                        class="wb-h-metrics-toggle"
-                        type="button"
-                        aria-expanded=move || if metrics_open.get() { "true" } else { "false" }
-                        on:click=move |_| metrics_open.update(|v| *v = !*v)
-                    >
-                        <Icon name="i-info" />
-                        <span class="wb-h-metrics-title">"系统状态"</span>
-                        <span class="wb-h-metrics-up">
-                            {move || {
-                                metrics
-                                    .get()
-                                    .map(|m| format!("uptime {}", fmt_uptime(m.uptime_sec)))
-                                    .unwrap_or_default()
-                            }}
-                        </span>
-                        <Icon name="i-chevron-down" />
-                    </button>
-                    <Show when=move || metrics_open.get()>
-                        <div class="wb-h-metrics-grid">
-                            {move || {
-                                metrics
-                                    .get()
-                                    .map(|m| {
-                                        view! {
-                                            <div class="wb-h-metric">
-                                                <span class="lbl">"运行时长"</span>
-                                                <span class="num">{fmt_uptime(m.uptime_sec)}</span>
-                                            </div>
-                                            <div class="wb-h-metric">
-                                                <span class="lbl">"歌曲"</span>
-                                                <span class="num">{m.tracks}</span>
-                                            </div>
-                                            <div class="wb-h-metric">
-                                                <span class="lbl">"24 小时播放"</span>
-                                                <span class="num">{m.plays24h}</span>
-                                            </div>
-                                            <div class="wb-h-metric">
-                                                <span class="lbl">"HTTP p95"</span>
-                                                <span class="num">{format!("{} ms", m.http.p95_ms)}</span>
-                                            </div>
-                                            <div class="wb-h-metric">
-                                                <span class="lbl">"下载中"</span>
-                                                <span class="num">{m.downloads.running}</span>
-                                            </div>
-                                            <div class="wb-h-metric">
-                                                <span class="lbl">"LX 后端"</span>
-                                                <span class="num">{m.lx.backend}</span>
-                                            </div>
-                                        }
-                                            .into_any()
-                                    })
-                                    .unwrap_or_else(|| {
-                                        view! { <div class="dim small">"暂无指标"</div> }.into_any()
-                                    })
-                            }}
-                        </div>
-                    </Show>
-                </section>
-            </Show>
         </div>
     }
 }
@@ -803,5 +615,101 @@ fn fmt_uptime(sec: i64) -> String {
         format!("{} 小时 {} 分", s / 3600, (s % 3600) / 60)
     } else {
         format!("{} 天 {} 小时", s / 86400, (s % 86400) / 3600)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fmt_uptime;
+
+    const HOME_SRC: &str = include_str!("home.rs");
+    const HOME_CSS: &str = include_str!("../../assets/css/wb-home.css");
+
+    // 注意：断言里的字面量一律用 concat! 拆开写，避免测试代码自身出现在
+    // HOME_SRC 里造成「自证」或「自己把自己判红」。
+    fn src_has(needle: &str) -> bool {
+        HOME_SRC.contains(needle)
+    }
+
+    #[test]
+    fn fmt_uptime_units() {
+        assert_eq!(fmt_uptime(0), "0 秒");
+        assert_eq!(fmt_uptime(59), "59 秒");
+        assert_eq!(fmt_uptime(60), "1 分钟");
+        assert_eq!(fmt_uptime(3599), "59 分钟");
+        assert_eq!(fmt_uptime(3600), "1 小时 0 分");
+        assert_eq!(fmt_uptime(16_020), "4 小时 27 分");
+        assert_eq!(fmt_uptime(86_400), "1 天 0 小时");
+        assert_eq!(fmt_uptime(-5), "0 秒");
+    }
+
+    /// 系统状态不再占首页底部一整块：页面里没有底部 section 卡片，而是页头
+    /// `.ty-actions` 里的紧凑入口 + 右上角浮层；六项指标一个都不能少。
+    #[test]
+    fn metrics_live_in_header_popover_not_bottom_section() {
+        assert!(!src_has(concat!("ty-sec ", "wb-h-metrics")));
+        assert!(!src_has(concat!("wb-h-metrics-", "toggle")));
+        let actions_at = HOME_SRC
+            .find(concat!("class=\"ty-", "actions\""))
+            .expect("页头 .ty-actions 存在");
+        let trigger_at = HOME_SRC
+            .find(concat!("wb-h-metrics-", "btn"))
+            .expect("触发按钮存在");
+        let header_end = HOME_SRC[actions_at..]
+            .find("</header>")
+            .map(|i| actions_at + i)
+            .expect("</header> 存在");
+        assert!(
+            trigger_at > actions_at && trigger_at < header_end,
+            "触发按钮必须在页头 .ty-actions 内（右上角），而不是页面底部"
+        );
+        assert!(src_has(concat!("aria-controls=\"wb-h-metrics-", "pop\"")));
+        assert!(src_has(concat!("class=\"wb-h-metrics-", "pop\"")));
+        assert!(src_has(concat!("class=\"wb-h-metrics-", "scrim\"")));
+        // 入口仍然只在管理员 + 指标到达后出现
+        assert!(src_has(concat!(
+            "s.admin.get() && metrics.get()",
+            ".is_some()"
+        )));
+        for label in [
+            concat!("运行", "时长"),
+            concat!("歌", "曲"),
+            concat!("24 小时", "播放"),
+            concat!("HTTP ", "p95"),
+            concat!("下载", "中"),
+            concat!("LX ", "后端"),
+        ] {
+            assert!(src_has(label), "浮层缺少指标 {label}");
+        }
+    }
+
+    /// 浮层定位与层级：绝对定位在页头右侧下方、不超出内容宽度、层级高于卡片
+    /// 且低于播放条（--z-player: 40）；遮罩固定铺满、透明；动效只用透明度。
+    #[test]
+    fn metrics_popover_css_stays_above_cards_below_player() {
+        let pop = HOME_CSS
+            .find(concat!(".ty-shell .wb-h-metrics-", "pop {"))
+            .expect("浮层样式存在");
+        let pop_block = &HOME_CSS[pop..pop + HOME_CSS[pop..].find('}').unwrap_or(0)];
+        assert!(pop_block.contains("position: absolute;"));
+        assert!(pop_block.contains("right: 0;"));
+        assert!(pop_block.contains("max-width: 100%;"));
+        assert!(pop_block.contains("z-index: 30;"));
+        assert!(
+            !pop_block.contains("translate"),
+            "浮层动效不能带 translate，避免再引入位移"
+        );
+
+        let scrim = HOME_CSS
+            .find(concat!(".ty-shell .wb-h-metrics-", "scrim {"))
+            .expect("遮罩样式存在");
+        let scrim_block = &HOME_CSS[scrim..scrim + HOME_CSS[scrim..].find('}').unwrap_or(0)];
+        assert!(scrim_block.contains("position: fixed;"));
+        assert!(scrim_block.contains("inset: 0;"));
+        assert!(scrim_block.contains("z-index: 29;"));
+        assert!(scrim_block.contains("background: transparent;"));
+
+        // 页头本身是浮层的定位参照
+        assert!(HOME_CSS.contains(concat!(".ty-shell .wb-home ", ".ty-page-head {")));
     }
 }

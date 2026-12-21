@@ -868,6 +868,30 @@
     color: var(--content-secondary);
 }
 
+/* 脚本状态徽标 + 上次更新时间：都跟在标题行里，窄屏允许换行，不挤操作列 */
+.lxs .lxs-script-status {
+    flex: 0 0 auto;
+    align-self: center;
+}
+
+.lxs .lxs-script-upd {
+    flex: 0 0 auto;
+    font-family: var(--font-num);
+    font-variant-numeric: tabular-nums;
+    font-size: 11px;
+    color: var(--content-secondary);
+    white-space: nowrap;
+}
+
+.lxs .lxs-script-upd--none {
+    opacity: 0.75;
+}
+
+.lxs .lxs-scripts-note {
+    margin: -2px 0 0;
+    overflow-wrap: anywhere;
+}
+
 .lxs .lxs-script-url {
     display: flex;
     align-items: center;
@@ -1397,6 +1421,11 @@
     border: 1px solid var(--line);
     border-radius: var(--r-md);
     background: var(--surface-raised);
+    /* 平台数随脚本声明动态增长（qs + 额外平台）：换行排布，超出时在条内纵向滚动，不撑破页面 */
+    max-height: 132px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    min-width: 0;
 }
 
 .lxs .lxs-quick-label {
@@ -1412,4 +1441,73 @@
 .lxs .lxs-quick-btn:disabled {
     cursor: default;
     opacity: 0.55;
+}
+
+/* ---- 兼容性自检（POST /api/lx/compat-check） ---- */
+.lxs .lxs-compat-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    margin: 0 0 10px;
+    padding: 8px 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--surface-raised);
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--content-secondary);
+}
+
+.lxs .lxs-compat-running {
+    color: var(--content-secondary);
+}
+
+.lxs .lxs-compat-summary {
+    color: var(--content-primary, var(--content-secondary));
+    font-family: var(--font-num);
+}
+
+.lxs .lxs-compat-err {
+    color: var(--signal);
+}
+
+.lxs .lxs-compat-hint {
+    flex-basis: 100%;
+    font-size: 11px;
+    line-height: 1.5;
+    color: var(--content-tertiary, var(--content-secondary));
+}
+
+.lxs .lxs-script-compat {
+    border-color: transparent;
+}
+
+.lxs .lxs-compat--ok {
+    background: var(--success-wash);
+    color: var(--success);
+}
+
+.lxs .lxs-compat--node {
+    background: var(--warn-wash);
+    color: var(--warn);
+}
+
+.lxs .lxs-compat--fail {
+    background: var(--signal-wash);
+    color: var(--signal);
+}
+
+.lxs .lxs-compat--unsup,
+.lxs .lxs-compat--unknown {
+    background: var(--surface-raised);
+    color: var(--content-secondary);
+}
+
+.lxs .lxs-script-compat-reason {
+    margin-top: 2px;
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--content-secondary);
+    overflow-wrap: anywhere;
 }

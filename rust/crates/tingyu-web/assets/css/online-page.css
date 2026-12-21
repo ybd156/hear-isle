@@ -463,6 +463,85 @@
   margin-left: auto;
 }
 
+/* ---- 来源标签栏（搜索结果按源分类：全部 + 各来源，带条数） ---- */
+.oas .oas-src-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  scroll-snap-type: x proximity;
+}
+
+.oas .oas-src-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.oas .oas-src-tab {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: var(--surface-raised);
+  color: var(--content-secondary);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  scroll-snap-align: start;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.oas .oas-src-tab:hover {
+  color: var(--content);
+  border-color: var(--line-strong);
+}
+
+.oas .oas-src-tab:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 2px;
+}
+
+.oas .oas-src-tab.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--content);
+  font-weight: 600;
+}
+
+.oas .oas-src-tab-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.oas .oas-src-tab-n {
+  font-family: var(--font-num);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--content-secondary);
+}
+
+.oas .oas-src-tab.active .oas-src-tab-n {
+  color: var(--content);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .oas .oas-src-tab {
+    transition: none;
+  }
+}
+
 .oas .oas-rtime {
   font-size: 12px;
   color: var(--content-secondary);

@@ -6,7 +6,7 @@ use leptos::task::spawn_local;
 use crate::api::ArtistDetail;
 use crate::components::cards::AlbumCard;
 use crate::components::icons::Icon;
-use crate::components::state_view::{self, StateView};
+use crate::components::state_view::{self, SkeletonKind, StateView};
 use crate::components::tracklist::TrackTable;
 use crate::logic::library;
 use crate::state::store;
@@ -92,7 +92,7 @@ pub fn ArtistPage(#[prop(into)] id: String) -> impl IntoView {
                     <span>"歌手"</span>
                 </a>
             </div>
-            <StateView state=vs rows=6 />
+            <StateView state=vs rows=8 skeleton=SkeletonKind::Detail />
             <Show when=move || has_detail() fallback=|| ()>
                 <header class="wb-l-hero">
                     <div class="wb-l-hero-cover">

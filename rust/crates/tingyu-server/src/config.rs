@@ -7,7 +7,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// 展示用版本号：`年.月日.当天第几次提交`（如 `2026.1221.1`），来自仓库根目录 `VERSION`。
+/// 该文件只放版本号一行、结尾不带换行。
+pub const VERSION: &str = include_str!("../../../../VERSION");
 pub const DEFAULT_PORT: u16 = 52100;
 
 #[derive(Debug, Clone)]

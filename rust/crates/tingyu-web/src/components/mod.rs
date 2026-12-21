@@ -1,4 +1,5 @@
 pub mod cards;
+pub mod compact_table;
 pub mod dialog;
 pub mod icons;
 pub mod pager;
@@ -12,3 +13,4 @@ pub mod queue_panel;
 pub mod state_view;
 pub mod toast;
 pub mod tracklist;
+pub mod update_modal;

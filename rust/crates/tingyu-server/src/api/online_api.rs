@@ -682,8 +682,11 @@ fn shape_lx_status(raw: Option<&Value>) -> Value {
         if !keys.is_empty() {
             enabled_scripts += 1;
             for k in keys {
-                if !live.contains(&k) {
-                    live.push(k);
+                // 脚本声明 key 可能是别名（如 bilibili/soda），而 routing 的 sources
+                // 用规范 key（bili/qs）；两边先归一再比较，否则状态里会漏掉这些源。
+                let canonical = tingyu_core::online::lx::canonical_source(&k);
+                if !canonical.is_empty() && !live.contains(&canonical) {
+                    live.push(canonical);
                 }
             }
         }
@@ -1664,6 +1667,7 @@ online_op!(lx_scripts_update, "lx.scripts.update", admin, id);
 online_op!(lx_scripts_update_all, "lx.scripts.update.all", admin);
 online_op!(lx_order, "lx.order", admin);
 online_op!(lx_host_start, "lx.host.start", admin);
+online_op!(lx_compat_check, "lx.compat.check", admin);
 
 // ── 边听边存（tee）：服务端代理 + 落盘（t29）────────────────────────────
 

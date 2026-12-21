@@ -287,6 +287,8 @@ pub fn App() -> impl IntoView {
             <PlayerBar />
             <LyricsDrawer />
             <views::now::SwapPanel />
+            <crate::audio_fx::FxPanel />
+            <crate::components::update_modal::UpdateModalHost />
             <DialogHost />
         </div>
         </Show>

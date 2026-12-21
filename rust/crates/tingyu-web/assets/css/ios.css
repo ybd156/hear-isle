@@ -9,16 +9,13 @@
 /* ---------------------------------------------------------------- 1. 页面切换 */
 /* .ty-page 由路由切换时整体重挂（app.rs 的 Router 用 move || 生成子树），
    所以「节点挂载即播放一次」就等价于「路由变化播放一次」，同一路由内数据刷新
-   不会重建节点 → 不会重放。动画只跑一次（both），不依赖 JS 计时器。 */
+   不会重建节点 → 不会重放。动画只跑一次（both），不依赖 JS 计时器。
+   第 4 批反馈：整页 translateY(8px) 入场会让内容挂载后先整体下沉、200ms 再弹回，
+   与骨架 → 数据替换叠加就是「先空白像被拉下来，然后又拉上去」。只保留透明度淡入，
+   时长与缓动不变（page-fade 同款效果，名字保留以免减弱动效段的选择器失效）。 */
 @keyframes page-enter {
-  from {
-    opacity: 0;
-    transform: translateY(8px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 .ty-main > .ty-page {
@@ -37,17 +34,13 @@
 }
 
 /* ------------------------------------------------------------ 2. 列表 stagger */
-/* 前 12 行按 index × 22ms 依次淡入上移；滚动加载的后续批次（第 13 行起）不再播放。
-   用 nth-child 的静态规则实现，不做 JS 计时器，也不给后续批次加类。 */
+/* 前 12 行按 index × 18ms 依次淡入；滚动加载的后续批次（第 13 行起）不再播放。
+   用 nth-child 的静态规则实现，不做 JS 计时器，也不给后续批次加类。
+   第 4 批反馈：每行 translateY(6px) 上移会让整张曲目表在数据到达后的几百毫秒里
+   「往上收」，逐行延迟还会放大成整块跳动。只保留透明度淡入与逐行延迟。 */
 @keyframes row-enter {
-  from {
-    opacity: 0;
-    transform: translateY(6px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 .ty-page .ty-list > .ty-row:nth-child(-n+12),

@@ -254,12 +254,26 @@ pub fn nav_key(r: &Route) -> &'static str {
     }
 }
 
+/// 路由变化前把主滚动容器 `.ty-main` 归零。
+///
+/// `route.set` 会同步重渲染新页面，而 app.rs 里那个 `Effect` 要到微任务才跑：
+/// 新页面先按旧滚动位置挂载（内容短时视口里只剩一片空白 / 半截内容），下一拍才被
+/// 拉回顶部 —— 正是反馈里的「先空白像被拉下来，然后又拉上去」。先归零再切路由，
+/// 新页面第一帧就落在顶部。app.rs 的 Effect 保留作初始挂载与其它入口的兜底。
+fn reset_main_scroll() {
+    if let Some(el) = crate::util::doc().query_selector(".ty-main").ok().flatten() {
+        el.set_scroll_top(0);
+    }
+}
+
 /// 监听 `hashchange`，把新路由写进 store。
 pub fn install(route: RwSignal<Route>) {
     let cb = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
         let h = crate::util::current_hash();
         let r = parse(&h);
         if route.get_untracked() != r {
+            // 先归零再切路由（见 reset_main_scroll 的注释）：新页面别先在旧滚动位置挂一帧。
+            reset_main_scroll();
             route.set(r);
         }
     });

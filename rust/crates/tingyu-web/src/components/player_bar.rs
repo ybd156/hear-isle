@@ -295,6 +295,15 @@ pub fn PlayerBar() -> impl IntoView {
                 >
                     <Icon name="i-lyrics" />
                 </button>
+                <button
+                    class="icon-btn pl-fx"
+                    title="音效 / 均衡器 / 全景声"
+                    aria-label="音效与均衡器"
+                    class:on=move || crate::audio_fx::open_sig().get() || crate::audio_fx::cfg_sig().get().enabled
+                    on:click=move |_| crate::audio_fx::toggle_open()
+                >
+                    <Icon name="i-sparkle" />
+                </button>
                 <label class="pl-quality" title="试听音质（在线曲目）">
                     <span class="pl-q-label">"音质"</span>
                     <select class="pl-q-sel" aria-label="试听音质" on:change=set_quality>

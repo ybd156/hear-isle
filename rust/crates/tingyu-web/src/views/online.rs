@@ -418,6 +418,62 @@ fn page_of_blocks(
     out
 }
 
+/// 在线搜索结果的来源标签：按结果到达顺序列出**有结果**的来源及条数。
+/// 空结果的源不出标签（「全部」标签本身显示总条数）。
+fn source_tabs(blocks: &[api::SourceBlock]) -> Vec<(String, usize)> {
+    blocks
+        .iter()
+        .filter(|b| !b.items.is_empty())
+        .map(|b| (b.source.clone(), b.items.len()))
+        .collect()
+}
+
+/// 当前生效的来源标签：空串 = 全部。选中的源已不在结果里（新一轮搜索 / 重试 / 清空）
+/// 时回落到「全部」，避免标签高亮和列表内容对不上。
+fn effective_tab(selected: &str, blocks: &[api::SourceBlock]) -> String {
+    if selected.is_empty() {
+        return String::new();
+    }
+    if blocks
+        .iter()
+        .any(|b| b.source == selected && !b.items.is_empty())
+    {
+        selected.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// 按来源标签筛出参与分页的块：空标签 = 全部（保持原行为）；否则只留该源。
+fn blocks_for_tab(blocks: Vec<api::SourceBlock>, tab: &str) -> Vec<api::SourceBlock> {
+    if tab.is_empty() {
+        blocks
+    } else {
+        blocks.into_iter().filter(|b| b.source == tab).collect()
+    }
+}
+
+/// 非流式回退路径：把平铺的 `items` 按 `source` 首次出现顺序分组，
+/// 让来源标签栏在回退路径下同样可用（没有服务端计时，ms 记 0）。
+fn group_items_by_source(items: &[OnlineItem]) -> Vec<api::SourceBlock> {
+    let mut out: Vec<api::SourceBlock> = Vec::new();
+    for it in items {
+        match out.iter_mut().find(|b| b.source == it.source) {
+            Some(b) => {
+                b.items.push(it.clone());
+                b.count = b.items.len();
+            }
+            None => out.push(api::SourceBlock {
+                source: it.source.clone(),
+                items: vec![it.clone()],
+                count: 1,
+                ms: 0,
+            }),
+        }
+    }
+    out
+}
+
 
 /// 按当前登录用户隔离搜索历史 key（localStorage）：同一浏览器换账号不再串历史。
 /// `store().user` 是登录用户名；未登录用 `guest` 段。
@@ -743,8 +799,6 @@ fn OnlineRow(
     #[prop(default = None)] format_sig: Option<Signal<String>>,
     /// 可选响应式音质偏好。
     #[prop(default = None)] quality_sig: Option<Signal<String>>,
-    /// 是否使用受限并发 + 懒加载封面（歌单详情大列表用）。
-    #[prop(default = false)] lazy_cover: bool,
 ) -> impl IntoView {
     let s = store();
     // 整行只保留一份 `StoredValue<OnlineItem>`：各按钮点击时再取出克隆，
@@ -757,58 +811,34 @@ fn OnlineRow(
     // 封面：直接给地址 + `loading="lazy"` + `decoding="async"`，并发交给浏览器连接池；
     // 不再用全局排队闸门——旧闸门翻页时不会取消旧页排队的回调，旧页行销毁后回调
     // 仍排在队首、要等 8s 兜底超时才归还槽位，翻到后面几页封面会被堵住迟迟不加载。
-    let cover_view = if lazy_cover {
-        let raw = item.cover.trim().to_string();
-        let failed = RwSignal::new(false);
-        let url = row_cover_url(&raw);
-        view! {
-            <Show
-                when=move || !failed.get() && !raw.is_empty()
-                fallback=move || view! {
-                    <img
-                        class="oas-row-cover-ph"
-                        src=crate::util::COVER_PLACEHOLDER
-                        alt=""
-                        aria-hidden="true"
-                    />
-                }
-            >
+    // 封面统一走 `row_cover_url`（/api/online/cover?id=<直链>&size=96，本地路径原样透传）：
+    // 搜索结果与歌单详情不再各用一套（以前搜索走 /api/proxy/image、歌单走 /api/online/cover），
+    // 空封面直接给占位图，加载失败再回退占位图；都带 loading="lazy" decoding="async"。
+    let raw = item.cover.trim().to_string();
+    let failed = RwSignal::new(false);
+    let cover_url = row_cover_url(&raw);
+    let cover_view = view! {
+        <Show
+            when=move || !failed.get() && !raw.is_empty()
+            fallback=move || view! {
                 <img
-                    src=url.clone()
+                    class="oas-row-cover-ph"
+                    src=crate::util::COVER_PLACEHOLDER
                     alt=""
-                    loading="lazy"
-                    decoding="async"
-                    on:error=move |_: web_sys::ErrorEvent| failed.set(true)
+                    aria-hidden="true"
                 />
-            </Show>
-        }
-        .into_any()
-    } else {
-        let failed = RwSignal::new(false);
-        let plain = img_src(&item.cover);
-        view! {
-            <Show
-                when=move || !failed.get()
-                fallback=move || view! {
-                    <img
-                        class="oas-row-cover-ph"
-                        src=crate::util::COVER_PLACEHOLDER
-                        alt=""
-                        aria-hidden="true"
-                    />
-                }
-            >
-                <img
-                    src=plain.clone()
-                    alt=""
-                    loading="lazy"
-                    decoding="async"
-                    on:error=move |_: web_sys::ErrorEvent| failed.set(true)
-                />
-            </Show>
-        }
-        .into_any()
-    };
+            }
+        >
+            <img
+                src=cover_url.clone()
+                alt=""
+                loading="lazy"
+                decoding="async"
+                on:error=move |_: web_sys::ErrorEvent| failed.set(true)
+            />
+        </Show>
+    }
+    .into_any();
     let dur = fmt_dur(item.duration_s);
     let qtext = quality_label(&item);
     let album = item.album.clone();
@@ -824,6 +854,10 @@ fn OnlineRow(
             class="oas-row"
             role="row"
             title="点击播放"
+            on:click=move |_| {
+                let it = it.get_value();
+                play_online(&it);
+            }
         >
             <span class="oas-row-no">{seq}</span>
             <div class="oas-row-cover">
@@ -832,7 +866,8 @@ fn OnlineRow(
                     type="button"
                     title="播放"
                     aria-label=format!("播放 {}", item.name)
-                    on:click=move |_| {
+                    on:click=move |ev| {
+                        ev.stop_propagation();
                         let it = it.get_value();
                         play_online(&it);
                     }
@@ -848,7 +883,8 @@ fn OnlineRow(
                     class="oas-row-title"
                     type="button"
                     title="点击播放"
-                    on:click=move |_| {
+                    on:click=move |ev| {
+                        ev.stop_propagation();
                         let it = it.get_value();
                         play_online(&it);
                     }
@@ -993,6 +1029,11 @@ pub fn Online() -> impl IntoView {
     let tab = RwSignal::new("search");
     // 搜索结果当前页（换关键词/换源/重新搜索时回到第 1 页）
     let page = RwSignal::new(1usize);
+    // 搜索结果的来源标签：空串 = 「全部」；否则是源代号（kg / wy / …）。
+    // 只做前端筛选，不触发请求：切标签不丢搜索词，也不丢已加载的各源结果。
+    // 新一轮搜索（generation +1）时归零到「全部」；选中的源不在结果里时由
+    // `effective_tab` 回落到「全部」。
+    let src_tab = RwSignal::new(String::new());
     // 搜索结果每页条数：默认 30，分页条内可切 10/30/50。
     let search_size = RwSignal::new(SEARCH_PAGE_SIZE);
     // 空串 = 自动：搜索阶段不需要用户先定格式/音质，下载时才按偏好走。
@@ -1074,6 +1115,8 @@ pub fn Online() -> impl IntoView {
                 loading.set(true);
                 live.set(false);
                 page.set(1);
+                // 新一轮搜索：来源标签回到「全部」（上一轮的标签对新结果无意义）
+                src_tab.set(String::new());
                 err.set(String::new());
                 errors.set(Vec::new());
                 stream_errs.set(Vec::new());
@@ -1294,6 +1337,7 @@ pub fn Online() -> impl IntoView {
                         done.set(c.done);
                         errors.set(c.errors);
                         page.set(c.page.max(1));
+                        src_tab.set(String::new());
                         return true;
                     }
                 }
@@ -1328,11 +1372,101 @@ pub fn Online() -> impl IntoView {
         });
     }
 
-    // 非流式路径（回退时）用平铺列表：每页 SEARCH_PAGE_SIZE 条，序号保持全局序号
+    // 来源标签栏的数据源：流式用已到达的 blocks；非流式回退（blocks 为空）时把平铺的
+    // items 按 source 分组，两条路径共用同一套标签 / 筛选 / 分页逻辑。
+    let tab_list = move || -> Vec<api::SourceBlock> {
+        let bs = blocks.get();
+        if bs.is_empty() {
+            group_items_by_source(&items.get())
+        } else {
+            bs
+        }
+    };
+
+    // 当前标签下实际展示的结果（「全部下载」也跟着当前标签走，
+    // 避免「显示酷狗 7 条、点全部下载却下 107 条」）。
+    let shown_items = move || -> Vec<OnlineItem> {
+        let bs = tab_list();
+        let tab = effective_tab(&src_tab.get(), &bs);
+        blocks_for_tab(bs, &tab)
+            .into_iter()
+            .flat_map(|b| b.items)
+            .collect()
+    };
+
+    // 结果头条数 / 分页条总数：跟随当前标签
+    let shown_total = Signal::derive(move || shown_items().len());
+
+    // 来源标签栏：全部 + 各来源（带条数），点击只切前端筛选、页码回 1，不动搜索词与已加载结果。
+    // 只有一个来源时不显示（「全部 + 唯一源」是多余的一层）；未搜索 / 加载中 blocks 为空时自然不显示。
+    let src_tab_bar = move || {
+        let bs = tab_list();
+        let tabs = source_tabs(&bs);
+        if tabs.len() < 2 {
+            return ().into_any();
+        }
+        let total: usize = bs.iter().map(|b| b.items.len()).sum();
+        let cur = effective_tab(&src_tab.get(), &bs);
+        let all_on = cur.is_empty();
+        view! {
+            <div class="oas-src-tabs" role="tablist" aria-label="按来源筛选搜索结果">
+                <button
+                    type="button"
+                    role="tab"
+                    class="oas-src-tab"
+                    class:active=all_on
+                    aria-selected=if all_on { "true" } else { "false" }
+                    on:click=move |_| {
+                        src_tab.set(String::new());
+                        page.set(1);
+                    }
+                >
+                    <span class="oas-src-tab-name">"全部"</span>
+                    <span class="oas-src-tab-n">{total}</span>
+                </button>
+                {tabs
+                    .into_iter()
+                    .map(|(src, n)| {
+                        let on = cur == src;
+                        let label = crate::source::label(&src);
+                        let title = src.clone();
+                        let key = src.clone();
+                        view! {
+                            <button
+                                type="button"
+                                role="tab"
+                                class="oas-src-tab"
+                                class:active=on
+                                aria-selected=if on { "true" } else { "false" }
+                                title=title
+                                on:click=move |_| {
+                                    src_tab.set(key.clone());
+                                    page.set(1);
+                                }
+                            >
+                                <span class="oas-src-tab-name">{label}</span>
+                                <span class="oas-src-tab-n">{n}</span>
+                            </button>
+                        }
+                    })
+                    .collect_view()}
+            </div>
+        }
+            .into_any()
+    };
+
+    // 非流式路径（回退时）用平铺列表：按当前来源标签筛完再分页，序号保持全局序号
     let flat_rows = move || {
         let f = format.get();
         let q = quality.get();
         let all = items.get();
+        let bs = group_items_by_source(&all);
+        let tab = effective_tab(&src_tab.get(), &bs);
+        let all: Vec<OnlineItem> = if tab.is_empty() {
+            all
+        } else {
+            all.into_iter().filter(|i| i.source == tab).collect()
+        };
         let ps = search_size.get().max(1);
         let cur = clamp_page(page.get(), all.len(), ps);
         let start = (cur - 1) * ps;
@@ -1347,13 +1481,15 @@ pub fn Online() -> impl IntoView {
             .collect_view()
     };
 
-    // 流式路径：按源分组，看得出是哪个源、多少条、用时多久；按全局序号分页
+    // 流式路径：按源分组，看得出是哪个源、多少条、用时多久；先按来源标签筛，再按全局序号分页
     let grouped_rows = move || {
         let f = format.get();
         let q = quality.get();
         let pg = page.get();
         let ps = search_size.get().max(1);
-        page_of_blocks(blocks.get(), pg, ps)
+        let bs = tab_list();
+        let tab = effective_tab(&src_tab.get(), &bs);
+        page_of_blocks(blocks_for_tab(bs, &tab), pg, ps)
             .into_iter()
             .map(|(start, b)| {
                 let meta = format!("{} 条 · {}ms", b.count, b.ms);
@@ -2439,7 +2575,7 @@ pub fn Online() -> impl IntoView {
                     <Show when=move || search_vs.get().is_ready() fallback=|| ()>
                         <div class="oas-rhead">
                             <div class="oas-rcount">
-                                <b>{move || items.get().len()}</b>
+                                <b>{move || shown_total.get()}</b>
                                 <span>"条结果"</span>
                             </div>
                             <div class="oas-rhead-r">
@@ -2462,10 +2598,11 @@ pub fn Online() -> impl IntoView {
                                 <button
                                     type="button"
                                     class="ty-btn oas-btn"
+                                    title="下载当前标签页的全部结果"
                                     on:click=move |_| {
                                         let f = format.get();
                                         let q = quality.get();
-                                        online::download_batch(s, items.get(), &f, &q);
+                                        online::download_batch(s, shown_items(), &f, &q);
                                     }
                                 >
                                     <Icon name="i-download" />
@@ -2473,6 +2610,8 @@ pub fn Online() -> impl IntoView {
                                 </button>
                             </div>
                         </div>
+                        // 来源标签栏（全部 + 各来源，带条数）：只有 ≥2 个来源时才出现
+                        {src_tab_bar}
                         // 流式：按源分块；回退（非流式）时退回平铺列表
                         <Show
                             when=move || !blocks.get().is_empty()
@@ -2495,7 +2634,7 @@ pub fn Online() -> impl IntoView {
                         </Show>
                         <Pager
                             page=page
-                            total=Signal::derive(move || items.get().len())
+                            total=shown_total
                             per=search_size
                         />
                     </Show>
@@ -3496,7 +3635,6 @@ pub fn OnlinePlaylistPage(
                             idx=r.idx
                             format_sig=Some(Signal::derive(move || format.get()))
                             quality_sig=Some(Signal::derive(move || quality.get()))
-                            lazy_cover=true
                         />
                     }
                 }
@@ -3942,6 +4080,131 @@ mod tests {
         assert_eq!(p2[0].0, 30);
         assert_eq!(p2[0].1.source, "tx");
         assert_eq!(p2[0].1.items.len(), 20);
+    }
+
+    fn item_of(source: &str, id: &str) -> OnlineItem {
+        OnlineItem {
+            source: source.to_string(),
+            id: id.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn block_of(source: &str, n: usize) -> api::SourceBlock {
+        api::SourceBlock {
+            source: source.to_string(),
+            items: (0..n).map(|i| item_of(source, &i.to_string())).collect(),
+            count: n,
+            ms: 10,
+        }
+    }
+
+    /// 来源标签：只列有结果的源，保持到达顺序（空结果的源不出标签）。
+    #[test]
+    fn source_tabs_lists_non_empty_sources_in_order() {
+        let blocks = vec![block_of("wy", 2), block_of("kg", 0), block_of("tx", 3)];
+        assert_eq!(
+            source_tabs(&blocks),
+            vec![("wy".to_string(), 2), ("tx".to_string(), 3)]
+        );
+        // 只有一个来源时不构成标签栏（调用方用 tabs.len() < 2 判断）
+        assert_eq!(source_tabs(&[block_of("wy", 5)]).len(), 1);
+    }
+
+    /// 选中的源已不在结果里（新搜索 / 重试 / 清空）时回落「全部」，标签与列表不会对不上。
+    #[test]
+    fn effective_tab_falls_back_when_source_missing() {
+        let blocks = vec![block_of("wy", 2), block_of("kg", 0), block_of("tx", 3)];
+        assert_eq!(effective_tab("", &blocks), "");
+        assert_eq!(effective_tab("wy", &blocks), "wy");
+        assert_eq!(effective_tab("tx", &blocks), "tx");
+        // 选中的源不存在，或存在但 0 条：都回落「全部」
+        assert_eq!(effective_tab("kg", &blocks), "");
+        assert_eq!(effective_tab("qq", &blocks), "");
+    }
+
+    /// 切到单源标签：只留该源的块，分页按该源条数重新计算，序号从 0 起。
+    #[test]
+    fn blocks_for_tab_filters_and_repaginates() {
+        let blocks = vec![block_of("wy", 25), block_of("tx", 40)];
+        // 全部：原行为
+        let all = blocks_for_tab(blocks.clone(), "");
+        assert_eq!(all.len(), 2);
+        assert_eq!(page_of_blocks(all, 1, 30).len(), 2);
+
+        // 只看 tx：40 条 → 第 1 页 30 条、第 2 页 10 条
+        let tx = blocks_for_tab(blocks.clone(), "tx");
+        assert_eq!(tx.len(), 1);
+        let p1 = page_of_blocks(tx.clone(), 1, 30);
+        assert_eq!(p1.len(), 1);
+        assert_eq!(p1[0].1.source, "tx");
+        assert_eq!(p1[0].1.items.len(), 30);
+        assert_eq!(p1[0].0, 0);
+        let p2 = page_of_blocks(tx, 2, 30);
+        assert_eq!(p2[0].1.items.len(), 10);
+        assert_eq!(p2[0].0, 30);
+
+        // 只看 wy：25 条一页装下
+        let wy = blocks_for_tab(blocks, "wy");
+        let p1 = page_of_blocks(wy, 1, 30);
+        assert_eq!(p1.len(), 1);
+        assert_eq!(p1[0].1.items.len(), 25);
+    }
+
+    /// 非流式回退：平铺结果按 source 首次出现顺序分组，条数等于各源条目数。
+    #[test]
+    fn group_items_by_source_groups_flat_fallback() {
+        let items = vec![
+            item_of("wy", "1"),
+            item_of("kg", "2"),
+            item_of("wy", "3"),
+            item_of("tx", "4"),
+            item_of("kg", "5"),
+        ];
+        let grouped = group_items_by_source(&items);
+        let shape: Vec<(String, usize, usize)> = grouped
+            .iter()
+            .map(|b| (b.source.clone(), b.items.len(), b.count))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("wy".to_string(), 2, 2),
+                ("kg".to_string(), 2, 2),
+                ("tx".to_string(), 1, 1),
+            ]
+        );
+        assert_eq!(
+            source_tabs(&grouped),
+            vec![
+                ("wy".to_string(), 2),
+                ("kg".to_string(), 2),
+                ("tx".to_string(), 1),
+            ]
+        );
+        assert!(group_items_by_source(&[]).is_empty());
+    }
+
+    /// 来源标签栏样式：移动端可横向滚动、标签不被压缩/换行、有选中态。
+    #[test]
+    fn source_tab_styles_scroll_horizontally_without_wrapping() {
+        let css = include_str!("../../assets/css/online-page.css");
+        let start = css.find(".oas .oas-src-tabs {").expect("缺少 .oas-src-tabs 样式");
+        let end = css[start..].find('}').map(|i| start + i).unwrap_or(css.len());
+        let bar = &css[start..end];
+        assert!(bar.contains("overflow-x: auto"), "标签栏需要横向滚动");
+        assert!(bar.contains("max-width: 100%"), "标签栏不应撑破页面宽度");
+        assert!(bar.contains("min-width: 0"), "flex 容器里要允许收缩");
+
+        let tab_start = css.find(".oas .oas-src-tab {").expect("缺少 .oas-src-tab 样式");
+        let tab_end = css[tab_start..]
+            .find('}')
+            .map(|i| tab_start + i)
+            .unwrap_or(css.len());
+        let tab = &css[tab_start..tab_end];
+        assert!(tab.contains("flex: 0 0 auto"), "标签不可被压缩");
+        assert!(tab.contains("white-space: nowrap"), "标签文字不换行");
+        assert!(css.contains(".oas .oas-src-tab.active"), "缺少选中态样式");
     }
 
     #[test]
