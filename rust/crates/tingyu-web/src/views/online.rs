@@ -418,25 +418,42 @@ fn page_of_blocks(
     out
 }
 
-/// 在线搜索结果的来源标签：按结果到达顺序列出**有结果**的来源及条数。
-/// 空结果的源不出标签（「全部」标签本身显示总条数）。
-fn source_tabs(blocks: &[api::SourceBlock]) -> Vec<(String, usize)> {
-    blocks
-        .iter()
-        .filter(|b| !b.items.is_empty())
-        .map(|b| (b.source.clone(), b.items.len()))
-        .collect()
+/// 来源标签的完整列表：先按已配置来源的顺序列出全部来源（没结果/失败的记 0），
+/// 再把结果里出现但配置列表没有的源补在末尾。标签栏因此常驻，不会因为某源 0 条就消失。
+fn source_tabs_all(sources: &[String], blocks: &[api::SourceBlock]) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for src in sources {
+        if out.iter().any(|(s, _)| s == src) {
+            continue;
+        }
+        let n: usize = blocks
+            .iter()
+            .filter(|b| &b.source == src)
+            .map(|b| b.items.len())
+            .sum();
+        out.push((src.clone(), n));
+    }
+    for b in blocks {
+        if out.iter().any(|(s, _)| s == &b.source) {
+            continue;
+        }
+        out.push((b.source.clone(), b.items.len()));
+    }
+    out
 }
 
-/// 当前生效的来源标签：空串 = 全部。选中的源已不在结果里（新一轮搜索 / 重试 / 清空）
-/// 时回落到「全部」，避免标签高亮和列表内容对不上。
-fn effective_tab(selected: &str, blocks: &[api::SourceBlock]) -> String {
+/// 当前生效的来源标签：空串 = 全部。选中的源只要仍在可选来源里就保持选中
+/// （哪怕它这次是 0 条，也要能看到该源的空结果）；真正不存在时才回落「全部」。
+fn effective_tab(
+    selected: &str,
+    blocks: &[api::SourceBlock],
+    sources: &[String],
+) -> String {
     if selected.is_empty() {
         return String::new();
     }
-    if blocks
-        .iter()
-        .any(|b| b.source == selected && !b.items.is_empty())
+    if sources.iter().any(|s| s == selected)
+        || blocks.iter().any(|b| b.source == selected)
     {
         selected.to_string()
     } else {
@@ -1387,7 +1404,8 @@ pub fn Online() -> impl IntoView {
     // 避免「显示酷狗 7 条、点全部下载却下 107 条」）。
     let shown_items = move || -> Vec<OnlineItem> {
         let bs = tab_list();
-        let tab = effective_tab(&src_tab.get(), &bs);
+        let all_srcs = sources.get_untracked();
+        let tab = effective_tab(&src_tab.get(), &bs, &all_srcs);
         blocks_for_tab(bs, &tab)
             .into_iter()
             .flat_map(|b| b.items)
@@ -1397,16 +1415,14 @@ pub fn Online() -> impl IntoView {
     // 结果头条数 / 分页条总数：跟随当前标签
     let shown_total = Signal::derive(move || shown_items().len());
 
-    // 来源标签栏：全部 + 各来源（带条数），点击只切前端筛选、页码回 1，不动搜索词与已加载结果。
-    // 只有一个来源时不显示（「全部 + 唯一源」是多余的一层）；未搜索 / 加载中 blocks 为空时自然不显示。
+    // 来源标签栏：全部 + 全部已配置来源（带条数，0 条也显示），常驻。
+    // 点击只切前端筛选、页码回 1，不动搜索词与已加载结果。
     let src_tab_bar = move || {
         let bs = tab_list();
-        let tabs = source_tabs(&bs);
-        if tabs.len() < 2 {
-            return ().into_any();
-        }
+        let all_srcs = sources.get();
+        let tabs = source_tabs_all(&all_srcs, &bs);
         let total: usize = bs.iter().map(|b| b.items.len()).sum();
-        let cur = effective_tab(&src_tab.get(), &bs);
+        let cur = effective_tab(&src_tab.get(), &bs, &all_srcs);
         let all_on = cur.is_empty();
         view! {
             <div class="oas-src-tabs" role="tablist" aria-label="按来源筛选搜索结果">
@@ -1461,7 +1477,8 @@ pub fn Online() -> impl IntoView {
         let q = quality.get();
         let all = items.get();
         let bs = group_items_by_source(&all);
-        let tab = effective_tab(&src_tab.get(), &bs);
+        let all_srcs = sources.get_untracked();
+        let tab = effective_tab(&src_tab.get(), &bs, &all_srcs);
         let all: Vec<OnlineItem> = if tab.is_empty() {
             all
         } else {
@@ -1488,7 +1505,8 @@ pub fn Online() -> impl IntoView {
         let pg = page.get();
         let ps = search_size.get().max(1);
         let bs = tab_list();
-        let tab = effective_tab(&src_tab.get(), &bs);
+        let all_srcs = sources.get_untracked();
+        let tab = effective_tab(&src_tab.get(), &bs, &all_srcs);
         page_of_blocks(blocks_for_tab(bs, &tab), pg, ps)
             .into_iter()
             .map(|(start, b)| {
@@ -1522,14 +1540,9 @@ pub fn Online() -> impl IntoView {
         stream_errs
             .get()
             .into_iter()
-            .map(|(src, msg, kind)| {
+            .map(|(src, msg, _kind)| {
                 let label = crate::source::label(&src);
-                let tail = if kind.is_empty() {
-                    String::new()
-                } else {
-                    format!("（{kind}）")
-                };
-                view! { <p class="oas-err">{format!("{label}：{msg}{tail}")}</p> }
+                view! { <p class="oas-err">{format!("{label}：{msg}")}</p> }
             })
             .collect_view()
     };
@@ -2046,14 +2059,7 @@ pub fn Online() -> impl IntoView {
                     let msg = stream_errs
                         .get()
                         .into_iter()
-                        .map(|(s, e, k)| {
-                            let tail = if k.is_empty() {
-                                String::new()
-                            } else {
-                                format!("（{k}）")
-                            };
-                            format!("{}：{e}{tail}", crate::source::label(&s))
-                        })
+                        .map(|(s, e, _k)| format!("{}：{e}", crate::source::label(&s)))
                         .collect::<Vec<_>>()
                         .join("；");
                     return state_view::from_error(msg, retry);
@@ -2610,8 +2616,10 @@ pub fn Online() -> impl IntoView {
                                 </button>
                             </div>
                         </div>
-                        // 来源标签栏（全部 + 各来源，带条数）：只有 ≥2 个来源时才出现
-                        {src_tab_bar}
+                    </Show>
+                    // 来源标签栏常驻：全部来源都在（没有结果的显示 0），方便随时切换筛选。
+                    {src_tab_bar}
+                    <Show when=move || search_vs.get().is_ready() fallback=|| ()>
                         // 流式：按源分块；回退（非流式）时退回平铺列表
                         <Show
                             when=move || !blocks.get().is_empty()
@@ -4099,28 +4107,34 @@ mod tests {
         }
     }
 
-    /// 来源标签：只列有结果的源，保持到达顺序（空结果的源不出标签）。
+    /// 来源标签：列出全部已配置来源（0 条也保留），结果里多出来的源补在末尾。
     #[test]
-    fn source_tabs_lists_non_empty_sources_in_order() {
+    fn source_tabs_all_lists_every_configured_source_with_zero_counts() {
         let blocks = vec![block_of("wy", 2), block_of("kg", 0), block_of("tx", 3)];
+        let sources = vec!["wy".to_string(), "kw".to_string(), "kg".to_string()];
         assert_eq!(
-            source_tabs(&blocks),
-            vec![("wy".to_string(), 2), ("tx".to_string(), 3)]
+            source_tabs_all(&sources, &blocks),
+            vec![
+                ("wy".to_string(), 2),
+                ("kw".to_string(), 0),
+                ("kg".to_string(), 0),
+                ("tx".to_string(), 3),
+            ]
         );
-        // 只有一个来源时不构成标签栏（调用方用 tabs.len() < 2 判断）
-        assert_eq!(source_tabs(&[block_of("wy", 5)]).len(), 1);
     }
 
-    /// 选中的源已不在结果里（新搜索 / 重试 / 清空）时回落「全部」，标签与列表不会对不上。
+    /// 选中的源仍在来源列表里时，即使 0 条也保持选中；真正不存在才回落「全部」。
     #[test]
     fn effective_tab_falls_back_when_source_missing() {
         let blocks = vec![block_of("wy", 2), block_of("kg", 0), block_of("tx", 3)];
-        assert_eq!(effective_tab("", &blocks), "");
-        assert_eq!(effective_tab("wy", &blocks), "wy");
-        assert_eq!(effective_tab("tx", &blocks), "tx");
-        // 选中的源不存在，或存在但 0 条：都回落「全部」
-        assert_eq!(effective_tab("kg", &blocks), "");
-        assert_eq!(effective_tab("qq", &blocks), "");
+        let sources = vec!["wy".to_string(), "kg".to_string(), "tx".to_string()];
+        assert_eq!(effective_tab("", &blocks, &sources), "");
+        assert_eq!(effective_tab("wy", &blocks, &sources), "wy");
+        assert_eq!(effective_tab("tx", &blocks, &sources), "tx");
+        // 存在但 0 条：仍保持选中，能看到该源的空结果
+        assert_eq!(effective_tab("kg", &blocks, &sources), "kg");
+        // 不在来源列表里：回落「全部」
+        assert_eq!(effective_tab("qq", &blocks, &sources), "");
     }
 
     /// 切到单源标签：只留该源的块，分页按该源条数重新计算，序号从 0 起。
@@ -4175,7 +4189,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            source_tabs(&grouped),
+            source_tabs_all(&["wy".to_string(), "kg".to_string(), "tx".to_string()], &grouped),
             vec![
                 ("wy".to_string(), 2),
                 ("kg".to_string(), 2),

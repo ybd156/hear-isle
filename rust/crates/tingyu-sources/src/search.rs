@@ -299,10 +299,29 @@ async fn run_one(
                 ctx.caches.mark_failed(key, ctx.cfg.source_cooldown);
             }
             tracing::info!(source = key, error = %err, "源搜索失败");
+            // 预算/超时错误原本会把内部源代号当消息（`kw`）加上 kind=budget，
+            // 前端只能拼出「酷我：kw（budget）」这种内部串。这里直接给出用户能看懂的原因。
+            let info = if err.kind() == ErrorKind::Budget {
+                let msg = if budget.cancelled() {
+                    "搜索总预算已用完，已跳过该源".to_string()
+                } else {
+                    format!(
+                        "搜索超时（{} 秒），已跳过该源",
+                        SOURCE_SEARCH_TIMEOUT_SECS.round() as u32
+                    )
+                };
+                SourceErrorInfo {
+                    source: key.to_string(),
+                    error: msg,
+                    kind: Some("timeout".to_string()),
+                }
+            } else {
+                SourceErrorInfo::new(key, &err)
+            };
             (
                 Vec::new(),
                 Vec::new(),
-                Some(SourceErrorInfo::new(key, &err)),
+                Some(info),
             )
         }
     }
