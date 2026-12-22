@@ -5,19 +5,194 @@
 //!   解析中与失败各自有独立提示；
 //! - 操作：收藏、加入歌单（仅本地）、复制链接、重新解析（仅在线）。
 
+use std::cell::RefCell;
+
 use leptos::prelude::*;
 
 use crate::api::{self, Track};
+use crate::components::drawers::LyricsBody;
 use crate::components::icons::Icon;
+use crate::components::queue_panel::QueuePanel;
 use crate::state::{store, NowInfo, Store};
 use crate::util::{self, fmt_dur};
 
 /// 一行键值：`(标签, 值, 是否单行省略)`。空的可选项直接不进表。
 type KvRow = (&'static str, String, bool);
 
+/// 右侧检查器当前展示的面板模式。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum InspMode {
+    Params,
+    Lyrics,
+    Fx,
+    Swap,
+    Queue,
+}
+
+impl InspMode {
+    pub const ALL: [InspMode; 5] = [
+        Self::Params,
+        Self::Lyrics,
+        Self::Fx,
+        Self::Swap,
+        Self::Queue,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Params => "参数",
+            Self::Lyrics => "歌词",
+            Self::Fx => "音效",
+            Self::Swap => "换源",
+            Self::Queue => "队列",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Params => "i-info",
+            Self::Lyrics => "i-lyrics",
+            Self::Fx => "i-sparkle",
+            Self::Swap => "i-swap",
+            Self::Queue => "i-queue",
+        }
+    }
+}
+
+/// 检查器的展开状态与当前模式（全站唯一一份，底栏按钮 / 顶栏 / 检查器共用）。
+#[derive(Clone, Copy)]
+struct InspCtl {
+    open: RwSignal<bool>,
+    mode: RwSignal<InspMode>,
+}
+
+thread_local! {
+    static INSP_CTL: RefCell<Option<InspCtl>> = const { RefCell::new(None) };
+}
+
+fn insp_ctl() -> InspCtl {
+    INSP_CTL.with(|slot| {
+        if let Some(c) = *slot.borrow() {
+            return c;
+        }
+        let owner = Owner::new();
+        let c = owner.with(|| {
+            // 宽屏（>1280px）默认展开「正在播放」检查器；窄屏默认收起，
+            // 点底栏任一入口时才以右侧浮层出现（.ty-shell.insp-open）。
+            let wide = util::win()
+                .inner_width()
+                .ok()
+                .and_then(|v| v.as_f64())
+                .map(|w| w > 1280.0)
+                .unwrap_or(true);
+            InspCtl {
+                open: RwSignal::new(wide),
+                mode: RwSignal::new(InspMode::Params),
+            }
+        });
+        std::mem::forget(owner);
+        *slot.borrow_mut() = Some(c);
+        c
+    })
+}
+
+/// 检查器是否展开（外壳 `.ty-shell` 的 `insp-open` 类读它）。
+pub fn insp_open() -> RwSignal<bool> {
+    insp_ctl().open
+}
+
+/// 检查器当前模式。
+pub fn insp_mode() -> RwSignal<InspMode> {
+    insp_ctl().mode
+}
+
+/// 底栏按钮高亮用：检查器展开且正处于该模式。
+pub fn insp_mode_is(mode: InspMode) -> bool {
+    let c = insp_ctl();
+    c.open.get() && c.mode.get() == mode
+}
+
+/// 切到指定模式并展开检查器；进入换源页时走现有初始化逻辑，避免空面板。
+pub fn set_insp_mode(mode: InspMode) {
+    let c = insp_ctl();
+    let prev = c.mode.get_untracked();
+    if prev == InspMode::Swap && mode != InspMode::Swap {
+        crate::views::now::close_swap_embedded();
+    }
+    if mode == InspMode::Swap {
+        crate::views::now::open_swap_embedded();
+    }
+    c.mode.set(mode);
+    c.open.set(true);
+}
+
+/// 底栏入口：同一模式再点一次收起检查器，否则切到该模式并展开。
+pub fn toggle_insp_mode(mode: InspMode) {
+    let c = insp_ctl();
+    if c.open.get_untracked() && c.mode.get_untracked() == mode {
+        close_inspector();
+        return;
+    }
+    set_insp_mode(mode);
+}
+
+/// 收起检查器（宽屏收起为两栏，窄屏关闭右侧浮层）。
+pub fn close_inspector() {
+    let c = insp_ctl();
+    if c.mode.get_untracked() == InspMode::Swap {
+        crate::views::now::close_swap_embedded();
+    }
+    c.open.set(false);
+}
+
+/// 嵌入音效页的关闭按钮：收回检查器参数页（不切换全屏音效浮层）。
+pub fn close_fx_inspector() {
+    let c = insp_ctl();
+    if c.mode.get_untracked() == InspMode::Fx {
+        c.mode.set(InspMode::Params);
+    }
+}
+
+/// 换源会话被全屏浮层接管 / 结束时调用：检查器若停在换源页，收回到参数页。
+pub fn notify_insp_swap_closed() {
+    let c = insp_ctl();
+    if c.mode.get_untracked() == InspMode::Swap {
+        c.mode.set(InspMode::Params);
+    }
+}
+
+/// Esc 收口：仅窄屏浮层态才由 Esc 收起（宽屏常驻栏不抢 Esc）。
+pub fn close_float_if_open() -> bool {
+    let c = insp_ctl();
+    if !c.open.get_untracked() {
+        return false;
+    }
+    let wide = util::win()
+        .inner_width()
+        .ok()
+        .and_then(|v| v.as_f64())
+        .map(|w| w > 1280.0)
+        .unwrap_or(true);
+    if wide {
+        return false;
+    }
+    close_inspector();
+    true
+}
+
 #[component]
 pub fn Inspector() -> impl IntoView {
     let s = store();
+    let ctl_mode = insp_mode();
+    // 进入全屏播放页时检查器会被隐藏：若正嵌着换源页，收回参数页并结束嵌入会话。
+    Effect::new(move |_| {
+        if matches!(s.route.get(), crate::router::Route::Now) {
+            let c = insp_ctl();
+            if c.mode.get_untracked() == InspMode::Swap {
+                crate::views::now::close_swap_embedded();
+            }
+        }
+    });
     // `Store::current()` 是 untracked 快照，这里显式读两个底层 signal 建立响应式依赖。
     let cur = move || {
         let _ = (s.queue.get(), s.qindex.get());
@@ -151,23 +326,57 @@ pub fn Inspector() -> impl IntoView {
     view! {
         <aside class="ty-inspector" aria-label="正在播放检查器">
             <div class="insp-head">
-                <span class="insp-cap">"正在播放"</span>
-                <Show when=state_loading fallback=move || view! {
-                    <Show when=state_playing fallback=move || view! {
-                        <Show when=state_paused fallback=|| ()>
-                            <span class="insp-state is-paused">"已暂停"</span>
+                <div class="insp-head-main">
+                    <span class="insp-cap">"正在播放"</span>
+                    <Show when=state_loading fallback=move || view! {
+                        <Show when=state_playing fallback=move || view! {
+                            <Show when=state_paused fallback=|| ()>
+                                <span class="insp-state is-paused">"已暂停"</span>
+                            </Show>
+                        }>
+                            <span class="insp-state is-playing">
+                                <span class="insp-dot" aria-hidden="true"></span>
+                                "播放中"
+                            </span>
                         </Show>
                     }>
-                        <span class="insp-state is-playing">
-                            <span class="insp-dot" aria-hidden="true"></span>
-                            "播放中"
-                        </span>
+                        <span class="insp-state is-loading">"加载中"</span>
                     </Show>
-                }>
-                    <span class="insp-state is-loading">"加载中"</span>
-                </Show>
+                </div>
+                <button
+                    type="button"
+                    class="insp-collapse"
+                    title="收起检查器"
+                    aria-label="收起检查器"
+                    on:click=move |_| close_inspector()
+                >
+                    <Icon name="i-close" />
+                </button>
             </div>
 
+            <div class="insp-tabs" role="tablist" aria-label="检查器面板">
+                <For
+                    each=|| InspMode::ALL
+                    key=|m: &InspMode| *m
+                    let:m
+                >
+                    <button
+                        type="button"
+                        class="insp-tab"
+                        role="tab"
+                        class:on=move || insp_mode_is(m)
+                        aria-selected=move || if insp_mode_is(m) { "true" } else { "false" }
+                        title=m.label()
+                        on:click=move |_| set_insp_mode(m)
+                    >
+                        <Icon name=m.icon() />
+                        <span>{m.label()}</span>
+                    </button>
+                </For>
+            </div>
+
+            <div class="insp-body">
+            <Show when=move || ctl_mode.get() == InspMode::Params fallback=|| ()>
             <Show when=has_cur fallback=move || view! {
                 <div class="insp-empty">
                     <div class="insp-empty-t">"未在播放"</div>
@@ -249,6 +458,32 @@ pub fn Inspector() -> impl IntoView {
                     </Show>
                 </div>
             </Show>
+            </Show>
+
+            <Show when=move || ctl_mode.get() == InspMode::Lyrics fallback=|| ()>
+                <div class="insp-embed insp-embed-lyrics">
+                    <LyricsBody follow_scroll=true />
+                </div>
+            </Show>
+
+            <Show when=move || ctl_mode.get() == InspMode::Fx fallback=|| ()>
+                <div class="insp-embed insp-embed-fx">
+                    <crate::audio_fx::FxPanelBody embedded=true />
+                </div>
+            </Show>
+
+            <Show when=move || ctl_mode.get() == InspMode::Swap fallback=|| ()>
+                <div class="insp-embed insp-embed-swap wb-m-now wb-swap-embed">
+                    <crate::views::now::SwapPanelBody embedded=true />
+                </div>
+            </Show>
+
+            <Show when=move || ctl_mode.get() == InspMode::Queue fallback=|| ()>
+                <div class="insp-embed insp-embed-queue">
+                    <QueuePanel />
+                </div>
+            </Show>
+            </div>
         </aside>
     }
 }

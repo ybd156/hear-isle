@@ -3,6 +3,8 @@
 //! - 数据来自 `GET /api/changelog`（公开接口）：版本号、项目地址、按日期倒序的更新记录。
 //! - 「已读版本」记在 localStorage（[`SEEN_VERSION_KEY`]），与接口返回的原始 `version` 比较；
 //!   版本没变就不再打扰，用户仍可从「设置 → 关于」手动打开更新记录。
+//! - 自动弹出另记一个 sessionStorage 标记（[`SESSION_POPPED_KEY`]）：同一次浏览器会话
+//!   （含刷新）只自动弹一次；即使 localStorage 写入失败也不会反复弹。
 //! - 接口失败一律静默：不弹 toast、不写已读版本，下次进入再试。
 
 use std::cell::RefCell;
@@ -14,6 +16,8 @@ use crate::util;
 
 /// localStorage 里记录「已读版本」的键（存接口返回的原始 version 字符串）。
 pub const SEEN_VERSION_KEY: &str = "tingyu_seen_version";
+/// sessionStorage 里记录「本次会话已经自动弹过更新弹窗」的键。
+pub const SESSION_POPPED_KEY: &str = "tingyu_update_popped";
 
 // ---------------------------------------------------------------- 纯函数
 
@@ -40,6 +44,14 @@ pub fn should_show_update(seen: Option<&str>, current: &str) -> bool {
         Some(s) if !s.is_empty() && s == cur => false,
         _ => true,
     }
+}
+
+/// 自动弹出判定：版本有变化（未读）且本次浏览器会话尚未自动弹过。
+///
+/// - 版本相同（已读）或版本号为空：永不自动弹；
+/// - 版本不同但本会话已弹过：不重复弹（即使 localStorage 已读版本没写成功）。
+pub fn should_auto_popup(seen: Option<&str>, current: &str, popped_in_session: bool) -> bool {
+    !popped_in_session && should_show_update(seen, current)
 }
 
 /// 当天修改条数：优先用服务端 `count`，缺失时回退为 `changes.len()`。
@@ -116,7 +128,10 @@ pub fn check_on_start() {
         match r {
             Ok(resp) => {
                 let seen = util::ls_get(SEEN_VERSION_KEY);
-                if should_show_update(seen.as_deref(), &resp.version) {
+                let popped = util::ss_get(SESSION_POPPED_KEY).as_deref() == Some("1");
+                if should_auto_popup(seen.as_deref(), &resp.version, popped) {
+                    // 先写会话标记：即便 localStorage 写入失败，本会话也不会反复弹。
+                    util::ss_set(SESSION_POPPED_KEY, "1");
                     util::ls_set(SEEN_VERSION_KEY, resp.version.trim());
                     st.data.set(Some(resp));
                     st.show_all.set(false);
@@ -344,6 +359,21 @@ mod tests {
         // 空版本号不弹（接口异常时不该弹一个空弹窗）
         assert!(!should_show_update(None, ""));
         assert!(!should_show_update(Some("x"), "  "));
+    }
+
+    #[test]
+    fn auto_popup_respects_version_and_session_marker() {
+        // 版本相同：已读，永不自动弹（无论会话是否弹过）
+        assert!(!should_auto_popup(Some("2026.1221.1"), "2026.1221.1", false));
+        assert!(!should_auto_popup(Some(" 2026.1221.1 "), "2026.1221.1", true));
+        // 版本不同且本会话未弹：弹
+        assert!(should_auto_popup(Some("2026.1220.1"), "2026.1221.1", false));
+        assert!(should_auto_popup(None, "2026.1221.1", false));
+        // 版本不同但本会话已弹：不重复弹
+        assert!(!should_auto_popup(Some("2026.1220.1"), "2026.1221.1", true));
+        assert!(!should_auto_popup(None, "2026.1221.1", true));
+        // 空版本号不弹
+        assert!(!should_auto_popup(None, "", false));
     }
 
     #[test]

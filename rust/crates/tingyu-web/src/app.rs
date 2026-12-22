@@ -64,6 +64,8 @@ type NavCounts = RwSignal<Option<(i64, i64, i64)>>;
 #[component]
 pub fn App() -> impl IntoView {
     let s = store();
+    // 音效全局信号必须在 App 根部先创建，避免首次在检查器/浮层的 Show 子 owner 中创建后随卸载被 dispose。
+    crate::audio_fx::init_signals();
     // t160：登录态是三态（Unknown / LoggedOut / LoggedIn）。`logged` 只看信号，
     // 不再从 `user` 是否有值推断——那会让「还没判定完」被当成「未登录」，
     // 刷新时先画登录页再切主界面（闪一下）。
@@ -245,6 +247,7 @@ pub fn App() -> impl IntoView {
             class="ty-shell"
             class:side-open=move || s.sidebar.get()
             class:now-open=move || matches!(s.route.get(), Route::Now)
+            class:insp-open=move || crate::components::inspector::insp_open().get()
         >
             // ---- 1. 单一左侧栏：品牌 + 分组导航（带计数）+ 专辑分节 ---------
             <Browse s=s counts=counts />
@@ -285,6 +288,15 @@ pub fn App() -> impl IntoView {
             <Inspector />
 
             <PlayerBar />
+            <Show when=move || crate::components::inspector::insp_open().get() fallback=|| ()>
+                <button
+                    type="button"
+                    class="insp-backdrop"
+                    aria-label="关闭检查器"
+                    tabindex="-1"
+                    on:click=move |_| crate::components::inspector::close_inspector()
+                ></button>
+            </Show>
             <LyricsDrawer />
             <views::now::SwapPanel />
             <crate::audio_fx::FxPanel />

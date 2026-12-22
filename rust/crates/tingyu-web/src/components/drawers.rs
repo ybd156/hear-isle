@@ -1,4 +1,5 @@
 use leptos::prelude::*;
+use wasm_bindgen::JsCast;
 
 use crate::components::icons::Icon;
 use crate::lyrics;
@@ -28,6 +29,33 @@ pub fn LyricsDrawer() -> impl IntoView {
     let s = store();
     let sheet = NodeRef::<leptos::html::Aside>::new();
     Effect::new(move |_| set_sheet_closed(sheet.get(), !s.lyrics_open.get()));
+
+    view! {
+        <aside
+            node_ref=sheet
+            class="drawer lyrics wb-m-drawer wb-m-lyrics"
+            class:open=move || s.lyrics_open.get()
+            aria-hidden="true"
+            tabindex="-1"
+        >
+            <header class="drawer-head">
+                <span class="grow">"歌词"</span>
+                <button class="icon-btn" title="关闭" on:click=move |_| s.lyrics_open.set(false)>
+                    <Icon name="i-close" />
+                </button>
+            </header>
+            <LyricsBody />
+        </aside>
+    }
+}
+
+/// 歌词正文（空态 / 纯文本兜底 / 逐行歌词 / 偏移控制）。
+///
+/// 抽屉与右侧「正在播放」检查器共用这一份内容；`follow_scroll = true` 时把当前
+/// 高亮行滚动到容器中部（检查器里歌词区高度固定，需要主动跟随）。
+#[component]
+pub fn LyricsBody(#[prop(optional)] follow_scroll: bool) -> impl IntoView {
+    let s = store();
     let empty = move || s.lyric_lines.get().is_empty();
     // 纯文本兜底：没有 `[mm:ss]` 时间轴时照原样展示，不报错、也不假装「没有歌词」。
     let plain = move || s.lyric_plain.get();
@@ -61,20 +89,33 @@ pub fn LyricsDrawer() -> impl IntoView {
             .collect_view()
     };
 
+    // 检查器内跟随当前行：用容器 NodeRef 查询 `.lx-line.on`，几何算法与全屏页一致。
+    let lines_ref = NodeRef::<leptos::html::Div>::new();
+    Effect::new(move |_| {
+        if !follow_scroll {
+            return;
+        }
+        let _ = s.lyric_lines.get();
+        if s.lyric_idx.get() < 0 {
+            return;
+        }
+        let Some(box_el) = lines_ref.get() else {
+            return;
+        };
+        let Ok(Some(active)) = box_el.query_selector(".lx-line.on") else {
+            return;
+        };
+        let Ok(el) = active.dyn_into::<web_sys::HtmlElement>() else {
+            return;
+        };
+        let box_h = box_el.client_height() as f64;
+        let target =
+            (el.offset_top() as f64 - box_h / 2.0 + el.offset_height() as f64 / 2.0).max(0.0);
+        box_el.set_scroll_top(target as i32);
+    });
+
     view! {
-        <aside
-            node_ref=sheet
-            class="drawer lyrics wb-m-drawer wb-m-lyrics"
-            class:open=move || s.lyrics_open.get()
-            aria-hidden="true"
-            tabindex="-1"
-        >
-            <header class="drawer-head">
-                <span class="grow">"歌词"</span>
-                <button class="icon-btn" title="关闭" on:click=move |_| s.lyrics_open.set(false)>
-                    <Icon name="i-close" />
-                </button>
-            </header>
+        <>
             <div class="drawer-body lx-body wb-m-lyrics-body">
                 <div class="empty small" class:hidden=move || !empty() || plain_show()>
                     "这首歌还没有歌词"
@@ -82,7 +123,7 @@ pub fn LyricsDrawer() -> impl IntoView {
                 <div class="lx-plain wb-m-lyrics-plain" class:hidden=move || !plain_show()>
                     {plain}
                 </div>
-                <div class="lx-lines wb-m-lyrics-lines">{lines}</div>
+                <div class="lx-lines wb-m-lyrics-lines" node_ref=lines_ref>{lines}</div>
             </div>
             <footer class="lx-foot wb-m-lyrics-foot">
                 <button
@@ -110,6 +151,6 @@ pub fn LyricsDrawer() -> impl IntoView {
                     "+0.5s"
                 </button>
             </footer>
-        </aside>
+        </>
     }
 }

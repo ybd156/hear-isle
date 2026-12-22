@@ -3683,3 +3683,272 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
         margin-left: 0;
     }
 }
+
+/* ==========================================================================
+   14. 检查器面板模式（参数 / 歌词 / 音效 / 换源 / 队列）
+   --------------------------------------------------------------------------
+   顶栏标签切换内容；宽屏 >1280px 收起时外壳退化为两栏，窄屏 ≤1280px
+   打开任一模式时以右侧浮层出现（.ty-shell.insp-open）。
+   ========================================================================== */
+
+.ty-shell .insp-head-main {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.ty-shell .insp-collapse {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--content-secondary);
+    cursor: pointer;
+}
+
+.ty-shell .insp-collapse:hover {
+    background: var(--row-hover);
+    color: var(--content);
+}
+
+.ty-shell .insp-collapse .ico {
+    width: 14px;
+    height: 14px;
+}
+
+.ty-shell .insp-tabs {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 3px;
+    flex: none;
+    margin-bottom: 10px;
+    padding: 3px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--surface-sunken);
+}
+
+.ty-shell .insp-tab {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    min-width: 0;
+    height: 38px;
+    padding: 2px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--content-secondary);
+    font-family: var(--font-ui);
+    font-size: 10.5px;
+    line-height: 1.1;
+    cursor: pointer;
+    transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+
+.ty-shell .insp-tab .ico {
+    width: 14px;
+    height: 14px;
+    flex: none;
+}
+
+.ty-shell .insp-tab:hover {
+    background: var(--row-hover);
+    color: var(--content);
+}
+
+.ty-shell .insp-tab.on {
+    background: var(--surface-raised);
+    color: var(--accent);
+    box-shadow: var(--shadow-1);
+}
+
+.ty-shell .insp-body {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-height: 0;
+    min-width: 0;
+}
+
+.ty-shell .insp-embed {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-height: 0;
+    min-width: 0;
+}
+
+/* ---- 歌词（复用抽屉正文） ---- */
+.ty-shell .insp-embed-lyrics .wb-m-lyrics-body {
+    flex: 1 1 auto;
+    min-height: 0;
+}
+
+.ty-shell .insp-embed-lyrics .wb-m-lyrics-lines {
+    position: relative;
+}
+
+.ty-shell .insp-embed-lyrics .wb-m-lyrics-foot {
+    margin-top: 8px;
+}
+
+/* ---- 音效（嵌入内容，不渲染遮罩/对话框） ---- */
+.ty-shell .insp-embed-fx {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-right: 2px;
+}
+
+.ty-shell .insp-embed-fx .afx-content {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+}
+
+.ty-shell .insp-embed-fx .afx-title {
+    font-size: 14px;
+}
+
+.ty-shell .insp-embed-fx .afx-presets {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.ty-shell .insp-embed-fx .afx-eq {
+    gap: 1px;
+    padding: 4px 0 2px;
+}
+
+.ty-shell .insp-embed-fx .afx-band-slider {
+    width: 14px;
+    height: 84px;
+}
+
+.ty-shell .insp-embed-fx .afx-band-val,
+.ty-shell .insp-embed-fx .afx-band-lbl {
+    font-size: 9.5px;
+}
+
+.ty-shell .insp-embed-fx .afx-row {
+    grid-template-columns: minmax(0, 1fr) 88px 40px;
+    gap: 6px;
+}
+
+.ty-shell .insp-embed-fx .afx-foot {
+    flex-wrap: wrap;
+}
+
+/* ---- 换源（复用 SwapPanelBody 正文） ---- */
+.ty-shell .ty-inspector .insp-embed-swap.wb-m-now {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+}
+
+.ty-shell .ty-inspector .insp-embed-swap .wb-ls-panel {
+    width: auto;
+    max-height: none;
+    flex: 1 1 auto;
+    min-height: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    gap: 8px;
+}
+
+.ty-shell .ty-inspector .insp-embed-swap .wb-ls-panel .wb-ls-list {
+    max-height: none;
+    min-height: 0;
+}
+
+.ty-shell .ty-inspector .insp-embed-swap .wb-ls-title {
+    font-size: 13px;
+}
+
+.ty-shell .ty-inspector .insp-embed-swap .wb-ls-form .wb-ls-go {
+    padding: 0 12px;
+}
+
+.ty-shell .ty-inspector .insp-embed-swap .wb-ls-filters {
+    gap: 4px;
+}
+
+.ty-shell .ty-inspector .insp-embed-swap .wb-m-sim-row {
+    flex-wrap: wrap;
+}
+
+/* ---- 播放列表（复用 QueuePanel） ---- */
+.ty-shell .insp-embed-queue .wb-m-now-queue {
+    flex: 1 1 auto;
+    min-height: 0;
+}
+
+.ty-shell .insp-embed-queue .wb-m-now-queue-head {
+    padding: 8px 2px 8px;
+}
+
+/* ---- 收起 / 浮层 ---- */
+.ty-shell .insp-backdrop {
+    display: none;
+}
+
+@media (min-width: 1281px) {
+    .ty-shell:not(.insp-open):not(.now-open) {
+        grid-template-columns: var(--browse-w) minmax(0, 1fr);
+        grid-template-areas:
+            "browse top"
+            "browse main";
+    }
+
+    .ty-shell:not(.insp-open):not(.now-open) .ty-inspector {
+        display: none;
+    }
+}
+
+@media (max-width: 1280px) {
+    .ty-shell.insp-open .ty-inspector {
+        display: flex;
+        position: fixed;
+        top: 0;
+        right: 0;
+        bottom: 0;
+        width: min(340px, calc(100vw - 24px));
+        height: 100dvh;
+        z-index: var(--z-drawer);
+        border-left: 1px solid var(--line-strong);
+        background: var(--surface);
+        box-shadow: var(--shadow-2);
+    }
+
+    .ty-shell.now-open.insp-open .ty-inspector {
+        display: none;
+    }
+
+    .ty-shell.insp-open .insp-backdrop {
+        display: block;
+        position: fixed;
+        inset: 0;
+        /* 压在播放条之下：浮层开着时仍可点底栏按钮直接切换模式 */
+        z-index: calc(var(--z-player) - 1);
+        padding: 0;
+        border: 0;
+        background: rgba(15, 20, 30, 0.28);
+        cursor: pointer;
+    }
+
+    .ty-shell.now-open.insp-open .insp-backdrop {
+        display: none;
+    }
+}

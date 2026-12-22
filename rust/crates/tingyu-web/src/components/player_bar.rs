@@ -1,5 +1,6 @@
 use leptos::prelude::*;
 
+use crate::components::inspector::InspMode;
 use crate::components::icons::Icon;
 use crate::player;
 use crate::state::{store, PlayMode};
@@ -103,6 +104,35 @@ pub fn PlayerBar() -> impl IntoView {
     // 换源面板：底部播放条对任何在线曲目都给出主动入口（不依赖解析失败）
     let can_swap = move || cur().map(|t| crate::util::is_online_track(&t)).unwrap_or(false);
     let swap_open = crate::views::now::swap_open();
+    let on_now = move || matches!(s.route.get(), crate::router::Route::Now);
+    let queue_on = move || {
+        if on_now() {
+            crate::views::now::queue_panel_active(s)
+        } else {
+            crate::components::inspector::insp_mode_is(InspMode::Queue)
+        }
+    };
+    let on_queue = move |_: web_sys::MouseEvent| {
+        if matches!(s.route.get_untracked(), crate::router::Route::Now) {
+            crate::views::now::toggle_queue_panel(s);
+        } else {
+            crate::components::inspector::toggle_insp_mode(InspMode::Queue);
+        }
+    };
+    let swap_on = move || {
+        if on_now() {
+            swap_open.get()
+        } else {
+            crate::components::inspector::insp_mode_is(InspMode::Swap)
+        }
+    };
+    let on_swap = move |_: web_sys::MouseEvent| {
+        if matches!(s.route.get_untracked(), crate::router::Route::Now) {
+            crate::views::now::toggle_swap_panel();
+        } else {
+            crate::components::inspector::toggle_insp_mode(InspMode::Swap);
+        }
+    };
     let quality = move || {
         let q = s.settings.get().preview_quality;
         if q.trim().is_empty() {
@@ -203,8 +233,8 @@ pub fn PlayerBar() -> impl IntoView {
                         class="icon-btn"
                         title="播放列表"
                         aria-label="播放列表"
-                        class:on=move || crate::views::now::queue_panel_active(s)
-                        on:click=move |_| crate::views::now::toggle_queue_panel(s)
+                        class:on=queue_on
+                        on:click=on_queue
                     >
                         <Icon name="i-queue" />
                     </button>
@@ -213,8 +243,8 @@ pub fn PlayerBar() -> impl IntoView {
                             class="icon-btn pl-swap"
                             title="换源 / 其他版本"
                             aria-label="换源 / 其他版本"
-                            class:on=move || swap_open.get()
-                            on:click=move |_| crate::views::now::toggle_swap_panel()
+                            class:on=swap_on
+                            on:click=on_swap
                         >
                             <Icon name="i-swap" />
                         </button>
@@ -288,10 +318,20 @@ pub fn PlayerBar() -> impl IntoView {
                     </div>
                 </div>
                 <button
+                    class="icon-btn pl-params"
+                    title="音频参数"
+                    aria-label="音频参数"
+                    class:on=move || crate::components::inspector::insp_mode_is(InspMode::Params)
+                    on:click=move |_| crate::components::inspector::toggle_insp_mode(InspMode::Params)
+                >
+                    <Icon name="i-info" />
+                </button>
+                <button
                     class="icon-btn"
                     title="歌词"
-                    class:on=move || s.lyrics_open.get()
-                    on:click=move |_| s.lyrics_open.update(|v| *v = !*v)
+                    aria-label="歌词"
+                    class:on=move || crate::components::inspector::insp_mode_is(InspMode::Lyrics)
+                    on:click=move |_| crate::components::inspector::toggle_insp_mode(InspMode::Lyrics)
                 >
                     <Icon name="i-lyrics" />
                 </button>
@@ -299,8 +339,11 @@ pub fn PlayerBar() -> impl IntoView {
                     class="icon-btn pl-fx"
                     title="音效 / 均衡器 / 全景声"
                     aria-label="音效与均衡器"
-                    class:on=move || crate::audio_fx::open_sig().get() || crate::audio_fx::cfg_sig().get().enabled
-                    on:click=move |_| crate::audio_fx::toggle_open()
+                    class:on=move || {
+                        crate::components::inspector::insp_mode_is(InspMode::Fx)
+                            || crate::audio_fx::open_sig().get()
+                    }
+                    on:click=move |_| crate::components::inspector::toggle_insp_mode(InspMode::Fx)
                 >
                     <Icon name="i-sparkle" />
                 </button>

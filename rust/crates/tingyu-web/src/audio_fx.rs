@@ -330,6 +330,17 @@ thread_local! {
     static SILENCE_GEN: Cell<u32> = const { Cell::new(0) };
 }
 
+/// 在 App 根部预先创建全局音效信号。
+///
+/// 音效面板会在检查器里反复挂载/卸载；若 `cfg_sig()/status_sig()` 首次调用发生在
+/// 子组件的 `<Show>` 里，切走时信号会被随 owner dispose，再次打开就 panic。
+/// 由 App（整页生命周期）先初始化，信号便始终有效。
+pub fn init_signals() {
+    let _ = cfg_sig();
+    let _ = open_sig();
+    let _ = status_sig();
+}
+
 pub fn cfg_sig() -> RwSignal<FxConfig> {
     CFG.with(|c| {
         let mut b = c.borrow_mut();
@@ -1096,19 +1107,23 @@ fn fmt_db(g: f32) -> String {
     }
 }
 
+/// 音效面板正文（不含遮罩 / 对话框外壳）：全屏浮层与右侧检查器共用。
+///
+/// `embedded = true` 时关闭按钮收回检查器音效页，不去切换全屏浮层开关。
 #[component]
-pub fn FxPanel() -> impl IntoView {
+pub fn FxPanelBody(#[prop(optional)] embedded: bool) -> impl IntoView {
     let cfg = cfg_sig();
-    let open = open_sig();
     let status = status_sig();
-
-    let close = move |_| open.set(false);
+    let close = move |_: web_sys::MouseEvent| {
+        if embedded {
+            crate::components::inspector::close_fx_inspector();
+        } else {
+            open_sig().set(false);
+        }
+    };
 
     view! {
-        <Show when=move || open.get() fallback=|| ()>
-            <div class="afx-layer">
-                <div class="afx-mask" on:click=close></div>
-                <section class="afx-panel" role="dialog" aria-label="音效与均衡器">
+        <div class="afx-content" class:afx-embed=embedded>
                     <div class="afx-head">
                         <div class="afx-title-wrap">
                             <span class="afx-title">"音效与均衡器"</span>
@@ -1307,6 +1322,21 @@ pub fn FxPanel() -> impl IntoView {
                         </button>
                         <span class="afx-note">"关闭开关即直通；设置自动保存，切歌保持。"</span>
                     </div>
+        </div>
+    }
+}
+
+#[component]
+pub fn FxPanel() -> impl IntoView {
+    let open = open_sig();
+    let close = move |_| open.set(false);
+
+    view! {
+        <Show when=move || open.get() fallback=|| ()>
+            <div class="afx-layer">
+                <div class="afx-mask" on:click=close></div>
+                <section class="afx-panel" role="dialog" aria-label="音效与均衡器">
+                    <FxPanelBody />
                 </section>
             </div>
         </Show>

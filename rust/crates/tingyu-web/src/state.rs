@@ -444,6 +444,12 @@ impl Store {
         if crate::audio_fx::close_panel_if_open() {
             return true;
         }
+        // 窄屏检查器浮层：开着时 Esc 收起（全屏播放页的检查器本就隐藏，交给右侧栏）
+        if !matches!(self.route.get_untracked(), Route::Now)
+            && crate::components::inspector::close_float_if_open()
+        {
+            return true;
+        }
         if matches!(self.route.get_untracked(), Route::Now)
             && self.now_side_open.get_untracked()
         {

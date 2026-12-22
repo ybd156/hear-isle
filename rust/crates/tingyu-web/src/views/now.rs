@@ -44,6 +44,8 @@ pub struct SwapPrompt {
 #[derive(Clone, Copy)]
 struct SwapCtl {
     open: RwSignal<bool>,
+    /// 当前换源页是否嵌在右侧检查器里（true 时不显示全屏浮层）。
+    embedded: RwSignal<bool>,
     /// 播放器上报的失败提示请求（由面板 Effect 消费，按版本身份去重）。
     prompt: RwSignal<Option<SwapPrompt>>,
     q: RwSignal<String>,
@@ -85,6 +87,7 @@ fn swap_ctl() -> SwapCtl {
         let owner = Owner::new();
         let c = owner.with(|| SwapCtl {
             open: RwSignal::new(false),
+            embedded: RwSignal::new(false),
             prompt: RwSignal::new(None),
             q: RwSignal::new(String::new()),
             items: RwSignal::new(Vec::<OnlineItem>::new()),
@@ -174,7 +177,9 @@ fn sim_reset_filters_for(c: SwapCtl) {
 fn sim_close() {
     let c = swap_ctl();
     c.open.set(false);
+    c.embedded.set(false);
     sim_reset_filters_for(c);
+    crate::components::inspector::notify_insp_swap_closed();
 }
 
 /// 发起一次跨平台搜索：多选音源（空选择 = 全部，传空串让服务端走默认全部源）。
@@ -219,10 +224,17 @@ pub fn swap_open() -> RwSignal<bool> {
 /// 手动打开 / 关闭「换源 / 其他版本」面板（底栏与全屏页的入口按钮共用）。
 pub fn toggle_swap_panel() {
     let c = swap_ctl();
-    if c.open.get_untracked() {
+    if c.open.get_untracked() && !c.embedded.get_untracked() {
         sim_close();
         return;
     }
+    c.embedded.set(false);
+    swap_manual_prepare(c);
+    c.open.set(true);
+}
+
+/// 手动打开换源面板的状态初始化（不触碰 `open` / `embedded`）。
+fn swap_manual_prepare(c: SwapCtl) {
     // 手动打开：不带失败提示，清掉上一次的自动提示与迟到的旧响应。
     c.banner.set(String::new());
     c.gen.set(c.gen.get_untracked().wrapping_add(1));
@@ -236,7 +248,32 @@ pub fn toggle_swap_panel() {
             c.q.set(q);
         }
     }
+}
+
+/// 在右侧检查器里打开换源页：复用同一份状态与初始化逻辑，避免嵌进去是空面板。
+pub fn open_swap_embedded() {
+    let c = swap_ctl();
+    if c.open.get_untracked() && c.embedded.get_untracked() {
+        return;
+    }
+    c.embedded.set(true);
+    swap_manual_prepare(c);
     c.open.set(true);
+    // 首次打开且已有歌名关键词时立刻搜一次，面板不会是空的。
+    if c.items.get_untracked().is_empty()
+        && !c.q.get_untracked().trim().is_empty()
+        && !c.loading.get_untracked()
+    {
+        sim_run();
+    }
+}
+
+/// 关闭检查器里的换源会话。
+pub fn close_swap_embedded() {
+    let c = swap_ctl();
+    if c.embedded.get_untracked() {
+        sim_close();
+    }
 }
 
 /// 音质筛选档位（搜相似弹窗）：结果由客户端按 `quality` / `ext` 本地过滤。
@@ -1699,11 +1736,15 @@ pub fn NowPage() -> impl IntoView {
 ///
 /// 底栏按钮、全屏播放页按钮与「当前曲目真实解析失败」自动提示共用同一份状态：
 /// 面板开着时换歌会自动跟随重搜；试听/替换直接作用于主播放器当前曲目。
+///
+/// 这里只负责常驻的副作用（音源加载、换歌跟随、失败提示）与全屏浮层外壳；
+/// 面板正文由 [`SwapPanelBody`] 渲染，右侧检查器嵌入的也是同一份正文。
 #[component]
 pub fn SwapPanel() -> impl IntoView {
     let s = store();
     let c = swap_ctl();
     let sim_open = c.open;
+    let sim_embedded = c.embedded;
     let sim_prompt = c.prompt;
     let sim_q = c.q;
     let sim_items = c.items;
@@ -1718,67 +1759,6 @@ pub fn SwapPanel() -> impl IntoView {
     let sim_shown = c.shown;
     let sim_sources = c.sources;
     let sim_sources_loaded = c.sources_loaded;
-    let sim_picked = c.picked;
-    let sim_quality = c.quality;
-
-    // 当前曲目在候选列表里的 key（`source:id`），用于行高亮与试听按钮文案。
-    let cur_sim_key = move || {
-        s.current()
-            .map(|t| format!("{}:{}", t.online_source.trim(), t.online_id.trim()))
-            .unwrap_or_default()
-    };
-
-    // 音质过滤后的结果：分页 / 页信息 / 空态都基于它。
-    let sim_filtered = move || {
-        let qf = sim_quality.get();
-        sim_items
-            .get()
-            .into_iter()
-            .filter(|it| qf.matches(it))
-            .collect::<Vec<_>>()
-    };
-    let sim_total = move || sim_total_pages(sim_filtered().len());
-    let sim_cur_page = move || sim_page.get().clamp(1, sim_total());
-    let sim_page_items = move || {
-        let all = sim_filtered();
-        let total = sim_total_pages(all.len());
-        let page = sim_page.get().clamp(1, total);
-        all.into_iter()
-            .skip((page - 1) * SIM_PAGE_SIZE)
-            .take(SIM_PAGE_SIZE)
-            .collect::<Vec<_>>()
-    };
-    let sim_pg_info = move || {
-        format!(
-            "第 {} / {} 页 · 共 {} 条",
-            sim_cur_page(),
-            sim_total(),
-            sim_filtered().len()
-        )
-    };
-    let sim_page_nums = move || sim_page_window(sim_cur_page(), sim_total());
-    let sim_status_err = move || !sim_err.get().trim().is_empty();
-    let sim_status_msg = move || {
-        let err = sim_err.get();
-        if !err.trim().is_empty() {
-            return short_sim_error(&err);
-        }
-        if sim_loading.get() && sim_items.get().is_empty() {
-            return "正在各平台搜索…".to_string();
-        }
-        if sim_done.get() {
-            if sim_items.get().is_empty() {
-                return "没有搜到同名歌曲，换个关键词试试。".to_string();
-            }
-            if sim_filtered().is_empty() {
-                return "当前筛选下没有结果，换个音源/音质试试。".to_string();
-            }
-        }
-        String::new()
-    };
-
-    let close_sim = move || sim_close();
-    let run_sim = move || sim_run();
 
     // 首次打开面板时拉一次可用在线源；失败/为空兜底内置常用源。
     Effect::new(move |_| {
@@ -1864,11 +1844,109 @@ pub fn SwapPanel() -> impl IntoView {
         sim_items.set(Vec::new());
         sim_err.set(String::new());
         sim_done.set(false);
+        // 失败提示始终走全屏浮层：检查器里若正嵌着换源页，先收回参数页。
+        sim_embedded.set(false);
+        crate::components::inspector::notify_insp_swap_closed();
         sim_open.set(true);
         if !p.query.trim().is_empty() {
             sim_run();
         }
     });
+
+    let overlay_open = move || sim_open.get() && !sim_embedded.get();
+    let close_overlay = move |_: web_sys::MouseEvent| sim_close();
+    view! {
+        // 沿用 `.wb-m-now` 前缀让 wb-misc.css 里的弹窗样式继续命中；
+        // 外壳本身 `display:contents`（app.css），不参与 `.ty-shell` 的网格布局。
+        <div class="wb-m-now wb-swap-host">
+            <Show when=overlay_open>
+                <div
+                    class="wb-ls-mask"
+                    role="presentation"
+                    on:click=close_overlay
+                >
+                    <SwapPanelBody />
+                </div>
+            </Show>
+        </div>
+    }
+}
+
+/// 「换源 / 其他版本」面板正文（不含全屏遮罩层）：全屏浮层与右侧检查器共用。
+#[component]
+pub fn SwapPanelBody(#[prop(optional)] embedded: bool) -> impl IntoView {
+    let s = store();
+    let c = swap_ctl();
+    let sim_q = c.q;
+    let sim_items = c.items;
+    let sim_loading = c.loading;
+    let sim_err = c.err;
+    let sim_done = c.done;
+    let sim_suppress = c.suppress;
+    let sim_page = c.page;
+    let sim_banner = c.banner;
+    let sim_sources = c.sources;
+    let sim_picked = c.picked;
+    let sim_quality = c.quality;
+
+    // 当前曲目在候选列表里的 key（`source:id`），用于行高亮与试听按钮文案。
+    let cur_sim_key = move || {
+        s.current()
+            .map(|t| format!("{}:{}", t.online_source.trim(), t.online_id.trim()))
+            .unwrap_or_default()
+    };
+
+    // 音质过滤后的结果：分页 / 页信息 / 空态都基于它。
+    let sim_filtered = move || {
+        let qf = sim_quality.get();
+        sim_items
+            .get()
+            .into_iter()
+            .filter(|it| qf.matches(it))
+            .collect::<Vec<_>>()
+    };
+    let sim_total = move || sim_total_pages(sim_filtered().len());
+    let sim_cur_page = move || sim_page.get().clamp(1, sim_total());
+    let sim_page_items = move || {
+        let all = sim_filtered();
+        let total = sim_total_pages(all.len());
+        let page = sim_page.get().clamp(1, total);
+        all.into_iter()
+            .skip((page - 1) * SIM_PAGE_SIZE)
+            .take(SIM_PAGE_SIZE)
+            .collect::<Vec<_>>()
+    };
+    let sim_pg_info = move || {
+        format!(
+            "第 {} / {} 页 · 共 {} 条",
+            sim_cur_page(),
+            sim_total(),
+            sim_filtered().len()
+        )
+    };
+    let sim_page_nums = move || sim_page_window(sim_cur_page(), sim_total());
+    let sim_status_err = move || !sim_err.get().trim().is_empty();
+    let sim_status_msg = move || {
+        let err = sim_err.get();
+        if !err.trim().is_empty() {
+            return short_sim_error(&err);
+        }
+        if sim_loading.get() && sim_items.get().is_empty() {
+            return "正在各平台搜索…".to_string();
+        }
+        if sim_done.get() {
+            if sim_items.get().is_empty() {
+                return "没有搜到同名歌曲，换个关键词试试。".to_string();
+            }
+            if sim_filtered().is_empty() {
+                return "当前筛选下没有结果，换个音源/音质试试。".to_string();
+            }
+        }
+        String::new()
+    };
+
+    let close_sim = move || sim_close();
+    let run_sim = move || sim_run();
 
     let replace_with = move |it: OnlineItem| {
         let source = it.source.trim().to_string();
@@ -1954,22 +2032,14 @@ pub fn SwapPanel() -> impl IntoView {
     };
 
     view! {
-        // 沿用 `.wb-m-now` 前缀让 wb-misc.css 里的弹窗样式继续命中；
-        // 外壳本身 `display:contents`（app.css），不参与 `.ty-shell` 的网格布局。
-        <div class="wb-m-now wb-swap-host">
-                    <Show when=move || sim_open.get()>
-                        <div
-                            class="wb-ls-mask"
-                            role="presentation"
-                            on:click=move |_| close_sim()
-                        >
-                            <div
-                                class="wb-ls-panel"
-                                role="dialog"
-                                aria-modal="true"
-                                aria-label="搜索相似歌曲"
-                                on:click=|ev| ev.stop_propagation()
-                            >
+        <div
+            class="wb-ls-panel"
+            class:wb-ls-embed=embedded
+            role=if embedded { "region" } else { "dialog" }
+            aria-modal=if embedded { "false" } else { "true" }
+            aria-label="搜索相似歌曲"
+            on:click=|ev| ev.stop_propagation()
+        >
                                 <div class="wb-ls-head">
                                     <strong class="wb-ls-title">"搜索相似歌曲"</strong>
                                     <button
@@ -2214,9 +2284,6 @@ pub fn SwapPanel() -> impl IntoView {
                                         </div>
                                     </nav>
                                 </Show>
-                            </div>
-                        </div>
-                    </Show>
         </div>
     }
 }
