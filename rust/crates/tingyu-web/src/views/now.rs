@@ -2178,51 +2178,57 @@ pub fn SwapPanelBody(#[prop(optional)] embedded: bool) -> impl IntoView {
                                             let row_key_on = row_key.clone();
                                             let row_key_btn = row_key.clone();
                                             let row_key_txt = row_key;
+                                            let name_tip = item.name.clone();
+                                            let sub_tip = format!("{} · {}", item.singer, item.album);
                                             view! {
                                                 <div
                                                     class="wb-m-sim-row"
                                                     class:on=move || cur_sim_key() == row_key_on
                                                 >
                                                     <div class="wb-m-sim-main">
-                                                        <span class="wb-m-sim-name">
+                                                        <span class="wb-m-sim-name" title=name_tip>
                                                             {item.name.clone()}
                                                         </span>
-                                                        <span class="wb-m-sim-sub">
+                                                        <span class="wb-m-sim-sub" title=sub_tip>
                                                             {format!("{} · {}", item.singer, item.album)}
                                                         </span>
                                                     </div>
-                                                    <span class="wb-m-sim-src">
-                                                        {crate::source::label(&item.source)}
-                                                    </span>
-                                                    <span class="wb-m-sim-q">
-                                                        {crate::views::online::quality_label(&item)}
-                                                    </span>
-                                                    <button
-                                                        class="btn ghost small wb-m-sim-try"
-                                                        class:on=move || cur_sim_key() == row_key_btn
-                                                        title="用主播放器播放这条候选（替换当前正在播放的曲目）"
-                                                        on:click={
-                                                            let it = item.clone();
-                                                            move |_| toggle_preview(it.clone())
-                                                        }
-                                                    >
-                                                        {move || {
-                                                            if cur_sim_key() == row_key_txt {
-                                                                "暂停"
-                                                            } else {
-                                                                "试听"
+                                                    <div class="wb-m-sim-meta">
+                                                        <span class="wb-m-sim-src">
+                                                            {crate::source::label(&item.source)}
+                                                        </span>
+                                                        <span class="wb-m-sim-q">
+                                                            {crate::views::online::quality_label(&item)}
+                                                        </span>
+                                                    </div>
+                                                    <div class="wb-m-sim-acts">
+                                                        <button
+                                                            class="btn ghost small wb-m-sim-try"
+                                                            class:on=move || cur_sim_key() == row_key_btn
+                                                            title="用主播放器播放这条候选（替换当前正在播放的曲目）"
+                                                            on:click={
+                                                                let it = item.clone();
+                                                                move |_| toggle_preview(it.clone())
                                                             }
-                                                        }}
-                                                    </button>
-                                                    <button
-                                                        class="btn small"
-                                                        on:click={
-                                                            let it = item.clone();
-                                                            move |_| replace_with(it.clone())
-                                                        }
-                                                    >
-                                                        "替换"
-                                                    </button>
+                                                        >
+                                                            {move || {
+                                                                if cur_sim_key() == row_key_txt {
+                                                                    "暂停"
+                                                                } else {
+                                                                    "试听"
+                                                                }
+                                                            }}
+                                                        </button>
+                                                        <button
+                                                            class="btn small"
+                                                            on:click={
+                                                                let it = item.clone();
+                                                                move |_| replace_with(it.clone())
+                                                            }
+                                                        >
+                                                            "替换"
+                                                        </button>
+                                                    </div>
                                                 </div>
                                             }
                                         }

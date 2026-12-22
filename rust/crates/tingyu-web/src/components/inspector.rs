@@ -645,3 +645,94 @@ fn share_url(s: Store, t: &Track) -> String {
         .unwrap_or_default();
     format!("{origin}{}", util::play_src(t))
 }
+
+#[cfg(test)]
+mod tests {
+    //! 布局回归：检查器宽度/模式类/队列与换源行结构的静态契约。
+    //! 真浏览器验收在验证阶段；这里锁住「默认 284、工具 360、换源 440、
+    //! 宽度走 --inspector-w、窄屏浮层 ≤92vw」以及两处行结构不被改回单行挤压。
+
+    use super::*;
+
+    const TOKENS_CSS: &str = include_str!("../../assets/css/tokens.css");
+    const WORKBENCH_CSS: &str = include_str!("../../assets/css/workbench.css");
+    const WB_MISC_CSS: &str = include_str!("../../assets/css/wb-misc.css");
+    const RESPONSIVE_CSS: &str = include_str!("../../assets/css/responsive.css");
+    const APP_RS: &str = include_str!("../app.rs");
+    const NOW_RS: &str = include_str!("../views/now.rs");
+    const QUEUE_RS: &str = include_str!("queue_panel.rs");
+
+    #[test]
+    fn five_modes_are_kept() {
+        assert_eq!(InspMode::ALL.len(), 5);
+        let labels: Vec<&str> = InspMode::ALL.iter().map(|m| m.label()).collect();
+        assert_eq!(labels, vec!["参数", "歌词", "音效", "换源", "队列"]);
+    }
+
+    #[test]
+    fn default_params_width_stays_284() {
+        assert!(TOKENS_CSS.contains("--inspector-w: 284px;"));
+    }
+
+    #[test]
+    fn tool_modes_widen_to_360_and_swap_to_440() {
+        for mode in ["lyrics", "fx", "queue"] {
+            let sel = format!(".ty-shell.insp-mode-{mode}");
+            assert!(WORKBENCH_CSS.contains(&sel), "missing selector {sel}");
+        }
+        assert!(WORKBENCH_CSS.contains(".ty-shell.insp-mode-lyrics,\n.ty-shell.insp-mode-fx,\n.ty-shell.insp-mode-queue {\n    --inspector-w: 360px;"));
+        assert!(WORKBENCH_CSS.contains(".ty-shell.insp-mode-swap {\n    --inspector-w: 440px;"));
+    }
+
+    #[test]
+    fn width_var_drives_grid_column_and_player_bar() {
+        assert!(WORKBENCH_CSS.contains("grid-template-columns: var(--browse-w) minmax(0, 1fr) var(--inspector-w);"));
+        assert!(RESPONSIVE_CSS.contains("right: calc(var(--inspector-w) + 22px);"));
+    }
+
+    #[test]
+    fn narrow_overlay_keeps_24px_margin_and_92vw_cap() {
+        assert!(WORKBENCH_CSS.contains("width: min(var(--inspector-w), calc(100vw - 24px), 92vw);"));
+    }
+
+    #[test]
+    fn shell_binds_mode_classes_to_open_inspector_mode() {
+        for (mode, class) in [
+            ("Lyrics", "insp-mode-lyrics"),
+            ("Fx", "insp-mode-fx"),
+            ("Swap", "insp-mode-swap"),
+            ("Queue", "insp-mode-queue"),
+        ] {
+            let line = format!("class:{class}=move || crate::components::inspector::insp_mode_is(InspMode::{mode})");
+            assert!(APP_RS.contains(&line), "app shell missing binding: {line}");
+        }
+    }
+
+    #[test]
+    fn queue_rows_are_two_line() {
+        assert!(QUEUE_RS.contains("class=\"q-main-row\""));
+        assert!(QUEUE_RS.contains("class=\"q-foot\""));
+        assert!(QUEUE_RS.contains("class=\"icon-btn q-del\""));
+        assert!(WB_MISC_CSS.contains(".ty-shell .wb-m-queue-list .q-main-row {"));
+        assert!(WB_MISC_CSS.contains(".ty-shell .wb-m-queue-list .q-foot {"));
+    }
+
+    #[test]
+    fn swap_rows_have_separate_meta_and_actions_cells() {
+        assert!(NOW_RS.contains("class=\"wb-m-sim-meta\""));
+        assert!(NOW_RS.contains("class=\"wb-m-sim-acts\""));
+        assert!(WB_MISC_CSS.contains("\"main acts\""));
+        assert!(WB_MISC_CSS.contains("\"meta acts\""));
+    }
+
+    #[test]
+    fn swap_filter_chips_scroll_without_wrapping() {
+        let chips_rule = WB_MISC_CSS
+            .split(".ty-shell .wb-m-now .wb-ls-chips {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("wb-ls-chips rule");
+        assert!(chips_rule.contains("flex-wrap: nowrap;"));
+        assert!(chips_rule.contains("overflow-x: auto;"));
+    }
+}

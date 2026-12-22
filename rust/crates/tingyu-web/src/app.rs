@@ -23,7 +23,7 @@ use crate::api;
 use crate::components::dialog::DialogHost;
 use crate::components::drawers::LyricsDrawer;
 use crate::components::icons::{BrandDot, Icon};
-use crate::components::inspector::Inspector;
+use crate::components::inspector::{InspMode, Inspector};
 use crate::components::player_bar::PlayerBar;
 use crate::components::toast::Toast;
 use crate::router::{admin_only, nav_key, Route};
@@ -248,6 +248,10 @@ pub fn App() -> impl IntoView {
             class:side-open=move || s.sidebar.get()
             class:now-open=move || matches!(s.route.get(), Route::Now)
             class:insp-open=move || crate::components::inspector::insp_open().get()
+            class:insp-mode-lyrics=move || crate::components::inspector::insp_mode_is(InspMode::Lyrics)
+            class:insp-mode-fx=move || crate::components::inspector::insp_mode_is(InspMode::Fx)
+            class:insp-mode-swap=move || crate::components::inspector::insp_mode_is(InspMode::Swap)
+            class:insp-mode-queue=move || crate::components::inspector::insp_mode_is(InspMode::Queue)
         >
             // ---- 1. 单一左侧栏：品牌 + 分组导航（带计数）+ 专辑分节 ---------
             <Browse s=s counts=counts />

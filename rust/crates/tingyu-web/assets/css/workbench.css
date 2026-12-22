@@ -3019,7 +3019,25 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
     gap: 14px;
 }
 
-/* ---- 13.5 inspector：284px 正在播放检查器 ------------------------------- */
+/* ---- 13.5 inspector：284px 正在播放检查器 -------------------------------
+   面板宽度随模式自适应（由 app.rs 在外壳上挂 .insp-mode-* 类）：
+   - 参数（默认）：284px，只放封面/键值/2×2 操作；
+   - 歌词 / 音效 / 队列：360px，给标题与歌词/均衡器留出可读宽度；
+   - 换源：440px，容纳搜索表单、可横滚筛选 chips 与结果行。
+   改的是 --inspector-w，同一个变量同时驱动 .ty-shell 的第三列
+   （line 2543）和播放条 right 边距（responsive.css 的 footer.player），
+   因此面板与播放条永远对齐，不需要各处再写魔法数。类只挂在
+   「展开 + 当前模式」上（insp_mode_is），收起后自动退回 284px。 */
+.ty-shell.insp-mode-lyrics,
+.ty-shell.insp-mode-fx,
+.ty-shell.insp-mode-queue {
+    --inspector-w: 360px;
+}
+
+.ty-shell.insp-mode-swap {
+    --inspector-w: 440px;
+}
+
 .ty-shell .ty-inspector {
     grid-area: insp;
     display: flex;
@@ -3886,7 +3904,7 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
 }
 
 .ty-shell .ty-inspector .insp-embed-swap .wb-m-sim-row {
-    flex-wrap: wrap;
+    min-width: 0;
 }
 
 /* ---- 播放列表（复用 QueuePanel） ---- */
@@ -3924,7 +3942,7 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
         top: 0;
         right: 0;
         bottom: 0;
-        width: min(340px, calc(100vw - 24px));
+        width: min(var(--inspector-w), calc(100vw - 24px), 92vw);
         height: 100dvh;
         z-index: var(--z-drawer);
         border-left: 1px solid var(--line-strong);

@@ -44,33 +44,39 @@ pub fn QueuePanel() -> impl IntoView {
                 } else {
                     format!("来源：{src}")
                 };
+                let title_tip = title.clone();
+                let sub_tip = sub.clone();
                 view! {
                     <li class="q-item" class:on=move || s.qindex.get() == i as i32>
-                        <button
-                            class="q-play"
-                            type="button"
-                            title="播放这一首"
-                            on:click=move |_| player::play_at(s, i)
-                        >
-                            <img class="q-cover" src=cover alt="" loading="lazy" />
-                            <span class="q-meta">
-                                <span class="q-title">{title}</span>
-                                <span class="q-sub">{sub}</span>
+                        <div class="q-main-row">
+                            <button
+                                class="q-play"
+                                type="button"
+                                title="播放这一首"
+                                on:click=move |_| player::play_at(s, i)
+                            >
+                                <img class="q-cover" src=cover alt="" loading="lazy" />
+                                <span class="q-meta">
+                                    <span class="q-title" title=title_tip>{title}</span>
+                                    <span class="q-sub" title=sub_tip>{sub}</span>
+                                </span>
+                            </button>
+                            <button
+                                class="icon-btn q-del"
+                                type="button"
+                                title="移出队列"
+                                aria-label="移出队列"
+                                on:click=move |_| player::remove_at(s, i)
+                            >
+                                <Icon name="i-close" />
+                            </button>
+                        </div>
+                        <div class="q-foot">
+                            <span class="q-src" class:local=src_local title=src_title>
+                                {src}
                             </span>
-                        </button>
-                        <span class="q-src" class:local=src_local title=src_title>
-                            {src}
-                        </span>
-                        <span class="q-dur num">{dur}</span>
-                        <button
-                            class="icon-btn"
-                            type="button"
-                            title="移出队列"
-                            aria-label="移出队列"
-                            on:click=move |_| player::remove_at(s, i)
-                        >
-                            <Icon name="i-close" />
-                        </button>
+                            <span class="q-dur num">{dur}</span>
+                        </div>
                     </li>
                 }
             })
