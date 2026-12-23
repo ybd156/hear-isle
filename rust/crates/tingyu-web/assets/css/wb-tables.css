@@ -188,6 +188,17 @@
 
 .ty-shell .wb-dl-wrap {
     max-height: min(62vh, 620px);
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+
+/* 下载记录行数多时在表壳内滚动，表头吸顶，避免整表被 max-height 裁掉。 */
+.ty-shell .wb-dl-wrap thead {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: var(--surface);
 }
 
 .ty-shell .wb-h-table.wb-dl-table thead tr,
@@ -202,6 +213,9 @@
 }
 
 .ty-shell .wb-h-table.wb-dl-table tbody td {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
     line-height: 1.4;
 }
 
@@ -216,6 +230,18 @@
 .ty-shell .wb-h-table.wb-dl-table .wb-dl-c-title .row-cover.wb-dl-cover .ico {
     width: 15px;
     height: 15px;
+}
+
+.ty-shell .wb-h-table.wb-dl-table .wb-dl-c-title .row-cover.wb-dl-cover {
+    overflow: hidden;
+}
+
+.ty-shell .wb-h-table.wb-dl-table .wb-dl-c-title .row-cover.wb-dl-cover img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    border-radius: inherit;
 }
 
 .ty-shell .wb-h-table.wb-dl-table td.wb-dl-c-artist,

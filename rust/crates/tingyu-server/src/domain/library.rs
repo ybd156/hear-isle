@@ -215,7 +215,33 @@ impl Library {
     pub fn visible_tracks_by_ids(&self, ids: &[String]) -> Vec<Track> {
         self.tracks_by_ids(ids)
             .into_iter()
-            .filter(|t| !t.hidden)
+            .filter_map(|mut t| {
+                if t.is_virtual() {
+                    if let Some(local) = self
+                        .db
+                        .local_track_for_online(&t.online_source, &t.online_id)
+                    {
+                        return Some(local);
+                    }
+                }
+                if t.hidden {
+                    return None;
+                }
+                // 老库还没回填时也补上来源字段：前端据此找歌词/评论。
+                if t.online_source.is_empty()
+                    && t.origin_source.is_empty()
+                    && !t.path.is_empty()
+                {
+                    if let Some(origin) = self
+                        .db
+                        .online_origin_for_path(&t.path)
+                    {
+                        t.origin_source = origin.0;
+                        t.origin_id = origin.1;
+                    }
+                }
+                Some(t)
+            })
             .collect()
     }
 

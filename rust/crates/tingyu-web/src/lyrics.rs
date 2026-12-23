@@ -934,8 +934,15 @@ pub fn load(s: Store, track: &crate::api::Track) {
     let online = crate::util::is_online_track(track);
     let src = track.online_source.trim().to_string();
     let oid = track.online_id.trim().to_string();
+    // 下载到本地的歌：优先用服务端回填的原始来源；老库没有时按歌名+歌手走网易云兜底。
+    let mut fallback_src = track.origin_source.trim().to_string();
+    let mut fallback_oid = track.origin_id.trim().to_string();
     let name = track.title.trim().to_string();
     let singer = track.artist.trim().to_string();
+    if !online && fallback_src.is_empty() && !name.is_empty() {
+        fallback_src = "wy".to_string();
+        fallback_oid.clear();
+    }
     // 切歌即清掉上一首的手动换词标记，回到默认歌词流程。
     s.lyric_manual.set(false);
     // 立刻清掉上一首的歌词与纯文本：新歌请求返回前（或失败时）不能继续显示旧歌词，
@@ -968,7 +975,21 @@ pub fn load(s: Store, track: &crate::api::Track) {
                     raw = [r.translated, r.tlyric]
                         .into_iter()
                         .find(|x| !x.trim().is_empty())
-                        .unwrap_or_default();
+                    .unwrap_or_default();
+                }
+            }
+            if raw.trim().is_empty() && !fallback_src.is_empty() {
+                let token = api::token();
+                let path = online_lyric_path(
+                    &fallback_src,
+                    &fallback_oid,
+                    &name,
+                    &singer,
+                    token.as_deref(),
+                );
+                if let Ok(v) = api::get::<serde_json::Value>(&path).await {
+                    raw = pick_online_lyric(&v);
+                    trans_raw = pick_online_trans(&v);
                 }
             }
         }

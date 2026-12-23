@@ -780,12 +780,37 @@ impl Db {
         if path.is_empty() {
             return None;
         }
-        inner
+        let mut hit = inner
             .data
             .tracks
             .iter()
             .find(|t| t.online_source.is_empty() && t.path == *path)
-            .cloned()
+            .cloned()?;
+        if hit.origin_source.is_empty() {
+            if let Some((src, oid)) = inner
+                .data
+                .online_refs
+                .iter()
+                .find(|(_, p)| p.as_str() == hit.path.as_str())
+                .and_then(|(k, _)| k.split_once('\0'))
+            {
+                hit.origin_source = src.to_string();
+                hit.origin_id = oid.to_string();
+            }
+        }
+        Some(hit)
+    }
+
+    /// 本地文件路径对应的在线来源（`source\0id` 里拆出的 source 与 id）。
+    pub fn online_origin_for_path(&self, path: &str) -> Option<(String, String)> {
+        let inner = self.read();
+        inner
+            .data
+            .online_refs
+            .iter()
+            .find(|(_, p)| p.as_str() == path)
+            .and_then(|(key, _)| key.split_once('\0'))
+            .map(|(src, id)| (src.to_string(), id.to_string()))
     }
 
     /// 给「在线曲目 → 已下载的本地文件」补建映射，返回新补的条数。
@@ -1064,6 +1089,49 @@ fn reindex_locked(inner: &mut Inner) {
     let dedupe = data.settings.dedupe;
     for t in &mut data.tracks {
         t.hidden = false;
+    }
+
+    // 在线来源回填到本地文件（originSource/originId），并让已经下载落地的
+    // 在线虚拟曲目从曲库主列表消失 —— 首页不应同时出现「虚拟条目 + 本地文件」两份。
+    let local_paths: std::collections::HashSet<String> = data
+        .tracks
+        .iter()
+        .filter(|t| t.online_source.is_empty() && !t.path.trim().is_empty())
+        .map(|t| t.path.clone())
+        .collect();
+    let effective_refs: std::collections::HashSet<String> = data
+        .online_refs
+        .iter()
+        .filter(|(_, path)| local_paths.contains(path.as_str()))
+        .map(|(key, _)| key.clone())
+        .collect();
+    for t in &mut data.tracks {
+        if t.is_virtual() || !t.online_source.is_empty() {
+            continue;
+        }
+        let path = t.path.as_str();
+        let origin = data
+            .online_refs
+            .iter()
+            .find(|(_, p)| p.as_str() == path)
+            .map(|(key, _)| key.split_once('\0'));
+        let (src, id) = match origin {
+            Some(Some((src, id))) => (src.to_string(), id.to_string()),
+            _ => (String::new(), String::new()),
+        };
+        if t.origin_source != src || t.origin_id != id {
+            t.origin_source = src;
+            t.origin_id = id;
+        }
+    }
+    if !effective_refs.is_empty() {
+        for t in &mut data.tracks {
+            if t.is_virtual()
+                && effective_refs.contains(&online_ref_key(&t.online_source, &t.online_id))
+            {
+                t.hidden = true;
+            }
+        }
     }
 
     if dedupe {
@@ -1827,5 +1895,35 @@ mod tests {
         assert_eq!((off.albums, off.artists), (0, 0));
         assert_eq!(off.duration, 0);
         assert!(off.formats.is_empty());
+    }
+
+    /// 下载落地后：本地文件继承在线来源（歌词/评论用），对应虚拟曲目隐藏，
+    /// 避免首页/歌单同时出现「本地文件 + 在线虚拟条目」两份。
+    #[test]
+    fn downloaded_local_track_gets_origin_and_hides_virtual_duplicate() {
+        let dir = tmpdir("download-origin");
+        let db = Db::open(&dir).unwrap();
+        let local = local_track("t-local", "晴天", "周杰伦");
+        db.upsert_track(local.clone());
+        assert!(db.set_online_ref("QQ", " 0039MnYb0qxYhV ", &local.path));
+        let virtual_track = virtual_track("on-v1", "qq", "0039MnYb0qxYhV", "晴天", "周杰伦");
+        db.upsert_track(virtual_track);
+        db.reindex();
+
+        let got = db.track("t-local").expect("本地曲目");
+        assert_eq!(got.origin_source, "qq");
+        assert_eq!(got.origin_id, "0039MnYb0qxYhV");
+        assert!(!got.hidden);
+        let v = db.track("on-v1").expect("虚拟曲目记录保留");
+        assert!(v.hidden, "已下载的在线虚拟曲目应从列表隐藏");
+
+        let hit = db.local_track_for_online("qq", "0039MnYb0qxYhV").unwrap();
+        assert_eq!(hit.id, "t-local");
+        assert_eq!(hit.origin_source, "qq");
+        assert_eq!(hit.origin_id, "0039MnYb0qxYhV");
+        assert_eq!(
+            db.online_origin_for_path(&local.path),
+            Some(("qq".to_string(), "0039MnYb0qxYhV".to_string()))
+        );
     }
 }

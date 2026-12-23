@@ -104,6 +104,21 @@ pub struct Track {
     )]
     pub online_cover: String,
 
+    /// 本地文件对应的原始在线曲目（下载来源）。与 `online_source` 分开：
+    /// 本地曲目仍然走本地文件播放，只借这两个字段找回原平台的歌词、评论。
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "de_default"
+    )]
+    pub origin_source: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "de_default"
+    )]
+    pub origin_id: String,
+
     /// 运行时字段：每次重建索引时现算，不参与持久化语义。
     #[serde(default, deserialize_with = "de_default")]
     pub album_id: String,

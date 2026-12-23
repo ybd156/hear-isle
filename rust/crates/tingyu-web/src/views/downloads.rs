@@ -88,14 +88,22 @@ pub fn Downloads() -> impl IntoView {
     spawn_local({
         let stop = Arc::clone(&stop);
         async move {
-            let mut active_seen = false;
             loop {
-                let wait = if !err.get_untracked().is_empty() {
+                let c = counts.get_untracked();
+                let active = c.pending + c.running + c.paused > 0;
+                // 没有活动任务且已首屏加载完成：不再空转轮询；
+                // 之后新任务/删除等由全局 s.reload 驱动刷新。
+                if loaded.get_untracked() && err.get_untracked().is_empty() && !active {
+                    return;
+                }
+                let wait = if !loaded.get_untracked() {
+                    500
+                } else if !err.get_untracked().is_empty() {
                     8_000
-                } else if active_seen {
+                } else if active {
                     2_000
                 } else {
-                    3_000
+                    30_000
                 };
                 gloo_timers::future::TimeoutFuture::new(wait).await;
                 if stop.load(Ordering::Relaxed)
@@ -109,8 +117,6 @@ pub fn Downloads() -> impl IntoView {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let c = counts.get_untracked();
-                active_seen = c.pending + c.running + c.paused > 0;
             }
         }
     });
@@ -622,6 +628,7 @@ fn download_row<F: Fn() + Copy + Send + Sync + 'static>(
     };
     let can_retry = !ok && !d.source.trim().is_empty() && !d.id.trim().is_empty();
     let can_copy = ok && !d.path.trim().is_empty();
+    let cover = d.cover.trim().to_string();
     let retry_sv = StoredValue::new((
         d.source.clone(),
         d.id.clone(),
@@ -635,7 +642,19 @@ fn download_row<F: Fn() + Copy + Send + Sync + 'static>(
             <td class="wb-h-c-title wb-dl-c-title">
                 <div class="tt">
                     <span class="row-cover wb-dl-cover" aria-hidden="true">
-                        <Icon name="i-music" />
+                        {if cover.is_empty() {
+                            view! { <Icon name="i-music" /> }.into_any()
+                        } else {
+                            view! {
+                                <img
+                                    src=cover.clone()
+                                    alt=""
+                                    loading="lazy"
+                                    decoding="async"
+                                />
+                            }
+                            .into_any()
+                        }}
                     </span>
                     <span class="tt-txt">
                         <span class="tt-name" title=full_title.clone()>

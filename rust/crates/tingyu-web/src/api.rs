@@ -216,6 +216,11 @@ pub struct Track {
     pub online_source: String,
     #[serde(rename = "onlineId")]
     pub online_id: String,
+    /// 本地曲目的原始在线来源（下载时由服务端写回），用于找回歌词/评论。
+    #[serde(rename = "originSource")]
+    pub origin_source: String,
+    #[serde(rename = "originId")]
+    pub origin_id: String,
     #[serde(rename = "onlineCover")]
     pub online_cover: String,
     #[serde(rename = "albumId")]
@@ -319,6 +324,8 @@ pub struct Download {
     pub at: i64,
     pub ok: bool,
     pub error: String,
+    /// 服务端按曲目封面生成的 `/api/cover/...` 地址，可能为空。
+    pub cover: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

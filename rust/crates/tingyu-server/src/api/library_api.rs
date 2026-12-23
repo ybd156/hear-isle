@@ -280,8 +280,8 @@ mod fast_page {
         }
     }
 
-    /// `Track` 的键数（`serialize_struct` 的长度提示；`hidden`/`online*` 可能不出现）。
-    const TRACK_FIELDS: usize = 30;
+    /// `Track` 的键数（`serialize_struct` 的长度提示；`hidden`/`online*`/`origin*` 可能不出现）。
+    const TRACK_FIELDS: usize = 32;
 
     struct TrackView<'a>(&'a Track);
 
@@ -319,6 +319,12 @@ mod fast_page {
             }
             if !t.online_source.is_empty() {
                 st.serialize_field("onlineSource", &t.online_source)?;
+            }
+            if !t.origin_id.is_empty() {
+                st.serialize_field("originId", &t.origin_id)?;
+            }
+            if !t.origin_source.is_empty() {
+                st.serialize_field("originSource", &t.origin_source)?;
             }
             st.serialize_field("path", &t.path)?;
             st.serialize_field("relPath", &t.rel_path)?;
@@ -923,6 +929,8 @@ mod tests {
                 hidden: i % 3 == 0,
                 online_source: if i % 4 == 0 { "netease".into() } else { String::new() },
                 online_id: if i % 4 == 0 { format!("{i}") } else { String::new() },
+                origin_source: if i % 6 == 0 { "qq".into() } else { String::new() },
+                origin_id: if i % 6 == 0 { format!("o{i}") } else { String::new() },
                 online_cover: if i % 5 == 0 { "https://x/y?a=1&b=2".into() } else { String::new() },
                 album_id: format!("al{i}"),
                 artist_id: format!("ar{i}"),
@@ -971,17 +979,17 @@ mod tests {
         }
     }
 
-    /// 全字段与「只有 id」的稀疏曲目都要覆盖：前者 30 个键，后者 26 个
-    /// （`hidden` / `online*` 被跳过）。字段数一旦变动，这条会先红，提醒同步 `fast_page`。
+    /// 全字段与「只有 id」的稀疏曲目都要覆盖：前者 32 个键，后者 26 个
+    /// （`hidden` / `online*` / `origin*` 被跳过）。字段数一旦变动，这条会先红，提醒同步 `fast_page`。
     #[test]
     fn track_json_key_count_and_order_still_hold() {
-        // `samples()[0]`：hidden=true、online_source/id/cover 都非空 → 30 个键全在。
+        // `samples()[0]`：hidden=true、online_source/id/cover 与 origin_source/id 都非空 → 32 个键全在。
         let full = serde_json::to_value(&samples()[0]).unwrap();
         let full_keys: Vec<String> = full.as_object().unwrap().keys().cloned().collect();
         let mut sorted = full_keys.clone();
         sorted.sort();
         assert_eq!(full_keys, sorted, "Value 的键不再是字典序，直写器的键序假设失效");
-        assert_eq!(full_keys.len(), 30, "全字段曲目应有 30 个键，实际 {full_keys:?}");
+        assert_eq!(full_keys.len(), 32, "全字段曲目应有 32 个键，实际 {full_keys:?}");
 
         let sparse = Track {
             id: "only-id".into(),

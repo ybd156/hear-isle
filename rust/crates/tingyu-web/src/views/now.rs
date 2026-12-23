@@ -467,6 +467,21 @@ pub fn leave() {
 }
 
 /// 全屏播放页右侧栏的「播放列表」标签是否正在显示。
+/// 评论定位：在线曲用自身 source/id；下载到本地的曲用服务端回填的
+/// origin_source/origin_id；两者皆无时留空，让后端按歌名+歌手搜网易云。
+fn comment_target(t: &crate::api::Track) -> (String, String) {
+    if !t.online_source.trim().is_empty() {
+        return (
+            t.online_source.trim().to_string(),
+            t.online_id.trim().to_string(),
+        );
+    }
+    (
+        t.origin_source.trim().to_string(),
+        t.origin_id.trim().to_string(),
+    )
+}
+
 pub fn queue_panel_active(s: Store) -> bool {
     matches!(s.route.get(), crate::router::Route::Now)
         && s.now_side_open.get()
@@ -837,8 +852,7 @@ pub fn NowPage() -> impl IntoView {
             cmt_more_err.set(String::new());
             return;
         };
-        let source = t.online_source.trim().to_string();
-        let id = t.online_id.trim().to_string();
+        let (source, id) = comment_target(&t);
         let name = t.title.trim().to_string();
         let singer = t.artist.trim().to_string();
         let key = format!("{source}\u{1}{id}\u{1}{name}\u{1}{singer}");
@@ -890,8 +904,7 @@ pub fn NowPage() -> impl IntoView {
             return;
         };
         let offset = cmt_items.get_untracked().len() as i64;
-        let source = t.online_source.trim().to_string();
-        let id = t.online_id.trim().to_string();
+        let (source, id) = comment_target(&t);
         let name = t.title.trim().to_string();
         let singer = t.artist.trim().to_string();
         let gen = cmt_gen.get_untracked();
@@ -924,6 +937,9 @@ pub fn NowPage() -> impl IntoView {
         match s.current() {
             Some(t) if !t.online_source.trim().is_empty() => {
                 crate::source::label(t.online_source.trim())
+            }
+            Some(t) if !t.origin_source.trim().is_empty() => {
+                crate::source::label(t.origin_source.trim())
             }
             _ => "网易云".to_string(),
         }
