@@ -466,6 +466,98 @@ pub(crate) fn existing_folder_cover(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// 与音频同源的侧车文件：同名 `.lrc`（大小写不敏感）与同名封面图
+/// （`<音频同名>.<jpg|jpeg|png|webp|gif>`，下载收尾写的就是这两种）。
+/// 只返回同目录下真实存在的普通文件，不含音频本身。
+pub(crate) fn sidecar_files_for(audio_path: &str) -> Vec<PathBuf> {
+    let audio = Path::new(audio_path.trim());
+    let Some(dir) = audio.parent() else {
+        return Vec::new();
+    };
+    let Some(stem) = audio.file_stem().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let stem_l = stem.to_lowercase();
+    let lrc = format!("{stem_l}.lrc");
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        if !e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let name = e.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let lower = name.to_lowercase();
+        let is_lrc = lower == lrc;
+        let is_cover = FOLDER_COVER_EXTS
+            .iter()
+            .any(|ext| lower == format!("{stem_l}.{ext}"));
+        if is_lrc || is_cover {
+            out.push(e.path());
+        }
+    }
+    out
+}
+
+/// 标签写回留下的备份：`<音频文件名>.bak-*`。
+fn tag_backup_files(audio_path: &str) -> Vec<PathBuf> {
+    let audio = Path::new(audio_path.trim());
+    let Some(dir) = audio.parent() else {
+        return Vec::new();
+    };
+    let Some(name) = audio.file_name().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let prefix = format!(
+        "{}{}",
+        name,
+        tingyu_core::media::tags_write::BACKUP_PREFIX
+    );
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        if !e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        if e.file_name().to_string_lossy().starts_with(&prefix) {
+            out.push(e.path());
+        }
+    }
+    out
+}
+
+/// 删除音频时一并清理它的附属文件：同名歌词、同名封面、标签写回的 `.bak-*`。
+/// 只扫音频所在目录、只删文件名精确匹配的普通文件；返回删掉的个数。
+pub(crate) fn remove_track_sidecars(audio_path: &str) -> usize {
+    let mut n = 0usize;
+    for p in sidecar_files_for(audio_path)
+        .into_iter()
+        .chain(tag_backup_files(audio_path))
+    {
+        if std::fs::remove_file(&p).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// 只删标签写回备份（搬进回收站时侧车跟着走，备份属于垃圾直接删）。
+pub(crate) fn remove_tag_backups(audio_path: &str) -> usize {
+    let mut n = 0usize;
+    for p in tag_backup_files(audio_path) {
+        if std::fs::remove_file(&p).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// 同目录临时文件 + rename 的原子写。
 fn write_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut tmp = target.as_os_str().to_os_string();
@@ -1030,6 +1122,36 @@ mod tests {
             v.get("cover").and_then(Value::as_str),
             Some("/api/cover/v3stored")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_track_sidecars_cleans_lrc_cover_and_tag_backups_only() {
+        let dir = temp_dir("cleanup");
+        let audio = dir.join("晴天.flac");
+        std::fs::write(&audio, b"audio").unwrap();
+        std::fs::write(dir.join("晴天.lrc"), "lyric").unwrap();
+        std::fs::write(dir.join("晴天.JPG"), "cover").unwrap();
+        std::fs::write(dir.join("晴天.flac.bak-1797947361"), "bak").unwrap();
+        // 别的歌、文件夹封面、无关文件都不能动。
+        std::fs::write(dir.join("另一首.flac"), "other audio").unwrap();
+        std::fs::write(dir.join("另一首.lrc"), "other lyric").unwrap();
+        std::fs::write(dir.join("另一首.jpg"), "other cover").unwrap();
+        std::fs::write(dir.join("cover.jpg"), "folder cover").unwrap();
+        std::fs::write(dir.join("readme.txt"), "keep").unwrap();
+
+        assert_eq!(remove_track_sidecars(audio.to_str().unwrap()), 3);
+        assert!(audio.is_file(), "音频本体由调用方删，helper 不碰");
+        assert!(!dir.join("晴天.lrc").exists());
+        assert!(!dir.join("晴天.JPG").exists());
+        assert!(!dir.join("晴天.flac.bak-1797947361").exists());
+        assert!(dir.join("另一首.flac").is_file());
+        assert!(dir.join("另一首.lrc").is_file());
+        assert!(dir.join("另一首.jpg").is_file());
+        assert!(dir.join("cover.jpg").is_file());
+        assert!(dir.join("readme.txt").is_file());
+        // 幂等：再清一次是 0。
+        assert_eq!(remove_track_sidecars(audio.to_str().unwrap()), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -851,6 +851,13 @@ async fn delete_tracks(
                     Ok(()) => {
                         files += 1;
                         file_gone = true;
+                        // 永久删除：连同名歌词 / 封面侧车与标签备份一起清掉
+                        // （回收站模式由 `Trash::move_in` 把侧车一起搬走）。
+                        if mode == "file" {
+                            if let Some(ps) = p.to_str() {
+                                crate::domain::download_sidecars::remove_track_sidecars(ps);
+                            }
+                        }
                     }
                     Err(e) => {
                         failed += 1;

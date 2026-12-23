@@ -825,6 +825,7 @@ pub async fn track_delete(
             if permanent {
                 if std::fs::remove_file(p).is_ok() {
                     files += 1;
+                    crate::domain::download_sidecars::remove_track_sidecars(&path);
                 }
             } else if st.trash.move_in(p).is_some() {
                 files += 1;

@@ -839,6 +839,10 @@ fn remove_download_files(st: &crate::state::AppState, paths: &[String]) -> (usiz
             failed += 1;
             continue;
         }
+        // 删除音频要连它的附属文件一起清掉：同名 `.lrc`、同名封面图，以及
+        // 标签写回留下的 `<文件>.bak-*` 备份。之前只删音频本体，目录里留下一堆
+        // 孤儿文件，看起来像「删不干净」。
+        crate::domain::download_sidecars::remove_track_sidecars(&p);
         removed += 1;
     }
     if removed > 0 {

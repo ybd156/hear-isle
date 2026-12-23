@@ -488,6 +488,19 @@ pub struct Trash {
     dir: PathBuf,
 }
 
+/// 拆出文件名主体与小写扩展名（没有扩展名时返回空串）。
+fn split_name(name: &str) -> (&str, String) {
+    match name.rsplit_once('.') {
+        Some((s, e)) => (s, e.to_lowercase()),
+        None => (name, String::new()),
+    }
+}
+
+/// 与音频同源的侧车扩展名：歌词 `.lrc` 与同名封面图。
+fn is_sidecar_ext(ext: &str) -> bool {
+    matches!(ext, "lrc" | "jpg" | "jpeg" | "png" | "webp" | "gif")
+}
+
 impl Trash {
     pub fn new(dir: PathBuf) -> Self {
         Self { dir }
@@ -512,13 +525,36 @@ impl Trash {
             target = target_dir.join(format!("{stem}-{}{ext}", crate::util::random_hex(3)));
         }
         if std::fs::rename(path, &target).is_ok() {
+            self.carry_sidecars(path, &target_dir);
             Some(target)
         } else {
             // 跨盘 rename 会失败，退化成拷贝 + 删除。
             std::fs::copy(path, &target).ok()?;
             let _ = std::fs::remove_file(path);
+            self.carry_sidecars(path, &target_dir);
             Some(target)
         }
+    }
+
+    /// 搬音频进回收站时，把同名 `.lrc` / 同名封面也搬进同一批次目录，
+    /// 并删掉标签写回留下的 `.bak-*` 备份——否则原目录里会留一堆孤儿文件。
+    fn carry_sidecars(&self, audio: &Path, target_dir: &Path) {
+        let Some(sp) = audio.to_str() else {
+            return;
+        };
+        for s in crate::domain::download_sidecars::sidecar_files_for(sp) {
+            let Some(n) = s.file_name() else {
+                continue;
+            };
+            let dst = target_dir.join(n);
+            if dst.exists() {
+                continue;
+            }
+            if std::fs::rename(&s, &dst).is_err() {
+                let _ = std::fs::copy(&s, &dst).and_then(|_| std::fs::remove_file(&s));
+            }
+        }
+        crate::domain::download_sidecars::remove_tag_backups(sp);
     }
 
     pub fn list(&self) -> Vec<TrashItem> {
@@ -534,7 +570,24 @@ impl Trash {
             let Ok(inner) = std::fs::read_dir(e.path()) else {
                 continue;
             };
-            for f in inner.flatten() {
+            let entries: Vec<_> = inner.flatten().collect();
+            // 侧车（同名 .lrc / 封面）跟着音频一起搬进来，不算独立的回收站条目；
+            // 只有音频已经被单独恢复、留下孤儿侧车时才显示出来，方便单独清理。
+            let audio_stems: std::collections::HashSet<String> = entries
+                .iter()
+                .filter(|f| f.path().is_file())
+                .filter_map(|f| {
+                    let n = f.file_name().to_string_lossy().to_string();
+                    let (stem, ext) = split_name(&n);
+                    (!is_sidecar_ext(&ext)).then(|| stem.to_lowercase())
+                })
+                .collect();
+            for f in entries {
+                let fname = f.file_name().to_string_lossy().to_string();
+                let (stem, ext) = split_name(&fname);
+                if is_sidecar_ext(&ext) && audio_stems.contains(&stem.to_lowercase()) {
+                    continue;
+                }
                 let md = f.metadata().ok();
                 let path = f.path().to_string_lossy().to_string();
                 let size = md.as_ref().map(|m| m.len() as i64).unwrap_or(0);
@@ -545,7 +598,7 @@ impl Trash {
                     // 前端 `TrashItem` 契约字段。
                     id: batch.clone(),
                     original: path,
-                    name: f.file_name().to_string_lossy().to_string(),
+                    name: fname,
                     size,
                     size_txt: crate::util::human_bytes(size),
                     deleted_at: md
@@ -574,6 +627,18 @@ impl Trash {
                 std::fs::copy(path, &target).and_then(|_| std::fs::remove_file(path))
             })
             .map_err(|e| format!("恢复失败：{e}"))?;
+        // 同名侧车跟着音频一起回原目录，回收站里不留孤儿。
+        if let Some(sp) = path.to_str() {
+            for s in crate::domain::download_sidecars::sidecar_files_for(sp) {
+                let Some(n) = s.file_name() else {
+                    continue;
+                };
+                let dst = unique_path(dest_dir, &n.to_string_lossy());
+                if std::fs::rename(&s, &dst).is_err() {
+                    let _ = std::fs::copy(&s, &dst).and_then(|_| std::fs::remove_file(&s));
+                }
+            }
+        }
         Ok(target)
     }
 
