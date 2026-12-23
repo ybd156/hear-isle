@@ -246,7 +246,7 @@ pub async fn url(
         duration: crate::util::q_int_opt(&q, "duration")
             .or_else(|| crate::util::q_int_opt(&q, "interval"))
             .unwrap_or(0) as i64,
-        quality: crate::util::q_trim(&q, "quality").to_string(),
+        quality: stream_quality(&crate::util::q_trim(&q, "quality")),
         lx_only: lx_only_setting(&st),
         lx_policy: lx_policy_setting(&st),
     };
@@ -1334,6 +1334,17 @@ fn guard_direct_url(
 /// `GET /api/online/preview`：代理音频字节流，支持 Range 透传 / 302 跟随。
 ///
 /// 取链优先用 `?url=`（调用方已经解析好），否则按 `source` + `id` 走解析链。
+/// 试听 / 取链用的音质归一：空与 `auto` 都按 128k 处理。
+/// 中转镜像只有 40~100KB/s，无损 / 高码率会一卡一卡；「自动」按流畅优先取 128k。
+fn stream_quality(raw: &str) -> String {
+    let v = raw.trim();
+    if v.is_empty() || v.eq_ignore_ascii_case("auto") {
+        "128k".to_string()
+    } else {
+        v.to_string()
+    }
+}
+
 pub async fn online_preview(
     State(st): State<St>,
     headers: HeaderMap,
@@ -1346,15 +1357,7 @@ pub async fn online_preview(
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let quality = {
-        let v = crate::util::q_trim(&q, "quality");
-        if v.is_empty() {
-            // Go 把 auto 兜成 128k：中转镜像只有 40~100KB/s，无损会一卡一卡。
-            "128k".to_string()
-        } else {
-            v
-        }
-    };
+    let quality = stream_quality(&crate::util::q_trim(&q, "quality"));
     let raw_url = crate::util::q_trim(&q, "url");
     let (url, extra) = if !raw_url.trim().is_empty() {
         guard_direct_url(raw_url.trim(), &st.cfg.direct_policy())?;
@@ -1547,7 +1550,7 @@ pub async fn online_resolve(
         duration: crate::util::q_int_opt(&q, "interval")
             .or_else(|| crate::util::q_int_opt(&q, "duration"))
             .unwrap_or(0) as i64,
-        quality: crate::util::q_trim(&q, "quality").to_string(),
+        quality: stream_quality(&crate::util::q_trim(&q, "quality")),
         lx_only: lx_only_setting(&st),
         lx_policy: lx_policy_setting(&st),
     };
@@ -1592,7 +1595,7 @@ pub async fn online_warm(
         duration: crate::util::q_int_opt(&q, "interval")
             .or_else(|| crate::util::q_int_opt(&q, "duration"))
             .unwrap_or(0) as i64,
-        quality: crate::util::q_trim(&q, "quality").to_string(),
+        quality: stream_quality(&crate::util::q_trim(&q, "quality")),
         lx_only: lx_only_setting(&st),
         lx_policy: lx_policy_setting(&st),
     };
@@ -1847,7 +1850,7 @@ pub async fn online_stream(
         duration: crate::util::q_int_opt(&q, "interval")
             .or_else(|| crate::util::q_int_opt(&q, "duration"))
             .unwrap_or(0) as i64,
-        quality: crate::util::q_trim(&q, "quality").to_string(),
+        quality: stream_quality(&crate::util::q_trim(&q, "quality")),
         lx_only: lx_only_setting(&st),
         lx_policy: lx_policy_setting(&st),
     };
@@ -2655,6 +2658,16 @@ mod tests {
         let msg = format!("{err:?}");
         assert!(msg.contains("不在直链白名单"), "{msg}");
         assert!(msg.contains("onlineDirectHosts"), "错误里要给出配置入口：{msg}");
+    }
+
+    /// 试听音质「自动」与空串都按流畅优先的 128k 取链（避免无损中转镜像卡顿）。
+    #[test]
+    fn stream_quality_maps_auto_and_empty_to_128k() {
+        assert_eq!(stream_quality("auto"), "128k");
+        assert_eq!(stream_quality(" AUTO "), "128k");
+        assert_eq!(stream_quality(""), "128k");
+        assert_eq!(stream_quality("320k"), "320k");
+        assert_eq!(stream_quality("flac"), "flac");
     }
 
     #[tokio::test]

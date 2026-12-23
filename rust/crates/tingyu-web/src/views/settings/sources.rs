@@ -24,7 +24,7 @@ use crate::views::{ErrLine, PageHead, Spinner};
 
 /// 试听音质（t161）：服务端 `previewQuality` 只收 `auto` / `320k` / `128k`。
 const PREVIEW_QUALITIES: &[(&str, &str)] = &[
-    ("auto", "自动（按音源可用）"),
+    ("auto", "自动（流畅优先，128k）"),
     ("flac24bit", "Hi-Res 24bit（如有）"),
     ("flac", "无损 FLAC（如有）"),
     ("320k", "320k"),

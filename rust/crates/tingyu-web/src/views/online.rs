@@ -183,6 +183,40 @@ impl Drop for InflightGuard {
     }
 }
 
+/// 条目上的本地下载标识（服务端 annotate_local_items 补的字段）。
+/// 下载完成后同一首在线曲目会从无到有，刷新页时必须感知到它变化。
+fn local_marker(it: &OnlineItem) -> (bool, String, String) {
+    let flag = it
+        .rest
+        .get("local")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let path = it
+        .rest
+        .get("localPath")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let lid = it
+        .rest
+        .get("localId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    (flag, path, lid)
+}
+
+/// 歌单行 `<For>` key：把本地标识编进去，下载完成后这一行才会重建出徽标。
+fn playlist_row_key(it: &OnlineItem, idx: usize) -> String {
+    let (local, path, lid) = local_marker(it);
+    format!(
+        "{}:{}:{idx}:{}:{lid}:{path}",
+        it.source,
+        it.id,
+        if local { 1 } else { 0 }
+    )
+}
+
 /// 当前已渲染的一页与刚拿到的页是否一致（一致就不 set，避免重绘/滚动跳动）。
 fn same_page(
     name: &str,
@@ -211,6 +245,7 @@ fn same_page(
                 && x.duration_s == y.duration_s
                 && x.quality == y.quality
                 && x.ext == y.ext
+                && local_marker(x) == local_marker(y)
         })
 }
 
@@ -3652,7 +3687,7 @@ pub fn OnlinePlaylistPage(
                 .enumerate()
                 .map(|(i, it)| {
                     let idx = start + i + 1;
-                    let key = format!("{}:{}:{idx}", it.source, it.id);
+                    let key = playlist_row_key(&it, idx);
                     PlaylistRow { key, idx, item: it }
                 })
                 .collect();
@@ -3667,7 +3702,7 @@ pub fn OnlinePlaylistPage(
             .enumerate()
             .map(|(i, it)| {
                 let idx = start + i + 1;
-                let key = format!("{}:{}:{idx}", it.source, it.id);
+                let key = playlist_row_key(&it, idx);
                 PlaylistRow { key, idx, item: it }
             })
             .collect()
@@ -4091,6 +4126,37 @@ mod tests {
         let u = row_cover_url("https://p1.music.126.net/a.jpg");
         assert!(u.starts_with("/api/online/cover?id="), "{u}");
         assert!(u.ends_with("&size=96"), "{u}");
+    }
+
+    #[test]
+    fn local_marker_refresh_and_row_key_react_to_download() {
+        use serde_json::json;
+        let mut a = OnlineItem {
+            source: "wy".into(),
+            id: "1".into(),
+            name: "歌".into(),
+            ..Default::default()
+        };
+        let mut b = a.clone();
+        b.rest.insert("local".into(), json!(true));
+        b.rest.insert("localId".into(), json!("t1"));
+        b.rest.insert("localPath".into(), json!("/music/a.flac"));
+        assert_ne!(local_marker(&a), local_marker(&b));
+        assert_ne!(playlist_row_key(&a, 1), playlist_row_key(&b, 1));
+        assert_eq!(playlist_row_key(&b, 1), playlist_row_key(&b.clone(), 1));
+
+        let mut page = api::OnlinePlaylistTracksPage {
+            name: "p".into(),
+            cover: "c".into(),
+            items: vec![b.clone()],
+            total: 1,
+            ..Default::default()
+        };
+        assert!(!same_page("p", "c", 1, &[a.clone()], &page));
+        a.rest = b.rest.clone();
+        assert!(same_page("p", "c", 1, &[a], &page));
+        page.items[0].rest.clear();
+        assert!(!same_page("p", "c", 1, &[b], &page));
     }
 
     #[test]
