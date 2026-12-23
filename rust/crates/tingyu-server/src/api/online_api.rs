@@ -1331,9 +1331,6 @@ fn guard_direct_url(
     })
 }
 
-/// `GET /api/online/preview`：代理音频字节流，支持 Range 透传 / 302 跟随。
-///
-/// 取链优先用 `?url=`（调用方已经解析好），否则按 `source` + `id` 走解析链。
 /// 试听 / 取链用的音质归一：空与 `auto` 都按 128k 处理。
 /// 中转镜像只有 40~100KB/s，无损 / 高码率会一卡一卡；「自动」按流畅优先取 128k。
 fn stream_quality(raw: &str) -> String {
@@ -1345,6 +1342,9 @@ fn stream_quality(raw: &str) -> String {
     }
 }
 
+/// `GET /api/online/preview`：代理音频字节流，支持 Range 透传 / 302 跟随。
+///
+/// 取链优先用 `?url=`（调用方已经解析好），否则按 `source` + `id` 走解析链。
 pub async fn online_preview(
     State(st): State<St>,
     headers: HeaderMap,
