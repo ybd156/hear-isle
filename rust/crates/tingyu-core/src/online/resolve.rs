@@ -1867,6 +1867,78 @@ mod tests {
         hits: Vec<tingyu_sources::Song>,
     }
 
+    /// 记录原生解析收到的质量档位，验证 stream 自动档/下载自动档的差异。
+    struct QualityEchoSource {
+        seen: Arc<std::sync::Mutex<Vec<tingyu_sources::quality::Quality>>>,
+    }
+
+    impl tingyu_sources::Source for QualityEchoSource {
+        fn key(&self) -> &'static str {
+            "wy"
+        }
+        fn label(&self) -> &'static str {
+            "wy"
+        }
+        fn search<'a>(
+            &'a self,
+            _ctx: &'a Ctx,
+            _keyword: &'a str,
+            _limit: usize,
+        ) -> tingyu_sources::BoxFut<
+            'a,
+            std::result::Result<Vec<tingyu_sources::Song>, tingyu_sources::SourceError>,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn resolve<'a>(
+            &'a self,
+            _ctx: &'a Ctx,
+            req: ResolveRequest<'a>,
+        ) -> tingyu_sources::BoxFut<
+            'a,
+            std::result::Result<tingyu_sources::Song, tingyu_sources::SourceError>,
+        > {
+            self.seen.lock().unwrap().push(req.quality);
+            let id = req.id.to_string();
+            let name = req.name.to_string();
+            Box::pin(async move {
+                Ok(tingyu_sources::Song {
+                    source: "wy".to_string(),
+                    id,
+                    name,
+                    download_url: "https://example.invalid/a.mp3".to_string(),
+                    ext: "mp3".to_string(),
+                    bitrate: 320_000,
+                    ..Default::default()
+                })
+            })
+        }
+    }
+
+    /// 试听链路的自动音质要 128k；下载链路的自动音质保持 Auto（由源取最高可用）。
+    #[tokio::test]
+    async fn stream_auto_requests_128k_while_download_auto_stays_auto() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let src: Arc<dyn tingyu_sources::Source> = Arc::new(QualityEchoSource {
+            seen: seen.clone(),
+        });
+        let r = Resolver::new(ctx(), Arc::new(Registry::with_sources(vec![src])));
+        let b = Budget::new(Duration::from_secs(5));
+
+        let stream_req = PlayRequest::new("wy", "1", "歌")
+            .with_quality("auto")
+            .with_stream(true);
+        r.play_native(&stream_req, &b).await.expect("试听取链");
+        let download_req = PlayRequest::new("wy", "2", "歌")
+            .with_quality("auto")
+            .with_stream(false);
+        r.play_native(&download_req, &b).await.expect("下载取链");
+
+        let got = seen.lock().unwrap().clone();
+        assert_eq!(got[0], tingyu_sources::quality::Quality::K128, "试听自动档按 128k 取");
+        assert_eq!(got[1], tingyu_sources::quality::Quality::Auto, "下载自动档保持 Auto");
+    }
+
     impl tingyu_sources::Source for FakeSource {
         fn key(&self) -> &'static str {
             self.key

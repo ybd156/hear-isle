@@ -3636,7 +3636,10 @@ pub fn OnlinePlaylistPage(
                 refreshing.set(false);
             }
             if legacy.get_untracked().is_some() {
-                load(false);
+                // 回退整单模式下缓存整单在内存里；普通进出页不重拉，但全局刷新
+                // （下载完成等触发的 reload 变化）必须允许 fresh 重拉，再由
+                // same_chart（已纳入本地标识）决定是否替换整单。
+                load(reload_changed);
                 return;
             }
             // 缓存页不完整（例如服务端单页上限小于当前页容量，has_more 仍为真）时按未命中处理，
