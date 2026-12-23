@@ -286,13 +286,9 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
                                                 local_skipped += 1;
                                                 continue;
                                             }
-                                            let src = t.online_source.trim().to_ascii_lowercase();
-                                            // 同一首歌在歌单里重复出现只排一次。
-                                            if !seen.insert(format!("{src}:{oid}")) {
-                                                continue;
-                                            }
-                                            candidates.push((
-                                                format!("{src}:{oid}"),
+                                            // 换过源的歌：下载替换后的版本；去重 / 跳过已下载也按
+                                            // 替换后的身份算，否则会下错版本或重复排。
+                                            let item = crate::logic::online::apply_swap_item(
                                                 crate::api::OnlineItem {
                                                     source: t.online_source.clone(),
                                                     id: oid.to_string(),
@@ -303,7 +299,14 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
                                                     duration: t.duration.max(0),
                                                     ..Default::default()
                                                 },
-                                            ));
+                                            );
+                                            let src = item.source.trim().to_ascii_lowercase();
+                                            let oid = item.id.trim().to_string();
+                                            // 同一首歌在歌单里重复出现只排一次。
+                                            if !seen.insert(format!("{src}:{oid}")) {
+                                                continue;
+                                            }
+                                            candidates.push((format!("{src}:{oid}"), item));
                                         }
                                         if candidates.is_empty() {
                                             s.toast("这个歌单里没有需要下载的在线曲目");

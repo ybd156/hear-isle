@@ -7,7 +7,8 @@
 //!    在线→本地的映射（`Db::local_track_for_online`）→ 落地路径 → 同源同 id 的在线
 //!    虚拟曲目（`online_cover`）；封面库 key 优先（`/api/cover/<key>`），其次源站
 //!    封面地址走同源代理（`/api/proxy/image?url=...`）。
-//! 2. **下载落盘后的 sidecar**：音频旁写同名 `.lrc` 与 `cover.<ext>`（规则对齐扫描器
+//! 2. **下载落盘后的 sidecar**：音频旁写同名 `.lrc` 与 `<音频同名>.<ext>`（每首一份，
+//!    不会把同一目录下的不同歌曲共用第一张封面；规则对齐扫描器
 //!    与播放器：同名 `.lrc` 大小写不敏感命中；已有歌词 / 文件夹已有封面一律不覆盖），
 //!    封面同时写入共享封面库拿 `cover_key`。任何一步失败都不影响下载已成功的事实。
 
@@ -80,7 +81,9 @@ pub(crate) async fn save_download_sidecars(
         }
     }
 
-    // 2) 封面：文件夹里已有封面就不重复写文件；字节照样入库拿 cover_key。
+    // 2) 封面：每首歌写自己的 `<音频同名>.<ext>`（不是文件夹级 `cover.jpg`，
+    //    否则同一个 downloads 目录里的所有歌会共用第一首下载的封面）；
+    //    目录里已有专辑级封面 / 该曲封面文件已存在时都不覆盖；字节照样入库拿 cover_key。
     let has_folder_cover = existing_folder_cover(&dir).is_some();
     if let Some(bytes) = fetch_cover(online, source, track_id, title, artist).await {
         let store = covers.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -89,9 +92,11 @@ pub(crate) async fn save_download_sidecars(
         }
         if !has_folder_cover {
             if let Some(ext) = image_ext(&bytes) {
-                let target = dir.join(format!("cover.{ext}"));
-                if write_atomic(&target, &bytes).is_ok() {
-                    out.cover_file = target.to_string_lossy().to_string();
+                if let Some(stem) = audio.file_stem().and_then(|s| s.to_str()) {
+                    let target = dir.join(format!("{stem}.{ext}"));
+                    if !target.exists() && write_atomic(&target, &bytes).is_ok() {
+                        out.cover_file = target.to_string_lossy().to_string();
+                    }
                 }
             }
         }
@@ -247,6 +252,76 @@ pub(crate) fn backfill_download_covers(db: &Db) -> usize {
     }
     if n > 0 {
         db.save();
+    }
+    n
+}
+
+/// 只处理下载目录下的音频（data/downloads 是下载落盘固定目录），不碰用户自己的音乐库。
+fn is_download_path(path: &str) -> bool {
+    let p = path.trim().replace('\\', "/");
+    p.contains("/downloads/")
+}
+
+/// 启动后台补全：老版本下载的歌曲只有音频本体（没有 `.lrc` / 封面侧车，曲目也没有
+/// `cover_key`），按在线来源（`origin_source/origin_id` → `online_refs` → 下载记录）
+/// 补抓一次歌词与封面并挂进曲库。只在启动时跑一轮，串行 + 上限，失败跳过。
+/// 返回补了几首。
+pub(crate) async fn backfill_download_sidecars(
+    online: &Online,
+    covers: &Arc<RwLock<Arc<CoverStore>>>,
+    db: &Db,
+    limit: usize,
+) -> usize {
+    if limit == 0 {
+        return 0;
+    }
+    let tracks: Vec<Track> = db
+        .tracks()
+        .into_iter()
+        .filter(|t| is_download_path(&t.path))
+        .filter(|t| t.cover_key.trim().is_empty() || t.lyric_path.trim().is_empty())
+        .take(limit)
+        .collect();
+    if tracks.is_empty() {
+        return 0;
+    }
+    let downloads = db.read().data.downloads.clone();
+    let mut n = 0usize;
+    for t in tracks {
+        let origin = if !t.origin_source.trim().is_empty() && !t.origin_id.trim().is_empty() {
+            Some((t.origin_source.clone(), t.origin_id.clone()))
+        } else if let Some(o) = db.online_origin_for_path(&t.path) {
+            Some(o)
+        } else {
+            downloads
+                .iter()
+                .find(|d| d.path == t.path)
+                .map(|d| (d.source.clone(), d.id.clone()))
+        };
+        let Some((source, id)) = origin else { continue };
+        if source.trim().is_empty() && id.trim().is_empty() {
+            continue;
+        }
+        let side = save_download_sidecars(
+            online,
+            covers,
+            &source,
+            &id,
+            &t.path,
+            t.title.as_str(),
+            t.artist.as_str(),
+        )
+        .await;
+        if side.cover_key.is_empty() && side.lyric_path.is_empty() {
+            continue;
+        }
+        if apply_sidecars_to_track(db, &t.path, &side) {
+            n += 1;
+        }
+    }
+    if n > 0 {
+        db.save();
+        backfill_download_covers(db);
     }
     n
 }
@@ -563,9 +638,10 @@ mod tests {
         let lrc = dir.join("晴天.lrc");
         assert_eq!(std::fs::read_to_string(&lrc).unwrap(), LYRIC);
         assert_eq!(side.lyric_path, lrc.to_string_lossy());
-        let cover_file = dir.join("cover.jpg");
+        let cover_file = dir.join("晴天.jpg");
         assert_eq!(std::fs::read(&cover_file).unwrap(), jpeg_bytes());
         assert_eq!(side.cover_file, cover_file.to_string_lossy());
+        assert!(!dir.join("cover.jpg").exists(), "不再写文件夹级 cover.jpg");
         assert!(!side.cover_key.is_empty());
         let store = covers.read().unwrap().clone();
         assert_eq!(store.read(&side.cover_key).as_deref(), Some(jpeg_bytes().as_slice()));

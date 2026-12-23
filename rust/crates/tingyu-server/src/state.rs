@@ -264,6 +264,25 @@ impl AppState {
         if backfilled > 0 {
             tracing::info!("[boot] 已为 {backfilled} 条下载记录补上封面地址");
         }
+        // 老版本下载的歌曲只有音频本体：启动后后台按在线来源补回同名歌词与封面并挂进
+        // 曲库（上限 120 首、串行，失败跳过）。带网络请求，不能压着 boot 阻塞首屏。
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let db = st.db.clone();
+            let covers = st.covers.clone();
+            let online = st.online.clone();
+            handle.spawn(async move {
+                let n = crate::domain::download_sidecars::backfill_download_sidecars(
+                    &online,
+                    &covers,
+                    db.as_ref(),
+                    120,
+                )
+                .await;
+                if n > 0 {
+                    tracing::info!("[boot] 已为 {n} 首已下载歌曲补全歌词/封面");
+                }
+            });
+        }
         // 老库里在线虚拟曲目按 MP3 128kbps 登记，飞牛 App 会显示成低音质；
         // 启动时统一升级成 FLAC 无损口径（与在线层实际取流一致），幂等。
         // 已经按真实取链回填过音质元数据的曲目（id 记在 `<data>/quality-probed.json`）不动。

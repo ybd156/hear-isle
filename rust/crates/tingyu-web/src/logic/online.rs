@@ -118,8 +118,42 @@ pub async fn playlist_link(
 ///
 /// 解析取链可能要 8–15 秒（要先向各源脚本/原生源要直链），所以先给一条即时提示，
 /// 免得用户以为点了没反应；失败时把原因原样带出来（"下载失败：…"）。
+/// 下载前应用「换源」记录：用户把某首歌换过源的，要下替换后的那一版。
+pub fn apply_swap_item(mut it: api::OnlineItem) -> api::OnlineItem {
+    let Some(sw) = crate::util::swap_lookup_online(&it.source, &it.id) else {
+        return it;
+    };
+    let changed_source = !sw.source.eq_ignore_ascii_case(it.source.trim());
+    it.source = sw.source;
+    it.id = sw.id;
+    if !sw.title.is_empty() {
+        it.name = sw.title;
+    }
+    if !sw.artist.is_empty() {
+        it.singer = sw.artist;
+    }
+    it.album = sw.album;
+    if !sw.cover.is_empty() {
+        it.cover = sw.cover;
+    }
+    if !sw.format.is_empty() {
+        it.ext = sw.format;
+    }
+    if sw.duration > 0 {
+        it.duration = sw.duration;
+        it.duration_s = sw.duration as f64;
+    }
+    if changed_source {
+        // 旧源的 token / songmid / 额外字段对新源无意义，留着只会让取链失败。
+        it.token.clear();
+        it.songmid.clear();
+        it.rest.clear();
+    }
+    it
+}
+
 pub fn download(s: Store, it: &OnlineItem, format: &str, quality: &str) {
-    let it = it.clone();
+    let it = apply_swap_item(it.clone());
     let format = format.to_string();
     let quality = quality.to_string();
     crate::state::toast(&format!("正在解析并加入下载：{}…", it.name));
@@ -135,6 +169,7 @@ pub fn download(s: Store, it: &OnlineItem, format: &str, quality: &str) {
 }
 
 pub fn download_batch(s: Store, items: Vec<OnlineItem>, format: &str, quality: &str) {
+    let items: Vec<OnlineItem> = items.into_iter().map(apply_swap_item).collect();
     if items.is_empty() {
         return;
     }

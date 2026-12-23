@@ -844,6 +844,30 @@ pub fn swap_lookup_track(t: &crate::api::Track) -> Option<TrackSwap> {
     swap_lookup_track_in(&raw, t)
 }
 
+/// 按在线身份（source + id）查替换版本：下载在线歌单/单曲时，用户换过源的歌
+/// 应该下替换后的那一版，而不是原曲。键的生成规则与 [`swap_lookup_keys`] 一致。
+pub fn swap_lookup_online(source: &str, id: &str) -> Option<TrackSwap> {
+    let raw = ls_get(TRACK_SWAP_KEY)?;
+    swap_lookup_online_in(&raw, source, id)
+}
+
+/// 纯字符串版本（便于单测）：按在线身份查替换版本。
+pub fn swap_lookup_online_in(raw: &str, source: &str, id: &str) -> Option<TrackSwap> {
+    let oid = id.trim();
+    let src = crate::source::canonical_key(source);
+    if src.is_empty() || oid.is_empty() {
+        return None;
+    }
+    let mut keys = vec![format!("{src}:{oid}"), format!("online:{src}:{oid}")];
+    let raw_src = source.trim().to_ascii_lowercase();
+    if !raw_src.is_empty() && raw_src != src {
+        keys.push(format!("online:{raw_src}:{oid}"));
+    }
+    // 兼容旧版按原曲 id 本身存档的映射。
+    keys.push(oid.to_string());
+    keys.iter().find_map(|k| swap_map_get(raw, k))
+}
+
 fn swap_entry_for_repl(
     repl: &crate::api::Track,
     orig_title: &str,
@@ -1081,6 +1105,17 @@ mod swap_tests {
             ..Default::default()
         };
         assert_eq!(swap_key(&local), "local-1");
+    }
+
+    #[test]
+    fn online_lookup_matches_saved_swap_for_download() {
+        let orig = online_track("online:wy:123", "wy", "123", "原曲");
+        let repl = repl_track("kw", "200", "换版");
+        let raw = swap_save_track_in("", &orig, &repl, TRACK_SWAP_CAP).expect("应保存成功");
+        let hit = swap_lookup_online_in(&raw, "netease", "123").expect("下载入口应命中");
+        assert_eq!(hit.source, "kw");
+        assert_eq!(hit.id, "200");
+        assert!(swap_lookup_online_in(&raw, "wy", "999").is_none());
     }
 
     #[test]
