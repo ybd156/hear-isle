@@ -72,6 +72,10 @@ pub struct PlayRequest {
     /// 期望质量：`flac`/`320k`/`128k`，空 = 源决定。
     #[serde(default)]
     pub quality: String,
+    /// 是否试听/播放链路（true）而非下载取链（false）。试听时「自动」音质按
+    /// 流畅优先取低档并接受首个可用链接，且与下载分开记取链缓存。
+    #[serde(default)]
+    pub stream: bool,
     /// 只走自定义源（设置里的「仅用自定义源」）。
     #[serde(default)]
     pub lx_only: bool,
@@ -125,6 +129,11 @@ impl PlayRequest {
         self
     }
 
+    pub fn with_stream(mut self, on: bool) -> Self {
+        self.stream = on;
+        self
+    }
+
     pub fn lx_only(mut self, on: bool) -> Self {
         self.lx_only = on;
         self
@@ -142,6 +151,7 @@ impl PlayRequest {
             | ((self.lx_policy.first as u8) << 1)
             | ((self.lx_policy.fixed_order as u8) << 2)
             | ((self.lx_policy.top_only as u8) << 3)
+            | ((self.stream as u8) << 4)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -209,6 +219,20 @@ pub fn quality_of(raw: &str) -> Quality {
         "128" | "128k" => Quality::K128,
         _ => Quality::Auto,
     }
+}
+
+/// 质量是否交给源决定（空 / auto / default / best）。
+pub fn is_auto_quality(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "" | "auto" | "default" | "best"
+    )
+}
+
+/// 自定义源是否走「廉价快试 → 全量补位」两段式：仅自动音质、非 top_only、
+/// 且配置了 cheap_top 时走。显式点名音质（320k/flac）直接全量筛选。
+fn lx_cheap_eligible(quality: &str, top_only: bool, cheap_top: usize) -> bool {
+    !top_only && cheap_top > 0 && is_auto_quality(quality)
 }
 
 /// 码率（bps）→ 展示用质量标签。
@@ -720,6 +744,7 @@ impl Resolver {
                 album: item.album.clone(),
                 duration: item.duration_s.map(|v| v as i64).unwrap_or(0),
                 quality: req.quality.clone(),
+                stream: req.stream,
                 lx_only: req.lx_only,
                 lx_policy: req.lx_policy,
             };
@@ -862,12 +887,17 @@ impl Resolver {
                 req.source
             )));
         }
+        let native_quality = if req.stream && is_auto_quality(&req.quality) {
+            "128k"
+        } else {
+            &req.quality
+        };
         let r = ResolveRequest {
             id: &req.id,
             name: &req.name,
             singer: &req.singer,
             album: &req.album,
-            quality: quality_of(&req.quality),
+            quality: quality_of(native_quality),
         };
         let label = format!("resolve:{}", req.source);
         let song = within_budget(budget, &label, src.resolve(&self.ctx, r)).await?;
@@ -944,10 +974,17 @@ impl Resolver {
         }
         q.fixed_order = req.lx_policy.fixed_order;
         q.top_only = req.lx_policy.top_only;
+        // 试听/播放链路的自动音质：流畅优先，选脚本声明的最低档，拿到可用链接即返回，
+        // 不再等全量脚本补位；下载仍按最高可用音质取。
+        let smooth = req.stream && is_auto_quality(&req.quality);
+        q.smooth = smooth;
+        let need_tier = if smooth {
+            0
+        } else {
+            super::lx::resolve::wanted_tier(&q.quality)
+        };
         // 整链预算：`LxConfig::link_budget`（默认 20s）必须真正生效，不能拿请求
         // 的外层预算（resolve 60s / url 45s）让波浪一轮轮跑到 20–40s。
-        let user_quality =
-            !req.quality.trim().is_empty() && !req.quality.trim().eq_ignore_ascii_case("auto");
         let link: Link = if req.lx_policy.top_only {
             // 只用排最前的脚本：一次机会，不做「廉价→全量」两段补位。
             let cap = budget.remaining().min(lx.cfg.link_budget);
@@ -955,7 +992,7 @@ impl Resolver {
                 return Err(OnlineError::budget("取链预算用完"));
             }
             lx.resolve_link(&q, &Budget::new(cap)).await?
-        } else if !user_quality && lx.cfg.cheap_top > 0 {
+        } else if lx_cheap_eligible(&req.quality, req.lx_policy.top_only, lx.cfg.cheap_top) {
             // 先廉价模式（前 cheap_top 个脚本）快速出结果（默认上限 10s，单脚本仍可跑满 8s）；
             // 失败再让全量脚本补位：廉价阶段失败的脚本已进短冷却，不会被重打。
             let fast_cap = lx
@@ -967,7 +1004,7 @@ impl Resolver {
             match fast {
                 Ok(l)
                     if super::lx::resolve::actual_tier(&l.ext, l.kbps as f64)
-                        .map(|t| t >= super::lx::resolve::wanted_tier(&q.quality))
+                        .map(|t| t >= need_tier)
                         .unwrap_or(true) =>
                 {
                     l
@@ -985,7 +1022,7 @@ impl Resolver {
                                     &better.ext,
                                     better.kbps as f64,
                                 )
-                                .map(|t| t >= super::lx::resolve::wanted_tier(&q.quality))
+                                .map(|t| t >= need_tier)
                                 .unwrap_or(true) =>
                             {
                                 better
@@ -1495,6 +1532,32 @@ mod tests {
         let c = ctx();
         let reg = Arc::new(Registry::new(&c).expect("registry"));
         Resolver::new(c, reg)
+    }
+
+    #[test]
+    fn auto_and_stream_keep_lx_cheap_path() {
+        assert!(lx_cheap_eligible("auto", false, 4));
+        assert!(lx_cheap_eligible("", false, 4));
+        assert!(lx_cheap_eligible("default", false, 4));
+        assert!(lx_cheap_eligible("best", false, 4));
+        assert!(!lx_cheap_eligible("320k", false, 4));
+        assert!(!lx_cheap_eligible("flac", false, 4));
+        assert!(!lx_cheap_eligible("auto", true, 4), "top_only 只有一次机会");
+        assert!(!lx_cheap_eligible("auto", false, 0));
+
+        let streaming = PlayRequest::new("wy", "1", "x")
+            .with_quality("auto")
+            .with_stream(true);
+        assert!(
+            lx_cheap_eligible(&streaming.quality, streaming.lx_policy.top_only, 4),
+            "播放链路 stream=true 且 auto 时仍走廉价快试"
+        );
+        let plain = PlayRequest::new("wy", "1", "x").with_quality("auto");
+        assert_ne!(
+            streaming.mode_bits(),
+            plain.mode_bits(),
+            "stream 必须进缓存键，防止试听与下载共享 play_memo"
+        );
     }
 
     #[test]

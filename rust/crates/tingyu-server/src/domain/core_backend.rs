@@ -1569,6 +1569,7 @@ impl CoreBackend {
                     q
                 }
             },
+            stream: v_bool(req, "stream"),
             lx_only,
             lx_policy,
         };
@@ -1626,7 +1627,13 @@ impl CoreBackend {
 
     /// 真的逐源试一遍（无预算、无缓存，由 [`Self::url_by_id`] 包一层）。
     async fn url_by_id_once(&self, raw: &str, quality_raw: &str) -> Result<Value, String> {
-        let quality = quality::Quality::parse(quality_raw.trim()).unwrap_or_default();
+        let q = quality_raw.trim();
+        let quality = quality::Quality::parse(if q.is_empty() || q.eq_ignore_ascii_case("auto") {
+            "128k"
+        } else {
+            q
+        })
+        .unwrap_or_default();
         let mut tried: Vec<String> = Vec::new();
         for key in tingyu_sources::SUPPORTED_KEYS.iter() {
             // 汽水音乐匿名只能拿到加密音频，且按 id 取链需要先搜歌名；
@@ -4485,6 +4492,7 @@ impl OnlineBackend for CoreBackend {
                         "source": source,
                         "id": rest,
                         "quality": quality.trim(),
+                        "stream": true,
                     });
                     self.play_from(&req, false, 45).await
                 }

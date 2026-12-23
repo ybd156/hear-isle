@@ -110,6 +110,7 @@ fn same_chart(a: &api::OnlineChart, b: &api::OnlineChart) -> bool {
                 && x.duration == y.duration
                 && x.quality == y.quality
                 && x.ext == y.ext
+                && local_marker(x) == local_marker(y)
         })
 }
 
@@ -4144,6 +4145,21 @@ mod tests {
         assert_ne!(local_marker(&a), local_marker(&b));
         assert_ne!(playlist_row_key(&a, 1), playlist_row_key(&b, 1));
         assert_eq!(playlist_row_key(&b, 1), playlist_row_key(&b.clone(), 1));
+
+        let chart_plain = api::OnlineChart {
+            name: "p".into(),
+            cover: "c".into(),
+            items: vec![a.clone()],
+            ..Default::default()
+        };
+        let chart_local = api::OnlineChart {
+            items: vec![b.clone()],
+            ..chart_plain.clone()
+        };
+        assert!(
+            !same_chart(&chart_plain, &chart_local),
+            "榜单/歌单详情比对必须纳入本地标识，否则下载后不会刷新本地歌曲徽标"
+        );
 
         let mut page = api::OnlinePlaylistTracksPage {
             name: "p".into(),

@@ -158,6 +158,19 @@ pub fn pick_quality(declared: &[String], want: &str) -> String {
     want.to_string()
 }
 
+/// 流畅优先的档位选择：试听/播放链路的「自动」音质用。
+/// 有声明时选脚本声明的最低档（128k → 320k → flac → flac24bit），
+/// 只声明无损档时才取无损；一个都没声明的脚本按 128k 下发。
+pub fn pick_quality_smooth(declared: &[String]) -> String {
+    let norm: Vec<&str> = declared.iter().filter_map(|q| normalize_quality(q)).collect();
+    for cand in ["128k", "320k", "flac", "flac24bit"] {
+        if norm.contains(&cand) {
+            return cand.to_string();
+        }
+    }
+    "128k".to_string()
+}
+
 /// 多歌手拼接：LX 生态统一用「、」。
 pub fn join_singer(names: &[String]) -> String {
     let mut out = String::new();
@@ -526,6 +539,30 @@ mod tests {
         assert_eq!(pick_quality(&only128, "auto"), "128k");
         assert_eq!(pick_quality(&[], "flac"), "flac", "脚本没声明就原样传下去");
         assert_eq!(pick_quality(&[], "auto"), "320k", "没声明时 auto 仍按 320k 下发");
+    }
+
+    #[test]
+    fn pick_quality_smooth_prefers_lowest_declared() {
+        let declared = vec!["320k".to_string(), "flac".to_string()];
+        assert_eq!(
+            pick_quality_smooth(&declared),
+            "320k",
+            "只声明 320k/flac 时流畅模式应选 320k，不能回退到 flac"
+        );
+        let all = vec![
+            "128k".to_string(),
+            "320k".to_string(),
+            "flac".to_string(),
+            "flac24bit".to_string(),
+        ];
+        assert_eq!(pick_quality_smooth(&all), "128k");
+        let only_lossless = vec!["flac".to_string()];
+        assert_eq!(
+            pick_quality_smooth(&only_lossless),
+            "flac",
+            "没低档只能取最低可用档"
+        );
+        assert_eq!(pick_quality_smooth(&[]), "128k", "没声明时按 128k 下发");
     }
 
     #[test]

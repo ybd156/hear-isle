@@ -235,7 +235,11 @@ impl LxEngine {
     pub async fn resolve_link(&self, q: &LinkQuery, budget: &Budget) -> OnlineResult<Link> {
         // 不同策略（固定顺序 / 只用首选脚本）的结果分开记：改了开关不该命中旧脚本的直链。
         // 音质也进键：auto/320k 取到的低档直链不能拿来应付 flac 请求。
-        let quality_key = super::types::normalize_quality(&q.quality).unwrap_or("auto");
+        let quality_key = if q.smooth {
+            "smooth"
+        } else {
+            super::types::normalize_quality(&q.quality).unwrap_or("auto")
+        };
         let memo_src = if q.fixed_order || q.top_only {
             format!(
                 "{}#q{}#f{}t{}",

@@ -30,7 +30,8 @@ use crate::online::stream::LinkMeta;
 use super::fetch::mirror_url;
 use super::host_api::{stage, HostRequest, HostResponse};
 use super::types::{
-    join_singer, music_aliases, music_id, pick_quality, result_url, LxAction, MusicInfo,
+    join_singer, music_aliases, music_id, pick_quality, pick_quality_smooth, result_url, LxAction,
+    MusicInfo,
     ScriptSource,
 };
 use super::{attempt_timeout, EnabledScript, LxConfig};
@@ -110,6 +111,9 @@ pub struct LinkQuery {
     pub fixed_order: bool,
     /// 只用排最前的脚本：每个平台只尝试排序第 1 的脚本。
     pub top_only: bool,
+    /// 流畅优先（试听/播放链路的自动音质）：选脚本声明的最低档，拿到可用链接即收，
+    /// 不再为更高档位继续等全量脚本补位。
+    pub smooth: bool,
 }
 
 impl LinkQuery {
@@ -226,7 +230,7 @@ pub async fn link_for(
     };
     let pool = &scripts[..limit];
 
-    let want = wanted_tier(&q.quality);
+    let want = if q.smooth { 0 } else { wanted_tier(&q.quality) };
     let mut errors: Vec<String> = skipped;
     // 实测不达标（例如要无损却只拿到 128k mp3）的结果先记着：继续在剩余预算里
     // 找达标的直链；全都没达标时再拿它兜底，避免「宁缺毋滥」变成「干脆播不了」。
@@ -479,7 +483,11 @@ async fn try_script(
             .source_decl(&script.id, script_source)
             .map(|d| d.qualitys)
             .unwrap_or_default();
-        pick_quality(&declared, &q.quality)
+        if q.smooth {
+            pick_quality_smooth(&declared)
+        } else {
+            pick_quality(&declared, &q.quality)
+        }
     };
 
     let aliases = music_aliases(script_source, &q.id);
@@ -958,6 +966,32 @@ mod tests {
         let q = q().with_quality("flac");
         link_for(&host, &cfg, &q, &budget).await.unwrap();
         assert_eq!(host.invokes(), vec!["s1:320k"], "没 flac 就降到 320k");
+    }
+
+    #[tokio::test]
+    async fn smooth_mode_picks_low_quality_and_accepts_cheap_result() {
+        let mut host = FakeHost::new(vec![script("s1", "甲", "/a.js")])
+            .reply("s1", "https://a.test/1.mp3");
+        host.decls.insert(
+            "s1".to_string(),
+            ScriptSource {
+                name: "网易".into(),
+                actions: vec!["musicUrl".into()],
+                qualitys: vec!["320k".into(), "flac".into()],
+            },
+        );
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(10));
+        let mut q = q().with_quality("auto");
+        q.smooth = true;
+        q.cheap = true;
+        let link = link_for(&host, &cfg, &q, &budget).await.unwrap();
+        assert_eq!(link.url, "https://a.test/1.mp3");
+        assert_eq!(
+            host.invokes(),
+            vec!["s1:320k"],
+            "流畅模式应对 320k/flac 声明选 320k"
+        );
     }
 
     #[tokio::test]
