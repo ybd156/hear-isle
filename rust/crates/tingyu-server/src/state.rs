@@ -258,6 +258,12 @@ impl AppState {
         if filled > 0 {
             tracing::info!("[boot] 已为 {filled} 首已下载曲目补上在线封面");
         }
+        // 老下载记录没有存封面地址：按在线虚拟曲目 / 已入库本地曲目一次性补回并落盘。
+        // 列表读取时还有一层即时解析兜底（见 `domain::download_sidecars`）。
+        let backfilled = crate::domain::download_sidecars::backfill_download_covers(st.db.as_ref());
+        if backfilled > 0 {
+            tracing::info!("[boot] 已为 {backfilled} 条下载记录补上封面地址");
+        }
         // 老库里在线虚拟曲目按 MP3 128kbps 登记，飞牛 App 会显示成低音质；
         // 启动时统一升级成 FLAC 无损口径（与在线层实际取流一致），幂等。
         // 已经按真实取链回填过音质元数据的曲目（id 记在 `<data>/quality-probed.json`）不动。
@@ -325,64 +331,143 @@ impl AppState {
             let db = st.db.clone();
             let ops = st.ops.clone();
             let covers = st.covers.clone();
+            let online = st.online.clone();
             handle.spawn(async move {
                 let mut rx = q.subscribe();
-                while let Ok(ev) = rx.recv().await {
+                loop {
+                    let ev = match rx.recv().await {
+                        Ok(ev) => ev,
+                        // 下载很密时广播可能被覆盖：跳过漏掉的，订阅不能因此断掉。
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
                     if !ev.state.is_terminal() {
                         continue;
                     }
                     // DownloadEvent 只带进度，曲目信息要回查快照（终态快照仍在表里）。
                     let Some(t) = q.task(&ev.id) else { continue };
-                    dl.record(Download {
-                        id: t.track_id.clone(),
-                        user: t.user.clone(),
-                        name: t.name,
-                        singer: t.singer,
-                        album: t.album,
-                        source: t.source.clone(),
-                        path: ev.path.clone(),
-                        bytes: ev.bytes_done as i64,
-                        at: crate::util::now_unix(),
-                        ok: ev.state == TaskState::Done,
-                        error: ev.error.clone(),
-                    });
-                    // 下载成功就把「在线曲目 → 落地文件」记下来（Go `online.go:3718`）：
-                    // 在线歌单里的虚拟曲目播放时据此改放本地，省掉一次取链。
-                    if ev.state == TaskState::Done && !ev.path.trim().is_empty() {
-                        db.set_online_ref(&t.source, &t.track_id, &ev.path);
-                        // Go 版下载收尾也会 `sc.Start()`：不扫库的话本地文件没有
-                        // Track，映射指向的 path 查不到曲目，等于白记。
-                        ops.start_scan(false);
-                    }
-                    // 歌单导入作业的回填（`Pending.token` = 队列 task id）：
-                    // 成功就把 `local_track_id` 升级成扫到的真实曲目，失败记原因。
-                    // 放在 `start_scan` 之后：回填里会等扫库把文件收进库再定 id。
-                    crate::domain::core_backend::backfill_after_download(
-                        db.as_ref(),
-                        &ev.id,
-                        &ev.path,
-                        ev.state == TaskState::Done,
-                        &ev.error,
-                    )
-                    .await;
-                    // 扫库把落地文件收进曲库后，把在线曲目的封面补到这条本地曲目上，
-                    // 下载的 flac 没嵌封面也能在专辑页显示封面。
-                    if ev.state == TaskState::Done {
-                        crate::domain::core_backend::attach_online_cover_after_download(
+                    let done = ev.state == TaskState::Done;
+                    // 下载记录的 `id` 是在线曲目 id：封面按「在线→本地映射 → 落地路径
+                    // → 同源在线虚拟曲目」解析一份存进记录，列表直接可用。
+                    let cover = if done {
+                        crate::domain::download_sidecars::resolve_download_cover(
                             db.as_ref(),
                             &t.source,
                             &t.track_id,
                             &ev.path,
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let rec = Download {
+                        id: t.track_id.clone(),
+                        user: t.user.clone(),
+                        name: t.name.clone(),
+                        singer: t.singer.clone(),
+                        album: t.album.clone(),
+                        source: t.source.clone(),
+                        path: ev.path.clone(),
+                        bytes: ev.bytes_done as i64,
+                        at: crate::util::now_unix(),
+                        ok: done,
+                        error: ev.error.clone(),
+                        cover,
+                    };
+                    dl.record(rec.clone());
+                    if !done {
+                        // 歌单导入作业的失败回填（`Pending.token` = 队列 task id）。
+                        crate::domain::core_backend::backfill_after_download(
+                            db.as_ref(),
+                            &ev.id,
+                            &ev.path,
+                            false,
+                            &ev.error,
+                        )
+                        .await;
+                        continue;
+                    }
+                    // 成功的收尾（补歌词/封面 sidecar → 记映射 → 扫库 → 回填元数据）会打
+                    // 网络，放独立任务跑：不阻塞后面终态事件落记录。
+                    let db = db.clone();
+                    let ops = ops.clone();
+                    let covers = covers.clone();
+                    let online = online.clone();
+                    let dl = dl.clone();
+                    let task_id = ev.id.clone();
+                    let path = ev.path.clone();
+                    let err = ev.error.clone();
+                    let source = t.source.clone();
+                    let track_id = t.track_id.clone();
+                    let title = t.name.clone();
+                    let artist = t.singer.clone();
+                    tokio::spawn(async move {
+                        // 1) 音频旁补同名 `.lrc` 与 `cover.<ext>`（已有歌词/封面不覆盖），
+                        //    封面字节同时入库拿 cover_key。失败只是结果为空，不影响下载成功。
+                        let side = crate::domain::download_sidecars::save_download_sidecars(
+                            &online, &covers, &source, &track_id, &path, &title, &artist,
+                        )
+                        .await;
+                        // 2) 下载成功就把「在线曲目 → 落地文件」记下来（Go `online.go:3718`）：
+                        //    在线歌单里的虚拟曲目播放时据此改放本地，省掉一次取链。
+                        // 3) Go 版下载收尾也会 `sc.Start()`：不扫库的话本地文件没有
+                        //    Track，映射指向的 path 查不到曲目，等于白记。放在 sidecar 之后，
+                        //    扫库时同目录的 `.lrc` 才会被扫描器挂上 `lyric_path`。
+                        if !path.trim().is_empty() {
+                            db.set_online_ref(&source, &track_id, &path);
+                            ops.start_scan(false);
+                        }
+                        // 4) 歌单导入作业的回填（`Pending.token` = 队列 task id）：
+                        //    成功就把 `local_track_id` 升级成扫到的真实曲目，最多等 ~6s。
+                        crate::domain::core_backend::backfill_after_download(
+                            db.as_ref(),
+                            &task_id,
+                            &path,
+                            true,
+                            &err,
+                        )
+                        .await;
+                        // 5) 扫库把落地文件收进曲库后，把在线曲目的封面补到这条本地曲目上，
+                        //    下载的 flac 没嵌封面也能在专辑页显示封面。
+                        crate::domain::core_backend::attach_online_cover_after_download(
+                            db.as_ref(),
+                            &source,
+                            &track_id,
+                            &path,
                         );
-                        // 按文件实际内容回填时长/码率/采样率/格式与内嵌封面：
-                        // 扫库可能先于补标签完成，或老版本按错扩展名解析成了 0。
+                        // 6) sidecar 拿到的封面 key / 歌词路径挂到本地曲目上（只填空缺）。
+                        if crate::domain::download_sidecars::apply_sidecars_to_track(
+                            db.as_ref(),
+                            &path,
+                            &side,
+                        ) {
+                            db.save();
+                        }
+                        // 7) 按文件实际内容回填时长/码率/采样率/格式与内嵌封面：
+                        //    扫库可能先于补标签完成，或老版本按错扩展名解析成了 0。
                         let store = covers.read().unwrap_or_else(|e| e.into_inner()).clone();
                         crate::domain::core_backend::refresh_local_track_meta(
                             db.as_ref(),
                             store.as_ref(),
-                            &ev.path,
+                            &path,
                         );
-                    }
+                        // 8) 记录里的封面升级：sidecar 封面优先（本地封面库，稳），
+                        //    没有就看扫库后本地曲目挂上的 cover_key / 在线封面。
+                        let mut rec = rec;
+                        let upgraded = if !side.cover_key.is_empty() {
+                            format!("/api/cover/{}", side.cover_key)
+                        } else {
+                            crate::domain::download_sidecars::resolve_download_cover(
+                                db.as_ref(),
+                                &rec.source,
+                                &rec.id,
+                                &rec.path,
+                            )
+                        };
+                        if !upgraded.is_empty() && upgraded != rec.cover {
+                            rec.cover = upgraded;
+                            dl.record(rec);
+                        }
+                    });
                 }
             });
         }

@@ -310,17 +310,15 @@ impl Collections {
     }
 
     /// 收藏列表：按收藏时间倒序，跳过 hidden。
+    ///
+    /// 走 `visible_tracks_by_ids`：收藏的在线虚拟曲目下载落地后被 reindex 置
+    /// `hidden`，这里必须返回对应本地曲目（与歌单详情同口径），不能直接丢歌。
     pub fn favorites(&self, user: &str) -> Page<Track> {
         let fav = self.db.favorites(user);
         let mut pairs: Vec<(String, i64)> = fav.into_iter().collect();
         pairs.sort_by(|a, b| b.1.cmp(&a.1));
         let ids: Vec<String> = pairs.into_iter().map(|(id, _)| id).collect();
-        let items: Vec<Track> = self
-            .lib
-            .tracks_by_ids(&ids)
-            .into_iter()
-            .filter(|t| !t.hidden)
-            .collect();
+        let items: Vec<Track> = self.lib.visible_tracks_by_ids(&ids);
         Page::new(items.len(), items)
     }
 

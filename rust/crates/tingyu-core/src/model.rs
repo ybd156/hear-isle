@@ -273,6 +273,15 @@ pub struct Download {
         deserialize_with = "de_default"
     )]
     pub user: String,
+    /// 封面地址（`/api/cover/<key>` 或 `/api/proxy/image?url=...`）：下载成功时按
+    /// 落地文件 / 在线曲目记下来，列表直接可用。旧记录为空，由服务端按曲目信息
+    /// 即时解析或回填（见 `tingyu-server` 的 `domain::download_sidecars`）。
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "de_default"
+    )]
+    pub cover: String,
 }
 
 /// 可在网页里改的服务端设置。字段名与 Go 版逐字对齐（注意 `autosave_preview`
@@ -788,5 +797,31 @@ mod tests {
             assert!(j.contains(k), "missing {k} in {j}");
         }
         assert!(!j.contains("\"hidden\""), "omitempty semantics broken: {j}");
+    }
+
+    #[test]
+    fn download_cover_field_roundtrips_and_old_records_default_empty() {
+        // 旧记录（没有 cover 键）读进来封面为空，不能反序列化失败。
+        let old: Download =
+            serde_json::from_str("{\"id\":\"186016\",\"name\":\"晴天\",\"source\":\"wy\",\"ok\":true}")
+                .unwrap();
+        assert_eq!(old.cover, "");
+        assert_eq!(old.id, "186016");
+        // 空封面不写进 JSON（omitempty），非空封面往返一致。
+        let j = serde_json::to_string(&old).unwrap();
+        assert!(!j.contains("\"cover\""), "空封面应省略：{j}");
+        let rec = Download {
+            id: "186016".into(),
+            source: "wy".into(),
+            cover: "/api/cover/abc".into(),
+            ..Default::default()
+        };
+        let j = serde_json::to_string(&rec).unwrap();
+        assert!(j.contains("\"cover\":\"/api/cover/abc\""), "{j}");
+        let back: Download = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.cover, "/api/cover/abc");
+        // null 也按空串处理（Go 版 nil 切片/空串写出来的形态）。
+        let nul: Download = serde_json::from_str("{\"id\":\"1\",\"cover\":null}").unwrap();
+        assert_eq!(nul.cover, "");
     }
 }

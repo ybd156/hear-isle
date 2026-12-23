@@ -111,6 +111,7 @@ struct Unconfigured;
 
 impl OnlineBackend for Unconfigured {}
 
+#[derive(Clone)]
 pub struct Online {
     backend: Arc<dyn OnlineBackend>,
     pub source_timeout: Duration,

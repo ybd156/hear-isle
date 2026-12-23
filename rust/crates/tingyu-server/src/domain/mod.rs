@@ -11,6 +11,7 @@
 
 pub mod collections;
 pub mod core_backend;
+pub mod download_sidecars;
 pub mod library;
 pub mod library_index;
 pub mod online;

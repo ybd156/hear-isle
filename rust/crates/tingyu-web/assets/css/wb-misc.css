@@ -1047,7 +1047,7 @@ html[data-theme="dark"] .ty-shell .wb-m-now-ctl {
 }
 
 /* 来源/音质单独一行压在标题区下方，不再和歌名抢同一行的宽度：
-   440px 换源面板里标题区约 280px，歌名与歌手各有一整行可读空间。 */
+   360px 固定换源面板里标题区约 200px，歌名与歌手各有一整行可读空间。 */
 .ty-shell .wb-m-now .wb-m-sim-meta {
     grid-area: meta;
     min-width: 0;

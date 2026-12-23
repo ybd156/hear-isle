@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use tingyu_core::{Db, Download, Track};
 
-use super::library::Library;
 
 // ── multipart ─────────────────────────────────────────────────────────────
 
@@ -953,15 +952,11 @@ pub struct DownloadItem {
 #[derive(Clone)]
 pub struct Downloads {
     db: Arc<Db>,
-    lib: Library,
 }
 
 impl Downloads {
     pub fn new(db: Arc<Db>) -> Self {
-        Self {
-            lib: Library::new(db.clone()),
-            db,
-        }
+        Self { db }
     }
 
     #[allow(dead_code)]
@@ -983,26 +978,16 @@ impl Downloads {
         items.sort_by(|a, b| b.at.cmp(&a.at));
         let total = items.len();
         let page = super::paginate(&items, limit, offset);
+        // 下载记录的 id 是**在线曲目 id**，不能按本地曲目 id 查封面：统一交给
+        // `download_sidecars`（已存 cover → 在线→本地映射 → 落地路径 → 在线虚拟曲目）。
+        let tracks = self.db.tracks();
         let out = page
             .into_iter()
-            .map(|r| {
-                let cover = r
-                    .id
-                    .trim()
-                    .is_empty()
-                    .then(String::new)
-                    .unwrap_or_else(|| {
-                        self.lib
-                            .track(&r.id)
-                            .map(|t| {
-                                if t.cover_key.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!("/api/cover/{}", t.cover_key)
-                                }
-                            })
-                            .unwrap_or_default()
-                    });
+            .map(|mut r| {
+                let cover = super::download_sidecars::download_cover_for(&self.db, &tracks, &r);
+                // 封面只从 `DownloadItem.cover` 出一个键；`Download` 自带的同名字段清空后
+                // 被 `skip_serializing_if` 跳过，不会在 JSON 里出现两个 `cover`。
+                r.cover.clear();
                 DownloadItem { record: r, cover }
             })
             .collect();

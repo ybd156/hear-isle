@@ -2540,7 +2540,7 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
 /* ==========================================================================
    13. 工作台外壳（单一左栏 · 资料库工作台）
    --------------------------------------------------------------------------
-   228 sidebar（品牌 + 分组导航 + 专辑分节）| 1fr main | 284 inspector，
+   228 sidebar（品牌 + 分组导航 + 专辑分节）| 1fr main | 360 inspector，
    top 44px 跨 main+inspector，row1；player fixed left = 228，h 64。
    追加在本文件末尾：同权重规则后写者胜，压过 §1 的单栏外壳与旧 CSS。
    ========================================================================== */
@@ -3026,24 +3026,13 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
     gap: 14px;
 }
 
-/* ---- 13.5 inspector：284px 正在播放检查器 -------------------------------
-   面板宽度随模式自适应（由 app.rs 在外壳上挂 .insp-mode-* 类）：
-   - 参数（默认）：284px，只放封面/键值/2×2 操作；
-   - 歌词 / 音效 / 队列：360px，给标题与歌词/均衡器留出可读宽度；
-   - 换源：440px，容纳搜索表单、可横滚筛选 chips 与结果行。
-   改的是 --inspector-w，同一个变量同时驱动 .ty-shell 的第三列
-   （line 2543）和播放条 right 边距（responsive.css 的 footer.player），
-   因此面板与播放条永远对齐，不需要各处再写魔法数。类只挂在
-   「展开 + 当前模式」上（insp_mode_is），收起后自动退回 284px。 */
-.ty-shell.insp-mode-lyrics,
-.ty-shell.insp-mode-fx,
-.ty-shell.insp-mode-queue {
-    --inspector-w: 360px;
-}
-
-.ty-shell.insp-mode-swap {
-    --inspector-w: 440px;
-}
+/* ---- 13.5 inspector：360px 固定宽度正在播放检查器 ------------------------
+   五个标签（参数 / 歌词 / 音效 / 换源 / 队列）共用同一列宽 --inspector-w，
+   切换标签不改布局宽度，避免右栏与播放条来回跳动。同一个变量同时驱动
+   .ty-shell 的第三列（line 2543）和播放条 right 边距（responsive.css 的
+   footer.player），因此面板与播放条永远对齐。窄屏（≤1280px）以右侧浮层
+   出现时由 .ty-shell.insp-open .ty-inspector 的
+   width: min(var(--inspector-w), calc(100vw - 24px), 92vw) 限制不溢出。 */
 
 .ty-shell .ty-inspector {
     grid-area: insp;

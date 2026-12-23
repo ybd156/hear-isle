@@ -654,9 +654,10 @@ fn share_url(s: Store, t: &Track) -> String {
 
 #[cfg(test)]
 mod tests {
-    //! 布局回归：检查器宽度/模式类/队列与换源行结构的静态契约。
-    //! 真浏览器验收在验证阶段；这里锁住「默认 284、工具 360、换源 440、
-    //! 宽度走 --inspector-w、窄屏浮层 ≤92vw」以及两处行结构不被改回单行挤压。
+    //! 布局回归：检查器宽度/队列与换源行结构的静态契约。
+    //! 真浏览器验收在验证阶段；这里锁住「五标签统一固定 360、
+    //! 宽度只由 tokens.css 的 --inspector-w 定义、窄屏浮层 ≤92vw」
+    //! 以及两处行结构不被改回单行挤压。
 
     use super::*;
 
@@ -676,18 +677,26 @@ mod tests {
     }
 
     #[test]
-    fn default_params_width_stays_284() {
-        assert!(TOKENS_CSS.contains("--inspector-w: 284px;"));
+    fn inspector_width_is_fixed_360() {
+        assert!(TOKENS_CSS.contains("--inspector-w: 360px;"));
     }
 
     #[test]
-    fn tool_modes_widen_to_360_and_swap_to_440() {
-        for mode in ["lyrics", "fx", "queue"] {
-            let sel = format!(".ty-shell.insp-mode-{mode}");
-            assert!(WORKBENCH_CSS.contains(&sel), "missing selector {sel}");
+    fn width_does_not_change_with_mode_or_tabs() {
+        // 宽度只能有一处定义（tokens.css）；任何按模式/标签改写
+        // --inspector-w 或写死不同列宽的规则都会让右栏切换标签时跳动。
+        for (name, css) in [
+            ("workbench.css", WORKBENCH_CSS),
+            ("wb-misc.css", WB_MISC_CSS),
+            ("responsive.css", RESPONSIVE_CSS),
+        ] {
+            assert!(
+                !css.contains("--inspector-w:"),
+                "{name} 不应重新定义 --inspector-w"
+            );
         }
-        assert!(WORKBENCH_CSS.contains(".ty-shell.insp-mode-lyrics,\n.ty-shell.insp-mode-fx,\n.ty-shell.insp-mode-queue {\n    --inspector-w: 360px;"));
-        assert!(WORKBENCH_CSS.contains(".ty-shell.insp-mode-swap {\n    --inspector-w: 440px;"));
+        assert!(!WORKBENCH_CSS.contains("insp-mode-"));
+        assert!(!APP_RS.contains("insp-mode-"));
     }
 
     #[test]
@@ -702,16 +711,10 @@ mod tests {
     }
 
     #[test]
-    fn shell_binds_mode_classes_to_open_inspector_mode() {
-        for (mode, class) in [
-            ("Lyrics", "insp-mode-lyrics"),
-            ("Fx", "insp-mode-fx"),
-            ("Swap", "insp-mode-swap"),
-            ("Queue", "insp-mode-queue"),
-        ] {
-            let line = format!("class:{class}=move || crate::components::inspector::insp_mode_is(InspMode::{mode})");
-            assert!(APP_RS.contains(&line), "app shell missing binding: {line}");
-        }
+    fn shell_does_not_rebind_width_by_mode() {
+        // 外壳只绑 insp-open；展开/模式本身不再改变列宽。
+        assert!(APP_RS.contains("class:insp-open=move || crate::components::inspector::insp_open().get()"));
+        assert!(!APP_RS.contains("insp_mode_is(InspMode::"));
     }
 
     #[test]

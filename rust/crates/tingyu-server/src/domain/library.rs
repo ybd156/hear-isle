@@ -216,16 +216,17 @@ impl Library {
     /// 在线虚拟曲目若已有本地落地文件，返回本地曲目：先查下载时记下的
     /// `online_refs` 映射，再兜底匹配库里同源同 id 且带本地文件的曲目
     /// （与 `Playback::local_for_online_pair` 同口径）。
+    ///
+    /// 注意：下载落地后 `store::reindex` 会把虚拟曲目置为 `hidden`（避免首页
+    /// 同时出现虚拟条目与本地文件两份）。歌单/收藏仍要保留这首歌，所以必须
+    /// **先做本地映射、再判 hidden**：能映射到本地曲目就返回本地曲目；真正
+    /// 没有本地副本的 hidden 曲目才过滤掉。
     pub fn visible_tracks_by_ids(&self, ids: &[String]) -> Vec<Track> {
         // 兜底索引按需构建，一次调用最多整库扫一遍。
         let mut fallback: Option<HashMap<(String, String), Track>> = None;
         self.tracks_by_ids(ids)
             .into_iter()
             .filter_map(|mut t| {
-                // 隐藏过滤放在最前：虚拟曲目若命中本地落地文件也不能绕过去。
-                if t.hidden {
-                    return None;
-                }
                 if t.is_virtual() {
                     if let Some(local) = self
                         .db
@@ -265,6 +266,12 @@ impl Library {
                         local.online_id.clear();
                         return Some(local);
                     }
+                }
+                // 隐藏过滤放在本地映射之后：已下载虚拟曲目被 reindex 置 hidden
+                // 仍应映射成上面的本地曲目；走到这里的 hidden 曲目（即便未下载
+                // 的虚拟曲目、重复副本）才是真正要过滤掉的。
+                if t.hidden {
+                    return None;
                 }
                 // 老库还没回填时也补上来源字段：前端据此找歌词/评论。
                 if t.online_source.is_empty()
@@ -2250,5 +2257,180 @@ mod tests {
         let fb = lib.artist_cover_fallback("周杰伦").expect("应回退到专辑封面");
         assert!(fb.starts_with("/api/proxy/image?url="), "回退值应是代理地址：{fb}");
         assert!(lib.artist_cover_fallback("查无此人").is_none());
+    }
+
+    // ── 歌单已下载曲目本地化（用户反馈：歌单里已下载的歌曲消失） ─────────────
+
+    /// 回归：歌单 22 首在线曲目，其中 14 首下载落地后 reindex 会把虚拟曲目置
+    /// `hidden`。`visible_tracks_by_ids` 必须先映射到本地曲目再判 hidden，
+    /// 歌单详情仍应是 22 首且已下载条目带本地 path；歌单详情与收藏同口径。
+    #[test]
+    fn visible_tracks_by_ids_keeps_playlist_22_after_download() {
+        let dir = tmpdir("pl-local-22");
+        let db = std::sync::Arc::new(Db::open(&dir).unwrap());
+        let total = 22usize;
+        let downloaded = 14usize;
+        let mut playlist_ids: Vec<String> = Vec::new();
+        for i in 0..total {
+            let vid = format!("on{i:014}");
+            db.upsert_track(Track {
+                id: vid.clone(),
+                title: format!("同花顺进行曲 {i}"),
+                artist: "DJ".to_string(),
+                online_source: "netease".to_string(),
+                online_id: format!("oid{i}"),
+                ..Default::default()
+            });
+            playlist_ids.push(vid);
+        }
+
+        // 模拟下载落地：14 首本地文件入库 + 写 online_refs 映射。
+        let mut local_paths: Vec<String> = Vec::new();
+        for i in 0..downloaded {
+            let file = dir.join(format!("downloaded-{i}.flac"));
+            std::fs::write(&file, b"FLAC").unwrap();
+            let path = file.to_string_lossy().to_string();
+            db.upsert_track(Track {
+                id: format!("local{i:02}"),
+                root: dir.to_string_lossy().to_string(),
+                rel_path: format!("downloaded-{i}.flac"),
+                path: path.clone(),
+                title: format!("同花顺进行曲 {i}"),
+                artist: "DJ".to_string(),
+                format: "flac".to_string(),
+                ..Default::default()
+            });
+            assert!(db.set_online_ref("netease", &format!("oid{i}"), &path));
+            local_paths.push(path);
+        }
+        db.reindex();
+
+        for i in 0..downloaded {
+            assert!(
+                db.track(&playlist_ids[i]).unwrap().hidden,
+                "第 {i} 首下载落地后虚拟曲目应被 reindex 置 hidden"
+            );
+        }
+        assert!(
+            !db.track(&playlist_ids[downloaded]).unwrap().hidden,
+            "未下载虚拟曲目不应 hidden"
+        );
+
+        let lib = Library::new(db.clone());
+        let got = lib.visible_tracks_by_ids(&playlist_ids);
+        assert_eq!(
+            got.len(),
+            22,
+            "下载 14 首后歌单仍应 22 首，而不是只剩 8 首（got={:?}）",
+            got.iter().map(|t| &t.id).collect::<Vec<_>>()
+        );
+        for i in 0..downloaded {
+            assert_eq!(got[i].id, format!("local{i:02}"), "第 {i} 首应映射到本地曲目");
+            assert_eq!(got[i].path, local_paths[i], "映射后的本地 path 应非空且正确");
+            assert!(!got[i].path.trim().is_empty(), "已下载条目 path 必须非空");
+            assert!(
+                got[i].online_source.is_empty() && got[i].online_id.is_empty(),
+                "替换成本地曲目后应清空在线身份"
+            );
+        }
+        for i in downloaded..total {
+            assert_eq!(got[i].id, playlist_ids[i], "未下载虚拟曲目保持原样");
+            assert!(got[i].is_virtual(), "未下载曲目仍是虚拟曲目");
+        }
+
+        // 歌单详情（`Collections::detail`）走同一链路：22 首、本地 path 非空。
+        let coll = crate::domain::collections::Collections::new(db.clone());
+        {
+            let mut g = db.write();
+            g.data.playlists.push(Playlist {
+                id: "pl-tonghuashun".to_string(),
+                name: "同花顺进行曲".to_string(),
+                owner: "admin".to_string(),
+                track_ids: playlist_ids.clone(),
+                ..Default::default()
+            });
+        }
+        let detail = coll.detail("pl-tonghuashun", "admin", true).expect("歌单应存在");
+        assert_eq!(detail.tracks.len(), 22, "歌单详情也应保留全部 22 首");
+        assert_eq!(detail.tracks[0].id, "local00");
+        assert_eq!(detail.tracks[0].path, local_paths[0]);
+        assert!(detail.tracks[0].online_id.is_empty());
+
+        // 收藏同口径：收藏的虚拟曲目下载后应返回本地曲目，而不是因 hidden 消失。
+        assert!(coll.set_favorite("admin", &playlist_ids[1], true));
+        let favs = coll.favorites("admin");
+        assert_eq!(favs.items.len(), 1, "收藏的已下载曲目不应消失");
+        assert_eq!(favs.items[0].id, "local01");
+        assert_eq!(favs.items[0].path, local_paths[1]);
+        assert!(favs.items[0].online_id.is_empty());
+    }
+
+    /// 兜底：没有 `online_refs` 映射时，hidden 虚拟曲目只要库里存在同源同 id
+    /// 且带本地文件的曲目，也应映射为本地曲目；真正无本地副本的 hidden 过滤掉。
+    #[test]
+    fn visible_tracks_by_ids_maps_hidden_virtual_via_same_origin_fallback() {
+        let dir = tmpdir("pl-fallback");
+        let file = dir.join("fallback.flac");
+        std::fs::write(&file, b"FLAC").unwrap();
+        let path = file.to_string_lossy().to_string();
+        let db = std::sync::Arc::new(Db::open(&dir).unwrap());
+        db.upsert_track(Track {
+            id: "on-fb".to_string(),
+            title: "晴天".to_string(),
+            online_source: "netease".to_string(),
+            online_id: "fb-1".to_string(),
+            ..Default::default()
+        });
+        db.upsert_track(Track {
+            id: "local-fb".to_string(),
+            root: dir.to_string_lossy().to_string(),
+            rel_path: "fallback.flac".to_string(),
+            path: path.clone(),
+            title: "晴天".to_string(),
+            format: "flac".to_string(),
+            // 老数据：本地曲目自带在线身份，没有 online_refs 映射。
+            online_source: "netease".to_string(),
+            online_id: "fb-1".to_string(),
+            ..Default::default()
+        });
+        db.reindex();
+        {
+            let mut g = db.write();
+            let v = g.data.tracks.iter_mut().find(|t| t.id == "on-fb").unwrap();
+            v.hidden = true;
+        }
+        let lib = Library::new(db.clone());
+        let got = lib.visible_tracks_by_ids(&["on-fb".to_string()]);
+        assert_eq!(got.len(), 1, "hidden 虚拟曲目能映射本地时不能被丢掉");
+        assert_eq!(got[0].id, "local-fb");
+        assert_eq!(got[0].path, path);
+        assert!(got[0].online_source.is_empty() && got[0].online_id.is_empty());
+
+        // 无本地副本的 hidden 虚拟曲目 + hidden 本地副本仍须过滤。
+        db.upsert_track(Track {
+            id: "on-missing".to_string(),
+            title: "没下载".to_string(),
+            online_source: "netease".to_string(),
+            online_id: "missing-1".to_string(),
+            hidden: true,
+            ..Default::default()
+        });
+        db.upsert_track(Track {
+            id: "local-hidden".to_string(),
+            path: dir.join("hidden.flac").to_string_lossy().to_string(),
+            title: "重复副本".to_string(),
+            hidden: true,
+            ..Default::default()
+        });
+        let got = lib.visible_tracks_by_ids(&[
+            "on-missing".to_string(),
+            "local-hidden".to_string(),
+            "local-fb".to_string(),
+        ]);
+        assert_eq!(
+            got.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["local-fb"],
+            "真正缺失/未下载隐藏曲目与 hidden 本地副本仍应被过滤"
+        );
     }
 }

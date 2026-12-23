@@ -3884,7 +3884,7 @@ fn neg_cache_hit(
     }
 }
 
-fn lyric_default_source() -> String {
+pub(crate) fn lyric_default_source() -> String {
     tingyu_sources::FALLBACK_ORDER
         .first()
         .copied()
