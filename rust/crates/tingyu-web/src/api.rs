@@ -2594,6 +2594,24 @@ pub async fn online_resolve(
     .await
 }
 
+/// 在线曲目若已下载过，取对应的本地曲目（`GET /api/online/local` → `data.track`，
+/// 没有则 `null`）。下载完成后用它把队列里的虚拟在线曲目原位换成本地 Track。
+pub async fn online_local(source: &str, id: &str) -> Result<Option<Track>, String> {
+    let v: Value = get(&format!(
+        "/api/online/local?source={}&id={}",
+        crate::util::enc(source),
+        crate::util::enc(id)
+    ))
+    .await?;
+    let t = v.get("track").cloned().unwrap_or(Value::Null);
+    if t.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value::<Track>(t)
+        .map(Some)
+        .map_err(|e| format!("响应字段不匹配：{e}"))
+}
+
 pub async fn online_enrich(name: &str, singer: &str) -> Result<Value, String> {
     get(&format!(
         "/api/online/enrich?name={}&singer={}",

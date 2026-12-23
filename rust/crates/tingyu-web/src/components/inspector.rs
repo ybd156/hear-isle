@@ -17,7 +17,7 @@ use crate::state::{store, NowInfo, Store};
 use crate::util::{self, fmt_dur};
 
 /// 一行键值：`(标签, 值, 是否单行省略)`。空的可选项直接不进表。
-type KvRow = (&'static str, String, bool);
+pub type KvRow = (&'static str, String, bool);
 
 /// 右侧检查器当前展示的面板模式。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -391,6 +391,12 @@ pub fn Inspector() -> impl IntoView {
                     </Show>
                     <div class="insp-title" title=title>{title}</div>
                     <div class="insp-sub" title=sub>{sub}</div>
+                    // 本地曲目标识：下载入库 / 扫描入库的本地文件统一显示「本地歌曲」。
+                    <Show when=move || !online() fallback=|| ()>
+                        <div class="insp-local-row">
+                            <span class="tag src local insp-local" title="本地文件（已下载到磁盘）">{util::LOCAL_BADGE}</span>
+                        </div>
+                    </Show>
                 </div>
 
                 // ---- 本地曲目键值 ----
@@ -503,8 +509,8 @@ fn kv_row(k: &'static str, v: String, ell: bool) -> impl IntoView {
     }
 }
 
-/// 本地曲目的元数据行。
-fn local_kv(t: &Track) -> Vec<KvRow> {
+/// 本地曲目的元数据行：格式 / 码率 / 采样率(位深·声道) / 大小 / 时长 / 音轨号 / 年份 / 路径。
+pub fn local_kv(t: &Track) -> Vec<KvRow> {
     let mut rows: Vec<KvRow> = Vec::new();
     let fmt = t.format.trim();
     rows.push((
@@ -734,5 +740,57 @@ mod tests {
             .expect("wb-ls-chips rule");
         assert!(chips_rule.contains("flex-wrap: nowrap;"));
         assert!(chips_rule.contains("overflow-x: auto;"));
+    }
+
+    #[test]
+    fn local_kv_shows_file_metadata() {
+        let t = Track {
+            id: "loc-1".into(),
+            path: "/music/demo.flac".into(),
+            rel_path: "demo.flac".into(),
+            format: "flac".into(),
+            bitrate: 920,
+            sample_rate: 44_100,
+            bits_per_sample: 16,
+            channels: 2,
+            size: 31_457_280,
+            duration: 240,
+            track_no: 3,
+            disc_no: 1,
+            year: 2020,
+            // 回填了在线来源的本地曲目仍是本地曲目：参数必须走 local_kv。
+            online_source: "kw".into(),
+            ..Default::default()
+        };
+        let rows = local_kv(&t);
+        let labels: Vec<&str> = rows.iter().map(|(k, _, _)| *k).collect();
+        assert_eq!(
+            labels,
+            vec!["格式", "码率", "采样率", "大小", "时长", "音轨号", "年份", "路径"]
+        );
+        assert_eq!(rows[0].1, "FLAC");
+        assert_eq!(rows[1].1, "920 kbps");
+        assert_eq!(rows[2].1, "44.1 kHz · 16 bit · 2 ch");
+        assert_eq!(rows[3].1, "30.00 MB");
+        assert_eq!(rows[4].1, "4:00");
+        assert_eq!(rows[5].1, "1-03");
+        assert_eq!(rows[6].1, "2020");
+        assert_eq!(rows[7].1, "demo.flac");
+        assert!(rows[7].2, "路径行单行省略");
+    }
+
+    #[test]
+    fn local_badge_markup_and_style_are_wired() {
+        let src = include_str!("inspector.rs");
+        assert!(src.contains("util::LOCAL_BADGE"), "参数页本地徽标绑定语义词");
+        assert!(src.contains("class=\"tag src local insp-local\""));
+        assert!(src.contains("class=\"insp-local-row\""));
+        let cue = WORKBENCH_CSS
+            .split(".ty-shell .tag.src.local {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("local source tag rule");
+        assert!(cue.contains("var(--success-wash)"));
+        assert!(cue.contains("var(--success)"));
     }
 }

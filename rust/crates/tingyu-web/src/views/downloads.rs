@@ -666,6 +666,12 @@ fn download_row<F: Fn() + Copy + Send + Sync + 'static>(
                                     {fmt.clone()}
                                 </span>
                             })}
+                            // 下载成功 = 文件已落盘，统一加「本地歌曲」徽标（与曲库/队列一致）。
+                            {ok.then(|| view! {
+                                <span class="wb-h-chip local wb-dl-meta-local" title="已保存到本地磁盘（本地歌曲）">
+                                    {crate::util::LOCAL_BADGE}
+                                </span>
+                            })}
                             <span class="wb-h-chip src wb-dl-meta-src" title=src_tip.clone()>
                                 {src_label.clone()}
                             </span>

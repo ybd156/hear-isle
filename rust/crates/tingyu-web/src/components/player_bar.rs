@@ -73,12 +73,17 @@ pub fn PlayerBar() -> impl IntoView {
         cur()
             .map(|t| {
                 let base = if t.artist.is_empty() {
-                    t.album
+                    t.album.clone()
                 } else {
                     format!("{} · {}", t.artist, t.album)
                 };
-                // 来源永远可见：本地库 / 网易云 / 酷狗 / 咪咕 / LX 自定义源 …
-                format!("{} · {}", base, crate::source::label(&t.online_source))
+                // 来源永远可见：本地歌曲 / 网易云 / 酷狗 / 咪咕 / LX 自定义源 …
+                let src = if crate::util::is_local_track(&t) {
+                    crate::util::LOCAL_BADGE.to_string()
+                } else {
+                    crate::source::label(&t.online_source)
+                };
+                format!("{} · {}", base, src)
             })
             .unwrap_or_default()
     };

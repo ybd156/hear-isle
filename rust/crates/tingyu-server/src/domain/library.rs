@@ -212,20 +212,59 @@ impl Library {
     }
 
     /// 批量取，带 hidden 过滤（歌单详情默认不显示已隐藏曲目）。
+    ///
+    /// 在线虚拟曲目若已有本地落地文件，返回本地曲目：先查下载时记下的
+    /// `online_refs` 映射，再兜底匹配库里同源同 id 且带本地文件的曲目
+    /// （与 `Playback::local_for_online_pair` 同口径）。
     pub fn visible_tracks_by_ids(&self, ids: &[String]) -> Vec<Track> {
+        // 兜底索引按需构建，一次调用最多整库扫一遍。
+        let mut fallback: Option<HashMap<(String, String), Track>> = None;
         self.tracks_by_ids(ids)
             .into_iter()
             .filter_map(|mut t| {
+                // 隐藏过滤放在最前：虚拟曲目若命中本地落地文件也不能绕过去。
+                if t.hidden {
+                    return None;
+                }
                 if t.is_virtual() {
                     if let Some(local) = self
                         .db
                         .local_track_for_online(&t.online_source, &t.online_id)
                     {
+                        let mut local = local;
+                        // 与兜底分支同口径：替换成实体后清掉在线身份。
+                        local.online_source.clear();
+                        local.online_id.clear();
                         return Some(local);
                     }
-                }
-                if t.hidden {
-                    return None;
+                    let map = fallback.get_or_insert_with(|| {
+                        let mut m: HashMap<(String, String), Track> = HashMap::new();
+                        for o in self.db.visible_tracks() {
+                            let src = o.online_source.trim();
+                            let oid = o.online_id.trim();
+                            let path = o.path.trim();
+                            if src.is_empty()
+                                || oid.is_empty()
+                                || path.is_empty()
+                                || !std::path::Path::new(path).is_file()
+                            {
+                                continue;
+                            }
+                            m.entry((src.to_ascii_lowercase(), oid.to_string()))
+                                .or_insert(o);
+                        }
+                        m
+                    });
+                    if let Some(local) = map.get(&(
+                        t.online_source.trim().to_ascii_lowercase(),
+                        t.online_id.trim().to_string(),
+                    )) {
+                        let mut local = local.clone();
+                        // 兼容层以 `online_id` 判「虚拟曲目」；替换成实体后清掉在线身份。
+                        local.online_source.clear();
+                        local.online_id.clear();
+                        return Some(local);
+                    }
                 }
                 // 老库还没回填时也补上来源字段：前端据此找歌词/评论。
                 if t.online_source.is_empty()

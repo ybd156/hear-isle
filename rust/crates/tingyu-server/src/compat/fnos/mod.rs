@@ -1775,4 +1775,281 @@ mod tests {
         );
         assert_eq!(calls.lock().unwrap().len(), 2, "本地曲目不应触发在线取词");
     }
+
+    /// 起一个带假榜单后端（`wy/3778678` 热歌榜：晴天 1001、七里香 1002）的 harness。
+    async fn harness_with_fake_chart(tag: &str) -> H {
+        let cfg = tmp_cfg(tag);
+        let dir = cfg.data_dir.clone();
+        let now = crate::util::now_unix();
+        std::fs::write(
+            dir.join("fnos-charts-cache.json"),
+            serde_json::json!({
+                "fetched_at": now,
+                "entries": [{
+                    "source": "wy",
+                    "id": "3778678",
+                    "name": "热歌榜",
+                    "cover": "https://p1.music.126.net/chart.jpg",
+                    "count": 2,
+                    "updated_at": now
+                }]
+            })
+            .to_string(),
+        )
+        .expect("写榜单目录缓存");
+        let mut state = crate::state::AppState::boot(cfg).await.expect("boot 应成功");
+        state.online.install(Arc::new(FakeChartBackend));
+        let st = Arc::new(state);
+        let token = crate::util::random_hex(16);
+        st.put_token(&token, "admin", 0);
+        H {
+            app: router_with_gate(st.clone()).with_state(st.clone()),
+            st,
+            dir,
+            cookie: format!("music-token={token}"),
+        }
+    }
+
+    /// 取音频流原始响应（不断言 JSON 信封）。
+    async fn stream_raw(h: &H, uri: &str) -> (StatusCode, Vec<u8>) {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .header("Cookie", h.cookie.as_str())
+            .body(Body::empty())
+            .expect("造请求");
+        let resp = h.app.clone().oneshot(req).await.expect("router 应可用");
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.expect("读 body").to_bytes();
+        (status, bytes.to_vec())
+    }
+
+    /// 榜单里的虚拟曲目下载落盘后：歌单详情、曲目列表、audio-info（正在播放）、
+    /// metadata 与音频流都解析到本地曲目及其真实参数，而不是继续指向在线曲目/直链。
+    #[tokio::test]
+    async fn chart_downloaded_track_resolves_to_local_everywhere() {
+        let h = harness_with_fake_chart("chart-local").await;
+        // 1) 先打开榜单：曲目登记成虚拟曲目（无本地文件，audioSpec 是虚拟 flac）。
+        let before = h
+            .get("/music/api/v1/playlist/detail?guid=fnchart-wy-3778678")
+            .await;
+        assert_eq!(code(&before), envelope::CODE_OK, "{before}");
+        let virtual_guid = data(&before)["tracks"][0]["guid"]
+            .as_str()
+            .expect("虚拟曲目 guid")
+            .to_string();
+        assert_eq!(
+            data(&before)["tracks"][0]["audioSpec"]["format"], "flac",
+            "下载前应是在线虚拟曲目：{before}"
+        );
+
+        // 2) 下载完成：音频落地 + 入库本地曲目 + 写 online_refs 映射。
+        let bytes = b"ID3-LOCAL-AUDIO-1001-0123456789abcdef".to_vec();
+        let path = h.dir.join("local-1001.mp3");
+        std::fs::write(&path, &bytes).expect("写本地音频");
+        let path_text = path.to_string_lossy().to_string();
+        h.st.db.upsert_track(tingyu_core::model::Track {
+            id: "local1001".to_string(),
+            title: "晴天".to_string(),
+            artist: "周杰伦".to_string(),
+            album: "叶惠美".to_string(),
+            path: path_text.clone(),
+            rel_path: "local-1001.mp3".to_string(),
+            format: "mp3".to_string(),
+            duration: 270,
+            bitrate: 320,
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 16,
+            size: bytes.len() as i64,
+            ..Default::default()
+        });
+        assert!(h.st.db.set_online_ref("wy", "1001", &path_text));
+
+        // 3) 歌单详情：第一首已换成本地曲目，第二首（没下载）仍是虚拟曲目。
+        let after = h
+            .get("/music/api/v1/playlist/detail?guid=fnchart-wy-3778678")
+            .await;
+        assert_eq!(code(&after), envelope::CODE_OK, "{after}");
+        let tracks = data(&after)["tracks"].as_array().expect("tracks");
+        assert_eq!(tracks.len(), 2, "{after}");
+        let t0 = &tracks[0];
+        assert_eq!(t0["guid"], "local1001", "已下载曲目应解析为本地曲目：{t0}");
+        let spec = &t0["audioSpec"];
+        assert_eq!(spec["format"], "mp3", "{spec}");
+        assert_eq!(spec["path"], "local-1001.mp3", "{spec}");
+        assert_eq!(spec["bitrateKbps"], 320, "{spec}");
+        assert_eq!(spec["sampleRate"], 48_000, "{spec}");
+        assert_eq!(spec["channels"], 2, "{spec}");
+        assert_eq!(spec["lossless"], false, "{spec}");
+        assert_eq!(t0["duration"], 270_000, "时长应为本地参数：{t0}");
+        assert_eq!(
+            tracks[1]["audioSpec"]["format"], "flac",
+            "未下载的仍是在线曲目：{after}"
+        );
+
+        // 4) 曲目列表接口（客户端歌单页）同样本地优先。
+        let pl = h
+            .get(
+                "/music/api/v1/track/playlist-detail/list?playlistGUID=fnchart-wy-3778678&page=1&size=-1",
+            )
+            .await;
+        assert_eq!(code(&pl), envelope::CODE_OK, "{pl}");
+        assert_eq!(data(&pl)["list"][0]["guid"], "local1001", "{pl}");
+        assert_eq!(data(&pl)["list"][0]["audioSpec"]["format"], "mp3", "{pl}");
+
+        // 5) 正在播放信息：用虚拟 guid 问 audio-info，返回的也是本地曲目与真实参数，
+        //    streamUrl 指向本地曲目 guid（而不是在线直链）。
+        let ai = h
+            .get(&format!("/music/api/v1/track/audio-info?guid={virtual_guid}"))
+            .await;
+        assert_eq!(code(&ai), envelope::CODE_OK, "{ai}");
+        let d = data(&ai);
+        assert_eq!(d["guid"], "local1001", "{ai}");
+        assert_eq!(d["track"]["guid"], "local1001", "{ai}");
+        assert_eq!(d["audioSpec"]["format"], "mp3", "{ai}");
+        assert_eq!(d["audioSpec"]["path"], "local-1001.mp3", "{ai}");
+        assert_eq!(d["audioSpec"]["bitrateKbps"], 320, "{ai}");
+        assert_eq!(d["lossless"], false, "{ai}");
+        let stream_url = d["streamUrl"].as_str().unwrap_or("");
+        assert!(stream_url.contains("guid=local1001"), "{stream_url}");
+        // 本地 guid 直接问也一致。
+        let ai2 = h.get("/music/api/v1/track/audio-info?guid=local1001").await;
+        assert_eq!(data(&ai2)["guid"], "local1001", "{ai2}");
+        assert_eq!(data(&ai2)["audioSpec"]["path"], "local-1001.mp3", "{ai2}");
+
+        // 6) 元数据接口：返回本地曲目与参数。
+        let md = h
+            .get(&format!("/music/api/v1/track/metadata?guid={virtual_guid}"))
+            .await;
+        assert_eq!(code(&md), envelope::CODE_OK, "{md}");
+        assert_eq!(data(&md)["track"]["guid"], "local1001", "{md}");
+        assert_eq!(data(&md)["audioSpec"]["format"], "mp3", "{md}");
+        assert_eq!(data(&md)["audioSpec"]["path"], "local-1001.mp3", "{md}");
+
+        // 7) 音频流：直接用虚拟 guid 取流也走本地文件（200 + 原始字节），不 302 到在线。
+        let (status, body) = stream_raw(
+            &h,
+            &format!("/music/api/v1/track/stream?guid={virtual_guid}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "应直接流出本地文件");
+        assert_eq!(body, bytes, "流出的应是本地文件字节");
+        let (status2, body2) = stream_raw(&h, "/music/api/v1/track/stream?guid=local1001").await;
+        assert_eq!(status2, StatusCode::OK);
+        assert_eq!(body2, bytes);
+    }
+
+    /// 普通在线歌单里的虚拟曲目，下载落盘后（老数据/扫库把在线身份写在本地曲目上，
+    /// 没有 `online_refs` 映射）也按本地曲目优先解析，播放与正在播放都不再指向在线曲目。
+    #[tokio::test]
+    async fn online_playlist_track_resolves_local_after_download() {
+        let h = harness("pl-local").await;
+        let created = h
+            .post("/music/api/v1/playlist/create", r#"{"name":"在线歌单"}"#)
+            .await;
+        assert_eq!(code(&created), envelope::CODE_OK, "{created}");
+        let guid = data(&created)["guid"].as_str().expect("guid").to_string();
+        let added = h
+            .post(
+                "/music/api/v1/playlist/add-track",
+                &format!(
+                    r#"{{"guid":"{guid}","tracks":[{{"source":"netease","id":"12345","name":"在线曲","singer":"歌手","durationS":200}}]}}"#
+                ),
+            )
+            .await;
+        assert_eq!(code(&added), envelope::CODE_OK, "{added}");
+
+        let before = h
+            .get(&format!("/music/api/v1/playlist/detail?guid={guid}"))
+            .await;
+        assert_eq!(code(&before), envelope::CODE_OK, "{before}");
+        let virtual_guid = data(&before)["tracks"][0]["guid"]
+            .as_str()
+            .expect("虚拟曲目 guid")
+            .to_string();
+        assert!(virtual_guid.starts_with("on"), "{before}");
+        assert_eq!(
+            data(&before)["tracks"][0]["audioSpec"]["format"], "flac",
+            "下载前应是虚拟在线曲目：{before}"
+        );
+
+        // 下载完成：音频落盘 + 本地曲目自带在线身份（无 online_refs 映射）。
+        let bytes = b"ID3-LOCAL-AUDIO-12345-fedcba9876543210".to_vec();
+        let path = h.dir.join("local-12345.mp3");
+        std::fs::write(&path, &bytes).expect("写本地音频");
+        h.st.db.upsert_track(tingyu_core::model::Track {
+            id: "local12345".to_string(),
+            title: "在线曲".to_string(),
+            artist: "歌手".to_string(),
+            path: path.to_string_lossy().to_string(),
+            rel_path: "local-12345.mp3".to_string(),
+            format: "mp3".to_string(),
+            duration: 200,
+            bitrate: 320,
+            sample_rate: 44_100,
+            channels: 2,
+            bits_per_sample: 16,
+            size: bytes.len() as i64,
+            online_source: "netease".to_string(),
+            online_id: "12345".to_string(),
+            ..Default::default()
+        });
+
+        // 歌单详情：本地曲目替换虚拟曲目，参数用本地真实值。
+        let after = h
+            .get(&format!("/music/api/v1/playlist/detail?guid={guid}"))
+            .await;
+        assert_eq!(code(&after), envelope::CODE_OK, "{after}");
+        let t = &data(&after)["tracks"][0];
+        assert_eq!(t["guid"], "local12345", "{after}");
+        assert_eq!(t["audioSpec"]["format"], "mp3", "{t}");
+        assert_eq!(t["audioSpec"]["path"], "local-12345.mp3", "{t}");
+        assert_eq!(t["audioSpec"]["bitrateKbps"], 320, "{t}");
+
+        // 曲目列表接口同样本地优先。
+        let pl = h
+            .get(&format!(
+                "/music/api/v1/track/playlist-detail/list?playlistGUID={guid}&page=1&size=-1"
+            ))
+            .await;
+        assert_eq!(code(&pl), envelope::CODE_OK, "{pl}");
+        assert_eq!(data(&pl)["list"][0]["guid"], "local12345", "{pl}");
+        assert_eq!(data(&pl)["list"][0]["audioSpec"]["format"], "mp3", "{pl}");
+
+        // 正在播放信息（用虚拟 guid 问）：guid、参数、streamUrl 都指向本地曲目。
+        let ai = h
+            .get(&format!("/music/api/v1/track/audio-info?guid={virtual_guid}"))
+            .await;
+        assert_eq!(code(&ai), envelope::CODE_OK, "{ai}");
+        assert_eq!(data(&ai)["guid"], "local12345", "{ai}");
+        assert_eq!(data(&ai)["track"]["guid"], "local12345", "{ai}");
+        assert_eq!(data(&ai)["audioSpec"]["format"], "mp3", "{ai}");
+        assert_eq!(data(&ai)["audioSpec"]["path"], "local-12345.mp3", "{ai}");
+        assert_eq!(data(&ai)["lossless"], false, "{ai}");
+        assert!(
+            data(&ai)["streamUrl"]
+                .as_str()
+                .unwrap_or("")
+                .contains("guid=local12345"),
+            "{ai}"
+        );
+
+        // 元数据接口。
+        let md = h
+            .get(&format!("/music/api/v1/track/metadata?guid={virtual_guid}"))
+            .await;
+        assert_eq!(code(&md), envelope::CODE_OK, "{md}");
+        assert_eq!(data(&md)["track"]["guid"], "local12345", "{md}");
+        assert_eq!(data(&md)["audioSpec"]["format"], "mp3", "{md}");
+
+        // 音频流：用虚拟 guid 取流直接是本地文件字节（不 302 在线）。
+        let (status, body) = stream_raw(
+            &h,
+            &format!("/music/api/v1/track/stream?guid={virtual_guid}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "应直接流出本地文件");
+        assert_eq!(body, bytes);
+    }
 }

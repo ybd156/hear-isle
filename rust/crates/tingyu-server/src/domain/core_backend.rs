@@ -52,6 +52,10 @@ pub struct CoreBackend {
     /// 缓存直接回源，并在成功后回填。容量上限 [`PLAYLIST_CACHE_CAP`]，TTL
     /// [`PLAYLIST_CACHE_TTL`]（LRU 淘汰由 `LruTtl` 负责）。
     playlist_cache: std::sync::Mutex<tingyu_sources::cache::LruTtl<PlaylistBody>>,
+    /// `LocalMarkerIndex` 的按库代数缓存：`Db::generation()` 不变就复用上次快照，
+    /// 避免每次 `CoreBackend::call`（含搜索/歌单等高频请求）都整库 clone 重建。
+    /// 文件是否存在仍在 `lookup` 时现查 `Path::is_file()`，不靠缓存判断。
+    local_index_cache: std::sync::Mutex<Option<(u64, Arc<LocalMarkerIndex>)>>,
 }
 
 /// 歌单/榜单内容的响应体：名称、封面、曲目，以及创建者信息（源站没有则留空）。
@@ -268,6 +272,7 @@ impl CoreBackend {
                 PLAYLIST_CACHE_CAP,
                 Some(PLAYLIST_CACHE_TTL),
             )),
+            local_index_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -275,6 +280,31 @@ impl CoreBackend {
     pub fn with_deps(mut self, deps: ScrapeDeps) -> Self {
         self.deps = Some(deps);
         self
+    }
+
+    /// 取当前库代数的本地标识索引；库写代数变了才重建。
+    fn cached_local_index(&self, db: &Db) -> Arc<LocalMarkerIndex> {
+        let gen = db.generation();
+        let cached = {
+            let guard = self
+                .local_index_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .filter(|(g, _)| *g == gen)
+                .map(|(_, idx)| Arc::clone(idx))
+        };
+        if let Some(idx) = cached {
+            return idx;
+        }
+        let idx = Arc::new(LocalMarkerIndex::build(db));
+        let mut guard = self
+            .local_index_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some((gen, Arc::clone(&idx)));
+        idx
     }
 
     /// `/api/lx/scripts`：脚本库 + 宿主状态。
@@ -4165,6 +4195,162 @@ fn mark_lx_search_body(mut body: Value, sources: &[String]) -> Value {
     body
 }
 
+/// 在线曲目 JSON 条目上的「已下载到本地」标识。
+///
+/// 在线搜索 / 歌单 / 榜单 / 收藏 / 替代版本返回的每条曲目都带 `source` + `id`；
+/// 只要该在线曲目已有落地文件（`online_refs` 映射，或库里同源同 id 且带本地文件
+/// 的曲目），就给条目补上：
+/// - `local: true`
+/// - `localPath`: 本地文件路径
+/// - `localId`: 已入库时的本地曲目 id
+///
+/// 前端据此在列表里打「本地」徽标；点击播放时先走 `/api/online/local` 解析本地
+/// 曲目，命中就播本地文件而不是继续在线换链。
+pub fn annotate_local_items(db: &Db, value: &mut Value) {
+    // 没有任何 source+id 条目时不必整库建索引（大量接口只返回状态/配置）。
+    if !has_track_pair(value) {
+        return;
+    }
+    let index = LocalMarkerIndex::build(db);
+    annotate_local_with(db, &index, value);
+}
+
+/// 在线曲目条目判定：JSON 对象上同时有非空 `source` 与 `id`。
+fn has_track_pair(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            let pair = map.get("source").and_then(Value::as_str).map(str::trim);
+            let id = map.get("id").and_then(Value::as_str).map(str::trim);
+            if matches!((pair, id), (Some(s), Some(i)) if !s.is_empty() && !i.is_empty()) {
+                return true;
+            }
+            map.values().any(has_track_pair)
+        }
+        Value::Array(arr) => arr.iter().any(has_track_pair),
+        _ => false,
+    }
+}
+
+/// 哪些 `op` 的响应体里会出现在线曲目条目（只有这些才需要补本地标识）。
+fn op_returns_online_items(op: &str) -> bool {
+    matches!(
+        op,
+        "search"
+            | "charts"
+            | "chart"
+            | "playlist"
+            | "playlist.search"
+            | "playlist.tracks"
+            | "user.playlists"
+            | "artists"
+            | "probe"
+            | "meta"
+            | "alternatives"
+            | "enrich"
+            | "cover_backfill"
+            | "playlist.import"
+            | "playlist.favorite"
+    )
+}
+
+/// 一次请求内只建一次的快照索引：兜底匹配（本地曲目自己带 online_source/online_id）
+/// 与 `online_refs` 路径 → 本地曲目 id 的对照，避免逐条 JSON 反复整库扫描。
+struct LocalMarkerIndex {
+    /// `(online_source 小写, online_id)` → `(本地曲目 id, 文件路径)`。
+    by_online: std::collections::HashMap<(String, String), (String, String)>,
+    /// `online_refs` 记下的文件路径 → 本地曲目 id（`local_track_for_online` 同口径：
+    /// 只认 online_source 为空、路径完全相等的本地曲目）。
+    by_path: std::collections::HashMap<String, String>,
+}
+
+impl LocalMarkerIndex {
+    fn build(db: &Db) -> Self {
+        let mut by_online = std::collections::HashMap::new();
+        let mut by_path = std::collections::HashMap::new();
+        for t in db.visible_tracks() {
+            let p = t.path.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if t.online_source.is_empty() {
+                by_path.entry(p.to_string()).or_insert_with(|| t.id.clone());
+            } else if !t.online_id.trim().is_empty() {
+                by_online
+                    .entry((t.online_source.trim().to_ascii_lowercase(), t.online_id.trim().to_string()))
+                    .or_insert_with(|| (t.id.clone(), p.to_string()));
+            }
+        }
+        Self { by_online, by_path }
+    }
+
+    /// 按在线身份（source + id）找本地落地文件，返回 `(本地曲目 id, 文件路径)`。
+    ///
+    /// 两条来源与 `Playback::local_for_online_pair` 一致：先查下载时记下的
+    /// `online_refs` 映射，再兜底匹配库里同源同 id 且带本地文件的曲目；文件必须
+    /// 真实存在，避免把已删文件的残留映射标成「本地」。
+    fn lookup(&self, db: &Db, source: &str, id: &str) -> Option<(Option<String>, String)> {
+        let raw = source.trim().to_string();
+        let mut cands = vec![raw.clone()];
+        if let Some(n) = tingyu_sources::normalize_source(&raw) {
+            if !cands.iter().any(|c| c.eq_ignore_ascii_case(n)) {
+                cands.push(n.to_string());
+            }
+        }
+        let alias = tingyu_sources::alias_of(&raw);
+        if !alias.trim().is_empty() && !cands.iter().any(|c| c.eq_ignore_ascii_case(alias.trim())) {
+            cands.push(alias.trim().to_string());
+        }
+        for c in &cands {
+            if let Some(path) = db.online_ref(c, id) {
+                let p = path.trim();
+                if !p.is_empty() && Path::new(p).is_file() {
+                    return Some((self.by_path.get(p).cloned(), p.to_string()));
+                }
+            }
+            if let Some((lid, p)) = self.by_online.get(&(c.to_ascii_lowercase(), id.to_string())) {
+                if Path::new(p).is_file() {
+                    return Some((Some(lid.clone()), p.clone()));
+                }
+            }
+        }
+        None
+    }
+}
+
+fn annotate_local_with(db: &Db, index: &LocalMarkerIndex, value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            let pair = match (
+                map.get("source").and_then(Value::as_str),
+                map.get("id").and_then(Value::as_str),
+            ) {
+                (Some(s), Some(i)) if !s.trim().is_empty() && !i.trim().is_empty() => {
+                    Some((s.trim().to_string(), i.trim().to_string()))
+                }
+                _ => None,
+            };
+            if let Some((source, id)) = pair {
+                if let Some((local_id, local_path)) = index.lookup(db, &source, &id) {
+                    map.insert("local".to_string(), json!(true));
+                    map.insert("localPath".to_string(), json!(local_path));
+                    if let Some(lid) = local_id {
+                        map.insert("localId".to_string(), json!(lid));
+                    }
+                }
+            }
+            for v in map.values_mut() {
+                annotate_local_with(db, index, v);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                annotate_local_with(db, index, v);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl OnlineBackend for CoreBackend {
     fn name(&self) -> &'static str {
         "tingyu-core"
@@ -4172,7 +4358,7 @@ impl OnlineBackend for CoreBackend {
 
     fn call<'a>(&'a self, op: &'a str, req: &'a Value) -> BackendFuture<'a> {
         Box::pin(async move {
-            match op {
+            let mut out = match op {
                 "lx.scripts" => self.lx_scripts(),
                 "lx.routing" => self.lx_routing(),
                 "lx.scripts.save" => self.lx_save(req).await,
@@ -4234,7 +4420,19 @@ impl OnlineBackend for CoreBackend {
                     "sources": search_sources(),
                 })),
                 other => Err(format!("暂不支持的在线操作：{other}")),
+            }?;
+            // 所有返回在线曲目条目的操作统一补齐「本地已下载」标识（`local` 等），
+            // 前端列表徽标与本地优先播放都读它。
+            // 只对确实会返回在线曲目条目的操作做（lx.* / health / setup 等纯配置
+            // 与状态接口不遍历、不建索引）。
+            if op_returns_online_items(op) {
+                if let Some(deps) = self.deps.as_ref() {
+                    let db = deps.db.as_ref();
+                    let index = self.cached_local_index(db);
+                    annotate_local_with(db, &index, &mut out);
+                }
             }
+            Ok(out)
         })
     }
 
@@ -5439,9 +5637,84 @@ lx.send(lx.EVENT_NAMES.inited, { status: true, sources });
         assert_eq!(b.playlist_favorite(&on2).await.unwrap()["added"], 1);
         assert!(coll.is_favorite("u1", &id) && coll.is_favorite("u2", &id));
 
-          let _ = std::fs::remove_dir_all(dir);
-      }
-  }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 在线条目「本地」标识：`online_refs` 映射（含对外源名 ↔ 短 key 写法）、
+    /// 兜底同源同 id 本地曲目都能标出来；文件已删的残留映射不标；嵌套数组递归。
+    #[tokio::test]
+    async fn annotate_local_items_marks_downloaded_tracks() {
+        let (_b, dir, db) = backend("annotate", true).await;
+        let db = db.expect("deps 里有库");
+        std::fs::create_dir_all(&dir).expect("建目录");
+
+        // 正规下载入库：本地曲目 online_source 为空，靠 online_refs 映射命中；
+        // 映射以短 key "kg" 记，在线条目给的是对外源名 "kugou"。
+        let file = dir.join("local-9.mp3");
+        std::fs::write(&file, b"mp3-bytes").expect("写本地文件");
+        let path = file.to_string_lossy().to_string();
+        db.upsert_track(Track {
+            id: "local-9".to_string(),
+            title: "本地歌".to_string(),
+            path: path.clone(),
+            format: "mp3".to_string(),
+            ..Default::default()
+        });
+        db.set_online_ref("kg", "hash-1", &path);
+
+        // 老数据 / 扫库：本地曲目自己带着 online_source/online_id，没有映射。
+        let file2 = dir.join("local-10.mp3");
+        std::fs::write(&file2, b"mp3-bytes-2").expect("写本地文件");
+        let path2 = file2.to_string_lossy().to_string();
+        db.upsert_track(Track {
+            id: "local-10".to_string(),
+            title: "老数据本地歌".to_string(),
+            path: path2.clone(),
+            format: "mp3".to_string(),
+            online_source: "wy".to_string(),
+            online_id: "w-2".to_string(),
+            ..Default::default()
+        });
+
+        // 残留映射：文件已经删了，不能标「本地」。
+        let gone = dir.join("gone.mp3").to_string_lossy().to_string();
+        db.set_online_ref("kg", "hash-gone", &gone);
+
+        let mut payload = json!({
+            "list": [
+                {"source": "kugou", "id": "hash-1", "name": "本地歌"},
+                {"source": "netease", "id": "w-2", "name": "老数据本地歌"},
+                {"source": "wy", "id": "w-3", "name": "没下载的歌"},
+                {"source": "kg", "id": "hash-gone", "name": "文件已删"},
+            ],
+            "nested": {"items": [{"source": "kugou", "id": "hash-1"}]},
+            "unrelated": {"source": "", "id": "hash-1"},
+        });
+        annotate_local_items(&db, &mut payload);
+
+        let list = payload["list"].as_array().expect("list");
+        assert_eq!(list[0]["local"], true, "{list:?}");
+        assert_eq!(list[0]["localId"], "local-9", "{list:?}");
+        assert_eq!(list[0]["localPath"], path.as_str(), "{list:?}");
+        assert_eq!(list[1]["local"], true, "兜底同源同 id 也应标本地: {list:?}");
+        assert_eq!(list[1]["localId"], "local-10", "{list:?}");
+        assert!(list[2].get("local").is_none(), "没下载的歌不应带 local: {list:?}");
+        assert!(
+            list[3].get("local").is_none(),
+            "文件已删的残留映射不应标本地: {list:?}"
+        );
+        assert_eq!(payload["nested"]["items"][0]["local"], true, "{payload}");
+        assert!(payload["unrelated"].get("local").is_none(), "{payload}");
+
+        // 一首都没下载：整棵 JSON 原样返回（不插任何字段）。
+        let mut empty = json!({"list": [{"source": "wy", "id": "nope", "name": "没下"}]});
+        let before = empty.clone();
+        annotate_local_items(&db, &mut empty);
+        assert_eq!(empty, before);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
 
 /// `/api/lx/search` 的语义锁定：LX 脚本协议没有 `musicSearch`，
 /// 所以这条路由只能是「只搜有启用脚本的源」，返回体用 `via` 如实标注。

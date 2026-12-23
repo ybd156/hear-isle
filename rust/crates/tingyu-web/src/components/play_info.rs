@@ -243,3 +243,42 @@ pub fn NowInfoView(#[prop(default = false)] compact: bool) -> impl IntoView {
         </div>
     }
 }
+
+/// 本地曲目信息：复用检查器的 `local_kv`，展示本地文件参数
+/// （格式 / 码率 / 采样率 / 大小 / 时长 / 音轨号 / 年份 / 路径）。
+///
+/// 用于「正在播放」页与检查器参数区。曲目切到本地文件（含下载完成后
+/// 播放替换为本地曲目）时，随 `queue` / `qindex` / 当前曲目变化自动刷新。
+#[component]
+pub fn LocalInfoView(#[prop(optional)] compact: bool) -> impl IntoView {
+    let s = store();
+    let cur = Signal::derive(move || {
+        let _ = (s.queue.get(), s.qindex.get());
+        s.current()
+    });
+    let is_local = move || cur.get().map(|t| crate::util::is_local_track(&t)).unwrap_or(false);
+    let rows = move || {
+        cur.get()
+            .filter(crate::util::is_local_track)
+            .map(|t| crate::components::inspector::local_kv(&t))
+            .unwrap_or_default()
+    };
+    view! {
+        <div
+            class="now-info wb-m-ni now-local-info"
+            class:compact=compact
+            class:hidden=move || !is_local()
+            aria-label="本地歌曲参数"
+        >
+            {move || rows().into_iter().map(|(k, v, ell)| {
+                let title = if ell { Some(v.clone()) } else { None };
+                view! {
+                    <span class="ni-chip" class:ni-one=compact title=title>
+                        <span class="ni-k">{k}</span>
+                        <span class="ni-v">{v}</span>
+                    </span>
+                }
+            }).collect_view()}
+        </div>
+    }
+}

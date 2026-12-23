@@ -131,7 +131,10 @@ fn TrackRow(
     let shareable = !track.is_virtual();
     // 下载入口：只有带在线身份（online_source/online_id）的曲目才有可下载的源；
     // 纯本地曲目本来就在磁盘上，给下载按钮只会误导。
-    let dl = if track.online_source.is_empty() || track.online_id.is_empty() {
+    let dl = if crate::util::is_local_track(&track)
+        || track.online_source.is_empty()
+        || track.online_id.is_empty()
+    {
         None
     } else {
         Some((
@@ -151,13 +154,22 @@ fn TrackRow(
     let album = track.album.clone();
     let artist = track_artist(&track);
     let dur = fmt_dur(track.duration as f64);
-    // 源那一列：本地曲目留空（本地就没有「源」这回事），在线曲目显示中文源名。
-    let src_text = if track.online_source.is_empty() {
+    // 源那一列：本地曲目统一显示「本地歌曲」徽标（下载入库与扫描入库一致，
+    // 即使回填了 onlineSource 做来源追溯也仍以磁盘文件为准）；在线曲目显示中文源名。
+    let src_local = crate::util::is_local_track(&track);
+    let src_text = if src_local {
+        crate::util::LOCAL_BADGE.to_string()
+    } else if track.online_source.is_empty() {
         String::new()
     } else {
         crate::source::label(&track.online_source)
     };
-    let src_raw = track.online_source.clone();
+    let src_raw = if src_local {
+        "本地文件（已下载到磁盘）".to_string()
+    } else {
+        track.online_source.clone()
+    };
+    let src_class = if src_local { "tag src local" } else { "tag src" };
     // view! 里同一变量既做属性又做子节点时，宏会先消费子节点那次；
     // 所以显示用的字符串单独留一份，避免 `borrow of moved value`。
     let artist_show = artist.clone();
@@ -272,7 +284,7 @@ fn TrackRow(
             </td>
             <td class="num col-dur">{dur}</td>
             <td class="col-src">
-                <span class="tag src" title=src_raw class:hidden=src_hidden>
+                <span class=src_class title=src_raw class:hidden=src_hidden>
                     {src_show}
                 </span>
             </td>

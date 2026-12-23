@@ -1081,6 +1081,13 @@
     color: var(--accent);
 }
 
+/* 本地曲目标识：下载入库 / 扫描入库的本地文件统一用「本地歌曲」徽标。
+   尺寸与排版沿用 .tag.src，仅用绿色系与在线平台来源（accent）区分。 */
+.ty-shell .tag.src.local {
+    background: var(--success-wash);
+    color: var(--success);
+}
+
 .ty-shell .badge {
     display: inline-flex;
     align-items: center;
@@ -3137,6 +3144,14 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+}
+
+/* 检查器里的「本地歌曲」徽标：与标题/歌手保持居中留白，不挤占封面间距。 */
+.ty-shell .insp-local-row {
+    display: flex;
+    justify-content: center;
+    margin-top: 6px;
+    line-height: 1;
 }
 
 .ty-shell .insp-kv {

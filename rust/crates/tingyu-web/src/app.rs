@@ -93,7 +93,8 @@ pub fn App() -> impl IntoView {
     // 下载入库发生在服务端后台线程，前端没有回调；这里全局盯住下载队列：
     // 有活动任务（排队 + 下载中 + 被全局暂停挂起）时 2s 探一次 `/api/downloads?limit=1`，
     // 空闲时 5s 探一次。看到「空闲 → 有活动」或「有活动 → 归零」都 bump `s.reload`；
-    // 归零后再对比 `/api/stats` 的曲目数基线，入库稍晚落地时补一次刷新。
+    // 归零后再对比 `/api/stats` 的曲目数基线，入库稍晚落地时补一次刷新；
+    // 空闲期基线变化同样刷新并 `sync_local_queue`（覆盖两次空闲轮询之间完成的下载）。
     // 不依赖用户停留在哪个页面，也不依赖各下载入口是否记得 bump。
     Effect::new(move |_| {
         if s.auth.get() != Auth::LoggedIn {
@@ -112,6 +113,8 @@ pub fn App() -> impl IntoView {
             let mut settle_ticks: u8 = 0;
             let mut idle_ticks: u32 = 0;
             let mut failures: u32 = 0;
+            // 之前（含上次会话）已经下载好的在线曲目：队列里还是虚拟在线曲目就换成本地。
+            crate::logic::online::sync_local_queue(s);
             loop {
                 let wait = if was_active || settle_ticks > 0 {
                     2_000
@@ -142,6 +145,8 @@ pub fn App() -> impl IntoView {
                             was_active = false;
                             idle_ticks = 0;
                             s.reload.update(|n| *n += 1);
+                            // 下载完成：同一首在线曲目若还在队列里，换成本地曲目（反馈 2）。
+                            crate::logic::online::sync_local_queue(s);
                             let changed = match api::stats().await {
                                 Ok(st) => {
                                     let ch = baseline.map(|b| b != st.tracks).unwrap_or(true);
@@ -154,6 +159,8 @@ pub fn App() -> impl IntoView {
                             settle_ticks = if changed { 0 } else { 6 };
                         } else if settle_ticks > 0 {
                             settle_ticks -= 1;
+                            // 入库可能比任务终态晚一拍：观察期每拍都再看一遍队列。
+                            crate::logic::online::sync_local_queue(s);
                             if let Ok(st) = api::stats().await {
                                 let changed = baseline.map(|b| b != st.tracks).unwrap_or(true);
                                 baseline = Some(st.tracks);
@@ -165,15 +172,23 @@ pub fn App() -> impl IntoView {
                         } else {
                             // 空闲：每 2 拍（约 10s）校准一次曲目数基线。若有变化——极快的
                             // 下载在两拍之间就跑完、其它客户端下载入库、扫描 / 删歌——也顺手
-                            // bump 一次让侧栏与列表保持同步。
+                            // bump 一次让侧栏与列表保持同步，并把队列里的虚拟在线曲目换成本地
+                            // （极快下载时 was_active 从未翻转为 true，归零分支不会执行）。
                             idle_ticks = idle_ticks.wrapping_add(1);
                             if idle_ticks % 2 == 0 {
                                 if let Ok(st) = api::stats().await {
-                                    let changed =
-                                        baseline.map(|b| b != st.tracks).unwrap_or(false);
-                                    baseline = Some(st.tracks);
-                                    if changed {
+                                    if baseline.is_none() {
+                                        // 启动首拍 stats() 失败时基线缺失：首次成功取到
+                                        // 基线也补一次队列本地化，别让已下载曲目一直停在
+                                        // 虚拟在线形态。
+                                        baseline = Some(st.tracks);
+                                        crate::logic::online::sync_local_queue(s);
+                                    } else if crate::logic::online::idle_tracks_changed(
+                                        &mut baseline,
+                                        st.tracks,
+                                    ) {
                                         s.reload.update(|n| *n += 1);
+                                        crate::logic::online::sync_local_queue(s);
                                     }
                                 }
                             }

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -19,7 +19,7 @@ use sha1::{Digest, Sha1};
 use tingyu_core::online::link::{host_matches, split_url, DirectPolicy};
 
 use super::{admin, auth, json_body, St};
-use crate::domain::playback::StreamOpts;
+use crate::domain::playback::{StreamError, StreamOpts};
 use crate::domain::sharing::{parse_multipart, UploadedFile};
 use crate::envelope::{ok, ApiError};
 
@@ -78,8 +78,62 @@ pub async fn stream(
             }
             Ok(resp)
         }
-        Err(e) => Ok(crate::domain::playback::stream_error_response(e)),
+        Err(e) => {
+            // 本地文件被删/移走：`/api/stream/{id}` 不能把人送去 404。
+            // 曲目还记着原始在线身份（origin_source/origin_id，老库或在线来源回填）
+            // 时，307 到 `/api/online/preview` 让它按原平台重新取链；浏览器音频元素
+            // 跟随重定向并保留 Range/HEAD。没有在线身份就保持原来的 404。
+            if matches!(&e, StreamError::NotFound | StreamError::Unreadable) {
+                if let Some(loc) = online_fallback_url(&track) {
+                    let mut resp = Response::builder()
+                        .status(StatusCode::TEMPORARY_REDIRECT)
+                        .header(header::LOCATION, loc)
+                        .body(Body::empty())
+                        .unwrap_or_else(|_| StatusCode::NOT_FOUND.into_response());
+                    resp.headers_mut().insert(
+                        header::CACHE_CONTROL,
+                        header::HeaderValue::from_static("no-store"),
+                    );
+                    return Ok(resp);
+                }
+            }
+            Ok(crate::domain::playback::stream_error_response(e))
+        }
     }
+}
+
+/// 本地文件丢失时回到在线源的地址；没有在线身份返回 None。
+///
+/// 只读 `origin_source/origin_id`（下载来源）或 `online_source/online_id`，
+/// 不做标题/歌手猜测——猜错源就是放错歌。
+fn online_fallback_url(track: &tingyu_core::model::Track) -> Option<String> {
+    let (src, oid) =
+        if !track.origin_source.trim().is_empty() && !track.origin_id.trim().is_empty() {
+            (track.origin_source.trim(), track.origin_id.trim())
+        } else if !track.online_source.trim().is_empty() && !track.online_id.trim().is_empty() {
+            (track.online_source.trim(), track.online_id.trim())
+        } else {
+            return None;
+        };
+    Some(format!(
+        "/api/online/preview?source={}&id={}",
+        pct_encode(src),
+        pct_encode(oid)
+    ))
+}
+
+/// query 值的百分号编码（只保留 RFC 3986 unreserved）。
+fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
 }
 
 pub async fn cover(

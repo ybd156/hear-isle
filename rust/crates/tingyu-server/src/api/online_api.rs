@@ -172,7 +172,10 @@ pub async fn search(
     let outcome = tingyu_core::online::search::collect(&core.ctx, &core.registry, &req)
         .await
         .map_err(|e| map_err(e.to_string()))?;
-    Ok(ok(shape_search(outcome.to_json(), page, limit)))
+    let mut body = shape_search(outcome.to_json(), page, limit);
+    // 已下载过的在线曲目补 `local` / `localPath` / `localId`（列表徽标 + 本地优先播放）。
+    crate::domain::core_backend::annotate_local_items(st.db.as_ref(), &mut body);
+    Ok(ok(body))
 }
 
 /// 解析搜索分页窗口：`limit` 1..=200（默认 30），`page` 从 1 开始（默认 1，
@@ -1371,6 +1374,25 @@ pub async fn online_preview(
         } else {
             (String::new(), id.trim().to_string())
         };
+        // 同一首在线曲目已经下载过：直接出本地文件，不再去取 LX 直链。
+        // 播放器手里还是虚拟在线曲目（队列/「正在播放」没换成本地 Track）时，
+        // 试听也照样落到本地文件；Range/HEAD 与 `/api/stream` 同一套实现。
+        if let Some(local) = st.play.local_copy_for_online(&src_key, &track_id) {
+            let opts = crate::domain::playback::StreamOpts {
+                range: range.clone().unwrap_or_default(),
+                if_range: headers
+                    .get(header::IF_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string(),
+                head_only,
+                ..Default::default()
+            };
+            return match st.play.stream(&local, &opts).await {
+                Ok(r) => Ok(r),
+                Err(e) => Ok(crate::domain::playback::stream_error_response(e)),
+            };
+        }
         let info = if src_key.is_empty() {
             st.online.url(&track_id, &quality).await.map_err(map_err)?
         } else {
@@ -1439,6 +1461,45 @@ pub async fn online_preview(
         // 外层超时到点：与 read_timeout 同源，走同一个语义分支（504 + 同一句文案）。
         Err(_) => PreviewFault::Timeout.into_result(&url),
     }
+}
+
+/// `GET /api/online/local?source=&id=…`：在线曲目若已下载，返回本地曲目。
+///
+/// 响应 `{"track": Track | null}`，命中时是完整本地 Track（id/path/标题/歌手/
+/// 格式/码率/采样率/大小/封面键/来源字段…）。下载完成后前端用它把队列里的
+/// 虚拟在线曲目原位换成真正的本地 Track：之后播放走 `/api/stream/{id}`，
+/// 底栏与右侧面板显示本地文件与本地参数。
+/// `id` 可带 `source:` 前缀（与 `/api/online/preview` 同规则），也可直接传
+/// 虚拟曲目 id `online:<source>:<id>`。
+pub async fn online_local(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let id = crate::util::q_first(&q, &["id", "trackId"]);
+    if id.trim().is_empty() {
+        return Err(ApiError::bad_request("缺少 id"));
+    }
+    let source = crate::util::q_trim(&q, "source");
+    let (src_key, track_id) = if !source.trim().is_empty() {
+        (source.trim().to_string(), id.trim().to_string())
+    } else if let Some(rest) = id.trim().strip_prefix("online:") {
+        match rest.split_once(':') {
+            Some((s, r)) => (s.trim().to_string(), r.trim().to_string()),
+            None => (String::new(), id.trim().to_string()),
+        }
+    } else if let Some((s, r)) = id.trim().split_once(':') {
+        (s.trim().to_string(), r.trim().to_string())
+    } else {
+        (String::new(), id.trim().to_string())
+    };
+    let track = st
+        .play
+        .local_track_for_online_ready(&src_key, &track_id)
+        .await;
+    Ok(ok(json!({ "track": track })))
 }
 
 online_op!(online_setup_install, "setup.install", admin);
@@ -3245,6 +3306,152 @@ mod tests {
         let empty = lyric_body("", "", "wy");
         assert_eq!(empty["trans"], "");
         assert_eq!(empty["has_lyric"], false);
+    }
+
+    // ── 下载后本地优先：/api/online/local 与 /api/online/preview ─────────
+
+    /// 起一份真 AppState：曲库里有一条本地 track，`online_refs` 记下
+    /// `(kugou, hash-1) → 该文件`（下载任务终态做的就是这个），返回 `(st, path, 数据目录)`。
+    /// 不配任何在线源：走回在线取链就会失败。
+    async fn boot_with_downloaded(
+        tag: &str,
+        bytes: &[u8],
+    ) -> (std::sync::Arc<crate::AppState>, String, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "tingyu-online-local-{tag}-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(4)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dl = dir.join("dl");
+        std::fs::create_dir_all(&dl).expect("建临时下载目录");
+        let file = dl.join("晴天.flac");
+        std::fs::write(&file, bytes).expect("写本地音频文件");
+        let path = file.to_string_lossy().to_string();
+
+        let mut cfg = crate::config::Config::default();
+        cfg.data_dir = dir.clone();
+        cfg.admin_name = "admin".to_string();
+        cfg.admin_pass = "admin12345".to_string();
+        let st = crate::state::AppState::boot(cfg).await.expect("boot 应成功");
+        let track = tingyu_core::Track {
+            id: "local-dl-1".to_string(),
+            path: path.clone(),
+            title: "晴天".to_string(),
+            artist: "周杰伦".to_string(),
+            album: "叶惠美".to_string(),
+            duration: 269,
+            format: "flac".to_string(),
+            bitrate: 320000,
+            sample_rate: 44100,
+            channels: 2,
+            bits_per_sample: 16,
+            size: bytes.len() as i64,
+            ..Default::default()
+        };
+        st.db.upsert_track(track);
+        assert!(st.db.set_online_ref("kugou", "hash-1", &path));
+        st.put_token("tk-local-1", "admin", 0);
+        (std::sync::Arc::new(st), path, dir)
+    }
+
+    async fn json_body(resp: Response) -> Value {
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .expect("读响应体");
+        serde_json::from_slice(&body).expect("响应应为 JSON")
+    }
+
+    /// 回归（反馈 2）：在线曲目已下载时 `/api/online/local` 返回完整本地 Track
+    /// （本地路径 + 本地参数，不带 onlineSource），前端据此把队列项换成本地曲目；
+    /// 没下载过的返回 null。
+    #[tokio::test]
+    async fn online_local_returns_downloaded_track_with_params() {
+        let bytes = b"FLAC-LOCAL-FILE-DATA".to_vec();
+        let (st, path, dir) = boot_with_downloaded("track", &bytes).await;
+
+        let mut q = HashMap::new();
+        q.insert("source".to_string(), "kugou".to_string());
+        q.insert("id".to_string(), "hash-1".to_string());
+        q.insert("token".to_string(), "tk-local-1".to_string());
+        let resp = online_local(State(st.clone()), HeaderMap::new(), Method::GET, Query(q))
+            .await
+            .expect("查本地副本应成功");
+        let v = json_body(resp).await;
+        assert_eq!(v["code"], 0, "{v}");
+        let t = &v["data"]["track"];
+        assert_eq!(t["id"], "local-dl-1", "{v}");
+        assert_eq!(t["path"], path.as_str(), "必须是本地文件路径");
+        assert_eq!(t["format"], "flac");
+        assert_eq!(t["bitrate"], 320000, "本地参数应随曲目返回");
+        assert_eq!(t["sampleRate"], 44100);
+        assert_eq!(t["title"], "晴天");
+        assert!(
+            t.get("onlineSource").is_none(),
+            "本地曲目不能带 onlineSource（前端按 online_source 判在线）: {v}"
+        );
+        assert_eq!(t["originSource"], "kugou", "保留下载来源供找回歌词/评论: {v}");
+        assert_eq!(t["originId"], "hash-1", "{v}");
+
+        // 也接受虚拟曲目 id `online:<source>:<id>`（播放队列里存的就是它）。
+        let mut q2 = HashMap::new();
+        q2.insert("id".to_string(), "online:kugou:hash-1".to_string());
+        q2.insert("token".to_string(), "tk-local-1".to_string());
+        let resp2 = online_local(State(st.clone()), HeaderMap::new(), Method::GET, Query(q2))
+            .await
+            .expect("虚拟 id 也应能查");
+        let v2 = json_body(resp2).await;
+        assert_eq!(v2["data"]["track"]["id"], "local-dl-1", "{v2}");
+
+        // 没有下载记录的在线曲目：track = null（前端保持虚拟曲目继续走在线）。
+        let mut q3 = HashMap::new();
+        q3.insert("source".to_string(), "kugou".to_string());
+        q3.insert("id".to_string(), "hash-none".to_string());
+        q3.insert("token".to_string(), "tk-local-1".to_string());
+        let t0 = std::time::Instant::now();
+        let resp3 = online_local(State(st), HeaderMap::new(), Method::GET, Query(q3))
+            .await
+            .expect("查询应成功");
+        let v3 = json_body(resp3).await;
+        assert!(v3["data"]["track"].is_null(), "{v3}");
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "没有映射应立即返回 null，不等扫库观察窗"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归（反馈 2）：已下载的在线曲目，`/api/online/preview` 直接出本地文件
+    /// （不取 LX 直链），Range 照常可用；后端没配任何在线源也能成功就是证据。
+    #[tokio::test]
+    async fn online_preview_serves_local_file_for_downloaded_track() {
+        let bytes = b"0123456789LOCAL-AUDIO-TAIL".to_vec();
+        let (st, _path, dir) = boot_with_downloaded("preview", &bytes).await;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, HeaderValue::from_static("bytes=0-3"));
+        let mut q = HashMap::new();
+        q.insert("source".to_string(), "kugou".to_string());
+        q.insert("id".to_string(), "hash-1".to_string());
+        q.insert("token".to_string(), "tk-local-1".to_string());
+        let resp = online_preview(State(st), headers, Method::GET, Query(q))
+            .await
+            .expect("已下载曲目的试听应走本地文件");
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|x| x.to_str().ok()),
+            Some("audio/flac")
+        );
+        assert!(
+            resp.headers().get(header::CONTENT_RANGE).is_some(),
+            "Range 响应应带 Content-Range"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .expect("读响应体");
+        assert_eq!(body.as_ref(), &bytes[..4], "返回的是本地文件对应切片");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

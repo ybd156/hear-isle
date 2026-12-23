@@ -554,11 +554,23 @@ pub fn stream_url(id: &str) -> String {
     format!("/api/stream/{}", enc(id))
 }
 
-/// 在线虚拟曲目：没有本地文件（`path` 为空），或带 `onlineSource`。
+/// 本地曲目统一徽标文案：下载入库、扫描入库的本地文件都用同一个标签。
+pub const LOCAL_BADGE: &str = "本地歌曲";
+
+/// 本地曲目：磁盘上有真实文件（`path` 非空）。
+///
+/// 以 `path` 为唯一判据。下载入库后即使为了歌词/评论回填了 `onlineSource`
+/// 做来源追溯，只要文件已落盘就是本地曲目：播放走 `/api/stream/{id}`，
+/// 界面显示「本地歌曲」，参数面板显示本地文件参数。
+pub fn is_local_track(t: &crate::api::Track) -> bool {
+    !t.path.trim().is_empty()
+}
+
+/// 在线虚拟曲目：没有本地文件（`path` 为空）。
 ///
 /// 这类曲目不在本地磁盘上，`/api/stream/{id}` 必定 404 —— 必须走在线试听代理。
 pub fn is_online_track(t: &crate::api::Track) -> bool {
-    !t.online_source.trim().is_empty() || t.path.trim().is_empty()
+    !is_local_track(t)
 }
 
 /// 播放地址的唯一来源：本地曲目走 `/api/stream/{id}`，在线曲目走
@@ -1283,7 +1295,7 @@ mod swap_tests {
 
 #[cfg(test)]
 mod play_src_tests {
-    use super::is_online_track;
+    use super::{is_local_track, is_online_track};
 
     fn track(id: &str, path: &str, online_source: &str, online_id: &str) -> crate::api::Track {
         crate::api::Track {
@@ -1311,6 +1323,14 @@ mod play_src_tests {
     fn track_without_path_is_online() {
         let t = track("x", "", "", "");
         assert!(is_online_track(&t));
+    }
+
+    #[test]
+    fn local_track_with_backfilled_online_source_is_local() {
+        // 下载入库后回填在线来源做追溯：文件在磁盘上，仍按本地曲目处理。
+        let t = track("abc", "/music/a.flac", "kw", "1");
+        assert!(is_local_track(&t));
+        assert!(!is_online_track(&t));
     }
 
     #[test]

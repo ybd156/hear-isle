@@ -178,7 +178,12 @@ pub async fn playlist_detail_list(
         }
         return match super::charts::load_chart_playlist(&st, &source, &cid).await {
             Ok((_name, _cover, ids)) => {
-                let mut tracks = st.lib.tracks_by_ids(&ids);
+                let mut tracks: Vec<Track> = st
+                    .lib
+                    .tracks_by_ids(&ids)
+                    .into_iter()
+                    .map(|t| prefer_local(&st, t))
+                    .collect();
                 tracks.retain(|t| !t.hidden);
                 let total = tracks.len();
                 let slice = crate::domain::paginate(&tracks, limit, offset);
@@ -195,7 +200,12 @@ pub async fn playlist_detail_list(
     if !st.coll.can_view(&p, &who.user, who.admin) {
         return envelope::fail(envelope::CODE_FORBIDDEN, "无权访问该歌单");
     }
-    let mut tracks = st.lib.tracks_by_ids(&p.track_ids);
+    let mut tracks: Vec<Track> = st
+        .lib
+        .tracks_by_ids(&p.track_ids)
+        .into_iter()
+        .map(|t| prefer_local(&st, t))
+        .collect();
     tracks.retain(|t| !t.hidden);
     let total = tracks.len();
     let slice = crate::domain::paginate(&tracks, limit, offset);
@@ -217,6 +227,8 @@ pub async fn metadata_get(
     let Some(t) = st.lib.track(guid.trim()) else {
         return envelope::fail(envelope::CODE_NOT_FOUND, "track not found");
     };
+    // 已下载的在线曲目：元数据/参数也按本地曲目返回（与 audio-info/stream 一致）。
+    let t = prefer_local(&st, t);
     let v = View::new(&st, &who.user);
     // `audioSpec` 与内嵌 `track.audioSpec` 是**同一个函数**的同一个结果
     // （Go `compat.go:1120-1134`），客户端拿哪份都对得上。
@@ -328,6 +340,24 @@ pub async fn metadata_set(
 
 // ── 音频流 ────────────────────────────────────────────────────────────────
 
+/// 在线曲目已下载时的本地优先替换（与 `Playback::local_for_online` 同一口径）。
+///
+/// 飞牛客户端拿到的曲目对象、正在播放信息（`audio-info`/`metadata`）与音频流都
+/// 应当指向已落地的本地文件及其真实参数，而不是继续拿虚拟在线曲目去换链。
+pub(super) fn prefer_local(st: &AppState, t: Track) -> Track {
+    match st.play.local_for_online(&t) {
+        Some(mut local) => {
+            // 兜底路径命中的本地曲目可能还带着 online_source/online_id（老数据 / 扫库
+            // 写在本地曲目上的在线身份）。兼容层以 `online_id` 判「虚拟曲目」，替换后
+            // 要按本地曲目出参数与真实文件路径，这里清掉在线身份（guid 仍是本地 id）。
+            local.online_source.clear();
+            local.online_id.clear();
+            local
+        }
+        None => t,
+    }
+}
+
 /// `GET /track/stream?guid=` —— 支持 Range/206；在线曲目 302 到源站。
 pub async fn stream(
     State(st): State<Arc<AppState>>,
@@ -342,6 +372,9 @@ pub async fn stream(
     let Some(track) = st.lib.track(guid.trim()) else {
         return envelope::fail(envelope::CODE_NOT_FOUND, "track not found");
     };
+    // 在线曲目若已经下载过（`online_refs` 映射或库里同源同 id 的本地曲目），
+    // 直接换成本地曲目走本地 Range/206，不再去在线层取链 302。
+    let track = prefer_local(&st, track);
 
     let opts = StreamOpts {
         format: crate::util::q_first(&q, &["format", "codec"]),
@@ -660,9 +693,12 @@ pub async fn audio_info(
         return envelope::unauthorized();
     };
     let guid = crate::util::q_first(&q, &["guid", "trackGUID", "trackGuid", "id"]);
-    let Some(mut t) = st.lib.track(guid.trim()) else {
+    let Some(t) = st.lib.track(guid.trim()) else {
         return envelope::fail(envelope::CODE_NOT_FOUND, "曲目不存在");
     };
+    // 在线曲目已下载到本地时，正在播放信息（曲目对象、audioSpec、streamUrl 的
+    // guid）一律按本地曲目及其真实参数返回，避免 App 底栏继续显示在线曲目/直链。
+    let mut t = prefer_local(&st, t);
     // 文件在服务端被替换后（即使还没重扫），audio-info 返回最新的 updatedAt/size；
     // 客户端据此判断缓存过期，配合带版本号的 streamUrl 重新取流。
     if let Some((secs, _nanos, size)) = stream_stamp(&st, &t) {

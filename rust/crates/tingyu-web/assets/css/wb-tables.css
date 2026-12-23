@@ -138,6 +138,13 @@
     color: var(--accent);
 }
 
+/* 本地曲目标识：尺寸沿用 .wb-h-chip，绿色系与在线平台来源（accent）区分。 */
+.ty-shell .wb-h-table .wb-h-chip.local {
+    border-color: transparent;
+    background: var(--success-wash);
+    color: var(--success);
+}
+
 .ty-shell .wb-h-table td.wb-h-c-artist,
 .ty-shell .wb-h-table td.wb-h-c-album {
     overflow: hidden;
@@ -201,11 +208,19 @@
     background: var(--surface);
 }
 
+/* ios.css 在 ≤719px 会隐藏 .tracks thead（那是给「序号 + 标题 + 时长 + 操作」的曲库表用的）；
+   下载表列多、且窄屏收起的是别的列，表头必须保留，否则用户分不清每列含义。 */
+.ty-shell .wb-h-table.wb-dl-table thead {
+    display: block;
+}
+
 .ty-shell .wb-h-table.wb-dl-table thead tr,
 .ty-shell .wb-h-table.wb-dl-table tbody tr {
     grid-template-columns:
-        minmax(0, 2.4fr) minmax(0, 1fr) minmax(0, 1.2fr)
-        88px 76px 132px 64px 88px;
+        minmax(0, 2.4fr) minmax(0, 1.15fr) minmax(0, 1.3fr)
+        96px 84px 140px 72px 92px;
+    /* 单元格自身有左右内边距（见下），列间不再叠加 column-gap，避免窄屏被空隙吃掉。 */
+    column-gap: 0;
 }
 
 .ty-shell .wb-h-table.wb-dl-table tbody tr {
@@ -219,21 +234,50 @@
     line-height: 1.4;
 }
 
+/* ios.css 的 `.tracks-wrap:not([data-kind]) .tracks ... :nth-child(n)`（0,4,2）把 .tracks 所有
+   单元格的左右内边距清零；下载表需要留白（表头/内容/操作不贴边），用更高优先级的
+   :nth-child(n)（0,5,2）在这里恢复。 */
+.ty-shell .tracks.wb-h-table.wb-dl-table thead th:nth-child(n),
+.ty-shell .tracks.wb-h-table.wb-dl-table tbody td:nth-child(n) {
+    padding-left: 10px;
+    padding-right: 10px;
+}
+
+.ty-shell .tracks.wb-h-table.wb-dl-table thead th:first-child,
+.ty-shell .tracks.wb-h-table.wb-dl-table tbody td:first-child {
+    padding-left: 14px;
+}
+
+/* 操作列：按钮贴右，但保留 12px 呼吸位（3 × 24px 按钮 + 2 × 2px gap = 76px，92 - 12 = 80px 放得下）。 */
+.ty-shell .tracks.wb-h-table.wb-dl-table tbody td.wb-dl-c-acts {
+    padding-left: 0;
+    padding-right: 12px;
+}
+
+/* 失败行：淡红底，与成功行区分（hover 时保持同色，不被行 hover 覆盖）。 */
+.ty-shell .tracks.wb-h-table.wb-dl-table tbody tr.bad,
+.ty-shell .tracks.wb-h-table.wb-dl-table tbody tr.bad:hover {
+    background: var(--signal-wash);
+}
+
 /* 歌名列：28px 封面 + 曲名 + 副信息（格式 chip / 来源 chip / 失败原因） */
 .ty-shell .wb-h-table.wb-dl-table .wb-dl-c-title .row-cover.wb-dl-cover {
     display: inline-flex;
+    flex: 0 0 28px;
     align-items: center;
     justify-content: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 4px;
+    background: var(--surface-sunken);
+    box-shadow: inset 0 0 0 1px var(--line);
     color: var(--content-secondary);
+    overflow: hidden;
 }
 
 .ty-shell .wb-h-table.wb-dl-table .wb-dl-c-title .row-cover.wb-dl-cover .ico {
     width: 15px;
     height: 15px;
-}
-
-.ty-shell .wb-h-table.wb-dl-table .wb-dl-c-title .row-cover.wb-dl-cover {
-    overflow: hidden;
 }
 
 .ty-shell .wb-h-table.wb-dl-table .wb-dl-c-title .row-cover.wb-dl-cover img {
@@ -242,6 +286,12 @@
     height: 100%;
     object-fit: cover;
     border-radius: inherit;
+}
+
+/* 歌名格：封面 + 两行文本垂直居中，文本列允许收缩（省略号由 .tt-name 负责）。 */
+.ty-shell .wb-h-table.wb-dl-table .wb-dl-c-title .tt {
+    align-items: center;
+    min-width: 0;
 }
 
 .ty-shell .wb-h-table.wb-dl-table td.wb-dl-c-artist,
@@ -287,14 +337,10 @@
 .ty-shell .wb-h-table.wb-dl-table td.wb-dl-c-state .tag {
     height: 20px;
     padding: 0 7px;
+    border-color: transparent;
     font-size: 11px;
     font-weight: 500;
     white-space: nowrap;
-}
-
-/* 操作列：重试 / 复制路径 / 删除（沿用 .tracks td.act 的基础规则） */
-.ty-shell .wb-h-table.wb-dl-table td.wb-dl-c-acts {
-    padding-right: 8px;
 }
 
 .ty-shell .wb-h-table.wb-dl-table td.wb-dl-c-acts .icon-btn .ico {
@@ -331,8 +377,8 @@
     .ty-shell .wb-h-table.wb-dl-table thead tr,
     .ty-shell .wb-h-table.wb-dl-table tbody tr {
         grid-template-columns:
-            minmax(0, 2.4fr) minmax(0, 1fr)
-            88px 76px 132px 64px 88px;
+            minmax(0, 2.4fr) minmax(0, 1.1fr)
+            96px 84px 140px 72px 92px;
     }
 
     .ty-shell .wb-h-table.wb-dl-table .wb-dl-c-album {
@@ -346,7 +392,7 @@
     .ty-shell .wb-h-table.wb-dl-table tbody tr {
         grid-template-columns:
             minmax(0, 2.4fr) minmax(0, 1fr)
-            76px 132px 64px 88px;
+            84px 140px 72px 92px;
     }
 
     .ty-shell .wb-h-table.wb-dl-table .wb-dl-c-src {
@@ -362,7 +408,7 @@
 @media (max-width: 900px) {
     .ty-shell .wb-h-table.wb-dl-table thead tr,
     .ty-shell .wb-h-table.wb-dl-table tbody tr {
-        grid-template-columns: minmax(0, 1fr) 120px 56px 76px;
+        grid-template-columns: minmax(0, 1fr) 140px 72px 92px;
     }
 
     .ty-shell .wb-h-table.wb-dl-table .wb-dl-c-artist,
@@ -375,10 +421,24 @@
 @media (max-width: 640px) {
     .ty-shell .wb-h-table.wb-dl-table thead tr,
     .ty-shell .wb-h-table.wb-dl-table tbody tr {
-        grid-template-columns: minmax(0, 1fr) 56px 76px;
+        grid-template-columns: minmax(0, 1fr) 72px 92px;
     }
 
     .ty-shell .wb-h-table.wb-dl-table .wb-dl-c-time {
+        display: none;
+    }
+
+    /* 390px 级窄屏：歌名格只剩约 114px 文本宽，来源 chip 再占位会被 nowrap 裁成单字
+       （「网易云」→「网」）。≤640 收起来源 chip，保留格式 / 本地标识 chip。 */
+    .ty-shell .wb-h-table.wb-dl-table .wb-dl-meta-src {
+        display: none;
+    }
+}
+
+/* ≤400px（320px 级极窄屏）：歌名格文本宽不足 100px，格式 chip 也收起，
+   只保留「本地歌曲」徽标——用户最需要确认的是这首已落盘。 */
+@media (max-width: 400px) {
+    .ty-shell .wb-h-table.wb-dl-table .wb-h-meta .wb-h-chip.fmt {
         display: none;
     }
 }

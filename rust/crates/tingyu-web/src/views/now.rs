@@ -13,7 +13,7 @@ use wasm_bindgen::JsCast;
 use crate::api::{OnlineComment, OnlineItem, Track};
 use crate::components::icons::Icon;
 use crate::components::lyric_search::LyricSearchButton;
-use crate::components::play_info::{LoadingHint, NowInfoView};
+use crate::components::play_info::{LoadingHint, LocalInfoView, NowInfoView};
 use crate::components::queue_panel::QueuePanel;
 use crate::lyrics;
 use crate::player;
@@ -1015,6 +1015,17 @@ pub fn NowPage() -> impl IntoView {
                             <p class="wb-m-now-sub" title=sub>
                                 {sub}
                             </p>
+                            // 本地曲目标识：下载入库 / 扫描入库的本地文件统一显示「本地歌曲」。
+                            <Show
+                                when=move || cur().map(|t| crate::util::is_local_track(&t)).unwrap_or(false)
+                                fallback=|| ()
+                            >
+                                <div class="wb-m-now-local-row">
+                                    <span class="tag src local wb-m-now-local" title="本地文件（已下载到磁盘）">
+                                        {crate::util::LOCAL_BADGE}
+                                    </span>
+                                </div>
+                            </Show>
                         </div>
                         // 当前曲目用了替换版本：说明是从哪首原曲替换来的，并可一键恢复原曲
                         <Show when=move || swap_info().is_some() fallback=|| ()>
@@ -1042,6 +1053,8 @@ pub fn NowPage() -> impl IntoView {
                         />
                         // 在线播放信息：平台 / LX 脚本与版本 / 音质 / 大小 / 链接形态 / 可下载
                         <NowInfoView />
+                        // 本地播放信息：本地文件参数（格式 / 码率 / 采样率 / 大小 / 路径…）
+                        <LocalInfoView />
                         <Show when=is_online fallback=|| ()>
                             <div class="wb-m-now-actions">
                                 <button

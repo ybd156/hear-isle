@@ -37,10 +37,15 @@ pub fn QueuePanel() -> impl IntoView {
                 };
                 let dur = fmt_dur(t.duration as f64);
                 let src_key = t.online_source.clone();
-                let src = crate::source::label(&src_key);
-                let src_local = crate::source::is_local(&src_key);
+                // 本地曲目（磁盘上有文件）统一显示「本地歌曲」徽标；在线曲目才显示平台来源。
+                let src_local = crate::util::is_local_track(&t);
+                let src = if src_local {
+                    crate::util::LOCAL_BADGE.to_string()
+                } else {
+                    crate::source::label(&src_key)
+                };
                 let src_title = if src_local {
-                    "本地曲库".to_string()
+                    "本地文件（已下载到磁盘）".to_string()
                 } else {
                     format!("来源：{src}")
                 };

@@ -513,7 +513,14 @@ pub async fn playlist_detail(
         }
         return match super::charts::load_chart_playlist(&st, &source, &cid).await {
             Ok((name, cover, ids)) => {
-                let tracks = st.lib.tracks_by_ids(&ids);
+                // 在线榜单里的虚拟曲目若已下载到本地，详情直接给出本地曲目及其参数
+                // （与普通歌单 `coll.detail` 的本地优先一致）。
+                let tracks: Vec<tingyu_core::Track> = st
+                    .lib
+                    .tracks_by_ids(&ids)
+                    .into_iter()
+                    .map(|t| super::track::prefer_local(&st, t))
+                    .collect();
                 let v = View::new(&st, &who.user);
                 let track_json: Vec<Value> = tracks.iter().map(|t| v.track(t)).collect();
                 let entry = super::charts::find_entry(&st, &source, &cid);

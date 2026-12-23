@@ -771,6 +771,14 @@ html[data-theme="dark"] .ty-shell .wb-m-now-ctl {
     overflow-wrap: anywhere;
 }
 
+/* 正在播放页的「本地歌曲」徽标 */
+.ty-shell .wb-m-now .wb-m-now-local-row {
+    display: flex;
+    align-items: center;
+    margin-top: 2px;
+    line-height: 1;
+}
+
 /* 替换版本来源提示 + 恢复原曲 */
 .ty-shell .wb-m-now .wb-m-now-swap {
     display: flex;

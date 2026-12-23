@@ -207,6 +207,7 @@ pub fn router() -> Router<St> {
         .route("/api/online/probe", post(online_api::online_probe))
         .route("/api/online/meta", post(online_api::online_meta))
         .route("/api/online/preview", get(online_api::online_preview))
+        .route("/api/online/local", get(online_api::online_local))
         .route("/api/online/playlist", get(online_api::online_playlist))
         .route("/api/online/playlist/search", get(online_api::online_playlist_search))
         .route("/api/online/playlist/tracks", get(online_api::online_playlist_tracks))

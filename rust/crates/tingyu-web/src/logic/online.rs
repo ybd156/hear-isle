@@ -169,6 +169,103 @@ pub fn download_batch(s: Store, items: Vec<OnlineItem>, format: &str, quality: &
     });
 }
 
+/// 一次同步最多查多少条队列项（防止超大的在线歌单把轮询变成请求风暴）。
+const LOCAL_SYNC_MAX: usize = 200;
+
+/// 空闲轮询的曲目数基线校准：返回 true 表示曲库曲目数相对基线有变化。
+///
+/// 调用方除了 bump `s.reload` 刷新侧栏/列表，还必须调用 [`sync_local_queue`]。
+/// 原因：服务端 `online_download` 在入队前就同步解析完，极快的下载可能在两次
+/// 空闲轮询（5s 一拍、每 2 拍校准一次）之间走完「入队 → 完成」，此时 `was_active`
+/// 从未为 true，归零翻转分支不会执行；若空闲基线检测到入库却不做本地替换，
+/// 队列里的虚拟在线曲目就会一直留着（反馈 2 的时序窗口）。
+pub fn idle_tracks_changed(baseline: &mut Option<i64>, tracks: i64) -> bool {
+    let changed = baseline.map(|b| b != tracks).unwrap_or(false);
+    *baseline = Some(tracks);
+    changed
+}
+
+/// 下载完成后把队列里的虚拟在线曲目原位换成本地曲目（反馈 2）。
+///
+/// 下载入库发生在服务端后台，前端没有回调：`app.rs` 的下载轮询在「有活动 →
+/// 归零」、入库观察期以及进循环前各调一次。对队列里每一条仍是虚拟在线曲目的
+/// 项查 `/api/online/local`，命中就原位换成本地 Track —— 底栏、右侧面板与
+/// 「正在播放」随之显示本地文件与本地参数，之后的播放 / 预取也走 `/api/stream`。
+/// 正在播的那条被换掉时不打断播放：音频还是那条 URL（后端 `/api/online/preview`
+/// 对已下载曲目同样直接出本地文件），只把歌词 / 在线信息 / 媒体会话按本地曲目重载。
+pub fn sync_local_queue(s: Store) {
+    let queue = s.queue.get_untracked();
+    let pending: Vec<(usize, String, String)> = queue
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| crate::util::is_online_track(t))
+        .filter_map(|(i, t)| {
+            let src = t.online_source.trim().to_string();
+            let oid = if t.online_id.trim().is_empty() {
+                t.id.trim().to_string()
+            } else {
+                t.online_id.trim().to_string()
+            };
+            if src.is_empty() || oid.is_empty() {
+                None
+            } else {
+                Some((i, src, oid))
+            }
+        })
+        .take(LOCAL_SYNC_MAX)
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+    leptos::task::spawn_local(async move {
+        let mut hits: Vec<(usize, String, String, crate::api::Track)> = Vec::new();
+        for (i, src, oid) in pending {
+            if let Ok(Some(local)) = api::online_local(&src, &oid).await {
+                hits.push((i, src, oid, local));
+            }
+        }
+        if hits.is_empty() {
+            return;
+        }
+        // 重新读队列再写：异步期间可能切歌、增删项，下标不能盲信。
+        let cur_idx = s.qindex.get_untracked();
+        let mut q = s.queue.get_untracked();
+        let mut changed = false;
+        let mut current_replaced = false;
+        for (i, src, oid, local) in hits {
+            let same = q
+                .get(i)
+                .map(|slot| {
+                    crate::util::is_online_track(slot)
+                        && slot.online_source.eq_ignore_ascii_case(&src)
+                        && (slot.online_id == oid || slot.id.trim() == oid)
+                })
+                .unwrap_or(false);
+            if !same {
+                continue;
+            }
+            q[i] = local;
+            changed = true;
+            if i as i32 == cur_idx {
+                current_replaced = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        s.queue.set(q);
+        if current_replaced {
+            if let Some(t) = s.current() {
+                s.lyric_for.set(t.id.clone());
+                crate::lyrics::load(s, &t);
+                crate::online_info::load(s, &t);
+                crate::player::install_media_session(s);
+                crate::persist::save(s);
+            }
+        }
+    });
+}
+
 /// 一次解析的完整结果：直链之外，把「实际是哪个源」「有没有回退」「为什么回退」也带回来。
 #[derive(Debug, Clone, Default)]
 pub struct Resolved {
@@ -284,4 +381,32 @@ pub async fn resolve_full(it: &OnlineItem, quality: &str) -> Result<Resolved, St
         note: pick("note"),
         lx_error: pick("lx_error"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::idle_tracks_changed;
+
+    #[test]
+    fn idle_baseline_change_requests_local_sync() {
+        // 初始基线 10 首：同数不触发。
+        let mut baseline = Some(10);
+        assert!(!idle_tracks_changed(&mut baseline, 10));
+        assert_eq!(baseline, Some(10));
+        // 两次空闲轮询之间下载入库：曲目数 +1 必须触发（调用方据此 bump reload 并 sync_local_queue）。
+        assert!(idle_tracks_changed(&mut baseline, 11));
+        assert_eq!(baseline, Some(11));
+        // 基线已更新，下一拍同数不再重复触发。
+        assert!(!idle_tracks_changed(&mut baseline, 11));
+        // 删除歌曲（曲目数 -1）同样触发。
+        assert!(idle_tracks_changed(&mut baseline, 10));
+    }
+
+    #[test]
+    fn idle_baseline_missing_does_not_trigger() {
+        // 与旧逻辑一致：基线尚未取到（stats 失败）时不算变化，但会补上基线。
+        let mut baseline = None;
+        assert!(!idle_tracks_changed(&mut baseline, 3));
+        assert_eq!(baseline, Some(3));
+    }
 }

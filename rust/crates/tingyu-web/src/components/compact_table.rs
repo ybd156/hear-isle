@@ -105,7 +105,18 @@ fn compact_row(t: Track, s: Store, list: Vec<Track>, idx: usize) -> impl IntoVie
     let album = t.album.clone();
     let dur = fmt_dur(t.duration as f64);
     let cover = track_cover(&t);
-    let meta = meta_view(meta_chips(&t.format, t.bitrate, &t.online_source)).map(|v| v.into_any());
+    // 本地曲目（磁盘上有文件）统一加「本地歌曲」徽标；即使回填了 onlineSource
+    // 做来源追溯，也不再显示在线平台来源 chip——它已经是本地文件了。
+    let is_local = crate::util::is_local_track(&t);
+    let mut chips = meta_chips(
+        &t.format,
+        t.bitrate,
+        if is_local { "" } else { &t.online_source },
+    );
+    if is_local {
+        chips.push(("wb-h-chip local".to_string(), crate::util::LOCAL_BADGE.to_string()));
+    }
+    let meta = meta_view(chips).map(|v| v.into_any());
     let tip = format!("播放：{title}");
     let list_key = list.clone();
     view! {

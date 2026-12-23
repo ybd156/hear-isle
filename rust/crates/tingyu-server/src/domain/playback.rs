@@ -77,6 +77,11 @@ pub enum StreamError {
     Busy,
 }
 
+/// `/api/online/local` 等后台扫库把下载文件收进曲目表的步长与步数（合计约 4.5s，
+/// 与下载收尾 `backfill_after_download` 的等待同一量级）。
+const LOCAL_INDEX_WAIT_STEP: Duration = Duration::from_millis(150);
+const LOCAL_INDEX_WAIT_STEPS: u32 = 30;
+
 #[derive(Clone)]
 pub struct Playback {
     db: Arc<Db>,
@@ -124,7 +129,19 @@ impl Playback {
         if t.online_source.is_empty() || t.online_id.is_empty() {
             return None;
         }
-        if let Some(local) = self.db.local_track_for_online(&t.online_source, &t.online_id) {
+        self.local_for_online_pair(&t.online_source, &t.online_id)
+    }
+
+    /// 同 [`Self::local_for_online`]，但按在线身份（source + id）直接查，不要求
+    /// 调用方手里已经有一条带 `online_source/online_id` 的 Track——
+    /// `/api/online/local` 与 `/api/online/preview` 拿到的只有 source + id。
+    pub fn local_for_online_pair(&self, source: &str, id: &str) -> Option<Track> {
+        let source = source.trim();
+        let id = id.trim();
+        if source.is_empty() || id.is_empty() {
+            return None;
+        }
+        if let Some(local) = self.db.local_track_for_online(source, id) {
             if !local.path.trim().is_empty() && Path::new(&local.path).is_file() {
                 return Some(local);
             }
@@ -133,11 +150,63 @@ impl Playback {
             .visible_tracks()
             .into_iter()
             .find(|o| {
-                o.online_source.eq_ignore_ascii_case(&t.online_source)
-                    && o.online_id == t.online_id
+                o.online_source.eq_ignore_ascii_case(source)
+                    && o.online_id == id
                     && !o.path.is_empty()
                     && Path::new(&o.path).is_file()
             })
+    }
+
+    /// 在线曲目已下载的本地副本，供 `/api/online/preview` 本地优先出流。
+    ///
+    /// 与 [`Self::local_for_online_pair`] 的区别只有一处：扫库是后台异步的，
+    /// 下载刚进终态时 `online_refs` 已经记下文件路径、曲目表里却还没收进这首，
+    /// 这段空窗期用路径临时合成一条「只够出流」的记录（format 从扩展名推），
+    /// 不让 `/api/online/preview` 退回 LX 取链。文件已不在时返回 None。
+    pub fn local_copy_for_online(&self, source: &str, id: &str) -> Option<Track> {
+        if let Some(local) = self.local_for_online_pair(source, id) {
+            return self.local_path(&local).map(|_| local);
+        }
+        let path = self.db.online_ref(source, id)?;
+        let pb = PathBuf::from(path.trim());
+        if !pb.is_file() {
+            return None;
+        }
+        let mut t = Track::default();
+        t.id = format!("online-local:{}:{}", source.trim(), id.trim());
+        t.title = pb
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        t.format = pb
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        t.path = path.trim().to_string();
+        Some(t)
+    }
+
+    /// `/api/online/local` 用：等后台扫库把已下载文件收进曲目表后返回完整本地 Track。
+    ///
+    /// 下载终态先写 `online_refs` 再异步扫库；映射已存在但曲目还没入库时最多等
+    /// [`LOCAL_INDEX_WAIT_STEPS`] × [`LOCAL_INDEX_WAIT_STEP`]（合计约 4.5s），
+    /// 入库即返回。从没下载过（没有映射）立刻返回 None，不白等。
+    pub async fn local_track_for_online_ready(&self, source: &str, id: &str) -> Option<Track> {
+        if let Some(local) = self.local_for_online_pair(source, id) {
+            return Some(local);
+        }
+        if self.db.online_ref(source, id).is_none() {
+            return None;
+        }
+        for _ in 0..LOCAL_INDEX_WAIT_STEPS {
+            tokio::time::sleep(LOCAL_INDEX_WAIT_STEP).await;
+            if let Some(local) = self.local_for_online_pair(source, id) {
+                return Some(local);
+            }
+        }
+        None
     }
 
     pub fn local_path(&self, t: &Track) -> Option<PathBuf> {
@@ -576,5 +645,183 @@ pub fn stream_error_response(e: StreamError) -> Response {
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
             resp
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+    use tingyu_core::Db;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tingyu-playback-{tag}-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(4)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    fn local_track(id: &str, path: &str) -> Track {
+        Track {
+            id: id.to_string(),
+            path: path.to_string(),
+            title: "晴天".to_string(),
+            artist: "周杰伦".to_string(),
+            album: "叶惠美".to_string(),
+            duration: 269,
+            bitrate: 320000,
+            sample_rate: 44100,
+            channels: 2,
+            bits_per_sample: 16,
+            format: "flac".to_string(),
+            size: 8,
+            ..Default::default()
+        }
+    }
+
+    /// 队列里还留着的虚拟在线曲目（`online:<source>:<id>`，`path` 为空）。
+    fn virtual_track(source: &str, id: &str) -> Track {
+        Track {
+            id: format!("online:{source}:{id}"),
+            title: "晴天".to_string(),
+            artist: "周杰伦".to_string(),
+            duration: 269,
+            online_source: source.to_string(),
+            online_id: id.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn playback(db: Arc<Db>) -> Playback {
+        Playback::new(db, PlaybackConfig::default())
+    }
+
+    /// 回归（用户反馈 2）：下载完成（曲目入库 + `online_refs` 记下来源映射）后，
+    /// 同一在线曲目再点播必须解析成已下载的本地 track，音频流从本地文件出，
+    /// `/api/online/local` 背后的解析函数返回完整本地 Track（含本地参数）。
+    /// 这里不配任何在线源：任何一步退回取 LX 直链都会直接失败。
+    #[tokio::test]
+    async fn downloaded_online_track_plays_from_local_copy() {
+        let dir = tmp_dir("local-first");
+        let file = dir.join("晴天.flac");
+        let bytes = b"LOCAL-FLAC-BYTES-0123456789".to_vec();
+        std::fs::write(&file, &bytes).expect("写本地音频文件");
+        let path = file.to_string_lossy().to_string();
+
+        let db = Arc::new(Db::open(dir.join("data")).expect("打开曲库"));
+        db.upsert_track(local_track("local-1", &path));
+        // 下载任务终态做的那一步：online_refs[(source,id)] = 本地文件路径。
+        assert!(db.set_online_ref("kugou", "hash-abc", &path));
+        let play = playback(db);
+        let v = virtual_track("kugou", "hash-abc");
+
+        // 1) 播放器手里仍是虚拟在线曲目：stream 必须落到本地文件。
+        let resolved = play.local_for_online(&v).expect("应命中本地副本");
+        assert_eq!(resolved.id, "local-1", "命中的应是本地 track");
+        assert_eq!(resolved.path, path);
+        assert_eq!(
+            play.local_for_online_pair("kugou", "hash-abc").map(|t| t.id),
+            Some("local-1".to_string()),
+            "按 source+id 查（/api/online/local）也要命中"
+        );
+        let resp = play
+            .stream(&v, &StreamOpts::default())
+            .await
+            .expect("虚拟在线曲目应能从本地文件出流");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|x| x.to_str().ok()),
+            Some("audio/flac")
+        );
+        let body = resp.into_body().collect().await.expect("读流").to_bytes();
+        assert_eq!(body.as_ref(), bytes.as_slice(), "返回的应是本地文件字节");
+
+        // 2) 没下载过的曲目照旧不命中（留给在线取链）。
+        assert!(play.local_for_online_pair("kugou", "other").is_none());
+        assert!(play.local_for_online(&virtual_track("kugou", "other")).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 下载刚进终态的空窗期：`online_refs` 已写、异步扫库还没把文件收进曲目表。
+    /// 这段窗口里 `/api/online/preview` 的本地优先仍要能出流（合成临时曲目），
+    /// `/api/online/local` 背后的解析函数会等扫库入库后返回完整本地 Track。
+    #[tokio::test]
+    async fn local_resolution_survives_scan_race_window() {
+        let dir = tmp_dir("race");
+        let file = dir.join("晴天.flac");
+        let bytes = b"RACE-WINDOW-BYTES".to_vec();
+        std::fs::write(&file, &bytes).expect("写本地音频文件");
+        let path = file.to_string_lossy().to_string();
+
+        let db = Arc::new(Db::open(dir.join("data")).expect("打开曲库"));
+        assert!(db.set_online_ref("kugou", "race-1", &path));
+        let play = playback(db.clone());
+
+        // 曲目还没入库：完整本地 Track 查不到，但出流仍可走本地文件。
+        assert!(play.local_for_online_pair("kugou", "race-1").is_none());
+        let copy = play
+            .local_copy_for_online("kugou", "race-1")
+            .expect("空窗期也应命中本地文件");
+        assert_eq!(copy.path, path);
+        assert_eq!(copy.format, "flac");
+        let resp = play
+            .stream(&copy, &StreamOpts::default())
+            .await
+            .expect("空窗期应能从本地文件出流");
+        let body = resp.into_body().collect().await.expect("读流").to_bytes();
+        assert_eq!(body.as_ref(), bytes.as_slice());
+
+        // 扫库稍后把文件收进曲目表（用 200ms 后 upsert 模拟）。
+        let db2 = db.clone();
+        let path2 = path.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            db2.upsert_track(local_track("local-race", &path2));
+        });
+        let got = play
+            .local_track_for_online_ready("kugou", "race-1")
+            .await
+            .expect("扫库入库后应返回完整本地 Track");
+        assert_eq!(got.id, "local-race");
+        assert_eq!(got.format, "flac");
+        assert_eq!(got.bitrate, 320000);
+
+        // 从没下载过的：立刻 None，不白等扫库观察窗。
+        let t0 = std::time::Instant::now();
+        assert!(play
+            .local_track_for_online_ready("kugou", "never")
+            .await
+            .is_none());
+        assert!(t0.elapsed() < Duration::from_secs(1), "没有映射不应等待扫库");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 映射还在但本地文件已被删/移走：不能把人送去 404，两处解析都要回落（None），
+    /// 让调用方退回在线取链。
+    #[tokio::test]
+    async fn missing_local_file_falls_back_to_online() {
+        let dir = tmp_dir("missing");
+        let file = dir.join("gone.mp3");
+        std::fs::write(&file, b"x").expect("写文件");
+        let path = file.to_string_lossy().to_string();
+        let db = Arc::new(Db::open(dir.join("data")).expect("打开曲库"));
+        db.upsert_track(local_track("local-gone", &path));
+        assert!(db.set_online_ref("kugou", "gone-1", &path));
+        std::fs::remove_file(&file).expect("删文件");
+        let play = playback(db);
+        assert!(play.local_for_online_pair("kugou", "gone-1").is_none());
+        assert!(play.local_copy_for_online("kugou", "gone-1").is_none());
+        assert!(play
+            .local_for_online(&virtual_track("kugou", "gone-1"))
+            .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

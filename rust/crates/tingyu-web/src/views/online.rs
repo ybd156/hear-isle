@@ -529,7 +529,17 @@ fn hist_record(term: &str) {
     hist_record_key(&history_key(SEARCH_HIST_KEY), term);
 }
 
-/// 在线曲目试听：构造成虚拟 Track 交给播放队列，让播放条与队列状态一起刷新。
+thread_local! {
+    /// 最近一次在线试听请求序号：异步查本地副本回来时若已被更新的点击取代就放弃，
+    /// 避免连点两行时先点的响应后到、把后点的播放顶掉。
+    static PLAY_ONLINE_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// 在线曲目试听：本地优先，没下载过才构造成虚拟 Track 交给播放队列。
+///
+/// 同一在线曲目已经下载入库（`/api/online/local` 命中本地 Track）时直接播放本地
+/// 曲目：队列、底栏与右侧参数面板都显示本地文件与本地参数，走 `/api/stream` 而不是
+/// 在线换链；从没下载过（或查询失败）才退回虚拟在线曲目。
 fn play_online(it: &OnlineItem) {
     let source = it.source.trim().to_string();
     let oid = it.id.trim().to_string();
@@ -542,7 +552,7 @@ fn play_online(it: &OnlineItem) {
     } else {
         it.duration_s.round() as i64
     };
-    let t = crate::api::Track {
+    let virtual_track = crate::api::Track {
         id: format!("online:{source}:{oid}"),
         path: String::new(),
         title: it.name.clone(),
@@ -550,12 +560,28 @@ fn play_online(it: &OnlineItem) {
         album: it.album.clone(),
         duration,
         format: it.ext.trim().trim_start_matches('.').to_string(),
-        online_source: source,
-        online_id: oid,
+        online_source: source.clone(),
+        online_id: oid.clone(),
         online_cover: it.cover.clone(),
         ..Default::default()
     };
-    store().play_list(vec![t], 0);
+    let seq = PLAY_ONLINE_SEQ.with(|c| {
+        let n = c.get() + 1;
+        c.set(n);
+        n
+    });
+    spawn_local(async move {
+        let local = api::online_local(&source, &oid).await.ok().flatten();
+        if PLAY_ONLINE_SEQ.with(|c| c.get()) != seq {
+            return;
+        }
+        match local {
+            Some(track) if crate::util::is_local_track(&track) => {
+                store().play_list(vec![track], 0);
+            }
+            _ => store().play_list(vec![virtual_track], 0),
+        }
+    });
 }
 
 /// 搜索结果行上那枚「实际音质」小字。
@@ -858,6 +884,13 @@ fn OnlineRow(
     .into_any();
     let dur = fmt_dur(item.duration_s);
     let qtext = quality_label(&item);
+    // 服务端给已下载的在线曲目条目补了 `local: true`（`/api/online/search` 与
+    // `core_backend::annotate_local_items`），列表里直接打「本地歌曲」徽标。
+    let local_flag = item
+        .rest
+        .get("local")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let album = item.album.clone();
     let album_tip = album.clone();
     let seq = if idx > 0 {
@@ -910,6 +943,14 @@ fn OnlineRow(
                 </button>
                 <div class="oas-row-sub">
                     <span class="oas-row-artist">{item.singer.clone()}</span>
+                    {local_flag.then(|| view! {
+                        <span
+                            class="oas-local"
+                            title="已下载到本地，播放优先使用本地文件"
+                        >
+                            {crate::util::LOCAL_BADGE}
+                        </span>
+                    })}
                 </div>
             </div>
             <div class="oas-row-album" title=album_tip>{album}</div>

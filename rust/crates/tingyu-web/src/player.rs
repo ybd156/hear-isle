@@ -444,8 +444,14 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
             let cur = me.current();
             let src = cur
                 .as_ref()
-                .map(|t| crate::source::label(&t.online_source))
-                .unwrap_or_else(|| "本地库".to_string());
+                .map(|t| {
+                    if crate::util::is_local_track(t) {
+                        crate::util::LOCAL_BADGE.to_string()
+                    } else {
+                        crate::source::label(&t.online_source)
+                    }
+                })
+                .unwrap_or_else(|| crate::util::LOCAL_BADGE.to_string());
             // 在线曲目：`<audio>` 的 error 事件拿不到 HTTP 状态码，403/404 时
             // 服务端的 `message`（如「解析结果里没有可播直链」「缺少 id 或 url」）
             // 才是用户真正需要的原因。这里补一次同 URL 的探测，把原话带上。
