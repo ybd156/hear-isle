@@ -306,6 +306,7 @@ pub fn App() -> impl IntoView {
             <Inspector />
 
             <PlayerBar />
+            <MobileTabBar s=s counts=counts />
             <Show when=move || crate::components::inspector::insp_open().get() fallback=|| ()>
                 <button
                     type="button"
@@ -629,6 +630,68 @@ fn nav_item(href: &'static str, icon: &'static str, label: &'static str, s: Stor
             <Icon name=icon />
             <span class="ty-nav-txt">{label}</span>
         </a>
+    }
+}
+
+/// 手机端底部标签栏：只在窄屏显示，四个常用入口 + 管理员「下载」。
+/// 桌面端有完整侧栏，这一栏 display:none，不占布局。
+#[component]
+fn MobileTabBar(s: Store, counts: NavCounts) -> impl IntoView {
+    let active = move |href: &'static str| {
+        let r = s.route.get();
+        match href {
+            "#/home" => matches!(r, Route::Home),
+            "#/tracks" => matches!(
+                r,
+                Route::Albums
+                    | Route::AlbumsRecent
+                    | Route::Artists
+                    | Route::Genres
+                    | Route::Tracks
+                    | Route::Favorites
+                    | Route::History
+                    | Route::Playlists
+                    | Route::Playlist(_)
+                    | Route::Album(_)
+                    | Route::Artist(_)
+                    | Route::Folders { .. }
+                    | Route::Search(_)
+            ),
+            "#/online" => matches!(
+                r,
+                Route::Online | Route::Charts | Route::OnlinePlaylist { .. }
+            ),
+            "#/downloads" => matches!(r, Route::Downloads),
+            "#/settings" => matches!(r, Route::Settings(_)),
+            _ => nav_key(&r) == href,
+        }
+    };
+    let item = move |href: &'static str, icon: &'static str, label: &'static str| {
+        view! {
+            <a
+                class="ty-tab"
+                class:on=move || active(href)
+                href=href
+                on:click=move |_| s.sidebar.set(false)
+            >
+                <Icon name=icon />
+                <span class="ty-tab-txt">{label}</span>
+            </a>
+        }
+    };
+    let _ = counts;
+    view! {
+        <nav class="ty-tabbar" aria-label="底部导航">
+            {item("#/home", "i-home", "首页")}
+            {item("#/tracks", "i-music", "歌曲")}
+            {item("#/online", "i-cloud", "在线")}
+            {move || {
+                s.admin
+                    .get()
+                    .then(|| item("#/downloads", "i-download", "下载"))
+            }}
+            {item("#/settings", "i-settings", "设置")}
+        </nav>
     }
 }
 
