@@ -292,7 +292,7 @@ body {
 }
 
 .ty-shell .wb-h-card {
-  padding: 18px 26px 22px;
+  padding: 20px 34px 24px;
 }
 
 .ty-shell .wb-h-card:hover,
@@ -675,7 +675,7 @@ body {
   }
 
   .ty-shell .wb-h-card {
-    padding: 14px;
+    padding: 16px;
   }
 }
 
