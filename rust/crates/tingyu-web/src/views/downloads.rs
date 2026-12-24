@@ -72,59 +72,70 @@ pub fn Downloads() -> impl IntoView {
         });
     };
 
-    // 首屏 + 任何 s.reload 变化（全局下载监听、歌单「全部下载」、删除 / 清空、设置保存）
-    // 都立即重拉一次。
-    Effect::new(move |_| {
-        let _ = s.reload.get();
-        fetch();
-    });
-
-    // 停留本页期间的轻量轮询：有活动任务 2s 一拍，空闲 3s 一拍，出错 8s 一拍。
-    // 这样从歌单 / 在线搜索新排进来的任务无需重新进入页面就会出现；切走路由或
-    // 组件卸载（on_cleanup）即退出，不留后台定时器。
+    // 停留本页期间的轻量轮询：有活动任务（含等待解析）2s 一拍，出错 8s 一拍。
+    // 空闲时不轮询；之后每次全局刷新（新增等待下载 / 下载任务等）会重新拉取并
+    // 在确实有活动任务时重新启动轮询。切走路由或组件卸载即退出。
     let stop = Arc::new(AtomicBool::new(false));
     on_cleanup({
         let stop = Arc::clone(&stop);
         move || stop.store(true, Ordering::Relaxed)
     });
-    spawn_local({
+    let polling = Arc::new(AtomicBool::new(false));
+    let start_poll = {
+        let polling = Arc::clone(&polling);
         let stop = Arc::clone(&stop);
-        async move {
-            loop {
-                let c = counts.get_untracked();
-                let pending_active = pending
-                    .get_untracked()
-                    .iter()
-                    .any(|p| p.state == "waiting" || p.state == "resolving");
-                let active = c.pending + c.running + c.paused > 0 || pending_active;
-                // 没有活动任务且已首屏加载完成：不再空转轮询；
-                // 之后新任务/删除等由全局 s.reload 驱动刷新。
-                if loaded.get_untracked() && err.get_untracked().is_empty() && !active {
-                    return;
-                }
-                let wait = if !loaded.get_untracked() {
-                    500
-                } else if !err.get_untracked().is_empty() {
-                    8_000
-                } else if active {
-                    2_000
-                } else {
-                    30_000
-                };
-                gloo_timers::future::TimeoutFuture::new(wait).await;
-                if stop.load(Ordering::Relaxed)
-                    || !crate::util::current_hash().starts_with("#/downloads")
-                {
-                    return;
-                }
-                fetch();
-                // 等这一拍的数据落地后再决定下一拍节奏。
-                gloo_timers::future::TimeoutFuture::new(180).await;
-                if stop.load(Ordering::Relaxed) {
-                    return;
-                }
+        move || {
+            if stop.load(Ordering::Relaxed) || polling.swap(true, Ordering::SeqCst) {
+                return;
             }
+            let polling = Arc::clone(&polling);
+            let stop = Arc::clone(&stop);
+            spawn_local(async move {
+                loop {
+                    let c = counts.get_untracked();
+                    let pending_active = pending
+                        .get_untracked()
+                        .iter()
+                        .any(|p| p.state == "waiting" || p.state == "resolving");
+                    let active = c.pending + c.running + c.paused > 0 || pending_active;
+                    // 没有活动任务且已首屏加载完成：结束本轮轮询；
+                    // 之后新任务由全局 s.reload 触发重新拉取与重启。
+                    if loaded.get_untracked() && err.get_untracked().is_empty() && !active {
+                        polling.store(false, Ordering::Relaxed);
+                        return;
+                    }
+                    let wait = if !loaded.get_untracked() {
+                        500
+                    } else if !err.get_untracked().is_empty() {
+                        8_000
+                    } else {
+                        2_000
+                    };
+                    gloo_timers::future::TimeoutFuture::new(wait).await;
+                    if stop.load(Ordering::Relaxed)
+                        || !crate::util::current_hash().starts_with("#/downloads")
+                    {
+                        polling.store(false, Ordering::Relaxed);
+                        return;
+                    }
+                    fetch();
+                    // 等这一拍的数据落地后再决定下一拍节奏。
+                    gloo_timers::future::TimeoutFuture::new(180).await;
+                    if stop.load(Ordering::Relaxed) {
+                        polling.store(false, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            });
         }
+    };
+
+    // 首屏 + 任何 s.reload 变化（全局下载监听、歌单「全部下载」、删除 / 清空、设置保存）
+    // 都立即重拉一次，并在有活动任务时确保轮询在跑。
+    Effect::new(move |_| {
+        let _ = s.reload.get();
+        fetch();
+        start_poll();
     });
 
     let pages = move || {
@@ -417,7 +428,7 @@ pub fn Downloads() -> impl IntoView {
                                             match api::pending_download_retry(&id).await {
                                                 Ok(_) => {
                                                     crate::state::toast("已重新加入等待解析");
-                                                    fetch();
+                                                    s.reload.update(|n| *n += 1);
                                                 }
                                                 Err(e) => crate::state::toast_err(&format!(
                                                     "重试失败：{e}"
@@ -437,7 +448,7 @@ pub fn Downloads() -> impl IntoView {
                                     let id = id_sv.get_value();
                                     spawn_local(async move {
                                         let _ = api::pending_download_remove(&id).await;
-                                        fetch();
+                                        s.reload.update(|n| *n += 1);
                                     });
                                 }
                             >
