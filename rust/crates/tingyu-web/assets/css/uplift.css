@@ -1,0 +1,736 @@
+/* ==========================================================================
+   听屿 · 视觉焕新层 uplift.css
+   --------------------------------------------------------------------------
+   职责：在 Workbench 的布局与组件骨架上，补齐「全屏播放」那套氛围感：
+   · 当前曲目封面 -> 模糊环境光背景（由 components/ambient.rs 挂载）
+   · 半透明玻璃面板 / 柔和描边 / 层次阴影
+   · 更大更松弛的标题排版与圆角
+   · 卡片、表格、按钮、播放条的悬浮反馈
+   约定：只复用 tokens.css 的变量与既有 class，不新增页面结构、不改布局几何与断点。
+   加载顺序：所有 CSS 之后（index.html 末尾），负责最终收口。
+   ========================================================================== */
+
+/* ---------- 0. 本层局部变量（不污染全局 token） ---------- */
+:root,
+html[data-theme="light"] {
+  --uplift-glass: color-mix(in srgb, var(--surface-raised) 72%, transparent);
+  --uplift-glass-strong: color-mix(in srgb, var(--surface-raised) 86%, transparent);
+  --uplift-glass-soft: color-mix(in srgb, var(--surface-raised) 58%, transparent);
+  --uplift-border: color-mix(in srgb, var(--line-strong) 26%, transparent);
+  --uplift-border-strong: color-mix(in srgb, var(--line-strong) 42%, transparent);
+  --uplift-highlight: rgba(255, 255, 255, 0.72);
+  --uplift-shadow: 0 22px 60px -34px rgba(15, 23, 42, 0.46);
+  --uplift-shadow-hover: 0 26px 60px -28px rgba(15, 23, 42, 0.5);
+  --uplift-ambient-opacity: 0.32;
+  --uplift-veil-top: 46%;
+  --uplift-veil-mid: 72%;
+  --uplift-veil-bottom: 94%;
+}
+
+html.dark,
+html[data-theme="dark"] {
+  --uplift-glass: color-mix(in srgb, var(--surface-raised) 62%, transparent);
+  --uplift-glass-strong: color-mix(in srgb, var(--surface-raised) 78%, transparent);
+  --uplift-glass-soft: color-mix(in srgb, var(--surface-raised) 48%, transparent);
+  --uplift-border: color-mix(in srgb, var(--line-strong) 34%, transparent);
+  --uplift-border-strong: color-mix(in srgb, var(--line-strong) 54%, transparent);
+  --uplift-highlight: rgba(255, 255, 255, 0.08);
+  --uplift-shadow: 0 24px 64px -30px rgba(0, 0, 0, 0.72);
+  --uplift-shadow-hover: 0 30px 70px -26px rgba(0, 0, 0, 0.78);
+  --uplift-ambient-opacity: 0.4;
+  --uplift-veil-top: 52%;
+  --uplift-veil-mid: 76%;
+  --uplift-veil-bottom: 96%;
+}
+
+/* ---------- 1. 环境光舞台 ---------- */
+body {
+  background:
+    radial-gradient(1200px 760px at 8% -10%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 62%),
+    radial-gradient(980px 700px at 100% 0%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 58%),
+    var(--surface);
+}
+
+.ty-shell {
+  position: relative;
+  isolation: isolate;
+  background: transparent;
+}
+
+.ty-ambient {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.ty-ambient-art {
+  position: absolute;
+  inset: -18%;
+  background-position: center;
+  background-size: cover;
+  filter: blur(90px) saturate(1.8);
+  opacity: var(--uplift-ambient-opacity);
+  transform: scale(1.12);
+  transition: opacity 0.5s var(--ease), background-image 0.5s var(--ease);
+  will-change: opacity;
+}
+
+.ty-ambient::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--surface) var(--uplift-veil-top), transparent) 0%,
+    color-mix(in srgb, var(--surface) var(--uplift-veil-mid), transparent) 46%,
+    color-mix(in srgb, var(--surface) var(--uplift-veil-bottom), transparent) 100%
+  );
+}
+
+/* ---------- 2. 外壳：玻璃面板（复用 .ty-browse / .ty-top / .ty-inspector） ---------- */
+.ty-shell .ty-browse {
+  position: relative;
+  z-index: 1;
+  background: color-mix(in srgb, var(--surface-sunken) 64%, transparent);
+  border-right: 1px solid var(--uplift-border);
+  -webkit-backdrop-filter: blur(30px) saturate(160%);
+  backdrop-filter: blur(30px) saturate(160%);
+}
+
+.ty-shell .ty-top {
+  position: relative;
+  z-index: var(--z-sticky);
+  background: color-mix(in srgb, var(--surface) 62%, transparent);
+  border-bottom: 1px solid var(--uplift-border);
+  -webkit-backdrop-filter: blur(26px) saturate(170%);
+  backdrop-filter: blur(26px) saturate(170%);
+}
+
+.ty-shell .ty-top.scrolled {
+  border-bottom-color: var(--uplift-border-strong);
+  box-shadow: 0 10px 30px -24px rgba(15, 23, 42, 0.4);
+}
+
+.ty-shell .ty-main {
+  position: relative;
+  z-index: 1;
+  background: transparent;
+}
+
+.ty-shell .ty-inspector {
+  position: relative;
+  z-index: 1;
+  background: color-mix(in srgb, var(--surface) 74%, transparent);
+  border-left: 1px solid var(--uplift-border);
+  -webkit-backdrop-filter: blur(30px) saturate(160%);
+  backdrop-filter: blur(30px) saturate(160%);
+}
+
+/* ---------- 3. 侧栏：导航胶囊与品牌 ---------- */
+.ty-shell .ty-browse-head {
+  border-bottom: 1px solid var(--uplift-border);
+}
+
+.ty-shell .ty-brand .brand-dot {
+  background: linear-gradient(
+    140deg,
+    var(--accent-fill),
+    color-mix(in srgb, var(--accent-fill) 68%, #1e1b4b)
+  );
+  box-shadow: 0 6px 16px -8px color-mix(in srgb, var(--accent) 70%, transparent);
+}
+
+.ty-shell .ty-nav-title {
+  color: color-mix(in srgb, var(--content-secondary) 82%, transparent);
+  letter-spacing: 0.12em;
+}
+
+.ty-shell .ty-nav-item {
+  height: 36px;
+  min-height: 36px;
+  padding: 0 10px;
+  gap: 10px;
+  border-radius: 12px;
+  transition: background-color var(--dur-2) var(--ease), color var(--dur-2) var(--ease),
+    box-shadow var(--dur-2) var(--ease);
+}
+
+.ty-shell .ty-nav-item::before {
+  display: none;
+}
+
+.ty-shell .ty-nav-item.on {
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--accent) 18%, transparent),
+    color-mix(in srgb, var(--accent) 5%, transparent)
+  );
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 18%, transparent),
+    0 4px 14px -12px color-mix(in srgb, var(--accent) 70%, transparent);
+}
+
+.ty-shell .ty-nav-item.on:hover {
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--accent) 24%, transparent),
+    color-mix(in srgb, var(--accent) 8%, transparent)
+  );
+}
+
+.ty-shell .ty-browse-album {
+  border-radius: 12px;
+}
+
+.ty-shell .ty-browse-album:hover {
+  background: color-mix(in srgb, var(--surface-raised) 65%, transparent);
+}
+
+/* ---------- 4. 顶栏：搜索胶囊与用户区 ---------- */
+.ty-shell .ty-search {
+  height: 36px;
+  min-height: 36px;
+  background: color-mix(in srgb, var(--surface-raised) 52%, transparent);
+  border-color: var(--uplift-border);
+  -webkit-backdrop-filter: blur(14px) saturate(150%);
+  backdrop-filter: blur(14px) saturate(150%);
+}
+
+.ty-shell .ty-search:hover {
+  background: var(--uplift-glass-strong);
+  border-color: var(--uplift-border-strong);
+}
+
+.ty-shell .ty-search:focus-within {
+  background: var(--uplift-glass-strong);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.ty-shell .ty-avatar {
+  background: linear-gradient(
+    140deg,
+    var(--accent-fill),
+    color-mix(in srgb, var(--accent-fill) 62%, #1e1b4b)
+  );
+  box-shadow: 0 6px 16px -10px color-mix(in srgb, var(--accent) 80%, transparent);
+}
+
+/* ---------- 5. 标题排版 ---------- */
+.ty-shell .ty-page {
+  animation: uplift-rise 0.32s var(--ease) both;
+}
+
+.ty-shell .ty-page-head {
+  position: relative;
+  padding: 2px 0 14px;
+  border-bottom: 0;
+  gap: 6px 14px;
+}
+
+.ty-shell .ty-page-head::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    var(--uplift-border-strong),
+    color-mix(in srgb, var(--line-strong) 12%, transparent) 55%,
+    transparent
+  );
+}
+
+.ty-shell .ty-page-head h1 {
+  font-size: clamp(26px, 1.1vw + 20px, 34px);
+  font-weight: 700;
+  line-height: 1.16;
+  letter-spacing: -0.03em;
+}
+
+.ty-shell .ty-page-head .dim,
+.ty-shell .ty-page-head .sub {
+  font-size: 13px;
+  color: color-mix(in srgb, var(--content-secondary) 92%, transparent);
+}
+
+.ty-shell .ty-sec-head {
+  border-bottom: 1px solid var(--uplift-border);
+  padding-bottom: 10px;
+}
+
+.ty-shell .ty-sec-head h2 {
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+/* ---------- 6. 卡片 / 面板：统一玻璃语言 ---------- */
+.ty-shell .card,
+.ty-shell .ty-card,
+.ty-shell .wb-h-card,
+.ty-shell .wb-h-stats,
+.ty-shell .wb-l-hero,
+.ty-shell .wb-l-plcard,
+.ty-shell .oas-card,
+.ty-shell .wb-m-dl-bar,
+.ty-shell .wb-m-dl-tasks {
+  border: 1px solid var(--uplift-border);
+  border-radius: 20px;
+  background: var(--uplift-glass);
+  box-shadow: var(--uplift-shadow), inset 0 1px 0 var(--uplift-highlight);
+  -webkit-backdrop-filter: blur(22px) saturate(150%);
+  backdrop-filter: blur(22px) saturate(150%);
+  transition: transform 0.24s var(--ease), box-shadow 0.24s var(--ease),
+    border-color 0.24s var(--ease), background-color 0.24s var(--ease);
+}
+
+.ty-shell .tracks-wrap,
+.ty-shell .wb-dl-wrap {
+  border: 1px solid var(--uplift-border);
+  border-radius: 20px;
+  background: var(--uplift-glass-soft);
+  box-shadow: var(--uplift-shadow), inset 0 1px 0 var(--uplift-highlight);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(18px) saturate(140%);
+}
+
+.ty-shell .wb-h-card {
+  padding: 16px 18px 18px;
+}
+
+.ty-shell .wb-h-card:hover,
+.ty-shell .wb-l-plcard:hover,
+.ty-shell .wb-l-card:hover,
+.ty-shell .oas-card:hover,
+.ty-shell .card:hover {
+  transform: translateY(-2px);
+  border-color: var(--uplift-border-strong);
+  box-shadow: var(--uplift-shadow-hover), inset 0 1px 0 var(--uplift-highlight);
+}
+
+/* 首页规模统计：更大的数字与更松弛的内边距 */
+.ty-shell .wb-h-stats {
+  padding: 6px;
+  border-radius: 18px;
+  overflow: hidden;
+}
+
+.ty-shell .wb-h-stat {
+  padding: 10px 22px;
+  border-left-color: var(--uplift-border);
+}
+
+.ty-shell .wb-h-stat .num {
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+}
+
+.ty-shell .wb-h-stat .lbl {
+  font-size: 12.5px;
+  letter-spacing: 0.04em;
+}
+
+/* 歌单 / 专辑 / 歌手详情头：做成一张氛围 Hero */
+.ty-shell .wb-l-hero {
+  padding: 22px;
+  border-radius: 24px;
+}
+
+.ty-shell .wb-l-hero-cover {
+  flex: 0 0 184px;
+  width: 184px;
+  height: 184px;
+  border-radius: 20px;
+  box-shadow: 0 20px 44px -20px rgba(0, 0, 0, 0.55);
+}
+
+.ty-shell .wb-l-hero-body {
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.ty-shell .wb-l-hero-body h1 {
+  font-size: clamp(28px, 1.4vw + 20px, 40px);
+  font-weight: 700;
+  line-height: 1.12;
+  letter-spacing: -0.035em;
+}
+
+.ty-shell .wb-l-eyebrow {
+  font-size: 11.5px;
+  letter-spacing: 0.14em;
+  color: color-mix(in srgb, var(--accent) 72%, var(--content-secondary));
+}
+
+.ty-shell .wb-l-meta {
+  font-size: 13px;
+}
+
+.ty-shell .wb-l-hero-actions {
+  margin-top: 12px;
+  gap: 8px;
+}
+
+/* 下载中心等待列表 / 进行中列表：卡片化 */
+.ty-shell .wb-m-dl-bar {
+  border-radius: 18px;
+  padding: 12px 16px;
+}
+
+.ty-shell .wb-m-dl-stat .num {
+  font-size: 22px;
+  font-weight: 700;
+}
+
+.ty-shell .wb-m-dl-tasks {
+  border-radius: 18px;
+  overflow: hidden;
+}
+
+.ty-shell .wb-m-dl-tasks .q-item {
+  padding: 11px 16px;
+  border-top-color: var(--uplift-border);
+}
+
+.ty-shell .wb-m-dl-tasks .q-item:hover {
+  background: color-mix(in srgb, var(--surface-raised) 72%, transparent);
+}
+
+/* 在线页卡片 */
+.ty-shell .oas-block {
+  border-radius: 18px;
+}
+
+.ty-shell .oas-search {
+  padding: 10px;
+  border: 1px solid var(--uplift-border);
+  border-radius: 22px;
+  background: var(--uplift-glass);
+  box-shadow: var(--uplift-shadow), inset 0 1px 0 var(--uplift-highlight);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  backdrop-filter: blur(18px) saturate(150%);
+}
+
+/* 通用下载 / 表格换肤 */
+.ty-shell .wb-h-table thead,
+.ty-shell .tracks thead {
+  background: transparent;
+}
+
+.ty-shell .wb-h-table thead th,
+.ty-shell .tracks thead th {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: color-mix(in srgb, var(--content-secondary) 88%, transparent);
+}
+
+.ty-shell .tracks tbody tr,
+.ty-shell .wb-h-table tbody tr {
+  transition: background-color 0.18s var(--ease);
+}
+
+.ty-shell .tracks tbody tr:hover,
+.ty-shell .wb-h-table tbody tr:hover {
+  background: var(--row-hover);
+}
+
+.ty-shell .tracks tbody tr.playing {
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--accent) 16%, transparent),
+    color-mix(in srgb, var(--accent) 4%, transparent) 60%,
+    transparent
+  );
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+/* ---------- 7. 控件：按钮 / 输入 / 标签 ---------- */
+.ty-shell .ty-btn,
+.ty-shell .btn {
+  border: 1px solid var(--uplift-border);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface-raised) 62%, transparent);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  backdrop-filter: blur(12px) saturate(140%);
+  transition: transform 0.2s var(--ease), box-shadow 0.2s var(--ease),
+    background-color 0.2s var(--ease), border-color 0.2s var(--ease);
+}
+
+.ty-shell .ty-btn:hover,
+.ty-shell .btn:hover {
+  background: var(--uplift-glass-strong);
+  border-color: var(--uplift-border-strong);
+  transform: translateY(-1px);
+  box-shadow: 0 10px 24px -18px rgba(15, 23, 42, 0.55);
+}
+
+.ty-shell .ty-btn:active,
+.ty-shell .btn:active {
+  transform: translateY(0);
+}
+
+.ty-shell .ty-btn.primary,
+.ty-shell .btn.primary {
+  background: linear-gradient(
+    135deg,
+    var(--accent-fill),
+    color-mix(in srgb, var(--accent-fill) 72%, #1e1b4b)
+  );
+  border-color: color-mix(in srgb, var(--accent-fill) 80%, transparent);
+  color: var(--accent-ink);
+  box-shadow: 0 10px 24px -12px color-mix(in srgb, var(--accent) 72%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.ty-shell .ty-btn.primary:hover,
+.ty-shell .btn.primary:hover {
+  filter: brightness(1.07);
+  box-shadow: 0 14px 30px -12px color-mix(in srgb, var(--accent) 80%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.26);
+}
+
+.ty-shell .ty-btn.ghost,
+.ty-shell .btn.ghost {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.ty-shell .ty-btn.ghost:hover,
+.ty-shell .btn.ghost:hover {
+  background: var(--row-hover);
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.ty-shell .ty-select,
+.ty-shell .ty-input,
+.ty-shell input[type="text"],
+.ty-shell input[type="search"],
+.ty-shell input[type="number"],
+.ty-shell input[type="password"],
+.ty-shell textarea {
+  border-color: var(--uplift-border);
+  border-radius: 12px;
+  background-color: color-mix(in srgb, var(--surface-raised) 66%, transparent);
+}
+
+.ty-shell .ty-chip,
+.ty-shell .tag {
+  border-radius: 999px;
+}
+
+.ty-shell .icon-btn {
+  border-radius: 12px;
+  transition: background-color 0.18s var(--ease), color 0.18s var(--ease);
+}
+
+.ty-shell .icon-btn.round,
+.ty-shell .pl-btns .icon-btn {
+  border-radius: 50%;
+}
+
+/* ---------- 8. 播放条：悬浮玻璃胶囊 ---------- */
+.ty-shell .player {
+  background: color-mix(in srgb, var(--surface-raised) 72%, transparent);
+  border: 1px solid var(--uplift-border-strong);
+  border-radius: 24px;
+  box-shadow: 0 26px 70px -28px color-mix(in srgb, var(--accent) 28%, rgba(0, 0, 0, 0.55)),
+    0 18px 40px -24px rgba(0, 0, 0, 0.4), inset 0 1px 0 var(--uplift-highlight);
+  -webkit-backdrop-filter: blur(32px) saturate(180%);
+  backdrop-filter: blur(32px) saturate(180%);
+  transition: box-shadow 0.3s var(--ease), border-color 0.3s var(--ease);
+}
+
+.ty-shell .player:hover {
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--uplift-border-strong));
+  box-shadow: 0 30px 76px -26px color-mix(in srgb, var(--accent) 36%, rgba(0, 0, 0, 0.55)),
+    0 20px 44px -24px rgba(0, 0, 0, 0.42), inset 0 1px 0 var(--uplift-highlight);
+}
+
+@media (min-width: 641px) {
+  .ty-shell .player .pl-cover {
+    width: 50px;
+    height: 50px;
+    flex: 0 0 50px;
+    border-radius: 14px;
+    border-color: var(--uplift-border);
+    box-shadow: 0 12px 26px -14px rgba(0, 0, 0, 0.55);
+  }
+}
+
+.ty-shell .pl-title {
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.ty-shell .pl-btns .icon-btn.play {
+  width: 42px;
+  height: 42px;
+  min-width: 42px;
+  min-height: 42px;
+  background: linear-gradient(
+    140deg,
+    var(--accent-fill),
+    color-mix(in srgb, var(--accent-fill) 70%, #1e1b4b)
+  );
+  box-shadow: 0 10px 24px -10px color-mix(in srgb, var(--accent) 78%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+.ty-shell .pl-btns .icon-btn.play:hover {
+  filter: brightness(1.08);
+  box-shadow: 0 14px 28px -10px color-mix(in srgb, var(--accent) 86%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.32);
+}
+
+.ty-shell .pl-btns .icon-btn {
+  border-radius: 50%;
+}
+
+.ty-shell .pl-seek .range {
+  accent-color: var(--accent);
+}
+
+.ty-shell .pl-quality,
+.ty-shell .pl-vol {
+  border-radius: 999px;
+}
+
+/* ---------- 9. 弹层 / 抽屉 / 菜单 ---------- */
+.ty-shell .drawer,
+.ty-shell .modal,
+.ty-shell .modal-card,
+.ty-shell .hx-pop,
+.ty-shell .sleep-pop,
+.ty-shell .toast,
+.ty-shell .ty-pop {
+  border: 1px solid var(--uplift-border);
+  border-radius: 22px;
+  background: var(--uplift-glass-strong);
+  box-shadow: var(--uplift-shadow);
+  -webkit-backdrop-filter: blur(28px) saturate(170%);
+  backdrop-filter: blur(28px) saturate(170%);
+}
+
+.ty-shell .toast {
+  border-radius: 999px;
+  padding: 10px 18px;
+}
+
+/* ---------- 10. 滚动条与选中 ---------- */
+.ty-shell ::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.ty-shell ::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+/* ---------- 11. 动效 ---------- */
+@keyframes uplift-rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes uplift-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.ty-shell .oas-card,
+.ty-shell .wb-l-card,
+.ty-shell .wb-l-plcard {
+  animation: uplift-fade 0.28s var(--ease) both;
+}
+
+/* ---------- 12. 响应式 / 降级 ---------- */
+@media (max-width: 760px) {
+  .ty-shell .wb-h-stat {
+    padding: 8px 14px;
+  }
+
+  .ty-shell .wb-l-hero {
+    padding: 16px;
+    gap: 14px;
+  }
+
+  .ty-shell .wb-l-hero-cover {
+    flex: 0 0 128px;
+    width: 128px;
+    height: 128px;
+    border-radius: 16px;
+  }
+
+  .ty-shell .wb-l-hero-body h1 {
+    font-size: 26px;
+  }
+
+  .ty-shell .wb-h-card {
+    padding: 14px;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .ty-shell .ty-browse,
+  .ty-shell .ty-top,
+  .ty-shell .ty-inspector,
+  .ty-shell .player,
+  .ty-shell .card,
+  .ty-shell .ty-card,
+  .ty-shell .wb-h-card,
+  .ty-shell .wb-h-stats,
+  .ty-shell .wb-l-hero,
+  .ty-shell .wb-l-plcard,
+  .ty-shell .oas-card,
+  .ty-shell .wb-m-dl-bar,
+  .ty-shell .wb-m-dl-tasks,
+  .ty-shell .tracks-wrap,
+  .ty-shell .wb-dl-wrap,
+  .ty-shell .drawer,
+  .ty-shell .modal,
+  .ty-shell .modal-card {
+    background: var(--surface-raised);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .ty-ambient {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ty-shell .ty-page,
+  .ty-shell .oas-card,
+  .ty-shell .wb-l-card,
+  .ty-shell .wb-l-plcard {
+    animation: none;
+  }
+
+  .ty-shell .ty-btn:hover,
+  .ty-shell .btn:hover,
+  .ty-shell .wb-h-card:hover,
+  .ty-shell .wb-l-plcard:hover,
+  .ty-shell .wb-l-card:hover,
+  .ty-shell .oas-card:hover,
+  .ty-shell .card:hover {
+    transform: none;
+  }
+}

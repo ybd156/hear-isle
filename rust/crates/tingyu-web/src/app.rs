@@ -20,6 +20,7 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::api;
+use crate::components::ambient::AmbientBackdrop;
 use crate::components::dialog::DialogHost;
 use crate::components::drawers::LyricsDrawer;
 use crate::components::icons::{BrandDot, Icon};
@@ -264,6 +265,8 @@ pub fn App() -> impl IntoView {
             class:now-open=move || matches!(s.route.get(), Route::Now)
             class:insp-open=move || crate::components::inspector::insp_open().get()
         >
+            <AmbientBackdrop s=s />
+
             // ---- 1. 单一左侧栏：品牌 + 分组导航（带计数）+ 专辑分节 ---------
             <Browse s=s counts=counts />
 

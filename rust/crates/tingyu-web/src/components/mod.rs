@@ -1,3 +1,4 @@
+pub mod ambient;
 pub mod cards;
 pub mod compact_table;
 pub mod dialog;
