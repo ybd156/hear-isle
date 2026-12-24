@@ -925,6 +925,41 @@ body {
   border-top-color: color-mix(in srgb, var(--line) 72%, transparent);
 }
 
+/* 在线页 / 下载页的封面小图同步圆角与玻璃描边 */
+.ty-shell .oas .oas-card-cover,
+.ty-shell .oas .oas-row-play,
+.ty-shell .oas .oas-row-cover {
+  border-radius: 12px;
+  border-color: var(--uplift-border);
+  box-shadow: 0 6px 14px -8px rgba(14, 20, 34, 0.4);
+}
+
+.ty-shell .oas .oas-card-cover img,
+.ty-shell .oas .oas-row-cover {
+  border-radius: inherit;
+}
+
+.ty-shell .oas .oas-row {
+  border-bottom-color: color-mix(in srgb, var(--line) 72%, transparent);
+  transition: background-color 0.18s var(--ease);
+}
+
+.ty-shell .oas .oas-row:hover {
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+}
+
+.ty-shell .online-pl-page .oas-plhead-cover {
+  border-radius: 18px;
+  border-color: var(--uplift-border);
+  box-shadow: 0 14px 30px -18px rgba(14, 20, 34, 0.45);
+}
+
+.ty-shell .wb-h-table.wb-dl-table .wb-dl-c-title .row-cover.wb-dl-cover {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+}
+
 @media (max-width: 760px) {
   .ty-shell .grid-cards {
     gap: 12px;
