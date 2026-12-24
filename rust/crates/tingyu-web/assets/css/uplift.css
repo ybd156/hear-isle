@@ -91,8 +91,6 @@ body {
 
 /* ---------- 2. 外壳：玻璃面板（复用 .ty-browse / .ty-top / .ty-inspector） ---------- */
 .ty-shell .ty-browse {
-  position: relative;
-  z-index: 1;
   background: color-mix(in srgb, var(--surface-sunken) 64%, transparent);
   border-right: 1px solid var(--uplift-border);
   -webkit-backdrop-filter: blur(30px) saturate(160%);
@@ -100,8 +98,6 @@ body {
 }
 
 .ty-shell .ty-top {
-  position: relative;
-  z-index: var(--z-sticky);
   background: color-mix(in srgb, var(--surface) 62%, transparent);
   border-bottom: 1px solid var(--uplift-border);
   -webkit-backdrop-filter: blur(26px) saturate(170%);
@@ -114,14 +110,10 @@ body {
 }
 
 .ty-shell .ty-main {
-  position: relative;
-  z-index: 1;
   background: transparent;
 }
 
 .ty-shell .ty-inspector {
-  position: relative;
-  z-index: 1;
   background: color-mix(in srgb, var(--surface) 74%, transparent);
   border-left: 1px solid var(--uplift-border);
   -webkit-backdrop-filter: blur(30px) saturate(160%);
@@ -839,6 +831,8 @@ body {
   border-radius: 20px;
   background: var(--uplift-glass-soft);
   box-shadow: var(--uplift-shadow), inset 0 1px 0 var(--uplift-highlight);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  backdrop-filter: blur(20px) saturate(150%);
   transition: transform 0.24s var(--ease), box-shadow 0.24s var(--ease),
     border-color 0.24s var(--ease);
 }
@@ -923,6 +917,10 @@ body {
 
 .ty-shell .tracks tbody td {
   border-top-color: color-mix(in srgb, var(--line) 72%, transparent);
+}
+
+.ty-shell .tracks-wrap {
+  overscroll-behavior: auto;
 }
 
 /* 在线页 / 下载页的封面小图同步圆角与玻璃描边 */
