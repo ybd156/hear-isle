@@ -734,3 +734,222 @@ body {
     transform: none;
   }
 }
+
+/* ---------- 13. 列表 / 网格 / 封面：与新玻璃语言统一 ---------- */
+
+.ty-shell .grid-cards {
+  gap: 18px;
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+}
+
+/* 专辑 / 歌手 / 歌单卡片：带内边距的玻璃卡片，封面像一张被装裱的唱片 */
+.ty-shell .wb-l-card,
+.ty-shell .wb-l-plcard {
+  padding: 10px 10px 12px;
+  gap: 2px;
+  border-radius: 22px;
+  border: 1px solid var(--uplift-border);
+  background: var(--uplift-glass);
+  box-shadow: var(--uplift-shadow), inset 0 1px 0 var(--uplift-highlight);
+  overflow: hidden;
+}
+
+.ty-shell .wb-l-card > .t,
+.ty-shell .wb-l-card-name {
+  margin-top: 9px;
+  padding: 0 3px;
+  font-size: 13.5px;
+  letter-spacing: -0.01em;
+}
+
+.ty-shell .wb-l-card > .s,
+.ty-shell .wb-l-card-sub {
+  padding: 0 3px;
+}
+
+.ty-shell .wb-l-card .wb-l-cover-wrap,
+.ty-shell .wb-l-card-cover {
+  position: relative;
+  border-radius: 15px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--surface-sunken) 82%, transparent);
+  box-shadow: 0 12px 28px -18px rgba(14, 20, 34, 0.5);
+}
+
+.ty-shell .wb-l-card .wb-l-cover-wrap > a.rail-cover {
+  border-radius: 15px;
+  overflow: hidden;
+  box-shadow: none;
+}
+
+.ty-shell .wb-l-cover-wrap::after,
+.ty-shell .wb-l-card-cover::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14),
+    inset 0 -34px 44px -32px rgba(8, 14, 26, 0.4);
+}
+
+.ty-shell .wb-l-card .wb-l-cover-wrap img,
+.ty-shell .wb-l-card-cover img {
+  transition: transform 0.55s var(--ease), filter 0.4s var(--ease);
+}
+
+.ty-shell .wb-l-card:hover .wb-l-cover-wrap img,
+.ty-shell .wb-l-card:hover .wb-l-card-cover img {
+  transform: scale(1.035);
+}
+
+.ty-shell .wb-l-cover-ph,
+.ty-shell .wb-l-cover-wrap .rail-ph {
+  border-radius: inherit;
+}
+
+.ty-shell .wb-l-play {
+  right: 10px;
+  bottom: 10px;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  box-shadow: 0 10px 22px -8px rgba(0, 0, 0, 0.35),
+    0 0 0 4px color-mix(in srgb, var(--surface-raised) 55%, transparent);
+}
+
+.ty-shell .wb-l-play .ico {
+  width: 15px;
+  height: 15px;
+}
+
+.ty-shell .wb-l-tags .tag {
+  height: 20px;
+  padding: 0 8px;
+  border-color: var(--uplift-border);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface-raised) 60%, transparent);
+}
+
+/* 首页横向卡片 */
+.ty-shell .rail-card {
+  padding: 10px 10px 12px;
+  gap: 2px;
+  border: 1px solid var(--uplift-border);
+  border-radius: 20px;
+  background: var(--uplift-glass-soft);
+  box-shadow: var(--uplift-shadow), inset 0 1px 0 var(--uplift-highlight);
+  transition: transform 0.24s var(--ease), box-shadow 0.24s var(--ease),
+    border-color 0.24s var(--ease);
+}
+
+.ty-shell .rail-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--uplift-border-strong);
+  box-shadow: var(--uplift-shadow-hover), inset 0 1px 0 var(--uplift-highlight);
+}
+
+.ty-shell .rail-card .rail-cover {
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow: 0 10px 24px -18px rgba(14, 20, 34, 0.5);
+}
+
+.ty-shell .rail-card > .t {
+  margin-top: 8px;
+  padding: 0 3px;
+}
+
+.ty-shell .rail-card > .s {
+  padding: 0 3px;
+}
+
+/* 曲目表：更大更圆的封面 + 更松弛的行高 + 通透表头 */
+.ty-shell .tracks thead {
+  background: color-mix(in srgb, var(--surface-raised) 58%, transparent);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  backdrop-filter: blur(14px) saturate(140%);
+  border-bottom-color: var(--uplift-border);
+}
+
+.ty-shell .wb-h-card .wb-h-table thead {
+  background: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.ty-shell .tracks tbody tr {
+  height: 46px;
+  transition: background-color 0.18s var(--ease);
+}
+
+.ty-shell .tracks tbody td {
+  line-height: 46px;
+}
+
+.ty-shell .tracks tbody tr:hover {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.ty-shell .wb-h-table tbody tr.wb-h-row:hover {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.ty-shell .wb-h-table.wb-h-table-cont tbody tr,
+.ty-shell .wb-h-table.wb-h-table-stat tbody tr {
+  height: 48px;
+}
+
+.ty-shell .wb-h-table .row-cover,
+.ty-shell .tracks .col-title .row-cover {
+  flex: 0 0 34px;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: 0 6px 14px -8px rgba(14, 20, 34, 0.45),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+}
+
+.ty-shell .wb-h-table .wb-h-c-title .tt,
+.ty-shell .tracks .col-title .tt {
+  gap: 11px;
+}
+
+.ty-shell .wb-h-table .row-cover img,
+.ty-shell .tracks .row-cover img {
+  border-radius: inherit;
+}
+
+.ty-shell .tracks tbody td {
+  border-top-color: color-mix(in srgb, var(--line) 72%, transparent);
+}
+
+@media (max-width: 760px) {
+  .ty-shell .grid-cards {
+    gap: 12px;
+    grid-template-columns: repeat(auto-fill, minmax(138px, 1fr));
+  }
+
+  .ty-shell .wb-l-card,
+  .ty-shell .wb-l-plcard,
+  .ty-shell .rail-card {
+    padding: 8px 8px 10px;
+    border-radius: 18px;
+  }
+
+  .ty-shell .wb-l-card .wb-l-cover-wrap,
+  .ty-shell .wb-l-card-cover,
+  .ty-shell .wb-l-card .wb-l-cover-wrap > a.rail-cover,
+  .ty-shell .rail-card .rail-cover {
+    border-radius: 12px;
+  }
+
+  .ty-shell .wb-h-table .row-cover,
+  .ty-shell .tracks .col-title .row-cover {
+    flex: 0 0 30px;
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+  }
+}

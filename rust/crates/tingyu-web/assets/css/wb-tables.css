@@ -20,6 +20,8 @@
 .ty-shell .wb-h-wrap {
     max-height: none;
     overflow: hidden;
+    /* 不是滚动容器：别用 contain 吃掉滚轮，鼠标停在曲目表上时仍应能滚动整个页面 */
+    overscroll-behavior: auto;
 }
 
 .ty-shell .wb-h-table {
