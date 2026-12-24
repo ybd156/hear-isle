@@ -177,25 +177,40 @@ pub fn download_batch(s: Store, items: Vec<OnlineItem>, format: &str, quality: &
     let format = format.to_string();
     let quality = quality.to_string();
     let source = items.first().map(|i| i.source.clone()).unwrap_or_default();
-    crate::state::toast(&format!("正在解析 {n} 首并加入下载…"));
+    crate::state::toast(&format!("已将 {n} 首加入等待下载，后台解析中…"));
     leptos::task::spawn_local(async move {
         match api::online_download_batch(&items, &format, &quality, &source).await {
             Ok(v) => {
-                let queued = v
-                    .get("queued")
+                // 新服务端立即返回「已进入等待列表」，真实取链在后台进行；
+                // 旧服务端的 `queued` 字段保留兜底。
+                let waiting = v
+                    .get("waiting")
+                    .or_else(|| v.get("pending"))
+                    .or_else(|| v.get("queued"))
                     .and_then(|x| x.as_i64())
                     .unwrap_or(n as i64);
+                let skipped = v
+                    .get("skipped")
+                    .and_then(|x| x.as_i64())
+                    .unwrap_or(0);
                 let failed = v
                     .get("failed")
                     .and_then(|x| x.as_array())
                     .map(|a| a.len())
                     .unwrap_or(0);
+                let mut parts: Vec<String> = Vec::new();
+                parts.push(format!("已加入等待下载 {waiting} 首，后台解析中"));
+                if skipped > 0 {
+                    parts.push(format!("跳过已在等待/下载中 {skipped} 首"));
+                }
                 if failed > 0 {
-                    crate::state::toast_err(&format!(
-                        "已加入 {queued} 首，{failed} 首解析失败（可在下载页重试）"
-                    ));
+                    parts.push(format!("{failed} 首无法加入（{failed} 条原因见返回）"));
+                }
+                let msg = parts.join("，");
+                if failed > 0 && waiting == 0 {
+                    crate::state::toast_err(&msg);
                 } else {
-                    s.toast(format!("已加入下载队列 {queued} 首"));
+                    s.toast(msg);
                 }
                 s.reload.update(|v| *v += 1);
             }

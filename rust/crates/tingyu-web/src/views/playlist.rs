@@ -261,7 +261,7 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
                                     disabled=move || dl_busy.get()
                                     title=move || {
                                         format!(
-                                            "把歌单里的 {} 首在线曲目加入下载队列（跳过本地曲目和已下载/下载中的曲目）",
+                                            "把歌单里的 {} 首在线曲目加入等待下载列表（跳过本地曲目和下载中/等待中的曲目）",
                                             online_count.get(),
                                         )
                                     }
@@ -316,81 +316,75 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
                                         dl_done.set(0);
                                         dl_total.set(candidates.len());
                                         spawn_local(async move {
-                                            // 已下载成功 / 仍在队列里的曲目跳过（下载记录的 id 就是
-                                            // 在线音源 id；失败记录不算已下载，允许重新排队）。
-                                            let (done_keys, active_keys) =
-                                                match crate::api::downloads(5000).await {
-                                                    Ok(v) => {
-                                                        let done = v
-                                                            .items
-                                                            .iter()
-                                                            .filter(|d| d.ok)
-                                                            .map(|d| {
-                                                                format!(
-                                                                    "{}:{}",
-                                                                    d.source.trim().to_ascii_lowercase(),
-                                                                    d.id.trim(),
-                                                                )
-                                                            })
-                                                            .collect::<std::collections::HashSet<_>>();
-                                                        let active = v
-                                                            .tasks
-                                                            .iter()
-                                                            .filter_map(|t| {
-                                                                let st = t
-                                                                    .get("status")
-                                                                    .or_else(|| t.get("state"))
-                                                                    .and_then(|x| x.as_str())
-                                                                    .unwrap_or("");
-                                                                if matches!(
-                                                                    st,
-                                                                    "done" | "failed" | "cancelled"
-                                                                ) {
-                                                                    return None;
-                                                                }
-                                                                let src = t
-                                                                    .get("source")
-                                                                    .and_then(|x| x.as_str())
-                                                                    .unwrap_or("")
-                                                                    .trim()
-                                                                    .to_ascii_lowercase();
-                                                                let guid = t
-                                                                    .get("guid")
-                                                                    .and_then(|x| x.as_str())
-                                                                    .unwrap_or("")
-                                                                    .trim()
-                                                                    .to_string();
-                                                                if guid.is_empty() {
-                                                                    return None;
-                                                                }
-                                                                Some(format!("{src}:{guid}"))
-                                                            })
-                                                            .collect::<std::collections::HashSet<_>>();
-                                                        (done, active)
+                                            // 正在下载队列 / 等待下载列表里的曲目跳过；失败记录不算。
+                                            // 不再用「下载记录 ok」判断：歌从曲库删掉后下载记录仍在，
+                                            // 但歌单里它已经重新变成虚拟曲目，应当允许重新下载。
+                                            let active_keys = match crate::api::downloads(5000).await {
+                                                Ok(v) => {
+                                                    let mut active = v
+                                                        .tasks
+                                                        .iter()
+                                                        .filter_map(|t| {
+                                                            let st = t
+                                                                .get("status")
+                                                                .or_else(|| t.get("state"))
+                                                                .and_then(|x| x.as_str())
+                                                                .unwrap_or("");
+                                                            if matches!(
+                                                                st,
+                                                                "done" | "failed" | "cancelled"
+                                                            ) {
+                                                                return None;
+                                                            }
+                                                            let src = t
+                                                                .get("source")
+                                                                .and_then(|x| x.as_str())
+                                                                .unwrap_or("")
+                                                                .trim()
+                                                                .to_ascii_lowercase();
+                                                            let guid = t
+                                                                .get("guid")
+                                                                .and_then(|x| x.as_str())
+                                                                .unwrap_or("")
+                                                                .trim()
+                                                                .to_string();
+                                                            if guid.is_empty() {
+                                                                return None;
+                                                            }
+                                                            Some(format!("{src}:{guid}"))
+                                                        })
+                                                        .collect::<std::collections::HashSet<_>>();
+                                                    for p in v.pending.iter() {
+                                                        if matches!(
+                                                            p.state.as_str(),
+                                                            "waiting" | "resolving"
+                                                        ) && !p.track_id.trim().is_empty()
+                                                        {
+                                                            active.insert(format!(
+                                                                "{}:{}",
+                                                                p.source.trim().to_ascii_lowercase(),
+                                                                p.track_id.trim()
+                                                            ));
+                                                        }
                                                     }
-                                                    // 列表拿不到时退化为不跳过，别让「全部下载」卡死。
-                                                    Err(_) => (
-                                                        std::collections::HashSet::new(),
-                                                        std::collections::HashSet::new(),
-                                                    ),
-                                                };
+                                                    active
+                                                }
+                                                // 列表拿不到时退化为不跳过，别让「全部下载」卡死。
+                                                Err(_) => std::collections::HashSet::new(),
+                                            };
                                             let already_skipped = candidates
                                                 .iter()
-                                                .filter(|(k, _)| {
-                                                    done_keys.contains(k) || active_keys.contains(k)
-                                                })
+                                                .filter(|(k, _)| active_keys.contains(k))
                                                 .count();
                                             let todo: Vec<crate::api::OnlineItem> = candidates
                                                 .into_iter()
-                                                .filter(|(k, _)| {
-                                                    !done_keys.contains(k) && !active_keys.contains(k)
-                                                })
+                                                .filter(|(k, _)| !active_keys.contains(k))
                                                 .map(|(_, it)| it)
                                                 .collect();
                                             if todo.is_empty() {
                                                 dl_busy.set(false);
                                                 s.toast(format!(
-                                                    "歌单里的在线曲目都已下载或在下载队列中（已跳过 {already_skipped} 首）"
+                                                    "歌单里的在线曲目都在下载队列或等待下载列表中（已跳过 {already_skipped} 首）"
                                                 ));
                                                 return;
                                             }
@@ -416,7 +410,9 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
                                                 {
                                                     Ok(v) => {
                                                         let q = v
-                                                            .get("queued")
+                                                            .get("waiting")
+                                                            .or_else(|| v.get("pending"))
+                                                            .or_else(|| v.get("queued"))
                                                             .and_then(|x| x.as_u64())
                                                             .unwrap_or(0)
                                                             as usize;
@@ -454,7 +450,9 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
                                             s.reload.update(|n| *n += 1);
                                             let mut parts: Vec<String> = Vec::new();
                                             if queued > 0 {
-                                                parts.push(format!("已加入下载队列 {queued} 首"));
+                                                parts.push(format!(
+                                                    "已加入等待下载 {queued} 首，后台解析中"
+                                                ));
                                             }
                                             if failed > 0 {
                                                 parts.push(if last_err.is_empty() {
@@ -465,7 +463,7 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
                                             }
                                             if already_skipped > 0 {
                                                 parts.push(format!(
-                                                    "跳过已下载/下载中 {already_skipped} 首"
+                                                    "跳过下载中/等待中 {already_skipped} 首"
                                                 ));
                                             }
                                             if local_skipped > 0 {

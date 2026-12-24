@@ -763,6 +763,20 @@ pub async fn list_downloads(
             })
         })
         .collect();
+    // 「等待下载」列表（批量下载后台解析中/等待/失败），同样按用户过滤。
+    let pending_items = st.pending_dl.list_for(&ctx.user, ctx.admin);
+    let pending_waiting = pending_items
+        .iter()
+        .filter(|x| x.state == crate::domain::download_pending::STATE_WAITING)
+        .count() as i64;
+    let pending_resolving = pending_items
+        .iter()
+        .filter(|x| x.state == crate::domain::download_pending::STATE_RESOLVING)
+        .count() as i64;
+    let pending_failed = pending_items
+        .iter()
+        .filter(|x| x.state == crate::domain::download_pending::STATE_FAILED)
+        .count() as i64;
     Ok(ok(json!({
         "total": page.items.len(),
         "items": page.items,
@@ -777,6 +791,12 @@ pub async fn list_downloads(
         },
         "paused": st.dl_queue.is_paused(),
         "tasks": tasks,
+        "pending": pending_items,
+        "pendingCounts": {
+            "waiting": pending_waiting,
+            "resolving": pending_resolving,
+            "failed": pending_failed,
+        },
     })))
 }
 
@@ -936,6 +956,51 @@ pub async fn cancel_download_task(
         Ok(ok(json!({ "ok": true, "id": id })))
     } else {
         Err(ApiError::not_found("任务不存在或已结束"))
+    }
+}
+
+/// 从「等待下载」列表移除一条（等待中/解析中/失败的都能移除；解析中的条目
+/// 移除后 worker 解析完也不会再入下载队列）。
+pub async fn remove_pending_download(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let ctx = auth(&st, &headers, &method, &q)?;
+    match st.pending_dl.remove_for(id.trim(), &ctx.user, ctx.admin) {
+        crate::domain::download_pending::OwnerCheck::Ok => {
+            Ok(ok(json!({ "ok": true, "id": id })))
+        }
+        crate::domain::download_pending::OwnerCheck::NotFound => {
+            Err(ApiError::not_found("等待下载条目不存在"))
+        }
+        crate::domain::download_pending::OwnerCheck::Forbidden => {
+            Err(ApiError::forbidden("无权操作他人的等待下载条目"))
+        }
+    }
+}
+
+/// 重试「等待下载」列表里失败的条目：重置为 waiting，等后台 worker 再取走。
+pub async fn retry_pending_download(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let ctx = auth(&st, &headers, &method, &q)?;
+    match st.pending_dl.retry_for(id.trim(), &ctx.user, ctx.admin) {
+        crate::domain::download_pending::OwnerCheck::Ok => {
+            Ok(ok(json!({ "ok": true, "id": id })))
+        }
+        crate::domain::download_pending::OwnerCheck::NotFound => {
+            Err(ApiError::not_found("等待下载条目不存在"))
+        }
+        crate::domain::download_pending::OwnerCheck::Forbidden => {
+            Err(ApiError::forbidden("无权操作他人的等待下载条目"))
+        }
     }
 }
 

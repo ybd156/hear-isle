@@ -1253,8 +1253,27 @@ pub struct DownloadsResp {
     pub items: Vec<Download>,
     pub counts: DownloadCounts,
     pub tasks: Vec<Value>,
+    /// 「等待下载」列表：批量下载已入列、后台解析直链中/等待/失败。
+    pub pending: Vec<PendingDownload>,
     /// t130 起的全局暂停开关（顶层镜像 `counts.paused` 的布尔态）。
     pub paused: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct PendingDownload {
+    pub id: String,
+    pub source: String,
+    #[serde(rename = "trackId")]
+    pub track_id: String,
+    pub name: String,
+    pub singer: String,
+    pub album: String,
+    pub quality: String,
+    pub state: String,
+    pub error: String,
+    #[serde(rename = "createdAt")]
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -2706,6 +2725,20 @@ pub async fn downloads(limit: i64) -> Result<DownloadsResp, String> {
 
 pub async fn download_cancel(id: &str) -> Result<Value, String> {
     del(&format!("/api/downloads/task/{}", crate::util::enc(id))).await
+}
+
+/// 从「等待下载」列表移除一条（等待中/解析中/失败均可）。
+pub async fn pending_download_remove(id: &str) -> Result<Value, String> {
+    del(&format!("/api/downloads/pending/{}", crate::util::enc(id))).await
+}
+
+/// 重试「等待下载」列表里的失败条目。
+pub async fn pending_download_retry(id: &str) -> Result<Value, String> {
+    post_empty(&format!(
+        "/api/downloads/pending/{}/retry",
+        crate::util::enc(id)
+    ))
+    .await
 }
 
 pub async fn download_delete(id: &str, with_file: bool) -> Result<Value, String> {

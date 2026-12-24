@@ -189,6 +189,14 @@ pub fn router() -> Router<St> {
         .route("/api/downloads/pause", post(collections_api::pause_downloads))
         .route("/api/downloads/resume", post(collections_api::resume_downloads))
         .route("/api/downloads/task/:id", delete(collections_api::cancel_download_task))
+        .route(
+            "/api/downloads/pending/:id",
+            delete(collections_api::remove_pending_download),
+        )
+        .route(
+            "/api/downloads/pending/:id/retry",
+            post(collections_api::retry_pending_download),
+        )
         .route("/api/downloads/:id", delete(collections_api::delete_download))
         .route(
             "/api/online/downloads",

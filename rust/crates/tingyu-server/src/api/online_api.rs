@@ -1603,9 +1603,9 @@ pub async fn online_warm(
 online_op!(online_chart, "chart", auth);
 /// `POST /api/online/download/batch`
 ///
-/// 每首曲目先经在线解析拿到直链，再进进程内下载队列。单曲失败不拖垮整批：
-/// 失败的放进 `failed` 让前端逐条提示。Go 版是把整批丢给 sidecar，这里改成
-/// 边解析边入队，进度更早可见。
+/// 批量下载不再在请求线程里逐首取链：校验后立刻放进「等待下载」列表，由后台
+/// worker 逐首解析直链再进下载队列，接口马上返回。前端不会因为一批歌取链
+/// 慢而卡住；等待/解析/失败状态在 `/api/downloads` 的 `pending` 里看。
 pub async fn online_download_batch(
     State(st): State<St>,
     headers: HeaderMap,
@@ -1614,7 +1614,7 @@ pub async fn online_download_batch(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let ctx = auth(&st, &headers, &method, &q)?;
-    let Some(core) = st.core_online.clone() else {
+    let Some(_core) = st.core_online.clone() else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             crate::domain::online::NOT_CONFIGURED.to_string(),
@@ -1633,6 +1633,8 @@ pub async fn online_download_batch(
         singer: String,
         #[serde(default)]
         album: String,
+        #[serde(default)]
+        cover: String,
         #[serde(default)]
         duration: i64,
     }
@@ -1659,60 +1661,44 @@ pub async fn online_download_batch(
         input.quality
     };
 
-    let mut tasks: Vec<String> = Vec::new();
-    let mut failed: Vec<Value> = Vec::new();
     let lx_only = lx_only_setting(&st);
-    for it in input.items {
-        if it.source.trim().is_empty() || it.id.trim().is_empty() {
-            continue;
-        }
-        let req = tingyu_core::online::PlayRequest {
-            source: it.source.clone(),
-            id: it.id.clone(),
-            name: it.name.clone(),
-            singer: it.singer.clone(),
-            album: it.album.clone(),
+    let lx_policy = lx_policy_setting(&st);
+    let items: Vec<crate::domain::download_pending::NewItem> = input
+        .items
+        .into_iter()
+        .map(|it| crate::domain::download_pending::NewItem {
+            source: it.source,
+            track_id: it.id,
+            name: it.name,
+            singer: it.singer,
+            album: it.album,
+            cover: it.cover,
             duration: it.duration,
-            quality: quality.clone(),
-            stream: false,
-            lx_only,
-            lx_policy: lx_policy_setting(&st),
-        };
-        let budget = tingyu_core::online::Budget::new(std::time::Duration::from_secs(45));
-        let played = match core.play(&req, &budget).await {
-            Ok(p) => p,
-            Err(e) => {
-                failed.push(json!({"id": it.id, "name": it.name, "error": e.to_string()}));
-                continue;
-            }
-        };
-        let mut dreq = tingyu_core::online::DownloadRequest::new(
-            &played.source,
-            &played.id,
-            &played.name,
-            &played.singer,
-            &played.url,
-        );
-        dreq.album = played.album.clone();
-        dreq.quality = if played.quality.is_empty() {
-            quality_from_ext(&played.ext)
-        } else {
-            played.quality.clone()
-        };
-        dreq.ext = played.ext.clone();
-        dreq.headers = played.headers.clone();
-        dreq.dest_dir = st.cfg.data_dir.join("downloads");
-        dreq.user = ctx.user.clone();
-        match st.dl_queue.enqueue(dreq) {
-            Ok(id) => tasks.push(id),
-            Err(e) => failed.push(json!({"id": it.id, "name": it.name, "error": e.to_string()})),
-        }
-    }
+        })
+        .collect();
+    let active = crate::domain::download_pending::active_keys(&st.dl_queue, &ctx.user);
+    let res = st
+        .pending_dl
+        .add_batch(&ctx.user, &quality, lx_only, lx_policy, items, &active)
+        .map_err(ApiError::bad_request)?;
+    let failed: Vec<Value> = res
+        .failed
+        .into_iter()
+        .map(|(id, name, error)| json!({"id": id, "name": name, "error": error}))
+        .collect();
+    let waiting = res.added.len();
+    let pending_ids: Vec<String> = res.added.iter().map(|x| x.id.clone()).collect();
     Ok(ok(json!({
         "ok": true,
-        "queued": tasks.len(),
-        "tasks": tasks,
+        // 旧字段保留为 0：请求返回时还没有任何歌完成取链、进下载队列；
+        // 新前端读 `waiting` 提示「已加入等待下载」。
+        "queued": 0,
+        "waiting": waiting,
+        "pending": waiting,
+        "pendingIds": pending_ids,
+        "tasks": [],
         "failed": failed,
+        "skipped": res.skipped,
     })))
 }
 online_op!(lx_scripts, "lx.scripts", auth);

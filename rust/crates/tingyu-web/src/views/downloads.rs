@@ -29,6 +29,7 @@ pub fn Downloads() -> impl IntoView {
     let total = RwSignal::new(0i64);
     let counts = RwSignal::new(api::DownloadCounts::default());
     let tasks = RwSignal::new(Vec::<serde_json::Value>::new());
+    let pending = RwSignal::new(Vec::<api::PendingDownload>::new());
     let err = RwSignal::new(String::new());
     let loading = RwSignal::new(true);
     let loaded = RwSignal::new(false);
@@ -59,6 +60,7 @@ pub fn Downloads() -> impl IntoView {
                     total.set(v.counts.records.max(v.items.len() as i64));
                     counts.set(v.counts);
                     tasks.set(v.tasks);
+                    pending.set(v.pending);
                     items.set(v.items);
                     paused.set(v.paused);
                     err.set(String::new());
@@ -90,7 +92,11 @@ pub fn Downloads() -> impl IntoView {
         async move {
             loop {
                 let c = counts.get_untracked();
-                let active = c.pending + c.running + c.paused > 0;
+                let pending_active = pending
+                    .get_untracked()
+                    .iter()
+                    .any(|p| p.state == "waiting" || p.state == "resolving");
+                let active = c.pending + c.running + c.paused > 0 || pending_active;
                 // 没有活动任务且已首屏加载完成：不再空转轮询；
                 // 之后新任务/删除等由全局 s.reload 驱动刷新。
                 if loaded.get_untracked() && err.get_untracked().is_empty() && !active {
@@ -345,6 +351,105 @@ pub fn Downloads() -> impl IntoView {
             .collect_view()
     };
 
+    // 「等待下载」列表：批量下载先入这里、后台逐首取链。等待/解析中/失败都可移除，
+    // 失败条目可以重试。
+    let pending_rows = move || {
+        pending
+            .get()
+            .into_iter()
+            .map(|p| {
+                let state_label = match p.state.as_str() {
+                    "waiting" => "等待解析",
+                    "resolving" => "解析中",
+                    "failed" => "解析失败",
+                    other => other,
+                }
+                .to_string();
+                let state_cls = match p.state.as_str() {
+                    "resolving" => "run",
+                    "failed" => "bad",
+                    _ => "",
+                };
+                let mut sub = String::new();
+                if !p.singer.trim().is_empty() {
+                    sub.push_str(p.singer.trim());
+                }
+                if !p.album.trim().is_empty() {
+                    if !sub.is_empty() {
+                        sub.push_str(" · ");
+                    }
+                    sub.push_str(p.album.trim());
+                }
+                let quality = p.quality.trim().to_string();
+                let err = p.error.clone();
+                let err_show = err.clone();
+                let err_text = err.clone();
+                let retryable = p.state == "failed";
+                let id_sv = StoredValue::new(p.id.clone());
+                view! {
+                    <div class="q-item wb-m-dl-task">
+                        <div class="wb-m-dl-info">
+                            <div class="q-title">{p.name.clone()}</div>
+                            <div class="q-sub wb-m-dl-sub">
+                                <span class=format!("tag {state_cls}")>{state_label}</span>
+                                <span class="wb-m-dl-subtxt">{sub}</span>
+                                {if quality.is_empty() {
+                                    None
+                                } else {
+                                    Some(view! { <span class="dim">{quality}</span> })
+                                }}
+                            </div>
+                            <Show when=move || !err_show.is_empty() fallback=|| ()>
+                                <div class="q-sub wb-m-dl-sub">
+                                    <span class="wb-m-dl-subtxt">{err_text.clone()}</span>
+                                </div>
+                            </Show>
+                        </div>
+                        <div class="wb-m-dl-acts">
+                            <Show when=move || retryable fallback=|| ()>
+                                <button
+                                    class="icon-btn"
+                                    title="重试"
+                                    aria-label="重试解析"
+                                    on:click=move |_| {
+                                        let id = id_sv.get_value();
+                                        spawn_local(async move {
+                                            match api::pending_download_retry(&id).await {
+                                                Ok(_) => {
+                                                    crate::state::toast("已重新加入等待解析");
+                                                    fetch();
+                                                }
+                                                Err(e) => crate::state::toast_err(&format!(
+                                                    "重试失败：{e}"
+                                                )),
+                                            }
+                                        });
+                                    }
+                                >
+                                    <Icon name="i-swap" />
+                                </button>
+                            </Show>
+                            <button
+                                class="icon-btn"
+                                title="移出等待列表"
+                                aria-label="移出等待列表"
+                                on:click=move |_| {
+                                    let id = id_sv.get_value();
+                                    spawn_local(async move {
+                                        let _ = api::pending_download_remove(&id).await;
+                                        fetch();
+                                    });
+                                }
+                            >
+                                <Icon name="i-close" />
+                            </button>
+                        </div>
+                    </div>
+                }
+            })
+            .collect_view()
+    };
+
     let rows = move || {
         let all = items.get();
         let per = rec_per.get().max(1);
@@ -432,6 +537,10 @@ pub fn Downloads() -> impl IntoView {
                     <div class="wb-m-dl-stat">
                         <span class="num">{move || counts.get().pending}</span>
                         <span class="lbl">"排队"</span>
+                    </div>
+                    <div class="wb-m-dl-stat">
+                        <span class="num">{move || pending.get().len()}</span>
+                        <span class="lbl">"等待下载"</span>
                     </div>
                     <div class="wb-m-dl-stat">
                         <span class="num">{move || counts.get().done}</span>
@@ -564,6 +673,28 @@ pub fn Downloads() -> impl IntoView {
             </div>
 
             <ErrLine err=err />
+
+            <section class="ty-sec">
+                <div class="ty-sec-head">
+                    <h2>"等待下载"</h2>
+                    <span class="dim">
+                        {move || {
+                            let n = pending.get().len();
+                            if n == 0 {
+                                String::new()
+                            } else {
+                                format!("{n} 首")
+                            }
+                        }}
+                    </span>
+                </div>
+                <Show
+                    when=move || !pending.get().is_empty()
+                    fallback=|| view! { <Empty text="没有等待下载的歌曲" /> }
+                >
+                    <div class="q-list wb-m-dl-tasks">{pending_rows}</div>
+                </Show>
+            </section>
 
             <section class="ty-sec">
                 <div class="ty-sec-head">

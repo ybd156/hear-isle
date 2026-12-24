@@ -20,6 +20,7 @@ use tingyu_core::online::{default_verify, HttpDownloader, TaskState};
 use crate::auth::{self, Ctx};
 use crate::config::Config;
 use crate::domain::collections::Collections;
+use crate::domain::download_pending::PendingDownloads;
 use crate::domain::library::Library;
 use crate::domain::ops::Ops;
 use crate::domain::online::Online;
@@ -52,6 +53,8 @@ pub struct AppState {
     /// 进程内下载队列：`/api/downloads` 的 tasks、`DELETE /api/downloads/task/:id`
     /// 都直接读它。Go 版这批任务表在 sidecar 进程里，Rust 收敛到同一进程。
     pub dl_queue: Arc<Queue>,
+    /// 「等待下载」列表：批量下载先入这里，由后台 worker 解析直链后再进 `dl_queue`。
+    pub pending_dl: Arc<PendingDownloads>,
     /// 真实的在线体系（搜索/取链/下载队列都在里面）。`None` = 初始化失败，
     /// 对外表现仍是「在线音源未配置」，但曲库、播放、管理功能不受影响。
     pub core_online: Option<Arc<tingyu_core::online::Online>>,
@@ -133,6 +136,7 @@ impl AppState {
                 default_verify(),
             ),
         };
+        let pending_dl = Arc::new(PendingDownloads::new());
         // 启动即按设置生效：`downloadConcurrency` / `downloadRateKbps` 是用户在
         // 网页里改过的值，不能因为硬编码的 3 并发就把它当没设过。
         {
@@ -206,6 +210,7 @@ impl AppState {
             backup: Backup::new(cfg.data_dir.join("backups")),
             downloads: Downloads::new(db.clone()),
             dl_queue: dl_queue.clone(),
+            pending_dl: pending_dl.clone(),
             core_online: core_online.clone(),
             online,
             logins: LoginGuard::new(),
@@ -218,6 +223,21 @@ impl AppState {
             db,
             cfg,
         };
+        // 等待下载列表的后台解析 worker：批量端点入列后立即返回，worker 逐首取链、
+        // 入下载队列。没有在线能力时无需启动（批量端点本身也会返回未配置）。
+        if let (Some(core), Ok(handle)) =
+            (st.core_online.clone(), tokio::runtime::Handle::try_current())
+        {
+            let dir = st.cfg.data_dir.join("downloads");
+            for _ in 0..crate::domain::download_pending::WORKER_COUNT {
+                handle.spawn(crate::domain::download_pending::run_worker(
+                    core.clone(),
+                    st.dl_queue.clone(),
+                    st.pending_dl.clone(),
+                    dir.clone(),
+                ));
+            }
+        }
         // `-music` / `SY_MUSIC_DIR` 给的目录，启动时补进曲库根（与 Go 版一致：
         // 套件安装脚本就是靠这个参数把 NAS 音乐目录挂进来的）。
         let mut seeded = false;
