@@ -206,7 +206,7 @@ fn stat_row(it: StatItem, s: Store) -> impl IntoView {
     } else {
         it.album.clone()
     };
-    let cover = (!it.cover.is_empty()).then(|| it.cover.clone());
+    let cover = (!it.cover.is_empty()).then(|| crate::util::img_src(&it.cover));
     let plays = it.plays;
     let meta = meta_view(meta_chips(&it.format, it.bitrate as i64, &it.online_source))
         .map(|v| v.into_any());
