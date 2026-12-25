@@ -19,7 +19,7 @@ use crate::components::icons::Icon;
 use crate::components::pager::Pager;
 use crate::prefs;
 use crate::state::{store, Store};
-use crate::util::{fmt_size, fmt_when_iso};
+use crate::util::{fmt_size, fmt_when_iso, img_src};
 use crate::views::{Empty, ErrLine, PageHead};
 
 #[component]
@@ -770,7 +770,12 @@ fn download_row<F: Fn() + Copy + Send + Sync + 'static>(
     };
     let can_retry = !ok && !d.source.trim().is_empty() && !d.id.trim().is_empty();
     let can_copy = ok && !d.path.trim().is_empty();
-    let cover = d.cover.trim().to_string();
+    let raw_cover = d.cover.trim();
+    let cover = if raw_cover.is_empty() {
+        String::new()
+    } else {
+        img_src(raw_cover)
+    };
     let retry_sv = StoredValue::new((
         d.source.clone(),
         d.id.clone(),

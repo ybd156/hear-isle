@@ -464,7 +464,13 @@ fn with_img_token(url: String) -> String {
     if !local || url.contains("token=") {
         return url;
     }
-    match crate::api::token() {
+    // 单元测试跑在本机（非 wasm）时没有 localStorage，这里直接跳过 token 拼接，
+    // 既避免 web_sys imported statics 在非 wasm 目标 panic，也让 URL 规则可单测。
+    #[cfg(target_arch = "wasm32")]
+    let token = crate::api::token();
+    #[cfg(not(target_arch = "wasm32"))]
+    let token: Option<String> = None;
+    match token {
         Some(t) if !t.is_empty() => {
             let sep = if url.contains('?') { '&' } else { '?' };
             format!("{url}{sep}token={}", enc(&t))

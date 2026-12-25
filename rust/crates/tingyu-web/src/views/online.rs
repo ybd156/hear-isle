@@ -858,9 +858,9 @@ fn row_cover_url(raw: &str) -> String {
     if u.is_empty() {
         String::new()
     } else if u.starts_with("/api/") || u.starts_with("data:") || u.starts_with("blob:") {
-        u.to_string()
+        crate::util::img_src(u)
     } else {
-        format!("/api/online/cover?id={}&size=96", enc(u))
+        crate::util::img_src(&format!("/api/online/cover?id={}&size=96", enc(u)))
     }
 }
 
