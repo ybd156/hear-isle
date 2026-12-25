@@ -4,6 +4,7 @@
 //! 改动是否立即生效」，危险操作逐个补二次确认，保存失败必须能看见。
 
 pub mod about;
+pub mod account;
 pub mod appearance;
 pub mod fnos;
 pub mod general;
@@ -25,6 +26,7 @@ use crate::views::PageHead;
 /// 通用（账号/扫描） → 曲库与存储（目录/回收站/备份） → 在线源 → 播放 → 界面 →
 /// 网络（端口/重启） → 用户与分享 → 关于。
 pub const GROUPS: &[(&str, &str, &str)] = &[
+    ("account", "i-artist", "账号"),
     ("general", "i-settings", "通用"),
     ("storage", "i-folder", "曲库与存储"),
     ("sources", "i-cloud", "在线源"),
@@ -39,7 +41,8 @@ pub const GROUPS: &[(&str, &str, &str)] = &[
 
 /// 每个 tab 的一句话说明（t144）：干什么的 + 改动会不会立即生效。
 pub const TAB_NOTES: &[(&str, &str)] = &[
-    ("general", "账号、扫描、删除策略与自动补全。改动即时保存，下一次操作就生效。"),
+    ("account", "当前登录账号与自助修改密码。所有登录用户都可用，不需要管理员授权。"),
+    ("general", "扫描、删除策略与自动补全。改动即时保存，下一次操作就生效。"),
     ("storage", "曲库根目录、回收站、备份、缓存与导出导入。即时生效；增删根目录会立刻触发扫描。"),
     ("sources", "在线源脚本与跨源策略。启用/停用/删除即时生效，不需要重启。"),
     ("fnos", "飞牛（fnOS）兼容对接、客户端显示开关与听过的歌曲缓存管理。全部即时生效，无需重启。"),
@@ -55,6 +58,7 @@ pub const TAB_NOTES: &[(&str, &str)] = &[
 ///
 /// 桌面偏好设置式布局：左 176px 分组导航，右内容面板。
 pub const NAV_GROUPS: &[(&str, &[&str])] = &[
+    ("我的", &["account"]),
     ("资料库", &["general", "storage", "sources", "fnos"]),
     ("播放与界面", &["playback", "appearance"]),
     ("系统", &["network", "users", "shares", "about"]),
@@ -68,9 +72,9 @@ pub fn patch(s: Store, key: &str, val: serde_json::Value) {
     settings_logic::save_keyed(s, key, serde_json::json!({ key: val }));
 }
 
-/// 当前账号能否查看某个设置分组：管理员全开；「关于」所有人可见；其余看授权列表。
+/// 当前账号能否查看某个设置分组：管理员全开；「账号」「关于」所有人可见；其余看授权列表。
 pub fn can_group(s: Store, key: &str) -> bool {
-    if s.admin.get() || key == "about" {
+    if s.admin.get() || key == "about" || key == "account" {
         return true;
     }
     s.perms.get().iter().any(|p| p == key)
@@ -136,7 +140,17 @@ pub fn FieldErr(key: &'static str) -> impl IntoView {
 pub fn SettingsPage(#[prop(into, default = String::new())] group: String) -> impl IntoView {
     let s = crate::state::store();
     let g = if group.is_empty() {
-        "general".to_string()
+        // 默认落在当前账号能看的第一个分组：管理员仍进「通用」，
+        // 没有任何设置权限的普通用户进「账号」（自助改密）。
+        if can_group(s, "general") {
+            "general".to_string()
+        } else {
+            GROUPS
+                .iter()
+                .find(|(k, _, _)| *k != "account" && *k != "about" && can_group(s, k))
+                .map(|(k, _, _)| (*k).to_string())
+                .unwrap_or_else(|| "account".to_string())
+        }
     } else {
         group
     };
@@ -211,6 +225,7 @@ pub fn SettingsPage(#[prop(into, default = String::new())] group: String) -> imp
                             .into_any()
                         } else {
                             match g_sv.get_value().as_str() {
+                            "account" => view! { <account::Account /> }.into_any(),
                             "storage" => view! { <storage::Storage /> }.into_any(),
                             "fnos" => view! { <fnos::Fnos /> }.into_any(),
                             "playback" => view! { <playback::Playback /> }.into_any(),
