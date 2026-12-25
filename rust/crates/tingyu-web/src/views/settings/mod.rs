@@ -12,6 +12,7 @@ pub mod playback;
 pub mod sources;
 pub mod storage;
 pub mod users;
+pub mod shares;
 
 use leptos::prelude::*;
 
@@ -31,7 +32,8 @@ pub const GROUPS: &[(&str, &str, &str)] = &[
     ("playback", "i-play", "播放"),
     ("appearance", "i-theme-auto", "界面"),
     ("network", "i-share", "网络"),
-    ("users", "i-artist", "用户与分享"),
+    ("users", "i-artist", "用户"),
+    ("shares", "i-share", "分享"),
     ("about", "i-info", "关于"),
 ];
 
@@ -44,7 +46,8 @@ pub const TAB_NOTES: &[(&str, &str)] = &[
     ("playback", "播放器行为与记忆范围。即时生效，下一次播放就用新值。"),
     ("appearance", "主题、强调色、字号与首页卡片。即时生效，切换后立刻可见。"),
     ("network", "监听地址、开机自启与依赖自检。标「需重启」的项保存后要重启服务才生效，其余即时生效。"),
-    ("users", "多用户与分享链接。即时生效。"),
+    ("users", "多用户与权限分配。即时生效。"),
+    ("shares", "分享链接管理：公开、仅分享者账号或链接密钥访问。即时生效。"),
     ("about", "版本、曲库统计、扫描状态、快捷键与诊断入口。只读，没有需要保存的东西。"),
 ];
 
@@ -54,7 +57,7 @@ pub const TAB_NOTES: &[(&str, &str)] = &[
 pub const NAV_GROUPS: &[(&str, &[&str])] = &[
     ("资料库", &["general", "storage", "sources", "fnos"]),
     ("播放与界面", &["playback", "appearance"]),
-    ("系统", &["network", "users", "about"]),
+    ("系统", &["network", "users", "shares", "about"]),
 ];
 
 /// 提交一个设置补丁（键名与 Go 端 JSON 字段一致）。
@@ -63,6 +66,14 @@ pub const NAV_GROUPS: &[(&str, &[&str])] = &[
 /// 该字段显示 `aria-invalid` + 服务端原话，而不是只闪一下 toast。
 pub fn patch(s: Store, key: &str, val: serde_json::Value) {
     settings_logic::save_keyed(s, key, serde_json::json!({ key: val }));
+}
+
+/// 当前账号能否查看某个设置分组：管理员全开；「关于」所有人可见；其余看授权列表。
+pub fn can_group(s: Store, key: &str) -> bool {
+    if s.admin.get() || key == "about" {
+        return true;
+    }
+    s.perms.get().iter().any(|p| p == key)
 }
 
 /// 生成一组 `<option>`，每项自带 `selected`（t158 修「下拉空白」，t161 起为
@@ -123,6 +134,7 @@ pub fn FieldErr(key: &'static str) -> impl IntoView {
 
 #[component]
 pub fn SettingsPage(#[prop(into, default = String::new())] group: String) -> impl IntoView {
+    let s = crate::state::store();
     let g = if group.is_empty() {
         "general".to_string()
     } else {
@@ -134,9 +146,10 @@ pub fn SettingsPage(#[prop(into, default = String::new())] group: String) -> imp
         let cur = g_sv.get_value();
         NAV_GROUPS
             .iter()
-            .map(|(title, keys)| {
+            .filter_map(|(title, keys)| {
                 let items = keys
                     .iter()
+                    .filter(|key| can_group(s, key))
                     .filter_map(|key| GROUPS.iter().find(|(k, _, _)| k == key))
                     .map(|(key, icon, label)| {
                         let href = format!("#/settings/{key}");
@@ -155,12 +168,16 @@ pub fn SettingsPage(#[prop(into, default = String::new())] group: String) -> imp
                         }
                     })
                     .collect_view();
-                view! {
+                let any = keys.iter().any(|key| can_group(s, key));
+                if !any {
+                    return None;
+                }
+                Some(view! {
                     <div class="wb-m-set-group">
                         <div class="wb-m-set-group-t">{*title}</div>
                         {items}
                     </div>
-                }
+                })
             })
             .collect_view()
     };
@@ -184,16 +201,27 @@ pub fn SettingsPage(#[prop(into, default = String::new())] group: String) -> imp
                 <div class="wb-m-set-main">
                     <p class="hint wb-m-set-note">{note}</p>
                     <div class="wb-m-set-body">
-                        {move || match g_sv.get_value().as_str() {
+                        {move || if !can_group(s, g_sv.get_value().as_str()) {
+                            view! {
+                                <div class="ty-card">
+                                    <h2>"没有权限"</h2>
+                                    <p class="hint">"当前账号未被授予该设置分组的权限，请联系管理员分配。"</p>
+                                </div>
+                            }
+                            .into_any()
+                        } else {
+                            match g_sv.get_value().as_str() {
                             "storage" => view! { <storage::Storage /> }.into_any(),
                             "fnos" => view! { <fnos::Fnos /> }.into_any(),
                             "playback" => view! { <playback::Playback /> }.into_any(),
                             "appearance" => view! { <appearance::Appearance /> }.into_any(),
                             "sources" => view! { <sources::Sources /> }.into_any(),
                             "users" => view! { <users::Users /> }.into_any(),
+                            "shares" => view! { <shares::Shares /> }.into_any(),
                             "network" => view! { <network::Network /> }.into_any(),
                             "about" => view! { <about::About /> }.into_any(),
                             _ => view! { <general::General /> }.into_any(),
+                            }
                         }}
                     </div>
                 </div>

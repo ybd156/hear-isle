@@ -53,6 +53,7 @@ pub fn router() -> Router<St> {
         .route("/api/users", get(auth_api::list_users).post(auth_api::create_user))
         .route("/api/users/:name", delete(auth_api::delete_user))
         .route("/api/users/:name/pw", post(auth_api::reset_user_password))
+        .route("/api/users/:name/perms", post(auth_api::set_user_perms))
         // ── 曲库读 ─────────────────────────────────────────────────────────
         .route("/api/stats", get(library_api::stats))
         // t127：播放统计的读接口。`/api/stats` 是库统计（曲目数/扫描态），
@@ -161,6 +162,10 @@ pub fn router() -> Router<St> {
         .route(
             "/api/share/:token/stream/:trackId",
             get(media_api::share_stream),
+        )
+        .route(
+            "/api/share/:token/cover/:key",
+            get(media_api::share_cover),
         )
         // 分享页是服务端渲染的 HTML（对齐 `tingyu/share.go:380-393`）。
         // 早期简化版已由 `api/share.rs` 取代并删除。

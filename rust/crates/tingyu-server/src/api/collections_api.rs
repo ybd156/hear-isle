@@ -366,6 +366,11 @@ struct ShareBody {
     ttl_hours: Option<i64>,
     #[serde(default)]
     permanent: bool,
+    /// 访问方式：public（默认）/ account（仅分享者账号）/ key（链接密钥）。
+    #[serde(default, alias = "accessMode", alias = "auth")]
+    access: Option<String>,
+    #[serde(default, alias = "accessKey")]
+    access_key: Option<String>,
 }
 
 pub async fn list_shares(
@@ -435,6 +440,24 @@ pub async fn create_share(
     if ids.is_empty() {
         return Err(ApiError::bad_request("没有要分享的曲目"));
     }
+    // 名称留空时自动生成：歌单名 → 单曲名 → 「首曲 等 N 首」。
+    let mut title = b.title.clone().unwrap_or_default().trim().to_string();
+    if title.is_empty() {
+        if !playlist_id.is_empty() {
+            if let Some(p) = st.db.playlist(playlist_id.trim()) {
+                title = p.name.clone();
+            }
+        }
+        if title.is_empty() {
+            if let Some(t) = st.coll.tracks_by_ids(&ids).first() {
+                title = if ids.len() == 1 {
+                    t.title.clone()
+                } else {
+                    format!("{} 等 {} 首", t.title, ids.len())
+                };
+            }
+        }
+    }
     // Go 的 ttlHours 是小时，Store 里只有天：向上取整到至少 1 天；permanent 或都不给 = 不过期。
     let ttl_days = match (b.permanent, b.ttl_hours, b.ttl_days) {
         (true, _, _) => 0,
@@ -442,26 +465,55 @@ pub async fn create_share(
         (false, _, Some(d)) => d,
         _ => 0,
     };
+    let access = b
+        .access
+        .as_deref()
+        .unwrap_or("public")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(access.as_str(), "public" | "account" | "key") {
+        return Err(ApiError::bad_request(
+            "access 只能是 public / account / key",
+        ));
+    }
+    let access_key = b.access_key.as_deref().unwrap_or("").trim().to_string();
+    if access == "key"
+        && !access_key.is_empty()
+        && !(4..=64).contains(&access_key.len())
+    {
+        return Err(ApiError::bad_request("访问密钥长度需为 4-64 位"));
+    }
     let s = st.shares.create(
         ctx.user.clone(),
         ids,
         playlist_id,
-        b.title.clone().unwrap_or_default(),
+        title,
         ttl_days,
+        access,
+        access_key,
     );
     Ok(ok(s))
 }
 
 pub async fn get_share(
     State(st): State<St>,
-    _headers: HeaderMap,
+    headers: HeaderMap,
     _method: Method,
-    Query(_q): Query<HashMap<String, String>>,
+    Query(q): Query<HashMap<String, String>>,
     Path(token): Path<String>,
 ) -> Result<Response, ApiError> {
     let Some(s) = st.shares.get(token.trim()) else {
         return Err(ApiError::not_found("分享不存在或已过期"));
     };
+    if st.shares.expired(&s, crate::util::now_unix()) {
+        return Err(ApiError::not_found("分享不存在或已过期"));
+    }
+    if !crate::api::share::access_allowed(&st, &s, &headers, &q) {
+        return Err(match s.access_mode() {
+            "account" => ApiError::unauthorized("该分享已绑定分享者账号，请先登录"),
+            _ => ApiError::forbidden("需要访问密钥"),
+        });
+    }
     let tracks = st.coll.tracks_by_ids(&s.track_ids);
     // t94 / SEC-4：这条端点**不需要登录**（就是分享的本意），所以绝不能把完整 `Track`
     // 直接吐出去 —— 里面带 `path` / `root` / `rel_path` / `lyric_path` 四个绝对路径，

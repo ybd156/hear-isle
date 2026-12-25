@@ -331,6 +331,13 @@ pub struct Share {
     /// 0 = 永久
     #[serde(default)]
     pub expires_at: i64,
+    /// 访问方式：`""` / `"public"` = 公开；`"account"` = 仅分享者账号登录后可看；
+    /// `"key"` = 需要链接里的访问密钥（`?key=`）。
+    #[serde(default)]
+    pub access: String,
+    /// `access == "key"` 时使用的访问密钥。
+    #[serde(default)]
+    pub access_key: String,
 }
 
 impl Share {
@@ -338,6 +345,15 @@ impl Share {
     /// 的同理只归管理员），避免一个用户删掉/看到别人的分享 token。
     pub fn can_manage(&self, user: &str, admin: bool) -> bool {
         admin || (!user.is_empty() && self.owner == user)
+    }
+
+    /// 归一化后的访问方式（旧数据没有该字段，按公开处理）。
+    pub fn access_mode(&self) -> &str {
+        match self.access.as_str() {
+            "account" => "account",
+            "key" => "key",
+            _ => "public",
+        }
     }
 }
 
@@ -415,8 +431,25 @@ impl ShareStore {
         playlist_id: String,
         title: String,
         ttl_days: i64,
+        access: String,
+        access_key: String,
     ) -> Share {
         let now = crate::util::now_unix();
+        let access = match access.trim() {
+            "account" => "account".to_string(),
+            "key" => "key".to_string(),
+            _ => "public".to_string(),
+        };
+        let access_key = if access == "key" {
+            let k = access_key.trim().to_string();
+            if k.is_empty() {
+                crate::util::random_hex(16)
+            } else {
+                k
+            }
+        } else {
+            String::new()
+        };
         let s = Share {
             token: crate::util::random_hex(12),
             owner,
@@ -429,6 +462,8 @@ impl ShareStore {
             } else {
                 0
             },
+            access,
+            access_key,
         };
         let mut v = self.items.lock().unwrap_or_else(|e| e.into_inner());
         v.push(s.clone());
@@ -1275,6 +1310,8 @@ mod tests {
             String::new(),
             "A 的分享".into(),
             0,
+            "public".into(),
+            String::new(),
         );
         let b = store.create(
             "bob".into(),
@@ -1282,6 +1319,8 @@ mod tests {
             String::new(),
             "B 的分享".into(),
             0,
+            "public".into(),
+            String::new(),
         );
         let legacy = store.create(
             String::new(),
@@ -1289,6 +1328,8 @@ mod tests {
             String::new(),
             "旧分享".into(),
             0,
+            "public".into(),
+            String::new(),
         );
 
         let alice: Vec<String> = store

@@ -17,6 +17,42 @@ pub struct Ctx {
     pub user: String,
     pub token: String,
     pub admin: bool,
+    /// 管理员分配给他的设置分组权限（见 `PERM_GROUPS`）。
+    pub perms: Vec<String>,
+}
+
+impl Ctx {
+    /// 是否有权管理某个设置分组（管理员恒为 true）。
+    pub fn can(&self, group: &str) -> bool {
+        self.admin || self.perms.iter().any(|p| p == group)
+    }
+}
+
+/// 可分配权限的设置分组（与前端设置页的 group 一致）。
+pub const PERM_GROUPS: &[&str] = &[
+    "general",
+    "storage",
+    "sources",
+    "fnos",
+    "playback",
+    "appearance",
+    "network",
+];
+
+/// 设置键 → 所属分组。未列出的键只有管理员能改。
+pub fn setting_group(key: &str) -> &'static str {
+    match key {
+        "scanInterval" | "dedupe" | "filenameRule" | "transcodeBitrate" | "transcodeFormat"
+        | "deleteMode" | "trashOff" | "trashDays" | "coverEnrichOff" | "lyricEnrichOff"
+        | "autosave_preview" => "general",
+        "preferSource" | "preferFormat" | "sourceTimeout" | "sourceLimit" | "previewQuality"
+        | "lyricPrefer" | "crossOff" | "crossOrder" | "lxOnly" | "lxFirst" | "lxFixedOrder"
+        | "lxTopOnly" | "lxAutoUpdate" => "sources",
+        "chartsInLibrary" | "scrapeFields" => "storage",
+        "downloadConcurrency" | "downloadRateKbps" => "playback",
+        k if k.starts_with("fnos") => "fnos",
+        _ => "admin",
+    }
 }
 
 pub fn token_from(headers: &HeaderMap, q: &HashMap<String, String>) -> String {

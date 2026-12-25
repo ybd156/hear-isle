@@ -2355,6 +2355,7 @@ mod tests {
             user: "alice".to_string(),
             token: "tk".to_string(),
             admin: false,
+            perms: Vec::new(),
         };
         inject_identity(&mut req, &ctx);
         assert_eq!(req["owner"], "alice", "前端塞的 owner 必须被覆盖");

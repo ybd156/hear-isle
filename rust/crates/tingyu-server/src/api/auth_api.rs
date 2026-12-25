@@ -76,6 +76,31 @@ struct UserBody {
     pw: String,
     #[serde(default)]
     admin: bool,
+    #[serde(default)]
+    perms: Vec<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct PermBody {
+    #[serde(default)]
+    perms: Vec<String>,
+}
+
+fn clean_perms(raw: &[String]) -> Result<Vec<String>, ApiError> {
+    let mut out: Vec<String> = Vec::new();
+    for p in raw {
+        let p = p.trim().to_lowercase();
+        if p.is_empty() {
+            continue;
+        }
+        if !crate::auth::PERM_GROUPS.contains(&p.as_str()) {
+            return Err(ApiError::bad_request(format!("未知的权限分组：{p}")));
+        }
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    Ok(out)
 }
 
 fn cookie_header(token: &str) -> String {
@@ -136,6 +161,7 @@ pub async fn login(
         enc: String::new(),
         weak_password: false,
         admin: false,
+        perms: Vec::new(),
         created_at: now,
     });
 
@@ -167,6 +193,7 @@ pub async fn login(
         "user": user.name,
         "name": user.name,
         "admin": user.admin,
+        "perms": user.perms,
         "expiresAt": exp,
     }));
     if let Ok(v) = HeaderValue::from_str(&cookie_header(&token)) {
@@ -201,6 +228,7 @@ pub async fn me(
         "user": ctx.user,
         "name": ctx.user,
         "admin": ctx.admin,
+        "perms": ctx.perms,
     })))
 }
 
@@ -289,6 +317,7 @@ pub async fn list_users(
             json!({
                 "name": u.name,
                 "admin": u.admin,
+                "perms": u.perms,
                 "weakPassword": u.weak_password,
                 "createdAt": u.created_at,
             })
@@ -317,6 +346,7 @@ pub async fn create_user(
     if st.db.user(&name).is_some() {
         return Err(ApiError::bad_request("同名用户已存在"));
     }
+    let perms = clean_perms(&b.perms)?;
     let (hash, enc, weak) = password::set_password_fields_async(b.pw.trim()).await;
     st.db.put_user(User {
         name: name.clone(),
@@ -325,6 +355,7 @@ pub async fn create_user(
         enc,
         weak_password: weak,
         admin: b.admin,
+        perms,
         created_at: crate::util::now_unix(),
     });
     st.db.save();
@@ -356,6 +387,28 @@ pub async fn delete_user(
     st.clear_tokens_for(&name);
     st.db.save();
     Ok(ok(json!({"ok": true})))
+}
+
+/// `POST /api/users/:name/perms` —— 管理员调整某个用户的设置分组权限。
+pub async fn set_user_perms(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    admin(&st, &headers, &method, &q)?;
+    let name = name.trim().to_string();
+    let b: PermBody = json_body(&body, MAX_LOGIN_BODY, "参数错误")?;
+    let perms = clean_perms(&b.perms)?;
+    let Some(mut u) = st.db.user(&name) else {
+        return Err(ApiError::not_found("用户不存在"));
+    };
+    u.perms = perms;
+    st.db.put_user(u.clone());
+    st.db.save();
+    Ok(ok(json!({"ok": true, "perms": u.perms})))
 }
 
 pub async fn reset_user_password(

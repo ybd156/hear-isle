@@ -753,6 +753,7 @@ mod tests {
             weak_password: false,
             admin: false,
             created_at: crate::util::now_unix(),
+            perms: Vec::new(),
         });
         let bob_token = crate::util::random_hex(16);
         h.st.put_token(&bob_token, "bob", 0);

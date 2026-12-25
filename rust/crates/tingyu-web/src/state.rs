@@ -155,6 +155,8 @@ impl NowInfo {
 pub struct Store {
     pub user: RwSignal<Option<String>>,
     pub admin: RwSignal<bool>,
+    /// 当前账号被授予的设置分组权限（管理员恒为全权限）。
+    pub perms: RwSignal<Vec<String>>,
     /// 登录态三态（t160）。`Unknown` 期间不渲染登录表单也不渲染主界面。
     /// 路由守卫也用它：判定完成前不判「非管理员越权」——否则 admin 深链
     /// `#/settings` 会在 me 返回前被当成普通用户踢回首页。
@@ -241,6 +243,7 @@ impl Store {
         Store {
             user: RwSignal::new(None),
             admin: RwSignal::new(false),
+            perms: RwSignal::new(Vec::new()),
             auth: RwSignal::new(Auth::Unknown),
             route: RwSignal::new(Route::Home),
             queue: RwSignal::new(Vec::new()),
@@ -470,6 +473,7 @@ impl Store {
         crate::util::ss_del(crate::util::LOGIN_TARGET_KEY);
         self.user.set(None);
         self.admin.set(false);
+        self.perms.set(Vec::new());
         self.auth.set(Auth::LoggedOut);
         // 换个人登录不该看到上一个人的队列
         crate::persist::clear();
@@ -565,6 +569,7 @@ pub fn force_logout() {
     if let Some(s) = try_store() {
         s.user.set(None);
         s.admin.set(false);
+        s.perms.set(Vec::new());
         s.auth.set(Auth::LoggedOut);
         s.queue.set(Vec::new());
         s.qindex.set(-1);
@@ -627,6 +632,7 @@ pub fn bootstrap(s: Store) {
                 Ok(me) => {
                     s.user.set(Some(me.user));
                     s.admin.set(me.admin);
+                    s.perms.set(me.perms);
                     s.auth.set(Auth::LoggedIn);
                     // 登录态有效 → 把上次的队列/进度复位（不自动播放）
                     crate::persist::restore(s);
@@ -637,6 +643,7 @@ pub fn bootstrap(s: Store) {
                     ls_del(TOKEN_KEY);
                     s.user.set(None);
                     s.admin.set(false);
+                    s.perms.set(Vec::new());
                     s.auth.set(Auth::LoggedOut);
                 }
             }

@@ -1436,3 +1436,257 @@ html[data-density="cozy"] .ty-shell .tracks tbody tr {
       inset 0 0 0 1px rgba(255, 255, 255, 0.16);
   }
 }
+
+/* ==========================================================================
+   2026-12-25 反馈修复
+   ========================================================================== */
+
+/* 1. 主滚动区隐藏滚动条（滚轮/触摸/键盘仍可滚动），避免白色系统条破坏整体质感。 */
+.ty-shell .ty-main {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.ty-shell .ty-main::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  display: none;
+}
+
+/* 2. 深色模式全屏播放页：底色跟随主题表面色与强调色氛围，不再是一块纯黑。 */
+.ty-shell .wb-m-now-bg {
+  background:
+    radial-gradient(52% 56% at 12% 6%, var(--accent-wash-strong) 0%, transparent 70%),
+    radial-gradient(46% 52% at 92% 96%, var(--accent-wash) 0%, transparent 72%),
+    linear-gradient(160deg, var(--surface) 0%, var(--surface-sunken) 100%);
+}
+
+.ty-shell .wb-m-now-bg::after {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--surface) 46%, transparent) 0%,
+    color-mix(in srgb, var(--surface) 64%, transparent) 50%,
+    color-mix(in srgb, var(--surface) 92%, transparent) 100%
+  );
+}
+
+html.dark .ty-shell .wb-m-now-bgimg,
+html[data-theme="dark"] .ty-shell .wb-m-now-bgimg {
+  opacity: .34;
+  filter: blur(72px) saturate(1.35);
+}
+
+html.dark .ty-shell .wb-m-now-bg::after,
+html[data-theme="dark"] .ty-shell .wb-m-now-bg::after {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--surface) 40%, transparent) 0%,
+    color-mix(in srgb, var(--surface) 58%, transparent) 50%,
+    color-mix(in srgb, var(--surface) 88%, transparent) 100%
+  );
+}
+
+@media (max-width: 760px) {
+  /* 3. 移动端顶栏：页面标题不再被截成两三个字；版本号让位给标题与搜索。 */
+  .ty-shell .ty-crumbs {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .ty-shell .ty-crumb-cur {
+    max-width: none;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ty-shell .ty-top .wb-top-ver-num {
+    display: none;
+  }
+
+  .ty-shell .ty-top .ty-search {
+    flex: 0 1 120px;
+    width: 120px;
+  }
+
+  /* 4. 迷你播放器：曲名 + 歌手/来源两行都显示，窄屏下各自省略号。 */
+  .ty-shell .player .pl-meta {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+    min-height: 0;
+  }
+
+  .ty-shell .player .pl-title {
+    line-height: 1.25;
+  }
+
+  .ty-shell .player .pl-sub {
+    display: block;
+    max-width: 100%;
+    font-size: 11px;
+    line-height: 1.25;
+  }
+
+  /* 5. 更新公告弹窗：移动端改为底部抽屉，内容单列、按钮整行，避免桌面卡片被压扁。 */
+  .wb-update-modal {
+    align-items: flex-end;
+    padding: 0;
+  }
+
+  .wb-update-modal .wb-update-card {
+    width: 100%;
+    max-width: none;
+    max-height: min(82vh, 760px);
+    border-radius: 20px 20px 0 0;
+    border-left: 0;
+    border-right: 0;
+    border-bottom: 0;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  .wb-update-head {
+    padding: 16px 18px 10px;
+  }
+
+  .wb-update-body {
+    padding: 12px 16px 16px;
+  }
+
+  .wb-update-hero {
+    padding: 10px 12px;
+  }
+
+  .wb-update-foot {
+    padding: 12px 16px calc(12px + env(safe-area-inset-bottom));
+    gap: 8px;
+  }
+
+  .wb-update-foot .btn,
+  .wb-update-foot .ty-btn {
+    flex: 1 1 100%;
+    justify-content: center;
+  }
+}
+
+/* ── 多用户弹窗 / 权限勾选 ─────────────────────────────────────────── */
+.wb-user-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(8, 10, 14, .55);
+  backdrop-filter: blur(6px);
+}
+
+.wb-user-modal {
+  width: min(460px, 100%);
+  max-height: min(82vh, 720px);
+  overflow: auto;
+  padding: 20px 22px 18px;
+  border-radius: 18px;
+  background: var(--surface, #fff);
+  border: 1px solid var(--border, rgba(127, 127, 127, .18));
+  box-shadow: 0 24px 60px rgba(0, 0, 0, .32);
+}
+
+.wb-user-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.wb-user-modal-head h3 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+  color: var(--text, inherit);
+}
+
+.wb-user-modal .ty-field {
+  margin-bottom: 12px;
+}
+
+.wb-user-perm-title {
+  margin: 6px 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-2, inherit);
+}
+
+.wb-user-perm-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+  margin-bottom: 16px;
+}
+
+.wb-user-perm-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border, rgba(127, 127, 127, .16));
+  background: var(--surface-sunken, rgba(127, 127, 127, .06));
+  font-size: 13.5px;
+  cursor: pointer;
+}
+
+.wb-user-perm-item input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent, #7aa7ff);
+}
+
+.wb-user-perms-tag {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  .wb-user-mask {
+    align-items: flex-end;
+    padding: 0;
+  }
+
+  .wb-user-modal {
+    width: 100%;
+    max-height: 86vh;
+    border-radius: 20px 20px 0 0;
+    padding: 18px 16px calc(16px + env(safe-area-inset-bottom));
+  }
+
+  .wb-user-perm-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ── 分享管理页 ───────────────────────────────────────────────────── */
+.wb-share-row {
+  flex-wrap: wrap;
+}
+
+.wb-share-row .name {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.wb-share-access {
+  white-space: nowrap;
+}
+
+.wb-share-key {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}

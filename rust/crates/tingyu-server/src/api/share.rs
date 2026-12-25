@@ -23,13 +23,16 @@
 //! 另外 `Referrer-Policy: no-referrer` 是必须的：分享 token 就在 URL 里，
 //! 一旦被 referrer 带出去，等同把分享链接泄给第三方站点。
 
-use axum::extract::{Path, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use std::collections::HashMap;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 
 use tingyu_core::model::Track;
 use tingyu_core::share;
 
+use crate::domain::sharing::Share;
 use super::St;
 
 /// HTML 转义：`& < > " '` 五个字符。
@@ -46,6 +49,47 @@ pub struct PageData<'a> {
     pub title: &'a str,
     pub subtitle: &'a str,
     pub tracks: &'a [Track],
+    /// `access == "key"` 时附在封面/播放直链后的访问密钥（空串 = 不附加）。
+    pub key: &'a str,
+}
+
+/// 分享访问控制：公开分享放行；`account` 要求登录且是分享者本人（管理员亦可）；
+/// `key` 要求 URL 查询参数 `key` 与分享的访问密钥一致。
+pub fn access_allowed(
+    st: &St,
+    s: &Share,
+    headers: &HeaderMap,
+    q: &HashMap<String, String>,
+) -> bool {
+    match s.access_mode() {
+        "account" => {
+            let token = crate::auth::token_from(headers, q);
+            if token.is_empty() {
+                return false;
+            }
+            match st.token_user(&token) {
+                Some(u) => u.admin || (!s.owner.is_empty() && u.name == s.owner),
+                None => false,
+            }
+        }
+        "key" => {
+            let k = q.get("key").map(|v| v.trim()).unwrap_or("");
+            !s.access_key.is_empty() && ct_eq(k.as_bytes(), s.access_key.as_bytes())
+        }
+        _ => true,
+    }
+}
+
+/// 长度不同也走完比较，避免按字节提前返回泄露密钥前缀。
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
 }
 
 /// 秒 → `m:ss`（`i32` 秒，负数当 0）。
@@ -96,6 +140,75 @@ pub fn not_found_page() -> Response {
     html_response(StatusCode::NOT_FOUND, body)
 }
 
+/// 访问受限时的验证页：
+/// - `account`：让访客用分享者账号登录（登录成功后刷新本页）；
+/// - `key`：让访客输入链接里的访问密钥（成功后带 `?key=` 刷新本页）。
+fn gate_page(s: &Share) -> Response {
+    let owner = esc(if s.owner.trim().is_empty() { "（未知账号）" } else { s.owner.trim() });
+    let (status, title, intro, form, script) = if s.access_mode() == "account" {
+        (
+            StatusCode::UNAUTHORIZED,
+            "需要登录分享者账号",
+            format!("该分享链接已绑定分享者账号 <b>{owner}</b>，请登录后继续查看。"),
+            format!(
+                "<form id=\"gate-form\" autocomplete=\"on\">\
+<label for=\"gate-user\">账号</label>\
+<input id=\"gate-user\" name=\"username\" type=\"text\" value=\"{owner}\" autocomplete=\"username\" required>\
+<label for=\"gate-pw\">密码</label>\
+<input id=\"gate-pw\" name=\"password\" type=\"password\" autocomplete=\"current-password\" required>\
+<button type=\"submit\">登录并查看</button>\
+<p id=\"gate-msg\" class=\"gate-msg\" role=\"alert\"></p></form>"
+            ),
+            "document.getElementById('gate-form').addEventListener('submit',async function(e){\
+e.preventDefault();var m=document.getElementById('gate-msg');m.textContent='正在登录…';\
+try{var r=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},\
+body:JSON.stringify({username:document.getElementById('gate-user').value,pw:document.getElementById('gate-pw').value})});\
+if(r.ok){location.reload();return;}var j={};try{j=await r.json();}catch(_){}\
+m.textContent=(j&&j.message)||'登录失败';}catch(_){m.textContent='网络错误，请重试';}});"
+                .to_string(),
+        )
+    } else {
+        (
+            StatusCode::FORBIDDEN,
+            "需要访问密钥",
+            "该分享链接开启了网址鉴权，请输入分享者提供的访问密钥。".to_string(),
+            "<form id=\"gate-form\">\
+<label for=\"gate-key\">访问密钥</label>\
+<input id=\"gate-key\" name=\"key\" type=\"text\" autocomplete=\"off\" required>\
+<button type=\"submit\">验证并查看</button>\
+<p id=\"gate-msg\" class=\"gate-msg\" role=\"alert\"></p></form>"
+                .to_string(),
+            format!(
+                "document.getElementById('gate-form').addEventListener('submit',function(e){{\
+e.preventDefault();var k=document.getElementById('gate-key').value.trim();\
+if(!k){{return;}}location.search='?key='+encodeURIComponent(k);}});"
+            ),
+        )
+    };
+    let body = format!(
+        "<!doctype html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<meta name=\"referrer\" content=\"no-referrer\"><title>{title} · 听屿分享</title>{style}\
+<style>\
+.gate{{max-width:420px;margin:10vh auto 0;background:#161a22;border:1px solid #242b36;border-radius:18px;padding:26px 22px}}\
+.gate h1{{font-size:20px;margin:0 0 8px}}\
+.gate form{{display:flex;flex-direction:column;gap:8px;margin-top:18px}}\
+.gate label{{font-size:13px;color:#9aa4b2}}\
+.gate input{{width:100%;padding:10px 12px;border-radius:10px;border:1px solid #2b3340;background:#0f1115;color:#e8ecf2;font-size:15px}}\
+.gate button{{margin-top:8px;padding:10px 14px;border-radius:10px;border:0;background:#3b82f6;color:#fff;font-size:15px;cursor:pointer}}\
+.gate button:hover{{background:#2563eb}}\
+.gate-msg{{margin:6px 0 0;min-height:18px;color:#f87171;font-size:13px}}\
+</style></head><body><main class=\"ty-share\"><div class=\"gate\"><h1>{title}</h1>\
+<p class=\"sub\">{intro}</p>{form}</div></main><script>{script}</script></body></html>\n",
+        title = title,
+        style = PAGE_STYLE,
+        intro = intro,
+        form = form,
+        script = script,
+    );
+    html_response(status, body)
+}
+
 /// 整页 HTML。纯 `format!`，不引模板引擎——这里只有一层列表，模板引擎的
 /// 转义规则反而是额外的信任面。
 pub fn render_page(d: &PageData<'_>) -> String {
@@ -103,6 +216,11 @@ pub fn render_page(d: &PageData<'_>) -> String {
     let title = esc(d.title);
     let subtitle = esc(d.subtitle);
     let count = d.tracks.len();
+    let qs = if d.key.is_empty() {
+        String::new()
+    } else {
+        format!("?key={}", esc(d.key))
+    };
 
     // 封面与首曲直链：取第一首有封面的曲目。
     let cover_key = d
@@ -115,8 +233,10 @@ pub fn render_page(d: &PageData<'_>) -> String {
         String::new()
     } else {
         format!(
-            "<img class=\"cover\" src=\"/api/cover/{}\" alt=\"合集封面\" loading=\"lazy\">",
-            esc(cover_key)
+            "<img class=\"cover\" src=\"/api/share/{}/cover/{}{}\" alt=\"合集封面\" loading=\"lazy\">",
+            token,
+            esc(cover_key),
+            qs,
         )
     };
 
@@ -124,7 +244,7 @@ pub fn render_page(d: &PageData<'_>) -> String {
     let first_stream = d
         .tracks
         .first()
-        .map(|t| format!("/api/share/{}/stream/{}", token, esc(&t.id)))
+        .map(|t| format!("/api/share/{}/stream/{}{}", token, esc(&t.id), qs))
         .unwrap_or_default();
     let player = if first_stream.is_empty() {
         String::new()
@@ -136,7 +256,7 @@ pub fn render_page(d: &PageData<'_>) -> String {
 
     let mut rows = String::new();
     for (i, t) in d.tracks.iter().enumerate() {
-        let stream = format!("/api/share/{}/stream/{}", token, esc(&t.id));
+        let stream = format!("/api/share/{}/stream/{}{}", token, esc(&t.id), qs);
         // 艺人 / 专辑只在非空时出现，避免出现「— （）」这种空洞。
         let mut meta = String::new();
         if !t.artist.trim().is_empty() {
@@ -231,7 +351,12 @@ color:#9fd0ff;text-decoration:none;font-size:13px;white-space:nowrap}\
 ///
 /// 公开端点：不解析 Cookie、不查会话。状态判定全在 `tingyu_core::share`，
 /// 这里只负责「三态 → 两种响应」的映射与日志。
-pub async fn page(State(st): State<St>, Path(token): Path<String>) -> Response {
+pub async fn page(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    Path(token): Path<String>,
+) -> Response {
     let token = token.trim();
     let now = crate::util::now_unix();
     // 只查一次存储：三态判定和后面的数据都基于同一份快照，避免「判定时有效、
@@ -248,6 +373,9 @@ pub async fn page(State(st): State<St>, Path(token): Path<String>) -> Response {
         );
         return not_found_page();
     };
+    if !access_allowed(&st, &record, &headers, &q) {
+        return gate_page(&record);
+    }
 
     // 歌单型分享：曲目来自歌单本身（与 `/api/share/{token}/stream/{id}` 的
     // 范围判定同一套规则，见 `media_api::share_stream`）。去重保序，避免
@@ -276,6 +404,11 @@ pub async fn page(State(st): State<St>, Path(token): Path<String>) -> Response {
         // 这里留空，标题区只显示「共 N 首」。
         subtitle: "",
         tracks: &tracks,
+        key: if record.access_mode() == "key" {
+            record.access_key.as_str()
+        } else {
+            ""
+        },
     });
     html_response(StatusCode::OK, body)
 }
@@ -344,6 +477,7 @@ mod tests {
             title: "<script>alert('title-of-share')</script>",
             subtitle: "<b>副标题</b>",
             tracks: &tracks,
+            key: "",
         });
 
         // 一个真正的 `<script>` / `<img ...onerror` 都不许留在页面里。
@@ -370,9 +504,13 @@ mod tests {
             title: "我的歌单",
             subtitle: "共 2 首，点击任意曲目直接播放",
             tracks: &tracks,
+            key: "",
         });
 
-        assert!(html.contains(r#"src="/api/cover/v3abc""#), "封面走 /api/cover/<key>");
+        assert!(
+            html.contains(r#"src="/api/share/tok42/cover/v3abc""#),
+            "封面走分享专用的 /api/share/<token>/cover/<key>（匿名也能看）"
+        );
         assert!(html.contains(r#"href="/api/share/tok42/stream/t1""#), "直链 1");
         assert!(html.contains(r#"href="/api/share/tok42/stream/t2""#), "直链 2");
         assert!(html.contains("<audio"), "顶部要有一个原生播放器");
@@ -391,6 +529,7 @@ mod tests {
             title: "x",
             subtitle: "",
             tracks: &tracks,
+            key: "",
         });
         assert!(html.contains(r#"<span class="meta"></span>"#));
     }
@@ -535,6 +674,8 @@ mod tests {
             String::new(),
             "我的分享 <b>".to_string(),
             7,
+            "public".to_string(),
+            String::new(),
         );
         let (status, html) = h.get(&format!("/s/{}", s.token)).await;
         assert_eq!(status, StatusCode::OK, "有效 token 必须 200");
@@ -559,8 +700,11 @@ mod tests {
             html.contains(&format!("/api/share/{}/stream/trk-1", s.token)),
             "缺播放直链"
         );
-        // 封面 + 时长。
-        assert!(html.contains("/api/cover/cover-abc"), "缺封面");
+        // 封面（分享专用端点，匿名可读）+ 时长。
+        assert!(
+            html.contains(&format!("/api/share/{}/cover/cover-abc", s.token)),
+            "缺封面"
+        );
         assert!(html.contains("3:47"), "227 秒应显示 3:47");
     }
 
@@ -578,6 +722,8 @@ mod tests {
                 String::new(),
                 String::new(),
                 7,
+                "public".to_string(),
+                String::new(),
             );
         let (status, html) = h.get(&format!("/s/{}", s.token)).await;
         assert_eq!(status, StatusCode::OK);
@@ -631,5 +777,44 @@ mod tests {
             !body_exp.contains("过期前的标题"),
             "过期页不能泄露分享内容"
         );
+    }
+
+    #[tokio::test]
+    async fn key_mode_gates_page_until_key_given() {
+        let h = harness("keymode").await;
+        let s = h.st.shares.create(
+            "tester".to_string(),
+            vec!["missing-track-id".to_string()],
+            String::new(),
+            "密钥分享".to_string(),
+            0,
+            "key".to_string(),
+            "s3cret".to_string(),
+        );
+        let (st_no, html_no) = h.get(&format!("/s/{}", s.token)).await;
+        assert_eq!(st_no, StatusCode::FORBIDDEN, "不带密钥必须 403");
+        assert!(html_no.contains("需要访问密钥"));
+        let (st_bad, _) = h.get(&format!("/s/{}?key=wrong", s.token)).await;
+        assert_eq!(st_bad, StatusCode::FORBIDDEN, "错误密钥必须 403");
+        let (st_ok, html_ok) = h.get(&format!("/s/{}?key=s3cret", s.token)).await;
+        assert_eq!(st_ok, StatusCode::OK, "正确密钥必须 200");
+        assert!(html_ok.contains("密钥分享"));
+    }
+
+    #[tokio::test]
+    async fn account_mode_requires_share_owner_login() {
+        let h = harness("acctmode").await;
+        let s = h.st.shares.create(
+            "admin".to_string(),
+            vec!["missing-track-id".to_string()],
+            String::new(),
+            "账号分享".to_string(),
+            0,
+            "account".to_string(),
+            String::new(),
+        );
+        let (st_no, html_no) = h.get(&format!("/s/{}", s.token)).await;
+        assert_eq!(st_no, StatusCode::UNAUTHORIZED, "未登录必须 401");
+        assert!(html_no.contains("需要登录分享者账号"));
     }
 }

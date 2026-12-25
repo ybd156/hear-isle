@@ -148,6 +148,15 @@ pub async fn cover(
         Err(_) => return Ok((StatusCode::UNAUTHORIZED, "未登录或登录已过期\n").into_response()),
     };
     let _ = ctx;
+    cover_inner(&st, &q, &key).await
+}
+
+/// 读封面（不做登录校验）：`cover` 认证后调用，`share_cover` 校验分享访问后调用。
+async fn cover_inner(
+    st: &St,
+    q: &HashMap<String, String>,
+    key: &str,
+) -> Result<Response, ApiError> {
     let key = key.trim().to_string();
     if !cover_key_ok(&key) {
         return Ok((StatusCode::NOT_FOUND, "封面不存在\n").into_response());
@@ -173,6 +182,30 @@ pub async fn cover(
     };
     let mime = cover_mime(&data);
     Ok(cover_response(data, mime, None))
+}
+
+/// 分享页专用封面：公开 / 账号绑定 / 网址密钥三种访问方式都在这里校验，
+/// 避免匿名访客读不到需要登录的 `/api/cover/<key>`。
+pub async fn share_cover(
+    State(st): State<St>,
+    headers: HeaderMap,
+    _method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    Path((token, key)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let Some(share) = st.shares.get(token.trim()) else {
+        return Err(ApiError::not_found("分享链接不存在或已过期"));
+    };
+    if st.shares.expired(&share, crate::util::now_unix()) {
+        return Err(ApiError::not_found("分享链接不存在或已过期"));
+    }
+    if !crate::api::share::access_allowed(&st, &share, &headers, &q) {
+        return Err(match share.access_mode() {
+            "account" => ApiError::unauthorized("该分享已绑定分享者账号，请先登录"),
+            _ => ApiError::forbidden("需要访问密钥"),
+        });
+    }
+    cover_inner(&st, &q, &key).await
 }
 
 /// 缩略图档位：**只认**这两个数。其它 `size=`（999、0、非数字）继续按「提示」处理。
@@ -1459,6 +1492,12 @@ pub async fn share_stream(
     };
     if st.shares.expired(&share, now) {
         return Err(ApiError::not_found("分享链接不存在或已过期"));
+    }
+    if !crate::api::share::access_allowed(&st, &share, &headers, &q) {
+        return Err(match share.access_mode() {
+            "account" => ApiError::unauthorized("该分享已绑定分享者账号，请先登录"),
+            _ => ApiError::forbidden("需要访问密钥"),
+        });
     }
     let mut ids: Vec<String> = share.track_ids.clone();
     if !share.playlist_id.trim().is_empty() {

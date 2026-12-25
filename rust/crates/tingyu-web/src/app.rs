@@ -218,7 +218,9 @@ pub fn App() -> impl IntoView {
         if s.auth.get() == Auth::Unknown {
             return;
         }
-        if admin_only(&r) && !s.admin.get() {
+        let settings_ok = matches!(r, Route::Settings(_))
+            && (s.admin.get() || !s.perms.get().is_empty());
+        if admin_only(&r) && !s.admin.get() && !settings_ok {
             s.toast("该页面仅管理员可访问".to_string());
             navigate("#/home");
         }
@@ -526,18 +528,27 @@ fn Browse(s: Store, counts: NavCounts) -> impl IntoView {
                         .map(|(href, icon, label, _)| nav_item(*href, *icon, *label, s))
                         .collect_view()}
                 </div>
-                <Show when=move || s.admin.get()>
+                <Show when=move || s.admin.get() || !s.perms.get().is_empty()>
                     <div class="ty-nav-group">
                         <div class="ty-nav-title">"管理"</div>
-                        {NAV_LIB
-                            .iter()
-                            .filter(|(_, _, _, admin)| *admin)
-                            .map(|(href, icon, label, _)| nav_item(*href, *icon, *label, s))
-                            .collect_view()}
-                        {NAV_ADMIN
-                            .iter()
-                            .map(|(href, icon, label, _)| nav_item(*href, *icon, *label, s))
-                            .collect_view()}
+                        {move || {
+                            let admin = s.admin.get();
+                            let mut out = Vec::new();
+                            if admin {
+                                for (href, icon, label, a) in NAV_LIB {
+                                    if *a {
+                                        out.push(nav_item(*href, *icon, *label, s).into_any());
+                                    }
+                                }
+                            }
+                            for (href, icon, label, _) in NAV_ADMIN {
+                                if admin || *href == "#/settings" {
+                                    out.push(nav_item(*href, *icon, *label, s).into_any());
+                                }
+                            }
+                            out
+                        }
+                        .collect_view()}
                     </div>
                 </Show>
             </nav>

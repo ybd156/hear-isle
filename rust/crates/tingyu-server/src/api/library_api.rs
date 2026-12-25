@@ -624,8 +624,14 @@ pub async fn put_settings(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    admin(&st, &headers, &method, &q)?;
+    let ctx = auth(&st, &headers, &method, &q)?;
     let patch: HashMap<String, Value> = json_body(&body, 1 << 20, "参数错误")?;
+    for key in patch.keys() {
+        let group = crate::auth::setting_group(key);
+        if !ctx.can(group) {
+            return Err(ApiError::forbidden("没有修改该设置的权限"));
+        }
+    }
     let patch: serde_json::Map<String, Value> = patch.into_iter().collect();
     match st.ops.update_settings(&patch) {
         Ok(s) => {

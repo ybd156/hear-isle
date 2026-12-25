@@ -496,6 +496,14 @@ pub struct User {
         deserialize_with = "de_default"
     )]
     pub admin: bool,
+    /// 可管理的设置分组（general/storage/sources/fnos/playback/appearance/network）。
+    /// 空 = 仅基础使用；管理员始终拥有全部权限。
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "de_default"
+    )]
+    pub perms: Vec<String>,
     #[serde(
         default,
         skip_serializing_if = "is_zero_i64",

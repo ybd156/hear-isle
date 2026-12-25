@@ -63,7 +63,7 @@ pub fn share_and_copy(kind: &str, id: &str) {
     }
     let kind = kind.to_string();
     leptos::task::spawn_local(async move {
-        match crate::api::share_create(&kind, &id, 0).await {
+        match crate::api::share_create(&kind, &id, "", 0, "public", "").await {
             Ok(it) => {
                 let url = if !it.url.is_empty() {
                     it.url

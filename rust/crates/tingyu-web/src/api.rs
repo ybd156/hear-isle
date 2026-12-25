@@ -432,6 +432,8 @@ pub struct Me {
     #[serde(rename = "weakPw")]
     pub weak_pw: bool,
     pub admin: bool,
+    #[serde(default)]
+    pub perms: Vec<String>,
 }
 
 /// 初次运行引导状态（`GET /api/setup/state`）。
@@ -968,6 +970,12 @@ pub struct ShareItem {
     pub track_ids: Vec<String>,
     #[serde(rename = "playlistId")]
     pub playlist_id: String,
+    /// 访问方式：public（公开）/ account（仅分享者账号）/ key（链接密钥）。
+    #[serde(default)]
+    pub access: String,
+    /// key 模式下的访问密钥；公开/账号模式为空。
+    #[serde(default, rename = "accessKey")]
+    pub access_key: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -975,6 +983,8 @@ pub struct ShareItem {
 pub struct UserItem {
     pub name: String,
     pub admin: bool,
+    #[serde(default)]
+    pub perms: Vec<String>,
     #[serde(rename = "createdAt")]
     pub created_at: i64,
 }
@@ -1884,10 +1894,15 @@ pub async fn users() -> Result<List<UserItem>, String> {
     get("/api/users").await
 }
 
-pub async fn create_user(name: &str, password: &str, admin: bool) -> Result<Value, String> {
+pub async fn create_user(
+    name: &str,
+    password: &str,
+    admin: bool,
+    perms: &[String],
+) -> Result<Value, String> {
     post(
         "/api/users",
-        &json!({ "name": name, "pw": password, "admin": admin }),
+        &json!({ "name": name, "pw": password, "admin": admin, "perms": perms }),
     )
     .await
 }
@@ -1908,6 +1923,14 @@ pub async fn set_user_admin(name: &str, admin: bool) -> Result<Value, String> {
     .await
 }
 
+pub async fn set_user_perms(name: &str, perms: &[String]) -> Result<Value, String> {
+    post(
+        &format!("/api/users/{}/perms", crate::util::enc(name)),
+        &json!({ "perms": perms }),
+    )
+    .await
+}
+
 pub async fn delete_user(name: &str) -> Result<Value, String> {
     del(&format!("/api/users/{}", crate::util::enc(name))).await
 }
@@ -1916,10 +1939,24 @@ pub async fn shares() -> Result<List<ShareItem>, String> {
     get("/api/share").await
 }
 
-pub async fn share_create(kind: &str, id: &str, ttl_hours: i64) -> Result<ShareItem, String> {
+pub async fn share_create(
+    kind: &str,
+    id: &str,
+    title: &str,
+    ttl_hours: i64,
+    access: &str,
+    access_key: &str,
+) -> Result<ShareItem, String> {
     post(
         "/api/share",
-        &json!({ "kind": kind, "id": id, "ttlHours": ttl_hours }),
+        &json!({
+            "kind": kind,
+            "id": id,
+            "title": title,
+            "ttlHours": ttl_hours,
+            "access": access,
+            "accessKey": access_key,
+        }),
     )
     .await
 }

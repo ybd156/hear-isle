@@ -1,93 +1,45 @@
-//! 设置 · 用户与分享。
+//! 设置 · 用户。
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
-use crate::api::{self, ShareItem, UserItem};
+use crate::api::{self, UserItem};
 use crate::components::icons::Icon;
 use crate::state::store;
-use crate::views::{Empty, ErrLine, Spinner};
+use crate::views::{ErrLine, Spinner};
+
+/// 可分配的设置分组权限（与后端 `PERM_GROUPS` 一致）。
+const PERM_OPTIONS: &[(&str, &str)] = &[
+    ("general", "通用"),
+    ("storage", "曲库与存储"),
+    ("sources", "在线源"),
+    ("fnos", "飞牛"),
+    ("playback", "播放"),
+    ("appearance", "界面"),
+    ("network", "网络"),
+];
 
 #[component]
 pub fn Users() -> impl IntoView {
     let s = store();
     let users = RwSignal::new(Vec::<UserItem>::new());
-    let shares = RwSignal::new(Vec::<ShareItem>::new());
     let err = RwSignal::new(String::new());
     let loading = RwSignal::new(true);
     let new_user = RwSignal::new(String::new());
     let new_pw = RwSignal::new(String::new());
     let new_admin = RwSignal::new(false);
-    let share_kind = RwSignal::new("album".to_string());
-    let share_id = RwSignal::new(String::new());
-    let share_ttl = RwSignal::new("0".to_string());
-    // 分享对象候选（按类型拉取：专辑 / 歌单 / 艺术家），代替手填目标 ID。
-    let share_opts = RwSignal::new(Vec::<(String, String)>::new());
-    let share_opts_err = RwSignal::new(String::new());
-    let share_opts_busy = RwSignal::new(false);
-
-    Effect::new(move |_| {
-        let _ = s.reload.get();
-        let kind = share_kind.get();
-        share_opts_busy.set(true);
-        share_opts_err.set(String::new());
-        spawn_local(async move {
-            let res: Result<Vec<(String, String)>, String> = match kind.as_str() {
-                "album" => api::albums("?limit=500").await.map(|l| {
-                    l.items
-                        .into_iter()
-                        .map(|a| {
-                            let label = if a.artist.trim().is_empty() {
-                                a.name.clone()
-                            } else {
-                                format!("{} — {}", a.name, a.artist)
-                            };
-                            (a.id, label)
-                        })
-                        .collect()
-                }),
-                "playlist" => api::playlists().await.map(|l| {
-                    l.items
-                        .into_iter()
-                        .map(|p| {
-                            let label = format!("{}（{} 首）", p.name, p.count());
-                            (p.id, label)
-                        })
-                        .collect()
-                }),
-                _ => api::artists().await.map(|l| {
-                    l.items.into_iter().map(|a| (a.id, a.name)).collect()
-                }),
-            };
-            match res {
-                Ok(opts) => share_opts.set(opts),
-                Err(e) => {
-                    share_opts.set(Vec::new());
-                    share_opts_err.set(e);
-                }
-            }
-            share_opts_busy.set(false);
-        });
-    });
+    let new_perms = RwSignal::new(Vec::<String>::new());
+    let create_open = RwSignal::new(false);
+    let perm_user = RwSignal::new(Option::<String>::None);
+    let perm_sel = RwSignal::new(Vec::<String>::new());
 
     let reload = move || {
-        // 用户列表与分享列表互不依赖，并发请求。
-        let bar = crate::logic::par::Barrier::new(2, move || loading.set(false));
-        let b = bar.clone();
         spawn_local(async move {
             match api::users().await {
                 Ok(v) => users.set(v.items),
                 Err(e) => err.set(e),
             }
-            b.finish();
-        });
-        let b = bar.clone();
-        spawn_local(async move {
-            match api::shares().await {
-                Ok(v) => shares.set(v.items),
-                Err(e) => err.set(e),
-            }
-            b.finish();
+            loading.set(false);
         });
     };
 
@@ -105,6 +57,15 @@ pub fn Users() -> impl IntoView {
                 let name = u.name.clone();
                 let name_sv = StoredValue::new(u.name.clone());
                 let is_admin = u.admin;
+                let perms_txt = u
+                    .perms
+                    .iter()
+                    .filter_map(|p| PERM_OPTIONS.iter().find(|(k, _)| *k == p).map(|(_, l)| *l))
+                    .collect::<Vec<_>>()
+                    .join("、");
+                let perms_show = perms_txt.clone();
+                let perms_text = perms_txt.clone();
+                let perms_sv = StoredValue::new(u.perms.clone());
                 let me = s.user.get().unwrap_or_default();
                 let self_row = name == me;
                 view! {
@@ -113,8 +74,23 @@ pub fn Users() -> impl IntoView {
                         <Show when=move || is_admin fallback=|| view! { <span class="tag">"普通"</span> }>
                             <span class="tag ok">"管理员"</span>
                         </Show>
+                        <Show when=move || !perms_show.is_empty() fallback=|| ()>
+                            <span class="tag wb-user-perms-tag">{perms_text.clone()}</span>
+                        </Show>
                         <span class="dim">{crate::util::fmt_stamp(u.created_at)}</span>
                         <div class="ty-actions">
+                            <button
+                                class="icon-btn"
+                                title="设置权限"
+                                on:click=move |_| {
+                                    let n = name_sv.get_value();
+                                    let cur = perms_sv.get_value();
+                                    perm_sel.set(cur);
+                                    perm_user.set(Some(n));
+                                }
+                            >
+                                <Icon name="i-lock" />
+                            </button>
                             <button
                                 class="icon-btn"
                                 title="重置密码"
@@ -193,84 +169,16 @@ pub fn Users() -> impl IntoView {
             .collect_view()
     };
 
-    let share_rows = move || {
-        shares
-            .get()
-            .into_iter()
-            .map(|it| {
-                let token = it.token.clone();
-                // 服务端只回 token/trackIds/playlistId/title/createdAt/expiresAt，
-                // 其余展示字段在这里推出来（见 api.rs ShareItem 注释）。
-                let is_pl = !it.playlist_id.is_empty();
-                let kind = if !it.kind.is_empty() {
-                    it.kind.clone()
-                } else if is_pl {
-                    "歌单".to_string()
-                } else {
-                    "歌曲".to_string()
-                };
-                let subtitle = if !it.subtitle.is_empty() {
-                    it.subtitle.clone()
-                } else if is_pl {
-                    format!("{} 首", it.track_ids.len())
-                } else if it.track_ids.is_empty() {
-                    String::new()
-                } else {
-                    format!("{} 个歌曲 id", it.track_ids.len())
-                };
-                let title = if !it.title.is_empty() {
-                    it.title.clone()
-                } else if is_pl {
-                    "未命名分享".to_string()
-                } else {
-                    "未命名分享".to_string()
-                };
-                let url = if !it.url.is_empty() {
-                    it.url.clone()
-                } else {
-                    format!("{}/s/{}", crate::util::win().location().origin().unwrap_or_default(), it.token)
-                };
-                let exp = if it.expires_at <= 0 {
-                    "永久".to_string()
-                } else {
-                    crate::util::fmt_stamp(it.expires_at)
-                };
-                view! {
-                    <div class="ty-row">
-                        <span class="tag">{kind}</span>
-                        <span class="name">{title}</span>
-                        <span class="dim">{subtitle}</span>
-                        <span class="dim">{format!("{} 次", it.hits)}</span>
-                        <span class="dim">{exp}</span>
-                        <div class="ty-actions">
-                            <button
-                                class="icon-btn"
-                                title="复制链接"
-                                on:click=move |_| crate::util::copy_text(&url)
-                            >
-                                <Icon name="i-share" />
-                            </button>
-                            <button
-                                class="icon-btn"
-                                title="删除分享"
-                                on:click=move |_| {
-                                    let t = token.clone();
-                                    spawn_local(async move {
-                                        match api::share_delete(&t).await {
-                                            Ok(_) => crate::state::toast("已删除"),
-                                            Err(e) => crate::state::toast_err(&e),
-                                        }
-                                    });
-                                    s.reload.update(|n| *n += 1);
-                                }
-                            >
-                                <Icon name="i-trash" />
-                            </button>
-                        </div>
-                    </div>
+    let toggle_perm = move |sel: RwSignal<Vec<String>>, key: &'static str, on: bool| {
+        sel.update(|v| {
+            if on {
+                if !v.iter().any(|x| x == key) {
+                    v.push(key.to_string());
                 }
-            })
-            .collect_view()
+            } else {
+                v.retain(|x| x != key);
+            }
+        });
     };
 
     view! {
@@ -283,160 +191,178 @@ pub fn Users() -> impl IntoView {
             <section class="ty-card">
                 <h2>"用户"</h2>
                 <div class="ty-list">{user_rows}</div>
-                <div class="ty-sec-head">
-                    <h2>"新建用户"</h2>
-                </div>
-                <div class="ty-field">
-                    <label for="st-users-1">"用户名"</label>
-                    <input id="st-users-1"
-                        type="text"
-                        prop:value=move || new_user.get()
-                        on:input=move |ev| new_user.set(event_target_value(&ev))
-                    />
-                </div>
-                <div class="ty-field">
-                    <label for="st-users-2">"初始密码"</label>
-                    <input id="st-users-2"
-                        type="password"
-                        prop:value=move || new_pw.get()
-                        on:input=move |ev| new_pw.set(event_target_value(&ev))
-                    />
-                </div>
-                <div class="ty-field">
-                    <label for="st-users-3">"设为管理员"</label>
-                    <input id="st-users-3"
-                        type="checkbox"
-                        prop:checked=move || new_admin.get()
-                        on:change=move |ev| new_admin.set(event_target_checked(&ev))
-                    />
-                </div>
                 <div class="ty-actions">
                     <button
                         class="ty-btn"
                         on:click=move |_| {
-                            let n = new_user.get();
-                            let p = new_pw.get();
-                            let a = new_admin.get();
-                            if n.trim().is_empty() || p.len() < 4 {
-                                crate::state::toast_err("用户名不能为空，密码至少 4 位");
-                                return;
-                            }
-                            spawn_local(async move {
-                                match api::create_user(n.trim(), &p, a).await {
-                                    Ok(_) => {
-                                        crate::state::toast("用户已创建");
-                                        new_user.set(String::new());
-                                        new_pw.set(String::new());
-                                    }
-                                    Err(e) => crate::state::toast_err(&e),
-                                }
-                            });
-                            s.reload.update(|n| *n += 1);
+                            new_user.set(String::new());
+                            new_pw.set(String::new());
+                            new_admin.set(false);
+                            new_perms.set(Vec::new());
+                            create_open.set(true);
                         }
                     >
                         <Icon name="i-plus" />
-                        "创建"
+                        "新增用户"
                     </button>
                 </div>
             </section>
 
-            <section class="ty-card">
-                <h2>"分享链接"</h2>
-                <div class="ty-field">
-                    <label for="st-users-4">"类型"</label>
-                    <select id="st-users-4"
-                        class="ty-select"
-                        prop:value=move || share_kind.get()
-                        on:change=move |ev| {
-                            share_kind.set(event_target_value(&ev));
-                            share_id.set(String::new());
-                        }
+            // 新增用户弹窗
+            <Show when=move || create_open.get() fallback=|| ()>
+                <div class="wb-user-mask" on:click=move |_| create_open.set(false)>
+                    <div
+                        class="wb-user-modal"
+                        role="dialog"
+                        aria-modal="true"
+                        aria-label="新增用户"
+                        on:click=move |ev| ev.stop_propagation()
                     >
-                        <option value="album">"专辑"</option>
-                        <option value="playlist">"歌单"</option>
-                        <option value="artist">"歌手"</option>
-                    </select>
-                </div>
-                <div class="ty-field">
-                    <label for="st-users-5">"分享对象"</label>
-                    <select
-                        id="st-users-5"
-                        class="ty-select"
-                        disabled=move || share_opts_busy.get()
-                        on:change=move |ev| share_id.set(event_target_value(&ev))
-                    >
-                        <option value="" selected=move || share_id.get().is_empty()>
-                            {move || if share_opts_busy.get() {
-                                "正在读取列表…"
-                            } else if share_opts.get().is_empty() {
-                                "（没有可选对象）"
-                            } else {
-                                "请选择…"
-                            }}
-                        </option>
-                        {move || {
-                            let cur = share_id.get();
-                            share_opts
-                                .get()
-                                .into_iter()
-                                .map(|(v, l)| {
-                                    let sel = cur == v;
+                        <div class="wb-user-modal-head">
+                            <h3>"新增用户"</h3>
+                            <button class="icon-btn" title="关闭" on:click=move |_| create_open.set(false)>
+                                <Icon name="i-close" />
+                            </button>
+                        </div>
+                        <div class="ty-field">
+                            <label for="st-users-1">"用户名"</label>
+                            <input id="st-users-1"
+                                type="text"
+                                prop:value=move || new_user.get()
+                                on:input=move |ev| new_user.set(event_target_value(&ev))
+                            />
+                        </div>
+                        <div class="ty-field">
+                            <label for="st-users-2">"初始密码"</label>
+                            <input id="st-users-2"
+                                type="password"
+                                prop:value=move || new_pw.get()
+                                on:input=move |ev| new_pw.set(event_target_value(&ev))
+                            />
+                        </div>
+                        <div class="ty-field">
+                            <label for="st-users-3">"设为管理员（拥有全部权限）"</label>
+                            <input id="st-users-3"
+                                type="checkbox"
+                                prop:checked=move || new_admin.get()
+                                on:change=move |ev| new_admin.set(event_target_checked(&ev))
+                            />
+                        </div>
+                        <div class="wb-user-perm-title">"可管理的设置分组"</div>
+                        <div class="wb-user-perm-grid">
+                            {PERM_OPTIONS
+                                .iter()
+                                .map(|(key, label)| {
+                                    let key = *key;
+                                    let checked = move || new_perms.get().iter().any(|x| x == key);
                                     view! {
-                                        <option value=v.clone() selected=sel>
-                                            {l}
-                                        </option>
+                                        <label class="wb-user-perm-item">
+                                            <input
+                                                type="checkbox"
+                                                prop:checked=checked
+                                                on:change=move |ev| toggle_perm(new_perms, key, event_target_checked(&ev))
+                                            />
+                                            <span>{*label}</span>
+                                        </label>
                                     }
                                 })
-                                .collect_view()
-                        }}
-                    </select>
-                    <Show when=move || !share_opts_err.get().is_empty() fallback=|| ()>
-                        <p class="dim small">{move || format!("读取可选对象失败：{}", share_opts_err.get())}</p>
-                    </Show>
-                </div>
-                <div class="ty-field">
-                    <label for="st-users-6">"有效期（小时，0 = 永久）"</label>
-                    <input id="st-users-6"
-                        type="number"
-                        min="0"
-                        prop:value=move || share_ttl.get()
-                        on:input=move |ev| share_ttl.set(event_target_value(&ev))
-                    />
-                </div>
-                <div class="ty-actions">
-                    <button
-                        class="ty-btn"
-                        on:click=move |_| {
-                            let kind = share_kind.get();
-                            let id = share_id.get();
-                            let ttl: i64 = share_ttl.get().parse().unwrap_or(0);
-                            if id.trim().is_empty() {
-                                crate::state::toast_err("请选择要分享的对象");
-                                return;
-                            }
-                            spawn_local(async move {
-                                match api::share_create(&kind, id.trim(), ttl).await {
-                                    Ok(it) => {
-                                        crate::util::copy_text(&it.url);
-                                        crate::state::toast("已创建并复制链接");
+                                .collect_view()}
+                        </div>
+                        <div class="ty-actions">
+                            <button class="ty-btn" on:click=move |_| create_open.set(false)>
+                                "取消"
+                            </button>
+                            <button
+                                class="ty-btn"
+                                on:click=move |_| {
+                                    let n = new_user.get();
+                                    let p = new_pw.get();
+                                    let a = new_admin.get();
+                                    let perms = new_perms.get();
+                                    if n.trim().is_empty() || p.len() < 4 {
+                                        crate::state::toast_err("用户名不能为空，密码至少 4 位");
+                                        return;
                                     }
-                                    Err(e) => crate::state::toast_err(&e),
+                                    create_open.set(false);
+                                    spawn_local(async move {
+                                        match api::create_user(n.trim(), &p, a, &perms).await {
+                                            Ok(_) => crate::state::toast("用户已创建"),
+                                            Err(e) => crate::state::toast_err(&e),
+                                        }
+                                    });
+                                    s.reload.update(|n| *n += 1);
                                 }
-                            });
-                            s.reload.update(|n| *n += 1);
-                        }
-                    >
-                        <Icon name="i-share" />
-                        "创建分享"
-                    </button>
+                            >
+                                "创建"
+                            </button>
+                        </div>
+                    </div>
                 </div>
-                <Show
-                    when=move || !shares.get().is_empty()
-                    fallback=|| view! { <Empty text="还没有分享链接" /> }
-                >
-                    <div class="ty-list">{share_rows}</div>
-                </Show>
-            </section>
+            </Show>
+
+            // 设置权限弹窗
+            <Show when=move || perm_user.get().is_some() fallback=|| ()>
+                <div class="wb-user-mask" on:click=move |_| perm_user.set(None)>
+                    <div
+                        class="wb-user-modal"
+                        role="dialog"
+                        aria-modal="true"
+                        aria-label="设置权限"
+                        on:click=move |ev| ev.stop_propagation()
+                    >
+                        <div class="wb-user-modal-head">
+                            <h3>{move || format!("设置权限 · {}", perm_user.get().unwrap_or_default())}</h3>
+                            <button class="icon-btn" title="关闭" on:click=move |_| perm_user.set(None)>
+                                <Icon name="i-close" />
+                            </button>
+                        </div>
+                        <div class="wb-user-perm-title">"可管理的设置分组"</div>
+                        <div class="wb-user-perm-grid">
+                            {PERM_OPTIONS
+                                .iter()
+                                .map(|(key, label)| {
+                                    let key = *key;
+                                    let checked = move || perm_sel.get().iter().any(|x| x == key);
+                                    view! {
+                                        <label class="wb-user-perm-item">
+                                            <input
+                                                type="checkbox"
+                                                prop:checked=checked
+                                                on:change=move |ev| toggle_perm(perm_sel, key, event_target_checked(&ev))
+                                            />
+                                            <span>{*label}</span>
+                                        </label>
+                                    }
+                                })
+                                .collect_view()}
+                        </div>
+                        <div class="ty-actions">
+                            <button class="ty-btn" on:click=move |_| perm_user.set(None)>
+                                "取消"
+                            </button>
+                            <button
+                                class="ty-btn"
+                                on:click=move |_| {
+                                    let Some(n) = perm_user.get() else {
+                                        return;
+                                    };
+                                    let perms = perm_sel.get();
+                                    perm_user.set(None);
+                                    spawn_local(async move {
+                                        match api::set_user_perms(&n, &perms).await {
+                                            Ok(_) => crate::state::toast("权限已更新"),
+                                            Err(e) => crate::state::toast_err(&e),
+                                        }
+                                    });
+                                    s.reload.update(|n| *n += 1);
+                                }
+                            >
+                                "保存"
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </Show>
         </div>
     }
 }

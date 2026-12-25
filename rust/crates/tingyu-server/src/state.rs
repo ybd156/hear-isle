@@ -597,6 +597,7 @@ impl AppState {
             enc,
             weak_password: weak,
             admin: true,
+            perms: Vec::new(),
             created_at: existing.map(|e| e.created_at).unwrap_or(crate::util::now_unix()),
         };
         self.db.put_user(u);
@@ -630,6 +631,7 @@ impl AppState {
         let user = self.token_user(&token).ok_or_else(|| auth::unauthorized())?;
         Ok(Ctx {
             admin: user.admin,
+            perms: user.perms.clone(),
             user: user.name,
             token,
         })
@@ -1080,6 +1082,7 @@ mod tests {
             weak_password: false,
             admin: true,
             created_at: 1,
+            perms: Vec::new(),
         });
         db.save();
         drop(db);

@@ -240,6 +240,7 @@ mod live {
             weak_password: false,
             admin: true,
             created_at: crate::util::now_unix(),
+            perms: Vec::new(),
         });
         db.save();
     }
