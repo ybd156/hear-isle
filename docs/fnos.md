@@ -12,7 +12,7 @@
 >
 > 两套接口共用同一套领域模型与存储，FNOS 层只做协议适配，不含独立业务逻辑。
 >
-> 规格来源：`kuilei0926/FeiNiuMusic` 客户端源码（Dart），已落盘 `D:\Documents\飞牛音乐\docs/reference/fnos-app\`。
+> 规格来源：飞牛音乐客户端（kuilei0926/FeiNiuMusic）的公开可观测行为。本仓库只对接 API，不包含其客户端源码；
 > 该客户端是「飞牛音乐 App」的第三方实现，其调用的就是 NAS 原生音乐服务的真实协议。
 
 ---
@@ -465,7 +465,6 @@ crates/tingyu-server
 
 # FNOS 音乐 API 兼容层 —— 验收记录（t8）
 
-> 历史档案：本文的 Go 行号引用指向已移除的 Go 实现，原文见 3bfb1a0（归档复算命令见 docs/README.md）。
 > Rust 实现见 `rust/crates/tingyu-server/src/compat/fnos/`，越权对照见 `docs/security.md`。
 
 - 模块：`rust/crates/tingyu-server/src/compat/fnos/`（11 个文件 / 2,711 行）
@@ -582,7 +581,7 @@ crates/tingyu-server
 
 飞牛 App 登录后立刻读这一批；缺任何一条，客户端会落到兜底页并判「音乐应用版本过低」。
 实现集中在 `rust/crates/tingyu-server/src/compat/fnos/sys.rs`，路由挂在
-`compat/fnos/mod.rs`；形状以 Go `tingyu/compat.go` 为权威，下列行号为 Go 侧出处。
+`compat/fnos/mod.rs`；形状以本文档为准。
 
 | 方法 | 路径 | 鉴权 | Go 出处 | 返回要点 |
 |---|---|---|---|---|
@@ -645,7 +644,7 @@ curl.exe -s -H 'Cookie: music-token=<userToken>' "http://127.0.0.1:52995/music/a
 飞牛 App 在「点开详情页 → 播放 → 管理曲库/任务」这条路上要打的端点。
 实现落在 `compat/fnos/` 下按域拆分的模块：`track.rs`（播放与删除）、`catalog.rs`（详情与搜索）、
 `collection.rs`（歌单详情）、`folder.rs`（共享库/目录）、`task.rs`（任务）、`hls.rs`（HLS 分片）、
-`sys.rs`（授权目录），路由统一挂在 `compat/fnos/mod.rs`。行号为 Go `tingyu/compat.go` 出处。
+`sys.rs`（授权目录），路由统一挂在 `compat/fnos/mod.rs`。
 
 | 方法 | 路径 | 鉴权（`compat.go` 权威分类） | Go 行号 | Rust 门禁实现 | 返回要点 |
 |---|---|---|---|---|
@@ -677,7 +676,7 @@ curl.exe -s -H 'Cookie: music-token=<userToken>' "http://127.0.0.1:52995/music/a
 | GET | `/music/api/v1/app-center/authed-dir/list` | 需 token | `156` / 体 `2870` | `require()`（`sys.rs`） | `{list}`：`{path,storageType:0,permission:"1",uname,comment}` |
 | GET | `/music/api/v1/app-center/authed-dir/sub/list` | 需 token | `157` / 体 `2902` | `require()`（`sys.rs`） | `{list:[{path,name}]}`，只列直接子目录、跳过 `.` 开头、越出授权根 403 |
 
-> **分类口径**（t36 按 `tingyu/compat.go` 逐行核对，覆盖本节全部 27 条）：
+> **分类口径**（覆盖本节全部 27 条）：
 > - **ADMIN 共 10 条**（`compatAdmin`）：`track/delete`、`shared-library/{create,edit,delete,scan,scan-all}`、`task/retry`、`search/index/rebuild`、`folder-view/{delete,recover}`。其中 `folder-view/delete`（Go `170`）不在上表（它属目录管理段），Rust 侧路由在 `compat/fnos/mod.rs:337`，门禁同为 `require_admin()`。
 > - **其余只需 token**（`compatAuth`）：上表 token 行 + `task/cancel`（Go `153`，与 ack 同级、走 `compatTaskAck`）——**普通账号可以取消自己的任务**，不要按 admin 判。
 > - `track/transcode` 与 `track/hls` 四条（Go `160–163`）**全是 `compatAuth`**，不是 admin；HLS 清单/分片共用 `hls.rs:276` 的 `require()`。

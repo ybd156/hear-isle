@@ -1,12 +1,11 @@
 # syntax=docker/dockerfile:1
-# 听屿主镜像（Rust 版）。替换原 deploy-tingyu/Dockerfile（Go 交叉编译产物的装载器）。
+# 听屿主镜像（Rust 版）。
 #
-# 与 Go 版的差异（部署前必读）：
-#   1) **入口二进制仍是 `tingyu`**，参数/环境变量名与 Go 版一致（`-data` / `-addr` /
+# 部署前必读：
+#   1) **入口二进制是 `tingyu`**，参数/环境变量名（`-data` / `-addr` /
 #      `-music` / `-port` / `-user` / `-pass` / `-log` / `-base-path` / `-web`），
 #      见 rust/crates/tingyu-server/src/config.rs:1-6 与 :196-247。
-#   2) **曲库目录用 `SY_MUSIC_DIR`，不是 `SY_LIBRARY`**。Go 版读 SY_LIBRARY，
-#      Rust 版 config.rs:162 只认 SY_MUSIC_DIR（这里两个都设，方便老的 compose 直接复用）。
+#   2) **曲库目录用 `SY_MUSIC_DIR`**，config.rs:162 只认它（这里也兼容旧名 SY_LIBRARY）。
 #   3) **不再 COPY lxhost/**：洛雪宿主脚本已编译进二进制（tingyu-core/src/online/lx/
 #      host_script.rs:35 的 include_str!），启动时按需释放到 `<data>/lxhost/host.mjs`。
 #   4) ffmpeg 仍不随镜像分发（GPL）。程序查找顺序：`SY_FFMPEG` → PATH → /usr/bin、
@@ -25,7 +24,7 @@
 #      而是在 cargo 之前加了一道守卫：dist 三件套缺任何一件就 fail。
 #
 # 两种构建方式：
-#   A) 已有 linux/amd64 二进制（CI 走这条，秒级，与 Go 版命令行一致）：
+#   A) 已有 linux/amd64 二进制（CI 走这条，秒级）：
 #        cargo build --release -p tingyu-server --locked --features lx-rquickjs
 #        cp rust/target/release/tingyu docker/tingyu-linux-amd64
 #        docker buildx build --platform linux/amd64 --target runtime -t tingyu:local docker

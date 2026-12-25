@@ -396,9 +396,7 @@ sec 第二轮发现：`<data>/.lock` 若被预置成指向别的文件的**硬�
 
 # 附录：鉴权对照表（authz-parity）
 
-# Go ↔ Rust 鉴权语义逐条对齐（t62）
-
-> 历史档案：本文的 Go 行号引用指向已移除的 Go 实现，原文见 3bfb1a0（归档复算命令见 docs/README.md）。
+# 鉴权语义逐条对齐
 
 > 范围：`tingyu/compat.go`（FNOS 兼容层 74 条路由）+ `tingyu/api.go`（本体 `/api/*`）+ `tingyu/subsonic.go`（Subsonic）。
 > 对照对象：`rust/crates/tingyu-server/src/compat/fnos/*`、`api/mod.rs`、`compat/subsonic/auth.rs`。

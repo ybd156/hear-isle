@@ -5,8 +5,7 @@ name: image
 #   2) 打成一个 tar.gz 作为 artifact（NAS 不能连 ghcr 时，下载后 docker load 也能用）
 # 本机是 Windows、没有 Linux 容器运行时；NAS 上又不想跑构建，所以构建放在这里。
 #
-# 2026-12 改造（t72）：构建对象从 Go（tingyu/ + deploy-tingyu/）换成 Rust（rust/ + docker/）。
-# 删掉 tingyu/ 与 deploy-tingyu/ 之后，本 workflow 仍可独立跑通——这正是 t71 §5 待办 1。
+# 构建对象：Rust（rust/ + docker/）。
 #
 # ⚠ 验证状态：这份配置只在 Windows 本机做语法/顺序复核，**没有在 CI runner 上实跑过**
 #   （本机 docker daemon 未启动，也没有 GitHub Actions 运行权限）。等价的本地验证：
@@ -165,7 +164,7 @@ jobs:
           }
           echo "内嵌前端 OK：$(wc -c < /tmp/webcheck/index.html) 字节 index.html，引用 $(grep -oE 'tingyu-web(-[0-9a-f]+)?\.js' /tmp/webcheck/index.html | head -n1)"
 
-      # 产物改名 + 放进镜像构建上下文：与 Go 版命令行完全一致（docker/tingyu-linux-amd64）。
+      # 产物改名 + 放进镜像构建上下文（docker/tingyu-linux-amd64）。
       - name: stage binary
         run: |
           set -euo pipefail

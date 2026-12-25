@@ -1,7 +1,5 @@
 # 听屿 Rust 版端到端验收报告（原生 API / Subsonic / FNOS / 在线链路）
 
-> 历史档案：本文的 Go 行号引用指向已移除的 Go 实现，原文见 3bfb1a0（归档复算命令见 docs/README.md）。
-
 > **最新（t163：数值型设置键的边界/越界往返，debug `tingyu.exe` 35,270,656 B / mtime 2026-12-16 11:57:20，`BUILD_TARGET_DIR=D:\AItool\rust\target`、`-SkipBuild`）**：
 > `TOTAL=182 PASS=177 FAIL=0 SKIP=5 RETRIED=0 FLAKY_FAIL=0`（59.9s）→ **`RESULT: PASS`**。新增 `settings` 组 **15 行**（§3.15）：5 个数值键 ×「合法边界值往返（min 与 max 各写一次、都要 200 且 `GET /api/settings` 回读一致）」+「两个越界值各 400 且 message **逐字**带中文原因」。`GIT_DIRTY_COUNT=8`。
 >
@@ -10,7 +8,7 @@
 >
 > **前一轮（2026-12-15 15:29 出货件：`target\release\tingyu.exe` 9,766,912 B / mtime 2026-12-15 15:46:45 / sha256[:16] `3E499EBD6BC97DD8`，`BUILD_TARGET_DIR=D:\AItool\rust\target`、`-SkipBuild`）**：
 > `TOTAL=149 PASS=143 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（67.8s）→ **`RESULT: PASS`**；`web-meta` 组 `[PASS] 内嵌 dist == 磁盘 dist`（`index 14,499 / 34FCA1C177530844`、`js 54,799 / CE6BD94159BC2E7B`、`wasm 2,488,915 / 1BF1CAB65EA55227`，`trunk build --release` 15:43:12）；`PURITY|files=55|handlers=207|hits=0`；`cargo test -p tingyu-server` **336 passed / 0 failed / 4 ignored**；`cargo build --release -p tingyu-server` **0 warning**。
-> 这一版包含白天追加的 t120–t144（鉴权外壳、占位图、歌词双行与偏移、搜索历史、移动端、睡眠定时、首页三段、下载中心全局控件、曲库导出/导入、设置页重排与内联错误、Blob 预取、`/api/tracks` 序列化 19.36→6.90ms 且响应体逐字节不变）。逐项见 `docs/ui-acceptance-2026-12-15.md` §十。
+> 这一版包含白天追加的 t120–t144（鉴权外壳、占位图、歌词双行与偏移、搜索历史、移动端、睡眠定时、首页三段、下载中心全局控件、曲库导出/导入、设置页重排与内联错误、Blob 预取、`/api/tracks` 序列化 19.36→6.90ms 且响应体逐字节不变）。逐项见 `docs/audit/ui-acceptance-2026-12-15.md` §十。
 >
 > **前一轮（t136：LX 码率判据进默认断言，`tingyu.exe` 136,156,672 B / mtime 2026-12-15 11:19:05，`BUILD_TARGET_DIR=D:\AItool\rust\target`、`-SkipBuild`）**：
 > `TOTAL=149 PASS=143 FAIL=0 SKIP=6 RETRIED=0 FLAKY_FAIL=0`（80.2s）→ **`RESULT: PASS`**；`web-meta` 组 `[PASS]`（wasm `df7cc31e49a3` / index `94314e0c8833` / js `0bf8897d2d37` 三行逐项相等）、`PURITY|files=52|handlers=178|hits=0`、`GIT_DIRTY_COUNT=15`。新增 `lx` 组 6 行（§3.13）：导入合成脚本→启用→宿主启动→`/api/lx/play` 越过查源→**命中码率判据**，实测 `message=取链失败：kbps-stub [kw] LX 直链码率 12kbps < 门槛 64kbps（整首 3600 秒，多半是试听片段；如需「能听就行」把 SY_PREVIEW_MIN_KBPS 设为 0）`——这是 t117 `preview_verdict` 第一次有**端点层**证据。同一改动的早一轮（`EXE_BYTES=131891200`、mtime 10:48:40、`RETRIED=1`）数字同为 `149/143/0/6`。
@@ -549,7 +547,6 @@ Invoke-WebRequest "http://127.0.0.1:$Port/api/online/cover?id=kugou:最佳损友
 - 结果受外网影响：搜索命中数（本次 2 条）、`chart`/`meta` 数据量与延迟、封面候选是否带图。外部源不可达时脚本会把 url/lyric/cover 记为 SKIP 并在明细里写明原因，不会误报 FAIL。
 - 历史波动点（已在脚本中修掉）：首版只试「搜索第一条」候选，遇到 `kugou` 单源失效就整体 SKIP；现改为逐源逐入口尝试（url 试 6 条、lyric 试 5 条、cover 试 10 条 × 3 入口）。
 - **t16 复验（2026-12-14 15:48:44，HEAD `3bfb1a0` 不变）**：仓库又落了一版构建（`tingyu.exe` 25,330,176 B @ 15:42:36，新增 t14 的 `rust/crates/tingyu-core/src/online/lx/host_script.rs` 与 `core/assets/`），用同一脚本全量重跑仍为 `TOTAL=47 PASS=45 FAIL=0 SKIP=2`（25.3s，port 53620）→ 断言矩阵对构建变化不敏感，baseline 稳定。
-- Go→Rust 逐项对齐矩阵见 [`docs/reference/go-era/rust-parity-matrix.md`](reference/go-era/rust-parity-matrix.md)（187 行功能点，t16 快照：ported 129 / partial 15 / missing 26 / rust-only 17；之后 t17/t18/t19/t23/t24 的收口增量见该文档 §15）；本报告的 **121 条**断言（t66 计数）是对其中 `ported` 项的运行时证据。
 - **t97 的三次运行不是三次一致（2026-12-15 03:11–03:32）**：
 - `142/136/0/6 PASS`（`-SkipBuild`，57.0s，exe 112,105,472 @03:31:17）；**改判据前**同构建是 `142/135/0/7`（第 3 行当时记 SKIP，captain 裁定后转 PASS，TOTAL 不变）；
   - **`82/72/6/4 FAIL`（64.8s）**——`74` 条断言压根没跑到：`subsonic` 4 条与 `fnos password-login` 全是 `http=0`，说明**被测进程中途没了**；同时段另一成员正在 `cargo build`（`EXE_MTIME` 在两次运行之间从 02:58 跳到 03:18、03:31），`BUILD_TARGET_DIR` 同为 `D:\AItool\rust\target`。判读：**并发构建/占锁导致的实例消失**，不是断言回归；处理办法是等构建停下重跑（§8 的锁只防"两个脚本同时跑"，防不住别人直接用 cargo 覆盖 exe）；
@@ -918,7 +915,7 @@ RESULT: FAIL  (TOTAL=61 RETRIED=0 FLAKY_FAIL=0 …)
 ### 10.7 FNOS admin 门禁缺失（P0，t37 实测发现，**已修：t36**）
 
 - 事实：Go 侧 6+ 条 admin 端点由 `compatAdmin` 包裹（`tingyu/compat.go`：`if !a.db.IsAdmin(name) { compatErr(w, 403, 403, "需要管理员权限") }`）；Rust 侧这些 handler 只做 `require()` 登录校验，没有 admin 判定（`compat/fnos/track.rs:673`、`task.rs:114`）。
-- 实测（`%TEMP%\t37_probe_d.py`）：用管理员建一个非 admin 用户 `bob` → FNOS 登录 `code=0` → `POST /music/api/v1/search/index/rebuild`、`POST /track/delete`、`POST /shared-library/scan`、`POST /task/ack` 全部 `code=0` 成功；同一批调用在 Go 版应返回 `code=403`。
+- 实测（`%TEMP%\t37_probe_d.py`）：用管理员建一个非 admin 用户 `bob` → FNOS 登录 `code=0` → `POST /music/api/v1/search/index/rebuild`、`POST /track/delete`、`POST /shared-library/scan`、`POST /task/ack` 全部 `code=0` 成功。
 - 含义：**越权**。任何能登录的普通用户都能删曲目、重建索引、扫描共享库。e2e 当前**不断言**这条（断言会红），等修好后补一条 `fnos admin 端点（非 admin）→ code=403`。
 - **已修（t36）**：`compat/fnos/mod.rs:361` 新增 `require_admin()`（`mod.rs:389` 是普通 `require()`），handler 第一行自行调用（`track.rs:591`、`task.rs:106/117`、`folder.rs:130/291/328/364/383/397/520`）。
 - 复验（t56 e2e 常驻断言，全部 PASS）：`POST /track/delete`、`/search/index/rebuild`、`/shared-library/scan` 普通账号 → `http=403 code=403 msg=需要管理员权限`；`POST /task/cancel` 普通账号 → `code=0`（与 ack 同级，不是 admin）；无 Cookie 5 条 → `code=401`。
@@ -1163,7 +1160,7 @@ handler 当场中断——**不发请求、不改 `aria-pressed`、不写日志*
 **两个独立成因，缺一不可**：
 
 1. **同步调用占死 worker**：`password::verify` 是纯 CPU 的 PBKDF2-SHA256（210_000 轮），改前直接在 async handler 里跑，一次登录霸占一个 tokio worker；并发登录打满 worker 后，同进程的 `/api/track/list` 只能排队（`max 4443.9ms` 就是这么来的）。
-2. **无优化构建下纯 Rust 实现极慢**：同一算法 Go 版有汇编级 sha256（~90ms），Rust 侧自实现 SHA-256 在 debug（无优化）下要 4s 量级。
+2. **无优化构建下纯 Rust 实现极慢**：Rust 侧自实现 SHA-256 在 debug（无优化）下要 4s 量级。
 
 **修法**（不降强度）：
 
@@ -1381,7 +1378,7 @@ WARN 服务端在跑测期间已退出：EXIT=0x…（…）—— 不是收尾�
 
 **运维规则**：不要在同一台机上并行跑多套 `run-e2e`/探针——单实例锁只防两份 `run-e2e`，防不住别的脚本按 PID 清理。看到 `EXIT=0xFFFFFFFF` 且无 `[exit]`，按 §11.1「外部带走」排查启动方式与并发，而不是先怀疑业务代码。
 
-**明令禁止（t99 入档）**：**e2e 运行期间不得执行 `tingyu/stop-tingyu.bat`，也不得执行任何 `taskkill /IM tingyu.exe`**。该脚本第 4 行是 `taskkill /IM tingyu.exe /F >nul 2>&1`——**按镜像名杀**，会把这台机上**所有** `tingyu.exe` 一起 `TerminateProcess`，包括 `run-e2e.ps1` 自己刚拉起的被测实例；被杀方无任何机会打 `[exit]`/`[panic]`，于是表现为「服务端零日志消失 + `EXIT=0xFFFFFFFF`」。这是目前**唯一已知**能造成「无痕消失」的同机操作，也是 §11.2 那次 `TOTAL=69` 最合理的解释（`run-e2e` 是唯一会同时存在第二个 `tingyu.exe` 实例的路径）。要停服务端只用 `run-e2e.ps1` 自己的收尾逻辑，或按 PID 精确杀（`Stop-Process -Id <pid>`）——**永远不要按名杀**。删 Go 树会顺带移除这个脚本（见 `docs/reference/go-era/go-tree-removal.md` B5）。
+**明令禁止（t99 入档）**：**e2e 运行期间不得执行 `tingyu/stop-tingyu.bat`，也不得执行任何 `taskkill /IM tingyu.exe`**。该脚本第 4 行是 `taskkill /IM tingyu.exe /F >nul 2>&1`——**按镜像名杀**，会把这台机上**所有** `tingyu.exe` 一起 `TerminateProcess`，包括 `run-e2e.ps1` 自己刚拉起的被测实例；被杀方无任何机会打 `[exit]`/`[panic]`，于是表现为「服务端零日志消失 + `EXIT=0xFFFFFFFF`」。这是目前**唯一已知**能造成「无痕消失」的同机操作，也是 §11.2 那次 `TOTAL=69` 最合理的解释（`run-e2e` 是唯一会同时存在第二个 `tingyu.exe` 实例的路径）。要停服务端只用 `run-e2e.ps1` 自己的收尾逻辑，或按 PID 精确杀（`Stop-Process -Id <pid>`）——**永远不要按名杀**。
 
 ---
 

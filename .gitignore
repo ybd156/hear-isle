@@ -2,16 +2,8 @@
 # 判断标准：能被「重新生成/重新下载/重新扫描」出来的，都不进来。
 
 # ---- 构建产物 ----
-tingyu/tingyu.exe
-tingyu/tingyu.exe~
 **/*.exe~
-tingyu/tingyu-console.exe
-tingyu/*.old.exe
-tingyu/*.probe.exe
-tingyu/start-error.log
 dist/
-deploy-tingyu/tingyu-linux-amd64
-deploy-tingyu/tingyu-linux-arm64
 
 # ---- Rust 主镜像（docker/Dockerfile）----
 # 二进制是 CI / 本机 cargo build 现场生成的（docker/Dockerfile 的 COPY 来源），不进库
@@ -21,8 +13,6 @@ docker/tingyu-linux-amd64.sha256
 docker/.env
 
 # ---- 运行时数据（183MB，含口令密文与密钥，绝不能进库）----
-tingyu/data-real/
-tingyu/data/
 **/library.json
 **/library.json.bak
 **/library.json.broken-*
@@ -35,21 +25,13 @@ tingyu/data/
 media-test/
 
 # ---- 依赖树 ----
-online/.venv/
-online-music/
-online/_probe*.py
 **/__pycache__/
 **/*.pyc
-tingyu/.gocache/
-.gocache/
 
 # ---- 工具链与临时探针（约定：临时脚本放 .tmp/）----
 .tmp/
 
 # ---- 验收脚本产物 ----
-tingyu/tools/acceptance/shots/
-tingyu/tools/acceptance/out/
-tingyu/tools/**/node_modules/
 
 # ---- 与听屿无关的历史档案（属另一个产品 fnAudio 与 NAS 运维记录，留在磁盘备查但不进库）----
 docs/legacy/
@@ -77,7 +59,6 @@ rust/**/target/
 _ui_check/
 .agents/
 _t.log
-online/musicdl_outputs/
 
 # ---- Rust 工具链缓存（若有人把 CARGO_HOME 指进工作区）----
 .rustup/
@@ -86,9 +67,6 @@ online/musicdl_outputs/
 # 运行期数据（曲库索引/下载/日志），不属于源码
 /data/
 
-
-# 已删除历史的归档快照（Go 树等），不入库
-archive/
 
 # 验收/调试临时目录（含凭据与 token，绝不入库）
 .tmp-*/

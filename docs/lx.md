@@ -3,7 +3,7 @@
 > **这份文档管什么**：LX（洛雪）源脚本与宿主之间的契约——脚本里能用的 `lx.*`、宿主的 CLI 与
 > `--serve` HTTP 接口、数据形状、两套后端（node / 进程内嵌）的差异，以及 Rust 宿主侧的调度约束。
 >
-> **来源与维护**：由 Go 时代的 `tingyu/lxhost/README.md`（12,330 B，2026-12-14 归档）迁移并**校订到 Rust 现状**。
+> **来源与维护**：按当前 Rust 实现维护。
 > **以 `rust/crates/tingyu-core/src/online/lx/` 的实现为唯一真源**；本文与代码不符时改本文，不要改代码去迁就文档。
 > 文中 `host_api.rs:475` 这类行号都指 Rust 侧文件（`rust/crates/tingyu-core/src/online/lx/*.rs`）。
 
@@ -25,13 +25,11 @@
 
 ## 1. 文件与入口
 
-同一份 `host.mjs`（39,464 B）在仓库里曾有**三份逐字节相同**的副本，SHA256 前缀 `5F14E3815BCFD15F`：
+`host.mjs` 只有一份活文件：
 
 | 路径 | 角色 | 现状 |
 |---|---|---|
-| `rust/crates/tingyu-core/assets/lxhost/host.mjs` | **编译期内嵌**（`host_script.rs:35` 的 `include_str!`），运行期真正执行的就是这份 | 活文件，唯一需要维护的一份 |
-| `tingyu/lxhost/host.mjs` | Go 时代副本 | 随 Go 树归档，不再更新 |
-| `deploy-tingyu/lxhost/host.mjs` | Go 时代镜像构建上下文里的副本（已随 Go 树归档，仅存档） | 同上 |
+| `rust/crates/tingyu-core/assets/lxhost/host.mjs` | **编译期内嵌**（`host_script.rs:35` 的 `include_str!`），运行期真正执行的就是这份 | 唯一需要维护的一份 |
 
 **运行期怎么找到它**（`host_script.rs:104` `resolve_host_script`，四级顺序）：
 
@@ -54,7 +52,7 @@ CWD 里根本没有这个目录，node 后端必然 `spawn` 失败。现在第 2
 
 | 后端 | 要求 | 拿不到时的表现 |
 |---|---|---|
-| `node` | Node **20+**（Go 时代实测 v24.21.0；Rust 侧**不校验版本号**，只校验能跑） | 启动时逐个探测 `TINGYU_NODE` → PATH 的 `node` → `nodejs`，各跑一次 `--version` 挑能用的；全失败则取链报 `没有可用的 LX 后端（node 未启动）`（`host.rs:78`） |
+| `node` | Node **20+**（Rust 侧**不校验版本号**，只校验能跑） | 启动时逐个探测 `TINGYU_NODE` → PATH 的 `node` → `nodejs`，各跑一次 `--version` 挑能用的；全失败则取链报 `没有可用的 LX 后端（node 未启动）`（`host.rs:78`） |
 | `embedded` | 编译时开了 cargo feature `lx-rquickjs` | `check_backend_available` 直接报「缺少 `lx-rquickjs` feature……请设 `TINGYU_LX_BACKEND=node`」，**不静默降级**（`mod.rs:204`） |
 
 `auto` 是默认值：先试内嵌，装载失败或脚本用到内嵌不支持的能力才降级到 node（§3）。
@@ -218,7 +216,7 @@ node host.mjs <script? 可省> --serve --port <port> --host 127.0.0.1
 | `lx.utils.crypto.aesDecrypt` | 有 | 有 | 同上，解密后校验 PKCS7 填充 |
 | `lx.utils.crypto.rsaEncrypt` | 有（只支持 PKCS#1 v1.5） | 有（PKCS#1 v1.5） | 支持 SPKI / PKCS#1 公钥 PEM；不支持 OAEP |
 | `lx.utils.zlib.inflate` / `deflate` | 有（返回 Promise，另有 `*Sync`） | 有（Promise + `*Sync`） | 支持 inflate/deflate/gzip/gunzip，含 `inflateRawSync`/`deflateRawSync` |
-| `lx.utils.str2b64` | — | 有（内嵌额外提供） | Go 时代补的便捷方法，保持兼容 |
+| `lx.utils.str2b64` | — | 有（内嵌额外提供） | 内嵌额外提供的便捷方法，保持兼容 |
 
 **"不支持"怎么表达**：约定是引擎侧抛带 `engine-unsupported:` 前缀的错（或含 `unsupported feature` /
 `not implemented` / `该特性不支持` / `不支持的特性`），`LxEngine` 的 `is_unsupported`（`host.rs:107-119`）
@@ -245,10 +243,9 @@ node host.mjs <script? 可省> --serve --port <port> --host 127.0.0.1
 两者都不给脚本网络以外的能力：`lx.request` 是唯一的出网通道，走宿主自己的 HTTP 客户端/代理配置。
 内嵌后端的 `lx.request` 由 Rust 侧实现（原生 `__tingyu_native.request`，`host_api.rs:9`），复用同一套 UA 与代理设置。
 
-> **进程层兜底已退化（D11）**：Go 时代用 `node --permission` 拉起宿主——脚本即便逃出 `vm` 也读不了文件、
-> 起不了子进程（`host.mjs:550-551` 的注释就是这么写的）。当前 Rust 的 `node.rs:154-159` 只传
-> `--serve --port … --host 127.0.0.1`，**没有 `--permission`**，所以边界只剩「vm 硬化 + 不暴露 process」这一层。
-> 对内网自用可接受；要对外多租户部署必须补回来（见 §10 D11）。
+> **进程层兜底（D11）**：当前 `node.rs:154-159` 只传 `--serve --port … --host 127.0.0.1`，**没有 `--permission`**，
+> 所以边界只剩「vm 硬化 + 不暴露 process」这一层。对内网自用可接受；要对外多租户部署建议补回
+> `--permission` + `--allow-fs-read=<脚本目录>`（见 §10 D11）。
 
 ---
 
@@ -314,7 +311,7 @@ node host.mjs <script? 可省> --serve --port <port> --host 127.0.0.1
 | D8 | 搜索不在 LX 协议内（没有 `musicSearch`） | `--action` 只有三值 | 搜索走 `/api/online/search`（`tingyu-sources` 内嵌源） |
 | D9 | 沙箱挡不住 `setTimeout` 死循环 | 极端脚本可能卡住一次请求 | 靠 `attempt_timeout`/`request-timeout` 兜 |
 | D10 | 内嵌 prelude 与 `host.mjs` 是两份代码 | 可能漂移 | 改任一侧都要跑 `cargo test -p tingyu-core --features lx-rquickjs`，并同步 §6 表 |
-| D11 | node 后端**没有**用 `node --permission` 拉起宿主（Go 时代有），脚本逃出 `vm` 后仍可能触及文件系统/子进程 | 单机自用无碍；多租户/不可信脚本场景是真实风险 | 要收紧：给 `node.rs` 的 spawn 加 `--permission` + `--allow-fs-read=<脚本目录>`（Node 20 需配 `--experimental-permission`），并在 §12 补一条检查 |
+| D11 | node 后端**没有**用 `node --permission` 拉起宿主，脚本逃出 `vm` 后仍可能触及文件系统/子进程 | 单机自用无碍；多租户/不可信脚本场景是真实风险 | 要收紧：给 `node.rs` 的 spawn 加 `--permission` + `--allow-fs-read=<脚本目录>`（Node 20 需配 `--experimental-permission`），并在 §12 补一条检查 |
 | D12 | 已修复：内嵌能力缺口统一抛 `engine-unsupported:`，`auto` 下会真正降级到 node | 无 | 新增能力缺口时沿用该前缀 |
 
 ---
@@ -340,8 +337,7 @@ curl -s -X POST http://127.0.0.1:<port>/invoke -H 'content-type: application/jso
 
 ## 12. 改宿主时的同步纪律
 
-1. `host.mjs` 只有 `rust/crates/tingyu-core/assets/lxhost/host.mjs` 是活的；改了要重编（`include_str!` 生效）。
-   历史副本（`tingyu/`、`deploy-tingyu/`）随 Go 树归档，**不要再同步**。
+1. `host.mjs` 只有 `rust/crates/tingyu-core/assets/lxhost/host.mjs` 一份；改了要重编（`include_str!` 生效）。
 2. 改 `host.mjs` 的 `lx.*` 面 → 同步改内嵌 prelude（`host_api.rs`）+ §6 表 + `embedded_probe` 的缺口夹具。
 3. 改完跑：`cargo test -p tingyu-core --offline --features lx-rquickjs`（内嵌 13 条额外用例）；
    再把 `tingyu-server` 的在线链路单测跑一遍（`cargo test -p tingyu-server --offline`）。

@@ -1,7 +1,16 @@
 # Rust 依赖许可证清单（自动生成）
 
 > 由 `cargo metadata --locked` 生成，覆盖 `rust/` 工作区全部 **registry crate**（不含本仓库 5 个成员）。
-> 重新生成：`cd rust && cargo metadata --locked --format-version 1 | 见 tools/verify/gen-licenses.ps1`。
+> 重新生成：
+>
+> ```bash
+> cd rust
+> cargo metadata --locked --format-version 1 \
+>   | jq -r '.packages[] | select(.source) | "\(.name) \(.version) \(.license)"' \
+>   | sort
+> ```
+>
+> 再按许可证表达式汇总成下表（脚本或手动整理均可）。
 > 本仓库自己的代码是**非商业许可**（`LICENSE`），与下表无关；下表只说明每个第三方 crate 自身的条款。
 
 ## 汇总：290 个 crate，26 种许可证表达式

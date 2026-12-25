@@ -1,6 +1,6 @@
 # 飞牛 FN ID / FN Connect 接入可行性调研
 
-> 调研范围：飞牛音乐 App（Flutter `fnos-app` 参考源码、Kotlin `FnMusic` 客户端）+ 听屿（`rust/`）兼容层现状。纯调研，不改代码。
+> 调研范围：飞牛音乐 App（Flutter `fnos-app`、Kotlin `FnMusic` 客户端）的公开可观测行为 + 听屿（`rust/`）兼容层现状。纯调研，不改代码。上游源码未声明许可证，未随本仓库分发。
 > 结论先行：**「FN ID」是飞牛官方的设备连接/中继定位标识，不是飞牛账号，也不是可本地实现的登录协议。听屿的 `/music/api/v1/*` 协议已兼容官方 App；自建服务端自身无法“接入 FN ID”，只有部署在已开通 FN Connect 的飞牛 NAS 上、由 NAS 侧把中继的 `/music` 路由到听屿时才可复用；否则应使用「NAS 直连」+ 自有 HTTPS 域名/内网穿透。**
 
 ---
@@ -41,7 +41,7 @@
 
 | 客户端 | 域名 / 路径 | 请求 | 备注 |
 |---|---|---|---|
-| Dart `fnos-app/fn_connection_probe_service.dart:587-615` | `https://5ddd.com/api/v1/fn/con` | `POST`，body `{"fnId": "<id>"}` | header `authx` |
+| Dart 上游 `fnos-app/fn_connection_probe_service.dart:587-615` | `https://5ddd.com/api/v1/fn/con` | `POST`，body `{"fnId": "<id>"}` | header `authx` |
 | Kotlin `FnConnectResolver.kt:17-63` | `https://fnos.net/api/v1/fn/con` | `POST`，body `{"fnId": "<normalized>"}` | header `authx` + `fn-sign` |
 
 响应结构（`fn_models.dart:29-90` 示例）：
@@ -151,12 +151,9 @@
 
 ---
 
-## 5. 报告用源码索引
+## 5. 听屿侧相关文件
 
-- `docs/reference/fnos-app/fn_connection_probe_service.dart`：定位接口 `/api/v1/fn/con`、authx 签名、探测顺序与中继 Cookie。
-- `docs/reference/fnos-app/fn_models.dart`：`FnConnectionResponse` 字段与示例。
-- `docs/reference/fnos-app/access_code_service.dart`：`/access_code_verify` 行为。
-- `docs/reference/fnos-app/api_client.dart`、`auth_service.dart`、`account_store.dart`：密码登录、token Cookie、FNID 账号模型。
-- `FnMusic-main/feature/session/.../ConnectionScreen.kt`：登录页 FN ID / 直连 UI 与提交字段。
-- `FnMusic-main/core/network/.../FnConnectResolver.kt`、`Authx.kt`、`SessionCoordinator.kt`、`NetworkRuntime.kt`：Kotlin 定位、签名、会话建立与 Cookie 持久化。
-- 听屿：`docs/fnos.md`、`rust/crates/tingyu-server/src/compat/fnos/auth.rs`、`.../fnos/mod.rs`、`rust/crates/tingyu-core/src/infra/basepath.rs`。
+- `docs/fnos.md`
+- `rust/crates/tingyu-server/src/compat/fnos/auth.rs`
+- `rust/crates/tingyu-server/src/compat/fnos/mod.rs`
+- `rust/crates/tingyu-core/src/infra/basepath.rs`

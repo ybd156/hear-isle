@@ -1,4 +1,4 @@
-# 听屿（Rust 版）单机 compose。替换原 deploy-tingyu/docker-compose.yml。
+# 听屿（Rust 版）单机 compose。
 #
 # 首次部署（1Panel / 裸 docker 都一样）：
 #   1. cp docker/.env.example docker/.env，把 SY_ADMIN_PASS 换成自己的值（至少 8 位）。
@@ -17,14 +17,14 @@
 # build: 注释块打开——两种 target 都列在注释里（runtime 需要 docker/tingyu-linux-amd64，
 # from-source 不需要本机 Rust 工具链但要求 rust/crates/tingyu-web/dist 已生成）。
 #
-# 与 Go 版的环境变量差异（Go 名字现在都还有兜底，只是会打 WARN，详见 README「从 Go 版升级」）：
-#   - 曲库目录：Go `SY_LIBRARY` → Rust **`SY_MUSIC_DIR`**（旧名继续生效）
-#   - 日志文件：Go `SY_LOG_FILE` → Rust **`SY_LOG`**（旧名继续生效）
-#   - 扫描间隔：Go `SY_SCAN_INTERVAL` → Rust **`SY_SCAN_INTERVAL`**（只播种首次设置，之后以设置页为准）
-#   - 反代信任：Go `SY_TRUST_PROXY` / `SY_TRUSTED_CIDRS` → Rust 同语义（更严：只信可信网段的 XFF；
+# 环境变量说明：
+#   - 曲库目录：**`SY_MUSIC_DIR`**（旧名 SY_LIBRARY 继续生效）
+#   - 日志文件：**`SY_LOG`**（旧名 SY_LOG_FILE 继续生效）
+#   - 扫描间隔：**`SY_SCAN_INTERVAL`**（只播种首次设置，之后以设置页为准）
+#   - 反代信任：`SY_TRUST_PROXY` / `SY_TRUSTED_CIDRS`（只信可信网段的 XFF；
 #     只开 TRUST_PROXY 不配 TRUSTED_CIDRS 会告警并强制关掉）。反代在容器网桥里时，要么显式写
 #     网段（`SY_TRUSTED_CIDRS: "172.17.0.0/16"` 或 compose 自定义网段），要么别开 TRUST_PROXY。
-#   - 在线源：Rust 已把 musicdl/洛雪源内嵌进进程，Go 时代的 Python sidecar（online/）
+#   - 在线源：Rust 已把洛雪源内嵌进进程
 #     对 Rust 不是必需件，故默认不启动（见文件末尾注释块）。
 services:
   tingyu:

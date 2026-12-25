@@ -51,14 +51,8 @@ LX 脚本默认由 `--features lx-rquickjs` 编入的进程内 QuickJS 引擎执
   `lx.*` API 形状提供能力（`request` / `utils.crypto` / `musicUrl` 等）。仓库不含 LX Music 源码，也不分发其安装包。
 - **各音乐平台公开接口**：由 `tingyu-sources`（自研的 HTTP 客户端）与用户自行导入的 LX 脚本调用；
   仓库不打包任何平台的客户端或 SDK。
-- **飞牛（FNOS）官方 App 协议**：按公开可观测的请求/响应形状实现，仓库不含其客户端代码；
-  参考用的 Dart 源码副本在 `reference/fnos-app/`（仅供阅读，不参与构建）。
-
-## 历史说明
-
-Go 时代（已删除，见 commit `582edb6`）的在线搜歌走 Python sidecar + **musicdl**（PolyForm
-Noncommercial 1.0.0，不允许随产物分发）。Rust 版改为自研 `tingyu-sources`，仓库与镜像都不再包含 musicdl，
-因此不再有「整份产物只能非商业使用」的限制；本文件前述表格才是当前事实。
+- **飞牛（FNOS）官方 App 协议**：只对接 API，按公开可观测的请求/响应形状实现。仓库不含其客户端代码；
+  上游 `kuilei0926/FeiNiuMusic` 未声明开源许可证，原先的 Dart 源码副本已删除。
 
 ## 使用边界
 
