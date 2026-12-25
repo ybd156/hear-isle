@@ -1376,6 +1376,18 @@ body {
   border-top-color: transparent;
 }
 
+html[data-density] .ty-shell .tracks tbody td {
+  line-height: 1.35;
+}
+
+html[data-density="compact"] .ty-shell .tracks tbody tr {
+  height: 48px;
+}
+
+html[data-density="cozy"] .ty-shell .tracks tbody tr {
+  height: 64px;
+}
+
 .ty-shell .tracks tbody tr + tr {
   box-shadow: inset 0 1px 0 color-mix(in srgb, var(--line) 58%, transparent);
 }
