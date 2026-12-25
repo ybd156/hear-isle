@@ -1122,6 +1122,30 @@ impl Downloads {
         self.db.read().data.downloads.clone()
     }
 
+    /// 删除一批落盘路径对应的下载记录（一次落盘）。曲目被删（删文件/移入
+    /// 回收站）后，下载历史里不应再留下一条指向已不存在文件的「完成」记录。
+    pub fn remove_by_paths(&self, paths: &[String]) -> usize {
+        let targets: Vec<&str> = paths
+            .iter()
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if targets.is_empty() {
+            return 0;
+        }
+        let removed = {
+            let mut g = self.db.write();
+            let before = g.data.downloads.len();
+            g.data.downloads
+                .retain(|d| !targets.contains(&d.path.trim()));
+            before - g.data.downloads.len()
+        };
+        if removed > 0 {
+            self.db.save();
+        }
+        removed
+    }
+
     /// 队列任务落库。同 id 覆盖：重试/重下不该在历史里留多条。
     pub fn record(&self, item: Download) {
         let mut g = self.db.write();
@@ -1344,6 +1368,40 @@ mod tests {
 
         assert_eq!(dl.get("b1").map(|d| d.user), Some("bob".to_string()));
         assert!(dl.get("missing").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 删曲目后清理同路径下载记录：只删命中路径的，且落盘后不复活。
+    #[test]
+    fn remove_download_records_by_path() {
+        let root = tmpdir("downloads-remove-path");
+        let db = std::sync::Arc::new(tingyu_core::Db::open(&root).unwrap());
+        let dl = Downloads::new(db.clone());
+        let mk = |id: &str, path: &str| Download {
+            id: id.into(),
+            name: id.into(),
+            path: path.into(),
+            ok: true,
+            ..Default::default()
+        };
+        dl.record(mk("a", "/music/在线/甲.flac"));
+        dl.record(mk("b", "/music/在线/乙.flac"));
+        dl.record(mk("c", ""));
+
+        let n = dl.remove_by_paths(&[
+            "/music/在线/甲.flac".to_string(),
+            "/music/在线/不存在.flac".to_string(),
+            "".to_string(),
+        ]);
+        assert_eq!(n, 1);
+        let left: Vec<String> = dl.raw().into_iter().map(|d| d.id).collect();
+        assert_eq!(left, vec!["b", "c"]);
+
+        // 重新打开仍保持删除结果。
+        let reopened = Downloads::new(db);
+        assert_eq!(reopened.raw().len(), 2);
+        assert!(reopened.get("a").is_none());
+        assert!(reopened.get("b").is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

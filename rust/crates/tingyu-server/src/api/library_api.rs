@@ -830,6 +830,8 @@ async fn delete_tracks(
     let mut files = 0usize;
     let mut failed = 0usize;
     let mut first_err: Option<String> = None;
+    // 成功删掉/移走文件的曲目，其下载记录一并清理（lib 模式文件仍在，保留记录）。
+    let mut gone_paths: Vec<String> = Vec::new();
 
     for id in ids {
         let Some(track) = st.db.track(id) else {
@@ -851,6 +853,7 @@ async fn delete_tracks(
                     Ok(()) => {
                         files += 1;
                         file_gone = true;
+                        gone_paths.push(p.to_string_lossy().to_string());
                         // 永久删除：连同名歌词 / 封面侧车与标签备份一起清掉
                         // （回收站模式由 `Trash::move_in` 把侧车一起搬走）。
                         if mode == "file" {
@@ -881,9 +884,15 @@ async fn delete_tracks(
         st.db.forget_play_stat(id);
         removed += 1;
     }
+    let download_records = st.downloads.remove_by_paths(&gone_paths);
     st.db.reindex_and_save();
 
-    let mut v = json!({"ok": failed == 0, "removed": removed, "files": files});
+    let mut v = json!({
+        "ok": failed == 0,
+        "removed": removed,
+        "files": files,
+        "downloadRecords": download_records,
+    });
     if failed > 0 {
         if let Some(m) = v.as_object_mut() {
             m.insert("failed".into(), json!(failed));
