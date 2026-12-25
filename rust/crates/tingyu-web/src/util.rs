@@ -454,11 +454,30 @@ pub fn fmt_when_iso(s: &str) -> String {
 /// 无封面时的占位图：内联 SVG（灰底 + ♪），避免 `<img src="">` 造成的破图图标。
 pub const COVER_PLACEHOLDER: &str = "data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23e9e6e1'/%3E%3Ctext x='32' y='43' font-size='30' text-anchor='middle' fill='%23b0aaa2'%3E%E2%99%AA%3C/text%3E%3C/svg%3E";
 
+/// `<img>` 无法附加 Authorization 头，只靠 `ty_token` Cookie 时，一旦 Cookie 缺失
+/// 或过期（localStorage 里的 Bearer 仍有效）所有封面都会 401 裂图。本机图片接口
+/// 统一补上 `?token=`，与服务端 `AppState::auth` 支持的查询参数鉴权一致。
+fn with_img_token(url: String) -> String {
+    let local = url.starts_with("/api/cover/")
+        || url.starts_with("/api/proxy/image")
+        || url.starts_with("/api/online/cover");
+    if !local || url.contains("token=") {
+        return url;
+    }
+    match crate::api::token() {
+        Some(t) if !t.is_empty() => {
+            let sep = if url.contains('?') { '&' } else { '?' };
+            format!("{url}{sep}token={}", enc(&t))
+        }
+        _ => url,
+    }
+}
+
 pub fn cover_url(key: &str) -> String {
     if key.is_empty() {
         COVER_PLACEHOLDER.to_string()
     } else {
-        format!("/api/cover/{}", enc(key))
+        with_img_token(format!("/api/cover/{}", enc(key)))
     }
 }
 
@@ -474,12 +493,13 @@ pub fn img_src(u: &str) -> String {
         COVER_PLACEHOLDER.to_string()
     } else if u.starts_with("/api/proxy/image")
         || u.starts_with("/api/cover/")
+        || u.starts_with("/api/online/cover")
         || u.starts_with("data:")
         || u.starts_with("blob:")
     {
-        u.to_string()
+        with_img_token(u.to_string())
     } else {
-        format!("/api/proxy/image?url={}", enc(u))
+        with_img_token(format!("/api/proxy/image?url={}", enc(u)))
     }
 }
 

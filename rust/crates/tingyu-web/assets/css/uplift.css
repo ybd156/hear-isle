@@ -619,6 +619,15 @@ body {
 }
 
 /* ---------- 10. 滚动条与选中 ---------- */
+/* Chromium 只要读到非 auto 的 scrollbar-width / scrollbar-color，就会放弃
+   ::-webkit-scrollbar 改用原生滚动条（带上下箭头与不透明轨道），会顶出圆角卡片的
+   右上角。这里统一压回 auto，让下面 8px 透明轨道的自定义滚动条在所有容器生效。 */
+.ty-shell,
+.ty-shell * {
+  scrollbar-width: auto !important;
+  scrollbar-color: auto !important;
+}
+
 .ty-shell ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
@@ -627,6 +636,10 @@ body {
 .ty-shell ::-webkit-scrollbar-thumb {
   border: 2px solid transparent;
   background-clip: content-box;
+}
+
+.ty-shell ::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 /* ---------- 11. 动效 ---------- */
