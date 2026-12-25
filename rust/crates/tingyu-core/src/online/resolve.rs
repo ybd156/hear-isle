@@ -887,8 +887,10 @@ impl Resolver {
                 req.source
             )));
         }
-        let native_quality = if req.stream && is_auto_quality(&req.quality) {
-            "128k"
+        // 自动音质 = 优先最高可用档：原生源（网易云）请求无损，源内部再按
+        // 320k → 128k 自行降级；不再为「流畅」直接把自动音质压成 128k。
+        let native_quality = if is_auto_quality(&req.quality) {
+            "flac"
         } else {
             &req.quality
         };
@@ -974,15 +976,11 @@ impl Resolver {
         }
         q.fixed_order = req.lx_policy.fixed_order;
         q.top_only = req.lx_policy.top_only;
-        // 试听/播放链路的自动音质：流畅优先，选脚本声明的最低档，拿到可用链接即返回，
-        // 不再等全量脚本补位；下载仍按最高可用音质取。
-        let smooth = req.stream && is_auto_quality(&req.quality);
+        // 自动音质不再走「流畅优先」：统一按脚本声明的最高档请求，
+        // 先拿无损，拿不到再在 link_for 里按降级候选兜底。
+        let smooth = false;
         q.smooth = smooth;
-        let need_tier = if smooth {
-            0
-        } else {
-            super::lx::resolve::wanted_tier(&q.quality)
-        };
+        let need_tier = super::lx::resolve::wanted_tier(&q.quality);
         // 整链预算：`LxConfig::link_budget`（默认 20s）必须真正生效，不能拿请求
         // 的外层预算（resolve 60s / url 45s）让波浪一轮轮跑到 20–40s。
         let link: Link = if req.lx_policy.top_only {
@@ -1915,9 +1913,9 @@ mod tests {
         }
     }
 
-    /// 试听链路的自动音质要 128k；下载链路的自动音质保持 Auto（由源取最高可用）。
+    /// 试听与下载链路的自动音质都优先取无损（由源再按 320k/128k 降级）。
     #[tokio::test]
-    async fn stream_auto_requests_128k_while_download_auto_stays_auto() {
+    async fn auto_quality_requests_lossless_for_stream_and_download() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let src: Arc<dyn tingyu_sources::Source> = Arc::new(QualityEchoSource {
             seen: seen.clone(),
@@ -1935,8 +1933,16 @@ mod tests {
         r.play_native(&download_req, &b).await.expect("下载取链");
 
         let got = seen.lock().unwrap().clone();
-        assert_eq!(got[0], tingyu_sources::quality::Quality::K128, "试听自动档按 128k 取");
-        assert_eq!(got[1], tingyu_sources::quality::Quality::Auto, "下载自动档保持 Auto");
+        assert_eq!(
+            got[0],
+            tingyu_sources::quality::Quality::Lossless,
+            "试听自动档优先按无损取"
+        );
+        assert_eq!(
+            got[1],
+            tingyu_sources::quality::Quality::Lossless,
+            "下载自动档同样优先按无损取"
+        );
     }
 
     impl tingyu_sources::Source for FakeSource {

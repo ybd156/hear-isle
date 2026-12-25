@@ -30,9 +30,8 @@ use crate::online::stream::LinkMeta;
 use super::fetch::mirror_url;
 use super::host_api::{stage, HostRequest, HostResponse};
 use super::types::{
-    join_singer, music_aliases, music_id, pick_quality, pick_quality_smooth, result_url, LxAction,
-    MusicInfo,
-    ScriptSource,
+    join_singer, music_aliases, music_id, normalize_quality, pick_quality, pick_quality_smooth,
+    result_url, LxAction, MusicInfo, ScriptSource,
 };
 use super::{attempt_timeout, EnabledScript, LxConfig};
 
@@ -277,6 +276,7 @@ pub async fn link_for(
         let mut resolved = vec![false; wave.len()];
         let mut lowest_pending = 0usize;
         let mut cut_by_budget = false;
+        let mut settle_degraded = false;
         // 早退宽限的截止时间：第一次拿到成功结果时设置，之后最多再等
         // EARLY_RETURN_GRACE，让序号更小（优先）的 pending 脚本有机会返回。
         let mut grace_deadline: Option<tokio::time::Instant> = None;
@@ -357,10 +357,28 @@ pub async fn link_for(
                 if grace_deadline.is_none() {
                     grace_deadline = Some(tokio::time::Instant::now() + EARLY_RETURN_GRACE);
                 }
+            } else if let Some(deg) = best_degraded.as_ref() {
+                // 自动/无损请求拿不到无损时：若当前波剩余脚本与后续脚本都不可能
+                // 声明更高档位，就不必等满整链预算，直接用现有最好降级候选。
+                let deg_tier = actual_tier(&deg.ext, deg.kbps as f64).unwrap_or(0);
+                let pending_better = (0..wave.len())
+                    .any(|i| !resolved[i] && declared_tier(host, &wave[i]) > deg_tier)
+                    || pool[end..]
+                        .iter()
+                        .any(|s| declared_tier(host, s) > deg_tier);
+                if !pending_better {
+                    settle_degraded = true;
+                    break;
+                }
             }
         }
         if let Some((_, link)) = best {
             return Ok(link);
+        }
+        if settle_degraded {
+            if let Some(link) = best_degraded {
+                return Ok(link);
+            }
         }
         if budget_hit {
             break;
@@ -422,7 +440,8 @@ pub fn wanted_tier(quality: &str) -> u8 {
         "320k" => 2,
         "192k" => 1,
         "128k" => 0,
-        _ => 2,
+        // auto / 空：优先最高可用音质（无损优先，降级由 best_degraded 兜底）。
+        _ => 3,
     }
 }
 
@@ -433,6 +452,30 @@ fn better_link(cand: &Link, cur: Option<&Link>) -> bool {
         None => true,
         Some(c) => rank(cand) > rank(c),
     }
+}
+
+/// 脚本声明的最高档位（3 无损 / 2 320k / 1 192k / 0 128k）。
+/// 没声明时返回 3（未知，不能假定它给不出无损），用于提前收口降级候选。
+fn declared_tier(host: &dyn LxHost, script: &EnabledScript) -> u8 {
+    let declared = host
+        .source_decl(&script.id, script.source.as_str())
+        .map(|d| d.qualitys)
+        .unwrap_or_default();
+    if declared.is_empty() {
+        return 3;
+    }
+    declared
+        .iter()
+        .filter_map(|q| normalize_quality(q))
+        .map(|q| match q {
+            "flac24bit" | "flac" => 3,
+            "320k" => 2,
+            "192k" => 1,
+            "128k" => 0,
+            _ => 3,
+        })
+        .max()
+        .unwrap_or(3)
 }
 
 /// 一次脚本尝试的失败信息。
@@ -640,6 +683,15 @@ mod tests {
             rank: 1,
             rate: 0.5,
         }
+    }
+
+    #[test]
+    fn wanted_tier_auto_prefers_lossless() {
+        assert_eq!(wanted_tier("auto"), 3, "自动音质优先无损");
+        assert_eq!(wanted_tier(""), 3, "空音质等同自动");
+        assert_eq!(wanted_tier("320k"), 2);
+        assert_eq!(wanted_tier("flac"), 3);
+        assert_eq!(wanted_tier("128k"), 0);
     }
 
     struct FakeHost {

@@ -372,12 +372,20 @@ impl Resolved {
 /// 失败时会用 `source::unavailable_message` 拼一句可解释的话：
 /// 「该曲目在当前网络环境下不可用（已尝试：网易云 → 酷狗 → QQ 音乐）：<服务端原因>」
 pub async fn resolve_full(it: &OnlineItem, quality: &str) -> Result<Resolved, String> {
+    let duration = if it.duration > 0 {
+        it.duration
+    } else if it.duration_s > 0.0 {
+        it.duration_s.round() as i64
+    } else {
+        0
+    };
     let resp = api::online_resolve(
         &it.source,
         &it.id,
         &it.name,
         &it.singer,
         &it.album,
+        duration,
         quality,
         &it.token,
     )

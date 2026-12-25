@@ -139,7 +139,14 @@ pub fn load(s: Store, t: &Track) {
             track.online_id.trim().to_string()
         };
         let res = api::online_resolve(
-            &src, &oid, &track.title, &track.artist, &track.album, &quality, &token,
+            &src,
+            &oid,
+            &track.title,
+            &track.artist,
+            &track.album,
+            track.duration,
+            &quality,
+            &token,
         )
         .await;
         let mut info = match res {

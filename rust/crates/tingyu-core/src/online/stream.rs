@@ -237,7 +237,7 @@ impl StreamClient {
             let _ = resp.bytes().await;
             Ok(LinkMeta {
                 size,
-                ext: ext_from_ctype(&ctype).unwrap_or_default().to_string(),
+                ext: probe_ext(&ctype, &final_url),
                 quality: String::new(),
                 ctype,
                 final_url,
@@ -287,6 +287,19 @@ impl StreamClient {
     }
 }
 
+/// 探测得到的扩展名：Content-Type 优先，但网易云等 CDN 对 `.flac` 直链也会回
+/// `audio/mpeg`（实测 206 且总长 28MB）。URL 明确是无损后缀时以 URL 为准，
+/// 避免把无损标成 mp3、进而按码率虚标成 320k。
+fn probe_ext(ctype: &str, final_url: &str) -> String {
+    let mut ext = ext_from_ctype(ctype).unwrap_or_default().to_string();
+    let url_ext = super::download_meta::ext_of(final_url);
+    let lossless = |e: &str| matches!(e, "flac" | "wav" | "ape" | "alac" | "aiff" | "dsf" | "dff");
+    if lossless(&url_ext) && !lossless(&ext) {
+        ext = url_ext;
+    }
+    ext
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,6 +328,19 @@ mod tests {
         let mut m = meta(1000, "mp3", "", "audio/flac");
         merge_probe(&mut m, 200);
         assert_eq!(m.ext, "flac");
+    }
+
+    #[test]
+    fn lossless_url_ext_beats_audio_mpeg_ctype() {
+        // 网易云 CDN：.flac 直链回 audio/mpeg
+        assert_eq!(
+            probe_ext("audio/mpeg; charset=UTF-8", "http://m801.music.126.net/a/b/c.flac?x=1"),
+            "flac"
+        );
+        // 普通 mp3 链接仍按 Content-Type
+        assert_eq!(probe_ext("audio/mpeg", "http://x/a.mp3"), "mp3");
+        // URL 是 mp3 但实际 Content-Type 为 flac：仍以 Content-Type 为准
+        assert_eq!(probe_ext("audio/flac", "http://x/a.mp3"), "flac");
     }
 
     #[test]

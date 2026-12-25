@@ -2597,11 +2597,17 @@ pub async fn online_resolve(
     name: &str,
     singer: &str,
     album: &str,
+    duration: i64,
     quality: &str,
     token: &str,
 ) -> Result<Value, String> {
+    let interval = if duration > 0 {
+        format!("&interval={duration}")
+    } else {
+        String::new()
+    };
     get(&format!(
-        "/api/online/resolve?source={}&id={}&name={}&singer={}&album={}&quality={}&token={}",
+        "/api/online/resolve?source={}&id={}&name={}&singer={}&album={}&quality={}&token={}{interval}",
         crate::util::enc(source),
         crate::util::enc(id),
         crate::util::enc(name),
