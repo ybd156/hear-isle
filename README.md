@@ -245,7 +245,7 @@ pwsh ../tools/verify/run-e2e.ps1          # 端到端验收（自建 target、�
 
 - `run-e2e.ps1` 是验收总入口，用法见 `pwsh tools/verify/run-e2e.ps1 -Help`，断言表与判读方式见 [`docs/acceptance.md`](docs/acceptance.md)，以 `RESULT: PASS (TOTAL=… FAIL=0 …)` 为准
 - 其余门禁脚本：`authz_matrix.py`（越权矩阵）、`cover_backfill_check.py`（封面回填）、`dist_freshness.py`（前端产物完整性）、`probe_purity_check.py`（事件闭包纯净度）、`perf_probe.py`（性能基线）等，见 [`docs/README.md`](docs/README.md)
-- 参与贡献请阅读 [`CONTRIBUTING.md`](CONTRIBUTING.md)；社区行为准则见 [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)
+- 参与贡献请阅读 [`CONTRIBUTING.md`](.github/CONTRIBUTING.md)；社区行为准则见 [`CODE_OF_CONDUCT.md`](.github/CODE_OF_CONDUCT.md)
 
 ---
 
@@ -269,7 +269,7 @@ pwsh ../tools/verify/run-e2e.ps1          # 端到端验收（自建 target、�
 
 ## 安全
 
-如发现安全问题，请按 [`SECURITY.md`](SECURITY.md) 中的方式私下反馈，不要在公开 Issue 中粘贴口令、Token 或内网地址。完整的安全审计与鉴权对照见 [`docs/security.md`](docs/security.md)。
+如发现安全问题，请按 [`SECURITY.md`](.github/SECURITY.md) 中的方式私下反馈，不要在公开 Issue 中粘贴口令、Token 或内网地址。完整的安全审计与鉴权对照见 [`docs/security.md`](docs/security.md)。
 
 ---
 

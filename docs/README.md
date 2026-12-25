@@ -6,9 +6,9 @@
 
 | 文件 | 内容 |
 |---|---|
-| [`CONTRIBUTING.md`](../CONTRIBUTING.md) | 贡献指南：开发环境、构建测试、提交规范与 PR 流程 |
-| [`CODE_OF_CONDUCT.md`](../CODE_OF_CONDUCT.md) | 贡献者行为准则 |
-| [`SECURITY.md`](../SECURITY.md) | 漏洞报告流程、安全边界与加固建议 |
+| [`CONTRIBUTING.md`](../.github/CONTRIBUTING.md) | 贡献指南：开发环境、构建测试、提交规范与 PR 流程 |
+| [`CODE_OF_CONDUCT.md`](../.github/CODE_OF_CONDUCT.md) | 贡献者行为准则 |
+| [`SECURITY.md`](../.github/SECURITY.md) | 漏洞报告流程、安全边界与加固建议 |
 | [`LICENSE`](../LICENSE) | PolyForm Noncommercial License 1.0.0 |
 | [`CHANGELOG.md`](../CHANGELOG.md) | 版本更新记录 |
 
