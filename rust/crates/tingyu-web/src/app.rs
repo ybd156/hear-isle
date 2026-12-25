@@ -287,6 +287,7 @@ pub fn App() -> impl IntoView {
                 </div>
                 <SearchBox />
                 <div class="ty-top-right">
+                    <crate::components::top_tools::TopTools />
                     <UserMenu />
                 </div>
             </header>

@@ -3628,9 +3628,8 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
 }
 
 .wb-update-changes {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
+    display: block;
+    list-style: decimal outside;
     margin: 8px 0 0;
     padding-left: 1.6em;
     font-size: 13px;
@@ -3639,6 +3638,9 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
 }
 
 .wb-update-changes li {
+    display: list-item;
+    margin: 0 0 6px;
+    padding-left: 2px;
     min-width: 0;
     overflow-wrap: anywhere;
     word-break: break-word;
@@ -3646,6 +3648,7 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
 
 .wb-update-changes li::marker {
     color: var(--accent);
+    font-weight: 600;
 }
 
 .wb-update-empty {

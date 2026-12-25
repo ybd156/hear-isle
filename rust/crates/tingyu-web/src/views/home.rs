@@ -12,12 +12,9 @@
 //! 空态一律给「可点的下一步」，不留空白区块：空白区块用户只会以为页面坏了。
 //! 系统状态 30 秒刷新一次，页面不可见时停（后台标签页每秒拉指标既没用又浪费 CPU）。
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-
 use leptos::prelude::*;
 
-use crate::api::{Album, Metrics, StatItem, Stats, Track};
+use crate::api::{Album, StatItem, Stats, Track};
 use crate::components::cards::AlbumCard;
 use crate::components::compact_table::{CompactTrackTable, StatCompactTable};
 use crate::components::icons::Icon;
@@ -34,10 +31,6 @@ const STAT_N: usize = 12;
 const SHOW_N: usize = 8;
 /// 「继续听」取上次队列前几首
 const CONTINUE_N: usize = 6;
-/// 指标刷新间隔。30 秒够看出「是不是卡住了」，又不至于把 /api/system/metrics
-/// 刷成热点（它的 `lx.hostRunning` 要探子进程，300ms 上限）。
-const METRICS_EVERY_MS: u32 = 30_000;
-
 /// 加载骨架（.sk-list 样式来自 workbench.css）
 #[component]
 fn Skel(#[prop(default = 6)] rows: usize) -> impl IntoView {
@@ -84,13 +77,10 @@ pub fn Home() -> impl IntoView {
     let recents = RwSignal::new(Vec::<StatItem>::new());
     let top = RwSignal::new(Vec::<StatItem>::new());
     let cont = RwSignal::new(Vec::<Track>::new());
-    let metrics = RwSignal::new(Option::<Metrics>::None);
     let favs = RwSignal::new(Vec::<Track>::new());
     let err = RwSignal::new(String::new());
     let loading = RwSignal::new(true);
     let order = RwSignal::new(prefs::home_cards_shown());
-    // 「系统状态」默认折叠：它不是日常要看的东西，展开一次就记住（组件生命周期内）
-    let metrics_open = RwSignal::new(false);
     // 「听歌记录」当前标签：recent = 最近播放，top = 最常听（近 30 天）
     let tab = RwSignal::new("recent");
 
@@ -187,37 +177,6 @@ pub fn Home() -> impl IntoView {
             match r {
                 Ok(v) => recents.set(v),
                 Err(e) => err.set(e),
-            }
-        });
-    });
-
-    // 系统指标：只有管理员拉，30 秒一次，页面不可见时跳过这一轮。
-    // 用 `Arc<AtomicBool>` 而不是 `Rc<Cell>`：`on_cleanup` 的闭包要求 Send + Sync。
-    Effect::new(move |_| {
-        let is_admin = s.admin.get();
-        if !is_admin {
-            return;
-        }
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop2 = stop.clone();
-        on_cleanup(move || stop2.store(true, Ordering::Relaxed));
-        leptos::task::spawn_local(async move {
-            loop {
-                match crate::api::metrics().await {
-                    Ok(m) => metrics.set(Some(m)),
-                    Err(e) => err.set(e),
-                }
-                gloo_timers::future::TimeoutFuture::new(METRICS_EVERY_MS).await;
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                // 页面不可见：这一轮不请求，等下次醒来
-                while crate::util::doc().hidden() {
-                    gloo_timers::future::TimeoutFuture::new(1000).await;
-                    if stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                }
             }
         });
     });
@@ -369,96 +328,6 @@ pub fn Home() -> impl IntoView {
                         <Icon name="i-swap" />
                         "随机漫游"
                     </button>
-                    // ── 系统状态（仅管理员 + 指标已到达才显示；右上角紧凑入口 + 浮层）──
-                    <Show when=move || s.admin.get() && metrics.get().is_some()>
-                        <button
-                            class="ty-btn ghost wb-h-metrics-btn"
-                            type="button"
-                            aria-label="系统状态"
-                            aria-haspopup="true"
-                            aria-expanded=move || if metrics_open.get() { "true" } else { "false" }
-                            aria-controls="wb-h-metrics-pop"
-                            title=move || {
-                                metrics
-                                    .get()
-                                    .map(|m| format!("系统状态 · 运行 {}", fmt_uptime(m.uptime_sec)))
-                                    .unwrap_or_else(|| "系统状态".to_string())
-                            }
-                            on:click=move |_| metrics_open.update(|v| *v = !*v)
-                            on:keydown=move |ev| {
-                                if ev.key() == "Escape" && metrics_open.get_untracked() {
-                                    ev.prevent_default();
-                                    metrics_open.set(false);
-                                }
-                            }
-                        >
-                            <Icon name="i-info" />
-                        </button>
-                        <Show when=move || metrics_open.get()>
-                            // 透明遮罩：点浮层外部任意位置收起（不用读 DOM，避开 wasm debug 下的 trap）；
-                            // z-index 低于浮层与播放条，不会挡住播放条。
-                            <div
-                                class="wb-h-metrics-scrim"
-                                aria-hidden="true"
-                                on:click=move |_| metrics_open.set(false)
-                            ></div>
-                            <div
-                                class="wb-h-metrics-pop"
-                                id="wb-h-metrics-pop"
-                                role="region"
-                                aria-label="系统状态指标"
-                                on:keydown=move |ev| {
-                                    if ev.key() == "Escape" {
-                                        ev.prevent_default();
-                                        metrics_open.set(false);
-                                    }
-                                }
-                            >
-                                <div class="wb-h-metrics-pop-head">
-                                    <span class="wb-h-metrics-pop-title">"系统状态"</span>
-                                    <span class="wb-h-metrics-pop-sub">"每 30 秒刷新"</span>
-                                </div>
-                                <div class="wb-h-metrics-grid">
-                                    {move || {
-                                        metrics
-                                            .get()
-                                            .map(|m| {
-                                                view! {
-                                                    <div class="wb-h-metric">
-                                                        <span class="lbl">"运行时长"</span>
-                                                        <span class="num">{fmt_uptime(m.uptime_sec)}</span>
-                                                    </div>
-                                                    <div class="wb-h-metric">
-                                                        <span class="lbl">"歌曲"</span>
-                                                        <span class="num">{m.tracks}</span>
-                                                    </div>
-                                                    <div class="wb-h-metric">
-                                                        <span class="lbl">"24 小时播放"</span>
-                                                        <span class="num">{m.plays24h}</span>
-                                                    </div>
-                                                    <div class="wb-h-metric">
-                                                        <span class="lbl">"HTTP p95"</span>
-                                                        <span class="num">{format!("{} ms", m.http.p95_ms)}</span>
-                                                    </div>
-                                                    <div class="wb-h-metric">
-                                                        <span class="lbl">"下载中"</span>
-                                                        <span class="num">{m.downloads.running}</span>
-                                                    </div>
-                                                    <div class="wb-h-metric">
-                                                        <span class="lbl">"LX 后端"</span>
-                                                        <span class="num">{m.lx.backend}</span>
-                                                    </div>
-                                                }
-                                                    .into_any()
-                                            })
-                                            .unwrap_or_else(|| {
-                                                view! { <div class="dim small">"暂无指标"</div> }.into_any()
-                                            })
-                                    }}
-                                </div>
-                            </div>
-                        </Show>
-                    </Show>
                 </div>
             </header>
             <ErrLine err=err />
@@ -599,115 +468,5 @@ pub fn Home() -> impl IntoView {
 
             {sections}
         </div>
-    }
-}
-
-/// 秒 → 「3 天 4 小时」这种人话。超过一天就不要精确到秒了。
-fn fmt_uptime(sec: i64) -> String {
-    let s = sec.max(0);
-    if s < 60 {
-        format!("{s} 秒")
-    } else if s < 3600 {
-        format!("{} 分钟", s / 60)
-    } else if s < 86400 {
-        format!("{} 小时 {} 分", s / 3600, (s % 3600) / 60)
-    } else {
-        format!("{} 天 {} 小时", s / 86400, (s % 86400) / 3600)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::fmt_uptime;
-
-    const HOME_SRC: &str = include_str!("home.rs");
-    const HOME_CSS: &str = include_str!("../../assets/css/wb-home.css");
-
-    // 注意：断言里的字面量一律用 concat! 拆开写，避免测试代码自身出现在
-    // HOME_SRC 里造成「自证」或「自己把自己判红」。
-    fn src_has(needle: &str) -> bool {
-        HOME_SRC.contains(needle)
-    }
-
-    #[test]
-    fn fmt_uptime_units() {
-        assert_eq!(fmt_uptime(0), "0 秒");
-        assert_eq!(fmt_uptime(59), "59 秒");
-        assert_eq!(fmt_uptime(60), "1 分钟");
-        assert_eq!(fmt_uptime(3599), "59 分钟");
-        assert_eq!(fmt_uptime(3600), "1 小时 0 分");
-        assert_eq!(fmt_uptime(16_020), "4 小时 27 分");
-        assert_eq!(fmt_uptime(86_400), "1 天 0 小时");
-        assert_eq!(fmt_uptime(-5), "0 秒");
-    }
-
-    /// 系统状态不再占首页底部一整块：页面里没有底部 section 卡片，而是页头
-    /// `.ty-actions` 里的紧凑入口 + 右上角浮层；六项指标一个都不能少。
-    #[test]
-    fn metrics_live_in_header_popover_not_bottom_section() {
-        assert!(!src_has(concat!("ty-sec ", "wb-h-metrics")));
-        assert!(!src_has(concat!("wb-h-metrics-", "toggle")));
-        let actions_at = HOME_SRC
-            .find(concat!("class=\"ty-", "actions\""))
-            .expect("页头 .ty-actions 存在");
-        let trigger_at = HOME_SRC
-            .find(concat!("wb-h-metrics-", "btn"))
-            .expect("触发按钮存在");
-        let header_end = HOME_SRC[actions_at..]
-            .find("</header>")
-            .map(|i| actions_at + i)
-            .expect("</header> 存在");
-        assert!(
-            trigger_at > actions_at && trigger_at < header_end,
-            "触发按钮必须在页头 .ty-actions 内（右上角），而不是页面底部"
-        );
-        assert!(src_has(concat!("aria-controls=\"wb-h-metrics-", "pop\"")));
-        assert!(src_has(concat!("class=\"wb-h-metrics-", "pop\"")));
-        assert!(src_has(concat!("class=\"wb-h-metrics-", "scrim\"")));
-        // 入口仍然只在管理员 + 指标到达后出现
-        assert!(src_has(concat!(
-            "s.admin.get() && metrics.get()",
-            ".is_some()"
-        )));
-        for label in [
-            concat!("运行", "时长"),
-            concat!("歌", "曲"),
-            concat!("24 小时", "播放"),
-            concat!("HTTP ", "p95"),
-            concat!("下载", "中"),
-            concat!("LX ", "后端"),
-        ] {
-            assert!(src_has(label), "浮层缺少指标 {label}");
-        }
-    }
-
-    /// 浮层定位与层级：绝对定位在页头右侧下方、不超出内容宽度、层级高于卡片
-    /// 且低于播放条（--z-player: 40）；遮罩固定铺满、透明；动效只用透明度。
-    #[test]
-    fn metrics_popover_css_stays_above_cards_below_player() {
-        let pop = HOME_CSS
-            .find(concat!(".ty-shell .wb-h-metrics-", "pop {"))
-            .expect("浮层样式存在");
-        let pop_block = &HOME_CSS[pop..pop + HOME_CSS[pop..].find('}').unwrap_or(0)];
-        assert!(pop_block.contains("position: absolute;"));
-        assert!(pop_block.contains("right: 0;"));
-        assert!(pop_block.contains("max-width: 100%;"));
-        assert!(pop_block.contains("z-index: 30;"));
-        assert!(
-            !pop_block.contains("translate"),
-            "浮层动效不能带 translate，避免再引入位移"
-        );
-
-        let scrim = HOME_CSS
-            .find(concat!(".ty-shell .wb-h-metrics-", "scrim {"))
-            .expect("遮罩样式存在");
-        let scrim_block = &HOME_CSS[scrim..scrim + HOME_CSS[scrim..].find('}').unwrap_or(0)];
-        assert!(scrim_block.contains("position: fixed;"));
-        assert!(scrim_block.contains("inset: 0;"));
-        assert!(scrim_block.contains("z-index: 29;"));
-        assert!(scrim_block.contains("background: transparent;"));
-
-        // 页头本身是浮层的定位参照
-        assert!(HOME_CSS.contains(concat!(".ty-shell .wb-home ", ".ty-page-head {")));
     }
 }

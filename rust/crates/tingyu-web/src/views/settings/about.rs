@@ -61,15 +61,6 @@ pub fn About() -> impl IntoView {
                     <span class="dim">
                         {move || resp.get().map(|r| r.version).unwrap_or_default()}
                     </span>
-                    <button
-                        class="ty-btn ghost small wb-update-open-btn"
-                        type="button"
-                        title="查看更新记录"
-                        on:click=move |_| crate::components::update_modal::open_update_log()
-                    >
-                        <Icon name="i-history" />
-                        "查看更新记录"
-                    </button>
                 </div>
                 <div class="ty-row">
                     <span class="name">"当前用户"</span>
