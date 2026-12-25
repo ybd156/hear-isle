@@ -66,6 +66,15 @@ pub fn merge_probe(meta: &mut LinkMeta, duration_sec: i64) {
     if let Some(ext) = ext_from_ctype(&meta.ctype) {
         meta.ext = ext.to_string();
     }
+    // 网易云等 CDN 对 `.flac` 直链回 `audio/mpeg`：URL 明确是无损后缀时，
+    // 别让 Content-Type 把无损覆盖成 mp3（否则后续会按码率虚标成 320k）。
+    let url_ext = super::download_meta::ext_of(&meta.final_url);
+    let is_lossless = |e: &str| {
+        matches!(e, "flac" | "wav" | "ape" | "alac" | "aiff" | "dsf" | "dff")
+    };
+    if is_lossless(&url_ext) && !is_lossless(meta.ext.trim()) {
+        meta.ext = url_ext;
+    }
     let q_low = meta.quality.trim().to_lowercase();
     let lossless_hint = q_low.starts_with("flac") || q_low.contains("lossless");
     if lossless_hint {
@@ -368,6 +377,15 @@ mod tests {
         let mut m = meta(0, "mp3", "", "");
         merge_probe(&mut m, 0);
         assert_eq!(m.quality, "");
+    }
+
+    #[test]
+    fn netease_flac_url_survives_audio_mpeg_ctype() {
+        let mut m = meta(27_980_588, "mp3", "", "audio/mpeg; charset=UTF-8");
+        m.final_url = "http://m701.music.126.net/a/b/c.flac?x=1".into();
+        merge_probe(&mut m, 231);
+        assert_eq!(m.ext, "flac", "URL 是无损后缀时不被 audio/mpeg 覆盖");
+        assert_eq!(m.quality, "无损", "28MB/231s ≈ 969kbps → 无损");
     }
 
     #[test]
