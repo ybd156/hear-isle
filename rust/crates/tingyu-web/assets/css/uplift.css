@@ -599,7 +599,6 @@ body {
 
 /* ---------- 9. 弹层 / 抽屉 / 菜单 ---------- */
 .ty-shell .drawer,
-.ty-shell .modal,
 .ty-shell .modal-card,
 .ty-shell .hx-pop,
 .ty-shell .sleep-pop,
@@ -709,7 +708,6 @@ body {
   .ty-shell .tracks-wrap,
   .ty-shell .wb-dl-wrap,
   .ty-shell .drawer,
-  .ty-shell .modal,
   .ty-shell .modal-card {
     background: var(--surface-raised);
     -webkit-backdrop-filter: none;
