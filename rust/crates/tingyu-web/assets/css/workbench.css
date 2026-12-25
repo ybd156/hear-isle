@@ -3632,7 +3632,7 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
     flex-direction: column;
     gap: 5px;
     margin: 8px 0 0;
-    padding-left: 1.15em;
+    padding-left: 1.6em;
     font-size: 13px;
     line-height: 1.55;
     color: var(--content);

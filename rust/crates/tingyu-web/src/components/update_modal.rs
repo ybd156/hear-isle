@@ -219,9 +219,9 @@ pub fn UpdateModalHost() -> impl IntoView {
                             <span class="wb-update-date">{date}</span>
                             <span class="wb-update-count">{format!("当天 {count} 项修改")}</span>
                         </div>
-                        <ul class="wb-update-changes">
+                        <ol class="wb-update-changes">
                             {changes.into_iter().map(|c| view! { <li>{c}</li> }).collect_view()}
-                        </ul>
+                        </ol>
                     </section>
                 }
             })
