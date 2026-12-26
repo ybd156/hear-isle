@@ -6,8 +6,7 @@
 #      `-music` / `-port` / `-user` / `-pass` / `-log` / `-base-path` / `-web`），
 #      见 rust/crates/tingyu-server/src/config.rs:1-6 与 :196-247。
 #   2) **曲库目录用 `SY_MUSIC_DIR`**，config.rs:162 只认它（这里也兼容旧名 SY_LIBRARY）。
-#   3) **不再 COPY lxhost/**：洛雪宿主脚本已编译进二进制（tingyu-core/src/online/lx/
-#      host_script.rs:35 的 include_str!），启动时按需释放到 `<data>/lxhost/host.mjs`。
+#   3) LX 脚本由编译进二进制的内嵌 QuickJS 引擎执行，不再有 lxhost/ 目录或 Node 依赖。
 #   4) ffmpeg 仍不随镜像分发（GPL）。程序查找顺序：`SY_FFMPEG` → PATH → /usr/bin、
 #      /usr/local/bin、/opt/bin（state.rs:523-545）。设置页装到 `/data/tools` 的那份
 #      **不在**查找路径里，要么 `ln -s /data/tools/ffmpeg /usr/local/bin/ffmpeg`，
@@ -95,10 +94,8 @@ RUN set -eux; \
     mkdir -p /app /data /music; \
     chown -R 10001:10001 /app /data /music
 
-# 洛雪（LX）第三方脚本由进程内嵌的 rquickjs 引擎执行（`--features lx-rquickjs`），
-# 镜像不再携带 Node.js（少 ~110 MB）。脚本若用到内嵌引擎尚未实现的接口
-# （如 OAEP、wasm 等），会得到明确的 `engine-unsupported:` 缺口错误并可在 auto 下降级；
-# 需要兼容这类脚本时，可自行挂载 node 并设 `TINGYU_LX_BACKEND=node`。
+# 洛雪（LX）第三方脚本由进程内嵌的 rquickjs 引擎执行（默认 feature）。
+# 镜像不携带 Node.js，也不再支持外部 Node 后端。
 
 # SY_LIBRARY 只为兼容旧 compose/旧文档；Rust 侧实际生效的是 SY_MUSIC_DIR。
 ENV SY_DATA=/data \

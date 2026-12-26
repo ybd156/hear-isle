@@ -1,4 +1,4 @@
-//! rquickjs 后端：在进程内跑 LX 脚本，不启 node 子进程。
+//! rquickjs 后端：在进程内跑 LX 脚本（LX 脚本唯一运行时）。
 //!
 //! # 为什么是一个线程 + 一个通道
 //!
@@ -15,11 +15,8 @@
 //! 歌重新 eval 一遍 639KB 的脚本）。调用方是同步阻塞的，`host.rs` 用
 //! `spawn_blocking` 把它挪出 async worker。
 //!
-//! # 与 node 后端的区别
-//!
-//! node 那边是 `host.mjs` 起子进程 + `GET /list`、`POST /invoke` 的 localhost
-//! 中转；这里是**进程内直接函数调用**，没有 HTTP、没有子进程、没有端口。
-//! 垫片能力差异见 `embedded_probe::api_gaps()`。
+//! 这里是**进程内直接函数调用**，没有 HTTP、没有子进程、没有端口。
+//! 宿主能力差异见 `embedded_probe::api_gaps()`。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::HashMap;

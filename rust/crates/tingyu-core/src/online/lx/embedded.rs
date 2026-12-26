@@ -17,11 +17,8 @@
 //!
 //! # 当前状态
 //!
-//! 本机离线 registry 里没有 `rquickjs`（也没有 boa/quick-js），因此
-//! `rquickjs` 绑定放在 `lx-embedded` feature 后面，默认不编译；默认路径是
-//! `auto → node`。开启方式：给 `tingyu-core/Cargo.toml` 加
-//! `rquickjs = { version = "0.9", features = ["futures"] }` 并打开 feature
-//! `lx-embedded`。trait 与 prelude 已经是引擎无关的，接上即可。
+//! rquickjs 绑定在 `lx-rquickjs` feature 下，且该 feature 默认开启。
+//! 未编入时引擎返回可读的「不可用」原因，在线取链不可用。
 
 use serde_json::Value;
 
@@ -84,7 +81,7 @@ pub fn availability() -> (bool, &'static str) {
     {
         (
             false,
-            "进程内嵌引擎未编译进来（开启 lx-rquickjs feature 后可用；默认走 node 后端）",
+            "进程内嵌引擎未编译进来（需要开启 lx-rquickjs feature）",
         )
     }
 }

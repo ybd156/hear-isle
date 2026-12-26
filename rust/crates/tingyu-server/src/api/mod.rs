@@ -17,7 +17,6 @@ pub mod setup_api;
 pub mod share;
 pub mod stats_api;
 pub mod system_api;
-pub mod tool_install;
 pub mod web_meta;
 
 use std::collections::HashMap;
@@ -269,7 +268,6 @@ pub fn router() -> Router<St> {
         .route("/api/lx/scripts/:id/update", post(online_api::lx_scripts_update))
         .route("/api/lx/scripts/update", post(online_api::lx_scripts_update_all))
 .route("/api/lx/order", post(online_api::lx_order))
-.route("/api/lx/host/start", post(online_api::lx_host_start))
 .route("/api/lx/compat-check", post(online_api::lx_compat_check))
 .route("/api/lx/status", get(online_api::lx_status))
         .route("/api/lx/routing", get(online_api::lx_routing))

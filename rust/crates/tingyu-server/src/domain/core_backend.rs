@@ -226,18 +226,6 @@ const KUGOU_SONG_INFO_TIMEOUT: Duration = Duration::from_secs(8);
 /// 拿不到播放链（VIP/无版权）时只能靠它把 hash 换成歌名/歌手/专辑图。
 const KUGOU_SONG_INFO_API: &str = "http://m.kugou.com/app/i/getSongInfo.php";
 
-/// 自检用的探针脚本：一个合法的最小 LX 脚本（声明一个假源，然后立刻 inited）。
-///
-/// 宿主只有在脚本执行 `lx.send(lx.EVENT_NAMES.inited, { sources })` 之后才算
-/// 初始化完成（见 host.mjs 的 `send`），所以探针必须带这一句——纯注释会被
-/// 判成「脚本执行失败」，不带 inited 则会等到 init 超时。
-const SETUP_PROBE_SCRIPT: &str = r#"const sources = {
-  kw: { name: 'setup-probe', actions: ['musicUrl'], qualitys: ['128k'] },
-};
-lx.on(lx.EVENT_NAMES.request, () => { throw new Error('setup 探针不接请求'); });
-lx.send(lx.EVENT_NAMES.inited, { openDevTools: false, sources });
-"#;
-
 // ---------------------------------------------------------------- 歌单导入
 //
 // 三条路由（`/api/online/playlist/import`、`/import/{id}`、`/favorite`）早在
@@ -317,14 +305,10 @@ impl CoreBackend {
         for s in scripts.iter_mut() {
             s.normalize();
         }
-        let (running, base, can_start) = engine.host_status();
-        let reason = if running {
-            String::new()
-        } else if can_start {
-            "宿主是懒启动的：第一次取链时自动拉起".to_string()
-        } else {
-            format!("当前后端 {} 使用进程内宿主，不需要子进程", engine.backend())
-        };
+        let running = false;
+        let base: Option<String> = None;
+        let can_start = false;
+        let reason = "使用进程内嵌引擎，不需要独立宿主".to_string();
         Ok(json!({
             "scripts": scripts,
             "sources": lx_script_sources_for(&scripts),
@@ -662,39 +646,11 @@ impl CoreBackend {
         Ok(json!({ "ok": true, "scripts": list }))
     }
 
-    /// `/api/lx/host/start`：立刻拉起宿主，不必等第一次取链。
-    async fn lx_host_start(&self) -> Result<Value, String> {
-        let engine = self.core.lx.as_ref();
-        if engine.backend() == "embedded" {
-            // 进程内嵌引擎没有独立宿主，随服务常驻，视为已就绪。
-            return Ok(json!({ "ok": true, "base": "" }));
-        }
-        let (running, base, can_start) = engine.host_status();
-        if running {
-            return Ok(json!({ "ok": true, "base": base.unwrap_or_default() }));
-        }
-        if !can_start {
-            return Err(format!(
-                "当前后端 {} 不需要独立宿主",
-                engine.backend()
-            ));
-        }
-        // 没有一个「只启动不干活」的公开入口，就用一次内联探针把 ensure 带起来；
-        // 探针必须是**合法**的 LX 脚本（要 inited），否则宿主会报编译错误。
-        match engine.list_script(None, Some(SETUP_PROBE_SCRIPT)).await {
-            Ok(_) => {
-                let (_, base, _) = engine.host_status();
-                Ok(json!({ "ok": true, "base": base.unwrap_or_default() }))
-            }
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
     /// `/api/lx/compat-check`：脚本兼容性自检（装载级探针，不解析歌曲、不取链）。
     ///
-    /// body 可带 `{ids?, timeoutMs?, concurrency?, probeNode?, offset?, limit?}`；
-    /// 返回 `{items, summary, backend, embeddedAvailable, nodeAvailable,
-    /// nodeChecked, timeoutMs, elapsedMs, total, offset, limit, truncated}`。
+    /// body 可带 `{ids?, timeoutMs?, concurrency?, offset?, limit?}`；
+    /// 返回 `{items, summary, backend, embeddedAvailable, timeoutMs, elapsedMs,
+    /// total, offset, limit, truncated}`。
     async fn lx_compat_check(&self, req: &Value) -> Result<Value, String> {
         let engine = self.core.lx.as_ref();
         let request: tingyu_core::online::lx::CompatRequest =
@@ -709,9 +665,8 @@ impl CoreBackend {
     /// `/api/online/setup`：在线源自检（Rust 独有的路由，Go 版没有）。
     ///
     /// 数据全部来自现有对象，不新造状态：源数看 `Registry`，脚本数看 `LxStore`，
-    /// 宿主看 `LxEngine::host_status`，node 版本现场问一次 `node --version`
-    /// （与 `lx/node.rs` 同一套 `TINGYU_NODE` 覆盖）。`missing` 是「修不了就点不亮」
-    /// 的项，`hints` 是照着能做的下一步。
+    /// 引擎状态看 `LxEngine::backend`。`missing` 是「修不了就点不亮」的项，
+    /// `hints` 是照着能做的下一步。
     async fn setup(&self) -> Result<Value, String> {
         let engine = self.core.lx.as_ref();
         let registry = &self.core.registry;
@@ -721,10 +676,8 @@ impl CoreBackend {
             .filter(|k| registry.is_supported(*k))
             .collect();
         let scripts = engine.store.list().map(|v| v.len()).unwrap_or(0);
-        let (running, base, can_start) = engine.host_status();
         let backend = engine.backend();
-        let node_bin = engine.effective_node_path();
-        let node = node_version(&node_bin).await;
+        let embedded_available = backend == "embedded";
         let enabled = self.lx_sources();
 
         let mut missing: Vec<String> = Vec::new();
@@ -748,32 +701,9 @@ impl CoreBackend {
         } else {
             hints.push(format!("已启用的 LX 源：{}", enabled.join(",")));
         }
-        if can_start && node.is_none() {
-            missing.push("Node：找不到可用的 node，脚本宿主起不来".to_string());
-            hints.push(
-                "到 设置 → 依赖工具 一键安装 Node.js，或用 TINGYU_NODE 指向 node 可执行文件"
-                    .to_string(),
-            );
-        }
-        // 宿主脚本现在是四级解析 + 内嵌兜底（见 `lx::host_script`），正常永远不会缺；
-        // 只有「数据目录不可写且临时目录也写不进去」才会走到这里，如实报解析路径。
-        let host = engine.host_script();
-        if can_start && !host.installed() {
-            missing.push(format!(
-                "Node 宿主脚本：{} 不可用（source={}）",
-                host.path.display(),
-                host.source.as_str()
-            ));
-            hints.push(match host.note.clone() {
-                Some(note) => format!("{note}；可用 TINGYU_LX_HOST 指到一个可读的 host.mjs"),
-                None => "用 TINGYU_LX_HOST 指向一个可读的 host.mjs".to_string(),
-            });
-        }
-        if can_start && !running {
-            hints.push(
-                "Node 宿主是懒启动的：第一次取链会自动拉起，也可以 POST /api/lx/host/start"
-                    .to_string(),
-            );
+        if !embedded_available {
+            missing.push("内嵌 JS 引擎：当前构建未编入 lx-rquickjs feature".to_string());
+            hints.push("使用带 --features lx-rquickjs 构建的服务端二进制".to_string());
         }
         // 健康度建议只针对启用中的源，直接复用 lx_health 的判据，避免第二套标准。
         if let Ok(health) = lx_health::report(&engine.store) {
@@ -790,23 +720,20 @@ impl CoreBackend {
         let ready = !sources.is_empty()
             && scripts > 0
             && !enabled.is_empty()
-            && (!can_start || node.is_some());
+            && embedded_available;
         Ok(json!({
             "ready": ready,
             "sources": sources.len(),
             "scripts": scripts,
             "host": {
-                // 解析结果即真值：路径、来源、是否在盘上都在这里说清楚，
-                // 前端「一键准备」据此判断还需不需要人干预。
-                "installed": host.installed(),
-                "path": host.path.display().to_string(),
-                "source": host.source.as_str(),
-                "note": host.note.clone(),
-                "node": node,
+                "installed": embedded_available,
+                "path": "",
+                "source": "embedded",
+                "note": Value::Null,
                 "backend": backend,
-                "running": running,
-                "base": base.unwrap_or_default(),
-                "canStart": can_start,
+                "running": false,
+                "base": "",
+                "canStart": false,
             },
             "missing": missing,
             "hints": hints,
@@ -815,8 +742,8 @@ impl CoreBackend {
 
     /// `/api/online/setup.install`：尽力把能自动修的修掉，**永远成功**。
     ///
-    /// 能自动做的只有两件：补脚本目录、把 node 宿主拉起来。脚本正文与站点凭据
-    /// 必须人工处理，如实列进 `skipped`，不假装装好。
+    /// 能自动做的只有补脚本目录；脚本正文与站点凭据必须人工处理，如实列进
+    /// `skipped`，不假装装好。
     async fn setup_install(&self) -> Result<Value, String> {
         let engine = self.core.lx.as_ref();
         let mut installed: Vec<String> = Vec::new();
@@ -831,59 +758,11 @@ impl CoreBackend {
             }
         }
 
-        // 2) 宿主脚本：内嵌资产在 `LxEngine::new` 里就已经落盘，这里只报现状
-        let hs = engine.host_script();
-        if hs.source == tingyu_core::online::lx::HostSource::Embedded && hs.installed() {
-            installed.push(format!(
-                "host-script：内嵌资产已落盘（{}，{} 字节）",
-                hs.path.display(),
-                std::fs::metadata(&hs.path).map(|m| m.len()).unwrap_or(0)
-            ));
-        }
-
-        // 3) 宿主：嵌入式不用管，node 后端缺 node 就只能报出来
-        let (running, base, can_start) = engine.host_status();
-        let node_bin = engine.effective_node_path();
-        if !can_start {
-            installed.push(format!(
-                "lx-backend：{}（进程内宿主，不需要子进程）",
-                engine.backend()
-            ));
-        } else if running {
-            installed.push(format!("node-host：已在运行（{}）", base.unwrap_or_default()));
-        } else if node_version(&node_bin).await.is_none() {
-            skipped.push(
-                "node-host：找不到可用的 node（到设置 → 依赖工具一键安装 Node.js，或设 TINGYU_NODE）"
-                    .to_string(),
-            );
-        } else if !hs.installed() {
-            // 四级解析都落空（数据目录与临时目录都不可写）。先自检文件在不在，
-            // 比拉起一个必然失败的子进程干净。
-            skipped.push(format!(
-                "node-host：宿主脚本不可用（{}，source={}{}）",
-                hs.path.display(),
-                hs.source.as_str(),
-                hs.note
-                    .as_ref()
-                    .map(|n| format!("；{n}"))
-                    .unwrap_or_default()
-            ));
+        // 2) 内嵌引擎：随服务常驻，不需要单独启动
+        if engine.backend() == "embedded" {
+            installed.push("lx-backend：embedded（进程内嵌引擎，不需要子进程）".to_string());
         } else {
-            // 拉起宿主可能很久，给个上限，别让自检端点挂住。
-            match tokio::time::timeout(
-                Duration::from_secs(20),
-                engine.list_script(None, Some(SETUP_PROBE_SCRIPT)),
-            )
-            .await
-            {
-                Ok(Ok(decl)) => installed.push(format!(
-                    "node-host：已拉起（{}，探针声明 {} 个源）",
-                    engine.host_status().1.unwrap_or_default(),
-                    decl.sources.len()
-                )),
-                Ok(Err(e)) => skipped.push(format!("node-host：拉起失败（{e}）")),
-                Err(_) => skipped.push("node-host：拉起超时（20s）".to_string()),
-            }
+            skipped.push("lx-backend：当前构建未编入 lx-rquickjs feature".to_string());
         }
 
         // 4) 只能人工的两件
@@ -1932,28 +1811,6 @@ impl CoreBackend {
                     .unwrap_or(false)
             })
             .collect()
-    }
-}
-
-/// 问一次 `node --version`。`bin` 来自 `LxEngine::cfg.node_path`，已经按
-/// 「`TINGYU_NODE` → `<data>/tools/node` → PATH」解析过，与 `NodeBackend` 同源。
-///
-/// `setup` 需要它来判断「node 后端到底能不能起」。没有 node 是正常环境
-/// （嵌入式后端就不需要），所以失败一律折成 `None`，不向上抛错。
-async fn node_version(bin: &str) -> Option<String> {
-    let out = tokio::process::Command::new(bin)
-        .arg("--version")
-        .output()
-        .await
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if v.is_empty() {
-        None
-    } else {
-        Some(v)
     }
 }
 
@@ -3999,11 +3856,6 @@ fn search_sources() -> Vec<&'static str> {
     keys
 }
 
-/// `/api/lx/scripts` 的 `sources` 字段：LX 路由的 5 个平台 + 直连新源（汽水音乐）。
-fn lx_script_sources() -> Vec<String> {
-    lx_script_sources_for(&[])
-}
-
 /// 固定 5 平台 + 汽水音乐 + 所有脚本声明的额外平台（规范 key 去重、字典序）。
 fn lx_script_sources_for(scripts: &[ScriptEntry]) -> Vec<String> {
     let mut keys: Vec<String> = SOURCE_KEYS.iter().map(|k| k.to_string()).collect();
@@ -4169,9 +4021,8 @@ fn shape_search(mut body: Value) -> Value {
 
 /// `/api/lx/search` 的 `via` 只有这一个取值。
 ///
-/// LX 自定义源脚本的协议是 `musicUrl` / `lyric` / `pic` 三个 action（Go 树
-/// `tingyu/lxhost/host.mjs:34` 与 rust 内嵌资产同文），宿主 `/invoke` 对未知
-/// action 直接报「未知 action」，脚本侧没有任何「按关键词搜」的能力 ——
+/// LX 自定义源脚本的协议是 `musicUrl` / `lyric` / `pic` 三个 action，
+/// 内嵌引擎对未知 action 直接报错，脚本侧没有任何「按关键词搜」的能力 ——
 /// 所以这条路永远是「源级原生搜索」。等哪天 `ACTIONS` 里真的出现
 /// `musicSearch`，才可能出现 `script-musicSearch` 这个值。
 const LX_SEARCH_VIA_SOURCE: &str = "source-search";
@@ -4389,7 +4240,6 @@ impl OnlineBackend for CoreBackend {
                 }
                 "lx.scripts.update.all" => self.lx_update_all().await,
                 "lx.order" => self.lx_order(req),
-                "lx.host.start" => self.lx_host_start().await,
                 "lx.compat.check" => self.lx_compat_check(req).await,
                 // 流式搜索是 HTTP 层语义（边搜边吐 NDJSON），拿不到 `Stream` 的地方
                 // 只能走非流式 `search` —— 明确报路，别偷偷降级成一次性 JSON。
@@ -5833,7 +5683,7 @@ mod tests_charts {
     fn qs_is_listed_in_search_and_lx_script_sources() {
         let keys = search_sources();
         assert!(keys.contains(&"qs"), "汽水音乐应出现在搜索源列表：{keys:?}");
-        let lx = lx_script_sources();
+        let lx = lx_script_sources_for(&[]);
         assert!(
             lx.iter().any(|k| k == "qs"),
             "汽水音乐应出现在 /api/lx/scripts 源列表：{lx:?}"
@@ -6203,108 +6053,18 @@ mod setup_tests {
             "已注册源数应为正：{v}"
         );
         assert!(v["scripts"].is_i64(), "scripts 是数字：{v}");
-        // host 段自 t14 起反映**解析结果**：路径 / 来源 / 是否在盘上都要有。
+        // host 段现在固定表示内嵌引擎：不再有独立宿主脚本或子进程。
         let host = &v["host"];
         assert!(host.get("installed").is_some(), "host.installed 必填");
-        assert!(
-            host["path"]
-                .as_str()
-                .map(|p| p.ends_with("lxhost\\host.mjs") || p.ends_with("lxhost/host.mjs"))
-                .unwrap_or(false),
-            "host.path 应指向 host.mjs：{host}"
-        );
         let source = host["source"].as_str().unwrap_or_default();
-        assert!(
-            ["env", "data", "exe", "embedded"].contains(&source),
-            "host.source 取值异常：{source}"
-        );
-        assert!(
-            host["installed"].as_bool().unwrap_or(false),
-            "内嵌资产应保证 installed=true：{host}"
-        );
-        let path = std::path::Path::new(host["path"].as_str().unwrap_or_default());
-        assert!(path.is_file(), "host.path 必须真的存在：{}", path.display());
-        // 能自动解决的项不该再出现在 missing 里。
+        assert_eq!(source, "embedded", "host.source 应固定为 embedded：{host}");
+        assert_eq!(host["path"].as_str(), Some(""), "不再有宿主脚本路径：{host}");
+        assert_eq!(host["running"], json!(false), "没有独立宿主进程：{host}");
+        assert_eq!(host["canStart"], json!(false), "不再需要启动宿主：{host}");
+        // 内嵌引擎是唯一后端：缺少 feature 时只能报引擎未编入。
         let missing = v["missing"].to_string();
-        assert!(
-            !missing.contains("host.mjs"),
-            "宿主脚本已自带，missing 不该再报：{missing}"
-        );
+        assert!(!missing.contains("host.mjs"), "不应再提宿主脚本：{missing}");
         assert!(v["missing"].is_array() && v["hints"].is_array());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// t14：宿主真的能被拉起来 —— `/api/lx/host/start` 走的就是这个 op。
-    #[tokio::test]
-    async fn lx_host_start_reports_base() {
-        let (b, dir, _) = backend("host-start", false).await;
-        let before = b.setup().await.expect("自检");
-        assert_eq!(
-            before["host"]["running"],
-            json!(false),
-            "起来之前 running 应为 false"
-        );
-        let v = b.call("lx.host.start", &json!({})).await.expect("拉起宿主");
-        assert_eq!(v["ok"], json!(true), "op 应报 ok：{v}");
-        let base = v["base"].as_str().unwrap_or_default().to_string();
-        let after = b.setup().await.expect("自检");
-        if after["host"]["backend"] == json!("embedded") {
-            // 内嵌后端（`--features lx-rquickjs`）没有 node 子进程也没有端口：
-            // `host.start` 仍报 ok，但 base 为空、running 恒为 false。
-            assert!(base.is_empty(), "内嵌后端不该给出 http base：{v}");
-            assert_eq!(
-                after["host"]["running"],
-                json!(false),
-                "内嵌后端没有子进程，running 应保持 false：{after}"
-            );
-        } else {
-            assert!(base.starts_with("http://"), "base 应是 http 地址：{v}");
-            assert_eq!(
-                after["host"]["running"],
-                json!(true),
-                "拉起之后 running 应为 true：{after}"
-            );
-            assert_eq!(after["host"]["base"].as_str().unwrap_or_default(), base);
-        }
-        b.core.lx.shutdown().await;
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// t14：宿主脚本随二进制自带 —— 临时 data dir 下应走「内嵌」分支并落盘。
-    #[tokio::test]
-    async fn host_script_is_embedded_into_data_dir() {
-        let (b, dir, _) = backend("host-script", false).await;
-        let hs = b.core.lx.host_script().clone();
-        println!("host-script => {}", hs.describe());
-
-        assert_eq!(
-            hs.source,
-            tingyu_core::online::lx::HostSource::Embedded,
-            "空 data dir 应走内嵌分支"
-        );
-        assert_eq!(
-            hs.path,
-            dir.join("data").join("lxhost").join("host.mjs"),
-            "落盘位置应为 <data_dir>/lxhost/host.mjs"
-        );
-        assert!(hs.installed(), "脚本应已在盘上");
-        let bytes = std::fs::read(&hs.path).expect("读回脚本");
-        assert_eq!(
-            bytes.len(),
-            tingyu_core::online::lx::host_script::EMBEDDED_HOST_SCRIPT.len(),
-            "落盘字节数应等于内嵌长度"
-        );
-        let text = String::from_utf8_lossy(&bytes);
-        assert!(
-            text.starts_with("#!/usr/bin/env node"),
-            "首行应是 node shebang"
-        );
-        // 引擎 cfg 与解析结果必须同一处真值（NodeBackend 只读 cfg.host_script）
-        assert_eq!(
-            b.core.lx.cfg.host_script,
-            hs.path.to_string_lossy(),
-            "cfg.host_script 应同步为解析后的路径"
-        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -7277,7 +7037,6 @@ mod dispatch_table_tests {
         "lx.scripts.update",
         "lx.scripts.update.all",
         "lx.order",
-        "lx.host.start",
         "lx.compat.check",
         // 搜索 / 试听 / 增强
         "search.stream",

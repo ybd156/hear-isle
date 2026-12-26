@@ -683,7 +683,6 @@ pub struct LogsResp {
 #[serde(default)]
 pub struct ToolsResp {
     pub ffmpeg: ToolInfo,
-    pub node: ToolInfo,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -696,8 +695,6 @@ pub struct ToolInfo {
     pub error: String,
     pub url: String,
     pub note: String,
-    /// 可选工具（如 Node.js）：未安装不算缺失，只提示。
-    pub optional: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -706,8 +703,7 @@ pub struct LxScripts {
     pub scripts: Vec<LxScript>,
     pub sources: Vec<String>,
     pub host: LxHost,
-    /// 当前实际生效的宿主后端：`embedded`（进程内嵌引擎）| `node`。
-    /// 老服务端不带这个键 → 空串，由 `/api/online/setup` 的 `host.backend` 兜底。
+    /// 当前实际生效的引擎后端：`embedded`（进程内嵌引擎）。
     pub backend: String,
 }
 
@@ -724,23 +720,11 @@ pub struct OnlineSetup {
     pub hints: Vec<String>,
 }
 
-/// `setup.host`：宿主脚本解析结果的真值（路径/来源/是否在盘上/是否在跑）。
+/// `setup.host`：在线引擎状态（当前恒为内嵌引擎）。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct OnlineHost {
-    pub installed: bool,
-    pub path: String,
-    /// `embedded` | `data` | `exe` | `env`
-    pub source: String,
-    /// 解析过程中的补充说明（通常是 `null`）。
-    pub note: Option<String>,
-    /// PATH 里的 node 版本，例如 `v24.21.0`；没有 node 时为 `null`。
-    pub node: Option<String>,
     pub backend: String,
-    pub running: bool,
-    pub base: String,
-    #[serde(rename = "canStart")]
-    pub can_start: bool,
 }
 
 /// `/api/lx/status` 的目标形状（t19：`enabled` + 宿主 + 计数 + 人话 note）。
@@ -1823,11 +1807,6 @@ pub async fn tools_install() -> Result<Value, String> {
     post_empty("/api/tools/install").await
 }
 
-/// 一键安装 Node.js LTS 到 `<data>/tools/node`（供 LX node 后端自动使用）。
-pub async fn tools_install_node() -> Result<Value, String> {
-    post_empty("/api/tools/install?tool=node").await
-}
-
 pub async fn trash() -> Result<TrashResp, String> {
     get("/api/trash").await
 }
@@ -1971,10 +1950,6 @@ pub async fn lx_scripts() -> Result<LxScripts, String> {
 
 pub async fn lx_order(source: &str, ids: &[String]) -> Result<Value, String> {
     post("/api/lx/order", &json!({ "source": source, "ids": ids })).await
-}
-
-pub async fn lx_host_start() -> Result<Value, String> {
-    post_empty("/api/lx/host/start").await
 }
 
 /// `/api/lx/status`：宿主是否在跑 + 脚本/源计数。服务端未实现前返回默认值。

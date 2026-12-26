@@ -65,7 +65,7 @@ pub use downloads::{
     QueueStats, TaskSnapshot, TaskState, VerifyFn,
 };
 pub use error::{ErrKind, OnlineError, OnlineResult};
-pub use lx::{LxBackend, LxConfig, LxEngine};
+pub use lx::{LxConfig, LxEngine};
 pub use lx_health::{Health, HealthStatus};
 pub use memo::{Flight, Link, LinkMemo};
 pub use netease_user::{
@@ -245,9 +245,8 @@ impl Online {
         self.resolver.warm_stats()
     }
 
-    /// 关掉子进程（node 后端）与队列。
+    /// 关掉队列。
     pub async fn shutdown(&self) {
-        self.lx.shutdown().await;
         self.queue.cancel_all();
     }
 }

@@ -1,6 +1,6 @@
 //! 宿主 API：JS 侧的前置脚本（prelude）与请求/响应协议。
 //!
-//! # 为什么要「一份 JS + 两个宿主」
+//! # 为什么要「一份 JS + 原生原语」
 //!
 //! LX 脚本期望的运行时表面（`lx.*`、`Buffer`、定时器、`URL`）与「谁来执行 JS」
 //! 是两件事。把表面抽成一份 prelude，宿主只提供 4 个原生原语：
@@ -12,13 +12,7 @@
 //! __tingyu_native.send(evt, dataJson)      lx.send 事件出口
 //! ```
 //!
-//! 这样 embedded（rquickjs）与 node（host.mjs）可以用同一套 prelude，
-//! 行为不会因为后端不同而漂移；也让 prelude 能脱离 Rust 单独验证。
-//!
-//! # 与旧版的差别
-//!
-//! 旧版把 prelude 和 `vm` 沙箱写在 Node 侧，改一行要重启整个子进程才能验证。
-//! 现在 prelude 是纯字符串常量，可以单测、可以拿 node 直接跑一遍。
+//! 这样 prelude 是纯字符串常量，可以单测，也能脱离 Rust 验证。
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -32,7 +26,7 @@ pub const EVENT_NAMES: [&str; 4] = ["inited", "request", "updateAlert", "downloa
 ///
 /// 后端「做不到某件事」（缺 crypto/aes、缺 zlib、TextDecoder 不认某个编码…）与
 /// 「脚本自己报错」（接口 403、源不存在…）是两类完全不同的失败：前者在 `auto`
-/// 下应该回落 node，后者必须原样上抛、绝不能让同一个错误跑两遍。
+/// 下应作为能力缺口处理，后者必须原样上抛。
 ///
 /// 判据只能有**一处** —— 这个常量。任何「缺能力」的报错都必须以它开头：
 /// * 进程内 prelude 的 `unsupported()` / `gapError()` 都拼它；
@@ -50,7 +44,7 @@ pub fn gap_message(detail: impl AsRef<str>) -> String {
 /// 这条错误是不是「后端缺能力」。
 ///
 /// 先看标记（唯一判据）；再兼容 t86 之前引擎产出的旧文案 —— 那些文案只可能来自
-/// 引擎自己（node 侧不产这类措辞），且已排除脚本级的「源不支持」。
+/// 引擎自己，且已排除脚本级的「源不支持」。
 pub fn is_gap(msg: &str) -> bool {
     let m = msg.to_lowercase();
     if m.contains(GAP_MARKER) {
@@ -353,7 +347,7 @@ const PRELUDE: &str = r#"
   function unsupported(name) {
     return function () {
       throw new Error("__GAP_MARKER__embedded 后端暂不支持 lx.utils.crypto." + name +
-                      "（auto 后端会回落 node；embedded 后端请改用其它加密路径）");
+                      "（请改用其它加密路径）");
     };
   }
   function randomBytes(n) {

@@ -46,9 +46,8 @@ tokio-util = { version = "0.7", features = ["io"] }
 futures = "0.3"
 
 [features]
-# 进程内 JS 引擎（rquickjs）透传。默认关：不带这个 feature 时 `cargo tree` 里
-# 看不到 rquickjs，行为与 node 后端完全一致。真机对照用
-# `cargo build -p tingyu-server --features lx-rquickjs` + `TINGYU_LX_BACKEND=rquickjs`。
+# 进程内 JS 引擎（rquickjs）透传。默认开启；关闭后在线取链不可用。
+default = ["lx-rquickjs"]
 lx-rquickjs = ["tingyu-core/lx-rquickjs"]
 
 [dev-dependencies]

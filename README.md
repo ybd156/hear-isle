@@ -35,7 +35,7 @@
 
 - 多源并发、**NDJSON 流式**返回：哪个源先回就先渲染哪一段；搜索结果批量探活，播不了的整行压暗并标原因
 - 同一源可挂多个洛雪（LX）脚本，按取链成功率自动排序；「设置 → 在线源」可见每个脚本的成功率与取链跑道
-- LX 宿主两种后端协议等价：外部 `node`（≥ 20，`TINGYU_NODE` 可指定路径），或编译期 `--features lx-rquickjs` 在进程内跑脚本
+- LX 脚本由进程内嵌的 rquickjs 引擎执行，不再需要 Node.js
 - 在线曲目**真实音质元数据与真实码率探测**：按实际探测到的码率/大小展示与返回，跳过仅试听片段的误判；试听「自动」档优先流畅（128k），下载取最高可用音质
 - 下载落盘后自动补 `.lrc` 与内嵌封面；下载目录自动纳入曲库根，下载过的曲目播放时优先走本地文件
 - 歌单「全部下载」会立即加入「等待下载」列表，由后台逐首解析并排队，不阻塞页面
@@ -121,8 +121,6 @@ docker compose -f docker/docker-compose.yml --env-file docker/.env up -d
 | `-base-path` | `SY_BASE_PATH` | 空 | 挂在反代子路径下时的前缀，如 `/tingyu` |
 | — | `SY_FNOS_COMPAT` | 开 | `0` 关闭飞牛兼容层（等价 `-no-compat`） |
 | — | `SY_FNOS_ACCESS_CODE` | 空 | 飞牛客户端访问码（设置页留空时回退生效） |
-| — | `SY_ONLINE_AUTOSTART` | 开 | `0` 表示不自启进程内 LX 宿主 |
-| — | `TINGYU_NODE` | 自动探测 | LX 宿主用的 node 可执行文件 |
 | — | `SY_FFMPEG` | 自动探测 | ffmpeg 路径（查找顺序：`SY_FFMPEG` → `PATH` → `/usr/bin`、`/usr/local/bin`、`/opt/bin`） |
 | — | `NETEASE_COOKIE` | 空 | 网易云账号 Cookie（可选，留空则 VIP 曲目只给试听） |
 
@@ -149,10 +147,9 @@ docker compose -f docker/docker-compose.yml --env-file docker/.env up -d
 | 组件 | 是否必需 | 用途 | 缺失时的表现 |
 |---|---|---|---|
 | ffmpeg | 可选 | 转码（APE/WMA/DSF 等）、HLS 会话、内嵌封面 | 网页只能播浏览器原生格式；HLS/转码接口报错并给出提示 |
-| node ≥ 20 | 可选 | 洛雪（LX）自定义脚本的外部 JS 宿主兜底 | Docker 镜像已不带 Node.js；内嵌引擎即可跑大多数脚本；需要外部 node 时可在「设置 → 依赖工具」一键安装（落到 `<data>/tools/node`） |
-| 内嵌 JS 引擎 | 编译期可选（Docker 镜像默认开启） | 用 `--features lx-rquickjs` 在进程内跑 LX 脚本，免 node | 未开启则走 node；两套后端协议等价，差异见 [`docs/lx.md`](docs/lx.md) |
+| 内嵌 JS 引擎 | 内置（默认开启） | 用 rquickjs 在进程内跑 LX 脚本 | 关闭 `lx-rquickjs` feature 时在线取链不可用 |
 
-> Docker 镜像不随附 ffmpeg（GPL）与 Node.js，LX 脚本由进程内嵌的 rquickjs 引擎执行。设置页可把 ffmpeg 安装到 `<data>/tools`，该目录不在自动探测路径内：设置 `SY_FFMPEG=/data/tools/ffmpeg` 或软链到 `/usr/local/bin/ffmpeg`。Node.js 可在「设置 → 依赖工具」一键安装到 `<data>/tools/node`，LX 的 node 后端会自动发现，无需重启；也支持 `TINGYU_NODE` 显式指定。
+> Docker 镜像不随附 ffmpeg（GPL），LX 脚本由进程内嵌的 rquickjs 引擎执行。设置页可把 ffmpeg 安装到 `<data>/tools`，该目录不在自动探测路径内：设置 `SY_FFMPEG=/data/tools/ffmpeg` 或软链到 `/usr/local/bin/ffmpeg`。
 
 ---
 
@@ -174,7 +171,7 @@ docker compose -f docker/docker-compose.yml --env-file docker/.env up -d
 | POST | `/api/scan` · `/api/scan/stop` | 触发 / 停止扫描 |
 | GET | `/api/downloads` | 下载任务与记录（含 `percent` 与等待下载列表） |
 | GET | `/api/logs?lines=N` | 服务端日志尾部（管理员，上限 2000 行） |
-| GET | `/api/tools` | 组件状态（ffmpeg / node） |
+| GET | `/api/tools` | 组件状态（ffmpeg） |
 | GET | `/api/system/web-meta` | 内嵌/磁盘前端指纹（`wasmSha`/`files`/`bytes`/`builtAt`） |
 | GET | `/api/online/search/stream` | 在线流式搜索（NDJSON） |
 | POST | `/api/online/download` | 下载到曲库并触发扫描 |
@@ -188,7 +185,7 @@ docker compose -f docker/docker-compose.yml --env-file docker/.env up -d
 
 ```
 rust/                       Rust 工作区（5 个 crate）
-  crates/tingyu-core/       领域模型、存储、扫描、在线源抽象、LX 宿主
+  crates/tingyu-core/       领域模型、存储、扫描、在线源抽象、内嵌 LX 引擎
   crates/tingyu-sources/    各在线音源客户端
   crates/tingyu-server/     HTTP 层：原生 API、Subsonic、飞牛兼容层、静态资源
   crates/tingyu-cli/        命令行工具
@@ -218,7 +215,7 @@ tools/verify/               验收与门禁脚本（run-e2e.ps1 是总入口）
 | [`docs/README.md`](docs/README.md) | 文档总索引与验收/门禁脚本清单 |
 | [`docs/fnos.md`](docs/fnos.md) | 飞牛兼容层：客户端行为规格、`/music/api/v1/*` 端点清单与验收记录 |
 | [`docs/fnid-research.md`](docs/fnid-research.md) | 飞牛 FN ID / FN Connect 接入可行性调研 |
-| [`docs/lx.md`](docs/lx.md) | 洛雪（LX）脚本宿主协议：`lx.*` API、后端差异、调度约束 |
+| [`docs/lx.md`](docs/lx.md) | 洛雪（LX）脚本运行时：`lx.*` API、内嵌引擎约束与调度 |
 | [`docs/acceptance.md`](docs/acceptance.md) | 端到端验收手册与断言表 |
 | [`docs/security.md`](docs/security.md) | 安全审计、鉴权与越权对照 |
 | [`docs/performance.md`](docs/performance.md) | 性能基线（冷启、扫描、分页、并发、在线与 LX 后端） |
@@ -240,7 +237,7 @@ tools/verify/               验收与门禁脚本（run-e2e.ps1 是总入口）
 本仓库代码采用 **[PolyForm Noncommercial License 1.0.0](LICENSE)**（SPDX：`PolyForm-Noncommercial-1.0.0`）：
 自用、研究、教学、非营利组织内部使用均可；**任何商业用途都需要版权持有人的书面许可**（销售、付费托管/SaaS、随商业产品分发、变现等）。
 
-第三方组件适用各自条款，逐 crate 清单见 [`docs/licenses.md`](docs/licenses.md)，说明见 [`docs/third-party.md`](docs/third-party.md)。ffmpeg（GPL-2.0-or-later）与 Node.js 不随仓库分发，由用户自备；Docker 镜像只包含静态链接的内嵌 JS 引擎（rquickjs / QuickJS，MIT）。
+第三方组件适用各自条款，逐 crate 清单见 [`docs/licenses.md`](docs/licenses.md)，说明见 [`docs/third-party.md`](docs/third-party.md)。ffmpeg（GPL-2.0-or-later）不随仓库分发，由用户自备；Docker 镜像只包含静态链接的内嵌 JS 引擎（rquickjs / QuickJS，MIT）。
 
 ---
 

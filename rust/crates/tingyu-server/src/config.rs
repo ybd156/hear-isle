@@ -289,11 +289,6 @@ pub fn load() -> Config {
         "这是 Go 兼容层的调试开关（直接吞 sys/config 原始 JSON），Rust 版没有等价实现",
         &mut cfg.boot_warnings,
     );
-    warn_unused(
-        "SY_NODE",
-        "已改名为 `TINGYU_NODE`（下一条日志会说明）",
-        &mut cfg.boot_warnings,
-    );
     // `SY_ONLINE_URL` 语义变了：Go 是「外部 sidecar 地址」，Rust 只有「是否自启进程内宿主」。
     if let Ok(v) = std::env::var("SY_ONLINE_URL") {
         let v = v.trim();
@@ -303,19 +298,6 @@ pub fn load() -> Config {
                  Rust 版只把「这个变量非空」当作开启进程内 LX 宿主自启的开关，地址本身不被使用\
                  （见 state.rs 的 boot 段；想关掉自启用 SY_ONLINE_AUTOSTART=0）"
             ));
-        }
-    }
-    // Go→Rust 改名但只需要一处生效的：`SY_NODE` → `TINGYU_NODE`（洛雪宿主的 node 可执行文件）。
-    // 在进程内补一个旧名 → 新名的映射，免得旧 `.env` 里的自定义 node 路径失效。
-    if std::env::var("TINGYU_NODE").map(|v| v.trim().is_empty()).unwrap_or(true) {
-        if let Ok(old) = std::env::var("SY_NODE") {
-            let old = old.trim().to_string();
-            if !old.is_empty() {
-                std::env::set_var("TINGYU_NODE", &old);
-                cfg.boot_warnings.push(format!(
-                    "环境变量 SY_NODE 已改名为 TINGYU_NODE（已按旧值 {old} 生效，建议改名）"
-                ));
-            }
         }
     }
     if let Ok(v) = std::env::var("SY_FNOS_COMPAT") {

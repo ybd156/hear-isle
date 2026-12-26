@@ -736,7 +736,6 @@ fn update_summary(v: &serde_json::Value) -> String {
 fn compat_badge(status: &str) -> (&'static str, &'static str) {
     match status {
         "ok" => ("兼容内嵌", "lxs-compat--ok"),
-        "needs_node" => ("建议 Node", "lxs-compat--node"),
         "load_failed" => ("装载失败", "lxs-compat--fail"),
         "unsupported" => ("不支持", "lxs-compat--unsup"),
         _ => ("未知", "lxs-compat--unknown"),
@@ -744,13 +743,12 @@ fn compat_badge(status: &str) -> (&'static str, &'static str) {
 }
 
 /// 合并多页 compat-check 响应：items 按 id 去重拼接，summary 重算，后端/可用性元信息
-/// 取首页（每页都会带），elapsedMs / nodeChecked 累加（分页是串行发的），
+/// 取首页（每页都会带），elapsedMs 累加（分页是串行发的），
 /// offset 归零、truncated 恒为 false。
 fn merge_compat_pages(pages: &[serde_json::Value]) -> serde_json::Value {
     let mut items: Vec<serde_json::Value> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut elapsed: u64 = 0;
-    let mut node_checked: u64 = 0;
     for page in pages {
         let page_items = page
             .get("items")
@@ -770,20 +768,13 @@ fn merge_compat_pages(pages: &[serde_json::Value]) -> serde_json::Value {
         }
         elapsed =
             elapsed.saturating_add(page.get("elapsedMs").and_then(|x| x.as_u64()).unwrap_or(0));
-        node_checked = node_checked.saturating_add(
-            page.get("nodeChecked")
-                .and_then(|x| x.as_u64())
-                .unwrap_or(0),
-        );
     }
     let mut ok = 0u64;
-    let mut needs_node = 0u64;
     let mut load_failed = 0u64;
     let mut unsupported = 0u64;
     for it in &items {
         match it.get("status").and_then(|x| x.as_str()).unwrap_or("") {
             "ok" => ok += 1,
-            "needs_node" => needs_node += 1,
             "load_failed" => load_failed += 1,
             "unsupported" => unsupported += 1,
             _ => {}
@@ -798,7 +789,6 @@ fn merge_compat_pages(pages: &[serde_json::Value]) -> serde_json::Value {
     out["summary"] = serde_json::json!({
         "total": total,
         "ok": ok,
-        "needsNode": needs_node,
         "loadFailed": load_failed,
         "unsupported": unsupported,
     });
@@ -807,7 +797,6 @@ fn merge_compat_pages(pages: &[serde_json::Value]) -> serde_json::Value {
     out["limit"] = serde_json::json!(total);
     out["truncated"] = serde_json::json!(false);
     out["elapsedMs"] = serde_json::json!(elapsed);
-    out["nodeChecked"] = serde_json::json!(node_checked);
     out
 }
 
@@ -815,7 +804,7 @@ fn merge_compat_pages(pages: &[serde_json::Value]) -> serde_json::Value {
 fn compat_summary_text(v: &serde_json::Value) -> String {
     let sum = v.get("summary").cloned().unwrap_or_default();
     let n = |k: &str| sum.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
-    let mut text = format!("{} 个正常 / {} 个建议 Node", n("ok"), n("needsNode"));
+    let mut text = format!("{} 个正常", n("ok"));
     if n("loadFailed") > 0 {
         text.push_str(&format!(" / {} 个装载失败", n("loadFailed")));
     }
@@ -832,13 +821,7 @@ fn compat_summary_text(v: &serde_json::Value) -> String {
     if v.get("embeddedAvailable").and_then(|x| x.as_bool()) == Some(false) {
         text.push_str("，内嵌引擎未编入");
     }
-    if v.get("nodeAvailable").and_then(|x| x.as_bool()) == Some(true) {
-        text.push_str("，Node 可用");
-    }
     text.push('）');
-    if v.get("nodeChecked").and_then(|x| x.as_u64()).unwrap_or(0) > 0 {
-        text.push_str("；非正常脚本已用 Node 复测对比");
-    }
     text
 }
 
@@ -1123,7 +1106,6 @@ pub fn Sources() -> impl IntoView {
     // 宿主真值来自 `/api/online/setup` 的 host 段；`/api/lx/status` 负责计数。
     let setup = RwSignal::new(Option::<api::OnlineSetup>::None);
     let status = RwSignal::new(Option::<api::LxStatus>::None);
-    let host_err = RwSignal::new(String::new());
 
     // 跑道折叠状态（按平台 key）与每个平台各自的数据信号：
     // 组件存活期间一直在，10 秒轮询刷新数据不会把折叠状态冲掉；
@@ -1163,7 +1145,6 @@ pub fn Sources() -> impl IntoView {
     Effect::new(move |_| {
         let _ = s.reload.get();
         loading.set(true);
-        host_err.set(String::new());
         fetch_routing();
         // 设置 / 脚本 / 在线源状态 / LX 状态互不依赖，并发请求（原来串行 4 次）。
         let bar = crate::logic::par::Barrier::new(4, move || loading.set(false));
@@ -1346,36 +1327,7 @@ pub fn Sources() -> impl IntoView {
             .unwrap_or(0)
     };
 
-    // 宿主真值以 setup.host 为准（路径/来源/node/是否在跑都在这里）。
-    let host_info = move || setup.get().map(|v| v.host).unwrap_or_default();
-
-    // 是否内嵌引擎后端：优先 setup.host.backend，旧服务端缺这个键时退回 /api/lx/scripts 的 backend。
-    let host_embedded = move || {
-        let b = setup
-            .get()
-            .map(|v| v.host.backend)
-            .filter(|b| !b.is_empty())
-            .or_else(|| lx.get().map(|v| v.backend).filter(|b| !b.is_empty()))
-            .unwrap_or_default();
-        b == "embedded"
-    };
-
-    let host_text = move || {
-        if setup.get().is_none() {
-            return "读取中".to_string();
-        }
-        if host_embedded() {
-            return "内嵌引擎 · 无需启动".to_string();
-        }
-        let h = host_info();
-        if h.running {
-            "运行中".to_string()
-        } else if h.can_start {
-            "未启动".to_string()
-        } else {
-            "不适用".to_string()
-        }
-    };
+    let host_text = move || "内嵌引擎 · 无需启动".to_string();
 
     // ---- 01 取链策略：四张模式卡（原生 checkbox 隐藏，标签承载点击与焦点环） ----
     let policy_card = move |id: &'static str,
@@ -1691,146 +1643,26 @@ pub fn Sources() -> impl IntoView {
     };
 
     let host_state = move || {
-        if setup.get().is_none() {
-            return view! { <span class="lxs-badge">"读取中"</span> }.into_any();
-        }
-        let h = host_info();
-        if host_embedded() {
-            // 内嵌引擎常驻在服务进程里：没有独立宿主进程，也就没有「未启动」。
-            return view! {
-                <span class="lxs-badge lxs-badge--ok">"内嵌引擎"</span>
-                <span class="lxs-dim lxs-small">"无需启动 · 已就绪"</span>
-            }
-            .into_any();
-        }
-        if h.running {
-            view! {
-                <span class="lxs-badge lxs-badge--ok">"运行中"</span>
-                <span class="lxs-dim lxs-mono">{h.base.clone()}</span>
-            }
-            .into_any()
-        } else if h.can_start {
-            view! { <span class="lxs-badge lxs-badge--warn">"未启动"</span> }.into_any()
-        } else {
-            view! { <span class="lxs-badge">"不适用"</span> }.into_any()
+        view! {
+            <span class="lxs-badge lxs-badge--ok">"内嵌引擎"</span>
+            <span class="lxs-dim lxs-small">"无需启动 · 已就绪"</span>
         }
     };
 
-    let host_actions = move || {
-        let h = host_info();
-        if host_embedded() || !(h.can_start && h.installed && !h.running) {
-            return view! { <span></span> }.into_any();
-        }
-        view! {
-            <button
-                type="button"
-                class="lxs-btn"
-                on:click=move |_| {
-                    host_err.set(String::new());
-                    spawn_local(async move {
-                        match api::lx_host_start().await {
-                            Ok(v) => {
-                                let base = v
-                                    .get("base")
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                if base.is_empty() {
-                                    crate::state::toast("宿主已启动");
-                                } else {
-                                    crate::state::toast(&format!("宿主已启动：{base}"));
-                                }
-                                // 成功后整页重读，setup 与 status 一起刷新。
-                                s.reload.update(|n| *n += 1);
-                            }
-                            Err(e) => {
-                                host_err.set(e.clone());
-                                crate::state::toast_err(&e);
-                            }
-                        }
-                    });
-                }
-            >
-                <Icon name="i-play" />
-                "启动宿主"
-            </button>
-        }
-        .into_any()
-    };
+    let host_actions = move || view! { <span></span> };
 
     let host_meta = move || {
-        let h = host_info();
-        let embedded = host_embedded();
-        let src = match h.source.as_str() {
-            "embedded" => "内嵌（随程序）".to_string(),
-            "data" => "数据目录".to_string(),
-            "exe" => "程序目录".to_string(),
-            "env" => "环境变量".to_string(),
-            "" => "未知".to_string(),
-            other => other.to_string(),
-        };
-        // Node 在两种后端下地位不同：内嵌引擎不依赖它（可选），Node 宿主才必须。
-        let node = match (h.node.as_deref(), embedded) {
-            (Some(v), true) => format!("{v}（可选，内嵌引擎不依赖）"),
-            (Some(v), false) => v.to_string(),
-            (None, true) => "未检测到（可选）".to_string(),
-            (None, false) => "未检测到（脚本宿主需要 Node）".to_string(),
-        };
-        let backend = match h.backend.as_str() {
-            "embedded" => "内嵌引擎".to_string(),
-            "node" => "Node 宿主".to_string(),
-            "" => String::new(),
-            other => other.to_string(),
-        };
-        // 空值不显示占位：整行不渲染，避免一排「—」占据版面。
-        let path = h.path.clone();
-        // 内嵌引擎没有独立的宿主脚本可指：不渲染 host.mjs 路径，避免误导。
-        let has_backend = !embedded && !backend.is_empty();
-        let has_path = !embedded && !path.is_empty();
-        let note = h.note.clone().unwrap_or_default();
-        let has_note = !note.is_empty();
-        let rows = if embedded {
-            view! {
+        view! {
+            <dl class="lxs-kv">
                 <div class="lxs-kv-row">
                     <dt>"运行方式"</dt>
                     <dd>"内嵌引擎（进程内运行，随服务常驻，无需启动）"</dd>
                 </div>
                 <div class="lxs-kv-row">
-                    <dt>"Node"</dt>
-                    <dd>{node}</dd>
-                </div>
-            }
-            .into_any()
-        } else {
-            view! {
-                <div class="lxs-kv-row">
                     <dt>"脚本来源"</dt>
-                    <dd>{src}</dd>
+                    <dd>"随程序内置"</dd>
                 </div>
-                <div class="lxs-kv-row">
-                    <dt>"Node"</dt>
-                    <dd>{node}</dd>
-                </div>
-                <Show when=move || has_backend fallback=|| ()>
-                    <div class="lxs-kv-row">
-                        <dt>"宿主后端"</dt>
-                        <dd>{backend.clone()}</dd>
-                    </div>
-                </Show>
-                <Show when=move || has_path fallback=|| ()>
-                    <div class="lxs-kv-row">
-                        <dt>"宿主脚本"</dt>
-                        <dd class="lxs-mono">{path.clone()}</dd>
-                    </div>
-                </Show>
-            }
-            .into_any()
-        };
-        view! {
-            <dl class="lxs-kv">{rows}</dl>
-            <Show when=move || has_note fallback=|| ()>
-                <p class="lxs-note">{note.clone()}</p>
-            </Show>
+            </dl>
         }
     };
 
@@ -2323,7 +2155,7 @@ pub fn Sources() -> impl IntoView {
                                 type="button"
                                 class="ty-btn small"
                                 disabled=move || compat_busy.get() || busy.get()
-                                title="逐个把已安装脚本放进内嵌引擎装载一次，只读取 inited 源声明，不解析歌曲、不取链；标出哪些脚本必须走 Node 后端"
+                                title="逐个把已安装脚本放进内嵌引擎装载一次，只读取 inited 源声明，不解析歌曲、不取链"
                                 on:click=move |_| {
                                     if compat_busy.get_untracked() {
                                         return;
@@ -2490,7 +2322,7 @@ pub fn Sources() -> impl IntoView {
                                     })
                             }}
                             <span class="lxs-compat-hint">
-                                "「兼容内嵌」= 内嵌引擎可装载并读到 inited；「建议 Node」= 内嵌引擎缺接口或超时、需 Node 后端；「装载失败」「不支持」= 脚本本身报错或重装无济于事。结果只反映脚本装载，不代表取链成功率。"
+                                "「兼容内嵌」= 内嵌引擎可装载并读到 inited；「装载失败」「不支持」= 脚本本身报错或当前引擎未提供所需接口。结果只反映脚本装载，不代表取链成功率。"
                             </span>
                         </div>
                     </Show>
@@ -2842,17 +2674,12 @@ pub fn Sources() -> impl IntoView {
                     <div class="lxs-env">
                         <article class="lxs-env-card">
                             <header class="lxs-env-head">
-                                <h3>"脚本宿主"</h3>
+                                <h3>"在线引擎"</h3>
                                 <div class="lxs-env-acts">
                                     {host_state}
                                     {host_actions}
                                 </div>
                             </header>
-                            <Show when=move || !host_err.get().is_empty() fallback=|| ()>
-                                <p class="lxs-bad" role="alert">
-                                    {move || host_err.get()}
-                                </p>
-                            </Show>
                             {host_meta}
                         </article>
                         <article class="lxs-env-card">
@@ -3045,12 +2872,8 @@ mod tests {
     }
 
     #[test]
-    fn compat_badge_maps_all_four_statuses() {
+    fn compat_badge_maps_all_three_statuses() {
         assert_eq!(compat_badge("ok"), ("兼容内嵌", "lxs-compat--ok"));
-        assert_eq!(
-            compat_badge("needs_node"),
-            ("建议 Node", "lxs-compat--node")
-        );
         assert_eq!(
             compat_badge("load_failed"),
             ("装载失败", "lxs-compat--fail")
@@ -3065,25 +2888,23 @@ mod tests {
         let page1 = json!({
             "items": [
                 { "id": "a", "status": "ok", "reason": "", "sources": ["kw"] },
-                { "id": "b", "status": "needs_node", "reason": "engine-gap", "sources": [] }
+                { "id": "b", "status": "load_failed", "reason": "engine-gap", "sources": [] }
             ],
-            "summary": { "total": 2, "ok": 1, "needsNode": 1, "loadFailed": 0, "unsupported": 0 },
+            "summary": { "total": 2, "ok": 1, "loadFailed": 1, "unsupported": 0 },
             "total": 3,
             "offset": 0,
             "limit": 2,
             "truncated": true,
             "elapsedMs": 40,
-            "backend": "rquickjs",
-            "embeddedAvailable": true,
-            "nodeAvailable": true,
-            "nodeChecked": 1
+            "backend": "embedded",
+            "embeddedAvailable": true
         });
         let page2 = json!({
             "items": [
-                { "id": "b", "status": "needs_node", "reason": "dup", "sources": [] },
+                { "id": "b", "status": "load_failed", "reason": "dup", "sources": [] },
                 { "id": "c", "status": "load_failed", "reason": "SyntaxError", "sources": [] }
             ],
-            "summary": { "total": 2, "ok": 0, "needsNode": 1, "loadFailed": 1, "unsupported": 0 },
+            "summary": { "total": 2, "ok": 0, "loadFailed": 2, "unsupported": 0 },
             "total": 3,
             "offset": 2,
             "limit": 2,
@@ -3095,54 +2916,44 @@ mod tests {
         assert_eq!(items.len(), 3, "重复 id 的条目应合并掉");
         assert_eq!(merged["summary"]["total"].as_u64(), Some(3));
         assert_eq!(merged["summary"]["ok"].as_u64(), Some(1));
-        assert_eq!(merged["summary"]["needsNode"].as_u64(), Some(1));
-        assert_eq!(merged["summary"]["loadFailed"].as_u64(), Some(1));
+        assert_eq!(merged["summary"]["loadFailed"].as_u64(), Some(2));
         assert_eq!(merged["summary"]["unsupported"].as_u64(), Some(0));
         assert_eq!(merged["truncated"].as_bool(), Some(false));
         assert_eq!(merged["offset"].as_u64(), Some(0));
         assert_eq!(merged["total"].as_u64(), Some(3));
         assert_eq!(merged["elapsedMs"].as_u64(), Some(75), "分页耗时累加");
-        // 后端/可用性元信息取首页保留，nodeChecked 跨页累加
-        assert_eq!(merged["backend"].as_str(), Some("rquickjs"));
+        // 后端/可用性元信息取首页保留
+        assert_eq!(merged["backend"].as_str(), Some("embedded"));
         assert_eq!(merged["embeddedAvailable"].as_bool(), Some(true));
-        assert_eq!(merged["nodeAvailable"].as_bool(), Some(true));
-        assert_eq!(merged["nodeChecked"].as_u64(), Some(1));
     }
 
     #[test]
     fn compat_summary_text_lists_statuses_and_metadata() {
         let v = json!({
-            "summary": { "total": 5, "ok": 2, "needsNode": 1, "loadFailed": 1, "unsupported": 1 },
+            "summary": { "total": 5, "ok": 2, "loadFailed": 2, "unsupported": 1 },
             "elapsedMs": 120,
-            "backend": "rquickjs",
-            "embeddedAvailable": false,
-            "nodeAvailable": true,
-            "nodeChecked": 3
+            "backend": "embedded",
+            "embeddedAvailable": true
         });
         let t = compat_summary_text(&v);
         assert!(
-            t.starts_with("2 个正常 / 1 个建议 Node / 1 个装载失败 / 1 个不支持"),
+            t.starts_with("2 个正常 / 2 个装载失败 / 1 个不支持"),
             "{t}"
         );
         assert!(t.contains("共 5 个，耗时 120ms"));
-        assert!(t.contains("当前后端 rquickjs"));
-        assert!(t.contains("内嵌引擎未编入"));
-        assert!(t.contains("Node 可用"));
-        assert!(t.contains("Node 复测对比"));
+        assert!(t.contains("当前后端 embedded"));
 
         // 全正常时不带多余后缀
         let clean = json!({
-            "summary": { "total": 2, "ok": 2, "needsNode": 0, "loadFailed": 0, "unsupported": 0 },
+            "summary": { "total": 2, "ok": 2, "loadFailed": 0, "unsupported": 0 },
             "elapsedMs": 9,
-            "backend": "rquickjs",
-            "embeddedAvailable": true,
-            "nodeAvailable": false,
-            "nodeChecked": 0
+            "backend": "embedded",
+            "embeddedAvailable": true
         });
         let c = compat_summary_text(&clean);
         assert_eq!(
             c,
-            "2 个正常 / 0 个建议 Node（共 2 个，耗时 9ms，当前后端 rquickjs）"
+            "2 个正常（共 2 个，耗时 9ms，当前后端 embedded）"
         );
     }
 

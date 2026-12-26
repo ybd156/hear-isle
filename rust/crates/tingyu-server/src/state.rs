@@ -510,56 +510,7 @@ impl AppState {
                 }
             });
         }
-        // 在线宿主自启（Go `sidecar.go autoStartSidecar`，调用点 `main.go:258`）。
-        //
-        // Rust 侧没有独立的 python sidecar 进程，等价物是 LX 宿主的 `ensure()`
-        // —— 它本来就是懒启动的，这里只是把「第一次取链才起」提前到开机。
-        // 语义严格贴着 Go：**没配在线地址就不起**（`-online` / `SY_ONLINE_URL` 为空），
-        // 地址必须是本机回环（`127.0.0.1` / `localhost` / `::1`），
-        // `SY_ONLINE_AUTOSTART=0|false|off|no` 可整开关掉。
-        // 失败只 warn：在线音源本次不可用，曲库/播放/管理都不受影响，绝不阻塞 boot。
-        let online_url = std::env::var("SY_ONLINE_URL").unwrap_or_default();
-        if let (Some(core), Ok(handle)) = (
-            st.core_online.clone(),
-            tokio::runtime::Handle::try_current(),
-        ) {
-            if tingyu_core::online::autostart::should_start(&online_url) {
-                let port = tingyu_core::online::autostart::port_of(&online_url);
-                handle.spawn(async move {
-                    let (running, base, can_start) = core.lx.host_status();
-                    if running {
-                        tracing::debug!(
-                            base = base.as_deref().unwrap_or(""),
-                            "[boot] 在线宿主已在跑，跳过自启"
-                        );
-                        return;
-                    }
-                    if !can_start {
-                        tracing::debug!(port, "[boot] 当前 LX 后端不需要独立宿主，跳过自启");
-                        return;
-                    }
-                    tracing::info!(url = %online_url, url_port = port, "[boot] 在线宿主自启中…");
-                    match core.lx.start_host().await {
-                        Ok(base) => tracing::info!(
-                            base = %base,
-                            url = %online_url,
-                            "[boot] 在线宿主已自启（对齐 Go autoStartSidecar）"
-                        ),
-                        Err(e) => tracing::warn!(
-                            error = %e,
-                            url = %online_url,
-                            "[boot] 在线宿主自启失败，在线音源本次不可用（不影响本地曲库）"
-                        ),
-                    }
-                });
-            } else {
-                tracing::info!(
-                    url = %online_url,
-                    autostart = tingyu_core::online::autostart::enabled(),
-                    "[boot] 在线宿主不自启：未配置在线地址（SY_ONLINE_URL）或开关关闭（SY_ONLINE_AUTOSTART）"
-                );
-            }
-        }
+        tracing::debug!("[boot] 在线引擎为进程内嵌模式，随服务常驻，无需单独启动宿主");
         Ok(st)
     }
 

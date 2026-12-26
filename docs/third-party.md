@@ -38,12 +38,11 @@ cd rust && cargo metadata --locked --format-version 1 | jq -r '.packages[] | sel
 | 组件 | 许可证 | 用途 | 缺少时的表现 |
 |---|---|---|---|
 | ffmpeg | **GPL-2.0-or-later**（个别构建为 LGPL） | 转码、HLS 会话、内嵌封面 | 只能播浏览器原生格式；相关接口报错并提示安装 |
-| Node.js ≥ 20 | MIT | 洛雪（LX）自定义脚本的外部 JS 宿主（可选兜底） | 不用外部 node；内嵌引擎即可跑大多数脚本，设置页显示「可选」 |
 | 用户导入的 LX 脚本 | 各自作者声明 | 自定义取链逻辑 | 不影响内置源 |
 
-仓库**不分发** ffmpeg 与 Node 的可执行文件：ffmpeg 由用户装到 `<数据目录>/tools/ffmpeg` 或系统 PATH；
-LX 脚本默认由 `--features lx-rquickjs` 编入的进程内 QuickJS 引擎执行，Docker 镜像也不再携带 Node。
-内嵌引擎已原生支持 AES/RSA(PKCS#1 v1.5)/zlib/Buffer 互转等常用接口；只有脚本用到尚未实现的接口（如 OAEP、wasm）时，才需自行提供 Node 并设 `TINGYU_NODE`。
+仓库**不分发** ffmpeg 的可执行文件：ffmpeg 由用户装到 `<数据目录>/tools/ffmpeg` 或系统 PATH。
+LX 脚本统一由编入二进制的进程内 QuickJS 引擎执行，不依赖也不支持外部 Node。
+内嵌引擎原生支持 AES/RSA(PKCS#1 v1.5)/zlib/Buffer 互转等常用接口；用到未实现能力（如 `window`、`checksum`、OAEP、wasm）的脚本会在兼容自检中标记为不支持。
 
 ## 只调接口、不含源码的
 

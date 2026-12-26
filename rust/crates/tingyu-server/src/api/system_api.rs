@@ -264,28 +264,6 @@ fn ffmpeg_path(data_dir: &Path) -> String {
     which("ffmpeg")
 }
 
-/// Node 可执行文件：`TINGYU_NODE` 显式指定 → `<data>/tools/node`（设置页一键安装）
-/// → PATH。与 `tingyu_core::online::lx::LxEngine` 的解析优先级保持一致。
-fn node_path(data_dir: &Path) -> String {
-    if let Ok(v) = std::env::var("TINGYU_NODE") {
-        let v = v.trim();
-        if !v.is_empty() {
-            if v.contains('/') || v.contains('\\') {
-                return if Path::new(v).is_file() {
-                    v.to_string()
-                } else {
-                    String::new()
-                };
-            }
-            return which(v);
-        }
-    }
-    if let Some(p) = tingyu_core::online::lx::local_node_path(data_dir) {
-        return p.to_string_lossy().to_string();
-    }
-    which("node")
-}
-
 /// 取工具版本的第一行，最长 120 字符（Go 版同样截断）。
 fn tool_version(exe: &str, flag: &str) -> String {
     if exe.is_empty() {
@@ -307,7 +285,6 @@ fn tool_version(exe: &str, flag: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolKind {
     Ffmpeg,
-    Node,
 }
 
 impl ToolKind {
@@ -315,7 +292,6 @@ impl ToolKind {
     fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "ffmpeg" => Some(Self::Ffmpeg),
-            "node" | "nodejs" | "node.js" => Some(Self::Node),
             _ => None,
         }
     }
@@ -323,7 +299,6 @@ impl ToolKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::Ffmpeg => "ffmpeg",
-            Self::Node => "node",
         }
     }
 }
@@ -344,28 +319,24 @@ impl ToolSlot {
 
 struct InstallState {
     ffmpeg: ToolSlot,
-    node: ToolSlot,
 }
 
 impl InstallState {
     const fn new() -> Self {
         Self {
             ffmpeg: ToolSlot::new(),
-            node: ToolSlot::new(),
         }
     }
 
     fn slot(&self, kind: ToolKind) -> &ToolSlot {
         match kind {
             ToolKind::Ffmpeg => &self.ffmpeg,
-            ToolKind::Node => &self.node,
         }
     }
 
     fn slot_mut(&mut self, kind: ToolKind) -> &mut ToolSlot {
         match kind {
             ToolKind::Ffmpeg => &mut self.ffmpeg,
-            ToolKind::Node => &mut self.node,
         }
     }
 }
@@ -380,12 +351,10 @@ pub async fn tools(
 ) -> Result<Response, ApiError> {
     auth(&st, &headers, &method, &q)?;
     let ff = ffmpeg_path(st.data_dir());
-    let node = node_path(st.data_dir());
-    let (installing, err, node_installing, node_err) = {
+    let (installing, err) = {
         let g = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
         let f = g.slot(ToolKind::Ffmpeg);
-        let n = g.slot(ToolKind::Node);
-        (f.running, f.error.clone(), n.running, n.error.clone())
+        (f.running, f.error.clone())
     };
     Ok(ok(json!({
         "ffmpeg": {
@@ -396,16 +365,6 @@ pub async fn tools(
             "error": err,
             "url": FFMPEG_URL,
             "note": "转码 APE/WMA/DSF 等浏览器放不了的格式要用它；不装也能听 flac/mp3",
-        },
-        "node": {
-            "installed": !node.is_empty(),
-            "path": node,
-            "version": tool_version(&node, "-v"),
-            "optional": true,
-            "installing": node_installing,
-            "error": node_err,
-            "url": crate::api::tool_install::NODE_DIST_BASE,
-            "note": "可选：进程内嵌引擎已能跑大部分洛雪脚本；一键安装会下载当前平台 Node.js LTS 到 data/tools/node，供 LX node 后端自动使用",
         },
     })))
 }
@@ -419,7 +378,7 @@ pub async fn tools_install(
     admin(&st, &headers, &method, &q)?;
     let raw = q_trim(&q, "tool");
     let kind = ToolKind::parse(&raw).ok_or_else(|| {
-        ApiError::bad_request(format!("未知工具：{raw}（可选 ffmpeg / node）"))
+        ApiError::bad_request(format!("未知工具：{raw}（可选 ffmpeg）"))
     })?;
     {
         let mut g = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
@@ -437,7 +396,6 @@ pub async fn tools_install(
     tokio::spawn(async move {
         let result = match kind {
             ToolKind::Ffmpeg => download_ffmpeg(&dir).await,
-            ToolKind::Node => crate::api::tool_install::install_node_into(&dir).await,
         };
         let mut g = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
         let slot = g.slot_mut(kind);
@@ -1041,18 +999,16 @@ mod tests {
         p
     }
 
-    /// `/api/tools/install` 不带 tool（或空串）必须仍是 FFmpeg；Node 走显式参数。
+    /// `/api/tools/install` 不带 tool（或空串）必须仍是 FFmpeg；Node 入口已移除。
     #[test]
-    fn tool_kind_defaults_to_ffmpeg_and_accepts_node() {
+    fn tool_kind_defaults_to_ffmpeg_and_rejects_node() {
         assert_eq!(ToolKind::parse(""), Some(ToolKind::Ffmpeg));
         assert_eq!(ToolKind::parse("ffmpeg"), Some(ToolKind::Ffmpeg));
         assert_eq!(ToolKind::parse(" FFMPEG "), Some(ToolKind::Ffmpeg));
-        assert_eq!(ToolKind::parse("node"), Some(ToolKind::Node));
-        assert_eq!(ToolKind::parse("NodeJS"), Some(ToolKind::Node));
-        assert_eq!(ToolKind::parse("node.js"), Some(ToolKind::Node));
+        assert_eq!(ToolKind::parse("node"), None);
+        assert_eq!(ToolKind::parse("NodeJS"), None);
         assert_eq!(ToolKind::parse("python"), None);
         assert_eq!(ToolKind::parse("").unwrap().as_str(), "ffmpeg");
-        assert_eq!(ToolKind::parse("node").unwrap().as_str(), "node");
     }
 
     /// 统计必须覆盖 covers 顶层、covers/.thumbs 缩略图、remote-cache 的 .rc 与 imgcache。

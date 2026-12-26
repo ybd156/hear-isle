@@ -6,19 +6,10 @@
 //! types.rs     外部生态协议（源 key / 质量 / MusicInfo / 返回格式）
 //! store.rs     脚本库（index.json + scripts/<id>.js）
 //! fetch.rs     抓脚本（地址校验 / GitHub 镜像 / HTML 误判 / 体积上限）
-//! host_api.rs  JS prelude 与宿主请求协议（embedded 与 node 共用）
-//! host_script.rs 宿主脚本定位（env / data / exe / 内嵌四级）
+//! host_api.rs  JS prelude 与宿主请求协议
 //! embedded.rs  进程内引擎（引擎抽象 + 可用性探测）
-//! node.rs      node 后端（host.mjs，端口自协商 + 进程托管）
 //! resolve.rs   取链链式调度（记忆 / 单飞 / 波浪 / 降级 / 统计）
 //! ```
-//!
-//! # 后端选择
-//!
-//! `--lx-backend=embedded|node|auto`（默认 `auto`）。`auto` 在**装配期**
-//! 挑一个后端（编了 `lx-rquickjs` 就用进程内引擎，否则 node），之后整条链路
-//! 只用它：**运行期不换后端**。换后端要改显式配置并重启 —— 静默降级会把
-//! 「引擎跑不了」伪装成「node 成功」，后端语义全变，排障成本极高。
 
 pub mod embedded;
 pub mod compat;
@@ -29,8 +20,6 @@ pub mod embedded_probe;
 pub mod fetch;
 pub mod host;
 pub mod host_api;
-pub mod host_script;
-pub mod node;
 pub mod resolve;
 pub mod store;
 pub mod types;
@@ -47,9 +36,8 @@ use crate::online::memo::{Flight, Link, LinkMemo};
 use crate::online::link::DirectPolicy;
 use crate::online::stream::StreamClient;
 
-pub use host_script::{HostScript, HostSource};
 pub use compat::{
-    CompatItem, CompatReport, CompatRequest, CompatStatus, CompatSummary, NodeCompare,
+    CompatItem, CompatReport, CompatRequest, CompatStatus, CompatSummary,
 };
 pub use resolve::{link_for, LinkQuery, LxHost};
 pub use store::{
@@ -139,61 +127,9 @@ pub fn preview_verdict(kbps: f64, duration_sec: i64, floor_kbps: f64) -> Option<
     ))
 }
 
-/// 后端选择。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LxBackend {
-    /// 进程内嵌（无端口、无子进程）。
-    Embedded,
-    /// node 子进程（兼容回落）。
-    Node,
-    /// 先试内嵌，失败降级 node。
-    Auto,
-}
-
-impl LxBackend {
-    pub fn parse(raw: &str) -> Option<LxBackend> {
-        Some(match raw.trim().to_lowercase().as_str() {
-            // `rquickjs` 是进程内后端的具体实现名：写它等价于 `embedded`，
-            // 省得运维再记一层映射（README/环境变量里两种写法都能用）。
-            "embedded" | "inline" | "inproc" | "rquickjs" | "qjs" | "quickjs" => LxBackend::Embedded,
-            "node" | "process" | "host" => LxBackend::Node,
-            "auto" | "" => LxBackend::Auto,
-            _ => return None,
-        })
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            LxBackend::Embedded => "embedded",
-            LxBackend::Node => "node",
-            LxBackend::Auto => "auto",
-        }
-    }
-}
-
-/// 装配期检查：**解析成功 ≠ 能跑**。
-///
-/// `LxBackend::Embedded` 只有在 `lx-rquickjs` feature 编进来之后才真的有引擎。
-/// 没编进来时必须在这里就给出可执行的动作（换 node / 重编），而不是静默回退到
-/// node（那样用户以为用的是进程内引擎，实际是两个进程），也不是拖到首个脚本
-/// invoke 才报一个看起来无关的解析错误。
-pub fn check_backend_available(backend: LxBackend) -> Result<(), String> {
-    if backend != LxBackend::Embedded {
-        return Ok(());
-    }
-    if cfg!(feature = "lx-rquickjs") {
-        return Ok(());
-    }
-    Err("内嵌 JS 引擎未编入本二进制（缺少 lx-rquickjs feature）：请设 TINGYU_LX_BACKEND=node，或重新以 --features lx-rquickjs 构建".to_string())
-}
-
 /// LX 运行配置。
 #[derive(Debug, Clone)]
 pub struct LxConfig {
-    pub backend: LxBackend,
-    pub node_path: String,
-    pub host_script: String,
-    pub port: u16,
     pub attempt_timeout: Duration,
     pub link_budget: Duration,
     pub wave: usize,
@@ -206,10 +142,6 @@ pub struct LxConfig {
 impl Default for LxConfig {
     fn default() -> Self {
         LxConfig {
-            backend: LxBackend::Auto,
-            node_path: "node".to_string(),
-            host_script: host_script::DEFAULT_HOST_SCRIPT.to_string(),
-            port: 0,
             attempt_timeout: DEFAULT_ATTEMPT_TIMEOUT,
             link_budget: DEFAULT_LINK_BUDGET,
             wave: DEFAULT_WAVE,
@@ -224,63 +156,8 @@ impl Default for LxConfig {
 impl LxConfig {
     /// 从环境变量读配置（`TINGYU_LX_*`）。
     pub fn from_env() -> Self {
-        let mut cfg = LxConfig::default();
-        if let Ok(v) = std::env::var("TINGYU_LX_BACKEND") {
-            if let Some(b) = LxBackend::parse(&v) {
-                cfg.backend = b;
-            }
-        }
-        if let Ok(v) = std::env::var("TINGYU_NODE") {
-            if !v.trim().is_empty() {
-                cfg.node_path = v;
-            }
-        }
-        if let Ok(v) = std::env::var("TINGYU_LX_HOST") {
-            if !v.trim().is_empty() {
-                cfg.host_script = v;
-            }
-        }
-        if let Ok(v) = std::env::var("TINGYU_LX_PORT") {
-            if let Ok(p) = v.trim().parse::<u16>() {
-                cfg.port = p;
-            }
-        }
-        cfg
+        LxConfig::default()
     }
-}
-
-/// 在一个 Node 解压目录里定位可执行文件。
-///
-/// 官方归档解压后：Windows 是根目录 `node.exe`；Linux/macOS 是 `bin/node`。
-/// 也兼容直接平铺在根目录的 `node`（手工挂载的绿色版常见）。
-pub fn node_binary_in(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let mut candidates = vec![dir.join("bin").join("node"), dir.join("node")];
-    if cfg!(windows) {
-        candidates.insert(0, dir.join("node.exe"));
-    }
-    candidates.into_iter().find(|p| p.is_file())
-}
-
-/// 设置页一键安装落盘的 Node（`<data>/tools/node`）。
-pub fn local_node_path(data_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    node_binary_in(&data_dir.join("tools").join("node"))
-}
-
-/// 解析 LX node 后端的可执行文件。
-///
-/// 优先级：显式指定（`TINGYU_NODE` / 非默认 `cfg.node_path`）→
-/// `<data>/tools/node` 一键安装目录 → 原样返回 `"node"`（交给 PATH）。
-pub fn resolve_node_path(
-    explicit: Option<&str>,
-    data_dir: Option<&std::path::Path>,
-) -> String {
-    if let Some(v) = explicit.map(str::trim).filter(|v| !v.is_empty()) {
-        return v.to_string();
-    }
-    if let Some(p) = data_dir.and_then(local_node_path) {
-        return p.to_string_lossy().to_string();
-    }
-    "node".to_string()
 }
 
 /// LX 引擎：脚本库 + 后端 + 直链记忆。
@@ -289,9 +166,6 @@ pub struct LxEngine {
     pub cfg: LxConfig,
     pub http: Client,
     pub stream: StreamClient,
-    /// 宿主脚本解析结果（路径 + 来源），解析在 [`LxEngine::new`] 里做一次。
-    host_script: HostScript,
-    node: Option<node::NodeBackend>,
     embedded: Option<Arc<dyn embedded::JsRuntime>>,
     memo: Mutex<LinkMemo>,
     /// 同源同曲的并发取链只打一次外部接口。
@@ -305,58 +179,6 @@ pub const SCRIPT_COOLDOWN_TTL: Duration = Duration::from_secs(20);
 
 impl LxEngine {
     pub fn new(store: Arc<LxStore>, cfg: LxConfig) -> OnlineResult<LxEngine> {
-        // 运行期开关：服务端装配用的是 `LxConfig::default()`，构造点不会去读环境变量；
-        // 所以这里再叠一次 `TINGYU_LX_BACKEND`（`node` / `rquickjs`），
-        // 让「同一份二进制切后端」可用（node → 进程内引擎的对照就靠它）。
-        let mut cfg = cfg;
-        if let Ok(v) = std::env::var("TINGYU_LX_BACKEND") {
-            if let Some(b) = LxBackend::parse(&v) {
-                cfg.backend = b;
-            }
-        }
-        // 装配期就拒绝「要进程内引擎但没编进来」，绝不静默降级到 node。
-        check_backend_available(cfg.backend).map_err(OnlineError::internal)?;
-        // 宿主脚本先定位：四级的顺序与理由见 `host_script` 模块文档。
-        // 数据根目录的约定：`LxStore` 的目录就是 `<data_dir>/lx`（见
-        // `OnlineConfig::lx_dir`），所以父目录即 data_dir；拿不到父目录时
-        // 退化成把库目录当数据目录（脚本仍可用，只是落地位置略深一层）。
-        let data_dir = store
-            .dir()
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| store.dir().to_path_buf());
-        let explicit = host_script::env_host_script().or_else(|| {
-            (cfg.host_script != host_script::DEFAULT_HOST_SCRIPT)
-                .then(|| std::path::PathBuf::from(&cfg.host_script))
-        });
-        let resolved = host_script::resolve_host_script(
-            explicit.as_deref(),
-            Some(&data_dir),
-            host_script::exe_dir().as_deref(),
-        );
-        // 解析出来的绝对路径回写给 cfg：下游（NodeBackend、诊断接口）只认一处真值。
-        let mut cfg = cfg;
-        cfg.host_script = resolved.path.to_string_lossy().to_string();
-        if let Some(note) = &resolved.note {
-            tracing::warn!(note = %note, "LX 宿主脚本解析有回退");
-        }
-        // Node 可执行文件同样只在这里定一次真值：显式（TINGYU_NODE 或自定义
-        // cfg.node_path）优先，其次设置页一键安装的 `<data>/tools/node`，最后 PATH。
-        let env_node = std::env::var("TINGYU_NODE")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
-        let explicit_node = env_node.or_else(|| {
-            (cfg.node_path.trim() != "node" && !cfg.node_path.trim().is_empty())
-                .then(|| cfg.node_path.clone())
-        });
-        cfg.node_path = resolve_node_path(explicit_node.as_deref(), Some(&data_dir));
-        if let Some(p) = local_node_path(&data_dir) {
-            if cfg.node_path == p.to_string_lossy() {
-                tracing::info!(node = %cfg.node_path, "LX 使用设置页安装的 Node");
-            }
-        }
-
         let http = Client::builder()
             .user_agent(fetch::LX_UA)
             .timeout(Duration::from_secs(30))
@@ -367,24 +189,9 @@ impl LxEngine {
         // 避免同一件事两套阈值。体积上限仍是硬的（试听片段常常很小）。
         let stream = StreamClient::new(http.clone(), DirectPolicy::from_env())
             .with_limits(0.0, 256 * 1024);
-        let node = match cfg.backend {
-            LxBackend::Embedded => None,
-            // 脚本沙箱（node --permission）要放行读 `<data>/lx`：脚本原文在
-            // `lx/scripts/`，校验临时文件在 `lx/tmp/`（对齐 Go 的 lxRegisterReadDir）。
-            _ => Some(
-                node::NodeBackend::new(cfg.node_path.clone(), cfg.host_script.clone(), cfg.port)
-                    .with_read_dir(store.dir())
-                    .with_node_dir(data_dir.clone()),
-            ),
-        };
-        // 进程内后端：特性编进来、且配置要它（embedded/auto）时才装。
-        // `auto` 的语义是**装配期**选它；运行期不再改（t70 删掉了自动降级）。
-        // 这里只装不跑：工作线程在第一次 load 时才起，`new()` 保持零副作用。
+        // 只装不跑：工作线程在第一次 load 时才起，`new()` 保持零副作用。
         #[cfg(feature = "lx-rquickjs")]
-        let embedded: Option<Arc<dyn embedded::JsRuntime>> = match cfg.backend {
-            LxBackend::Embedded | LxBackend::Auto => embedded::backend(),
-            LxBackend::Node => None,
-        };
+        let embedded: Option<Arc<dyn embedded::JsRuntime>> = embedded::backend();
         #[cfg(not(feature = "lx-rquickjs"))]
         let embedded: Option<Arc<dyn embedded::JsRuntime>> = None;
         Ok(LxEngine {
@@ -392,32 +199,11 @@ impl LxEngine {
             cfg,
             http,
             stream,
-            host_script: resolved,
-            node,
             embedded,
             memo: Mutex::new(LinkMemo::default_sized()),
             flights: Flight::new(),
             script_cooldown: Mutex::new(BTreeMap::new()),
         })
-    }
-
-    /// 当前实际应使用的 Node 路径：显式路径优先；默认 `"node"` 时动态查
-    /// `<data>/tools/node`，让设置页一键安装后无需重启即可被发现。
-    pub fn effective_node_path(&self) -> String {
-        let configured = self.cfg.node_path.trim();
-        if !configured.is_empty() && configured != "node" {
-            return self.cfg.node_path.clone();
-        }
-        let data_dir = self
-            .store
-            .dir()
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| self.store.dir().to_path_buf());
-        if let Some(p) = local_node_path(&data_dir) {
-            return p.to_string_lossy().to_string();
-        }
-        self.cfg.node_path.clone()
     }
 
     /// 注入一个进程内引擎（测试用，或将来接 rquickjs 时用）。
@@ -428,36 +214,10 @@ impl LxEngine {
 
     /// 实际生效的后端名。
     pub fn backend(&self) -> &'static str {
-        if self.embedded.is_some()
-            && matches!(self.cfg.backend, LxBackend::Embedded | LxBackend::Auto)
-        {
+        if self.embedded.is_some() {
             "embedded"
         } else {
-            "node"
-        }
-    }
-
-    /// 宿主脚本解析结果（路径 / 来源 / note）。
-    ///
-    /// `/api/online/setup` 的 `host` 段就靠它：`installed`、`path`、`source`
-    /// 都必须是解析后的真值，不能再用「相对 CWD 的默认值」猜。
-    pub fn host_script(&self) -> &HostScript {
-        &self.host_script
-    }
-
-    /// 宿主状态，给 `/api/lx/scripts` 的 `host` 段。
-    ///
-    /// 宿主是懒启动的：`running=false` 只意味着「还没取过链」，不是坏了。
-    /// `can_start` 区分「能起但没起」和「这个后端就不需要宿主」。
-    pub fn host_status(&self) -> (bool, Option<String>, bool) {
-        // 主后端是进程内嵌时没有独立宿主：即使 `auto` 仍保留了 node 回落对象，
-        // 自检也不应把「没装 node」报成阻塞项（node 只是可选兜底）。
-        if self.backend() == "embedded" {
-            return (false, None, false);
-        }
-        match self.node.as_ref() {
-            Some(n) => (n.is_running(), n.base_url(), true),
-            None => (true, None, false),
+            "unavailable"
         }
     }
 
@@ -473,8 +233,8 @@ impl LxEngine {
         script_path: Option<&str>,
         code: Option<&str>,
     ) -> OnlineResult<ScriptDecl> {
-        // 进程内嵌可用时不需要子进程：装载后问它 inited 里报了哪些源
-        if self.backend() == "embedded" {
+        // 只有进程内引擎：装载后问它 inited 里报了哪些源
+        {
             if let Some(rt) = &self.embedded {
                 let (name, body) = match (script_path, code) {
                     (Some(p), _) => (
@@ -510,25 +270,9 @@ impl LxEngine {
                 });
             }
         }
-        let node = self
-            .node
-            .as_ref()
-            .ok_or_else(|| OnlineError::unsupported("没有可用的 LX 后端"))?;
-        let resp = node.list(script_path, code).await?;
-        if !resp.ok {
-            return Err(OnlineError::unsupported(format!(
-                "探测脚本失败：{}",
-                if resp.error.is_empty() {
-                    "宿主未给出原因"
-                } else {
-                    resp.error.as_str()
-                }
-            )));
-        }
-        Ok(ScriptDecl {
-            sources: resp.sources,
-            meta: resp.meta,
-        })
+        Err(OnlineError::unsupported(
+            "内嵌 JS 引擎未编入本二进制（需要 lx-rquickjs feature）",
+        ))
     }
 
     /// 从 URL 抓脚本 → 探测声明 → 入库（记住来源链接，之后可在线更新）。
@@ -681,24 +425,6 @@ impl LxEngine {
         Ok(decl)
     }
 
-    /// 关掉后端（node 子进程）。
-    pub async fn shutdown(&self) {
-        if let Some(node) = &self.node {
-            node.stop().await;
-        }
-    }
-
-    /// 立刻把宿主拉起来，返回 base URL（等价 Go `sidecar.go autoStartSidecar` 的「起」那一步）。
-    ///
-    /// 宿主本来就是懒启动的：这里只是把首次 `ensure` 提前到开机。
-    /// 内嵌后端（`node == None`）不需要独立宿主，直接回空串。
-    pub async fn start_host(&self) -> OnlineResult<String> {
-        match self.node.as_ref() {
-            Some(n) => n.ensure().await,
-            None => Ok(String::new()),
-        }
-    }
-
     /// 取链记忆（读）。
     pub fn memo_get(&self, source: &str, id: &str) -> Option<crate::online::memo::Link> {
         self.memo.lock().ok()?.get(source, id)
@@ -737,82 +463,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backend_parse_and_names() {
-        // 表驱动：别名是给人用的，解析层只负责「尽量认」，不负责「能不能跑」
-        // （能不能跑由 `check_backend_available` 在装配期回答）。
-        let table: &[(&str, Option<LxBackend>)] = &[
-            ("node", Some(LxBackend::Node)),
-            (" NODE ", Some(LxBackend::Node)),
-            ("process", Some(LxBackend::Node)),
-            ("embedded", Some(LxBackend::Embedded)),
-            ("inline", Some(LxBackend::Embedded)),
-            ("inproc", Some(LxBackend::Embedded)),
-            ("rquickjs", Some(LxBackend::Embedded)),
-            ("rquickjs ", Some(LxBackend::Embedded)),
-            (" QuickJS ", Some(LxBackend::Embedded)),
-            ("qjs", Some(LxBackend::Embedded)),
-            ("quickjs", Some(LxBackend::Embedded)),
-            ("auto", Some(LxBackend::Auto)),
-            // 空串 = 不覆盖，落到默认 auto（既有语义，改它会动 env 默认路径）。
-            ("", Some(LxBackend::Auto)),
-            ("nonsense", None),
-        ];
-        for (raw, want) in table {
-            assert_eq!(LxBackend::parse(raw), *want, "raw={raw:?}");
-        }
-        assert_eq!(LxBackend::Auto.as_str(), "auto");
-        assert_eq!(LxBackend::Embedded.as_str(), "embedded");
-        assert_eq!(LxBackend::Node.as_str(), "node");
-    }
-
-    #[test]
-    fn resolve_node_path_prefers_explicit_then_tools_dir() {
-        let dir = tmp_dir("noderes");
-        // 没有 tools/node 时回落 PATH 的 "node"。
-        assert_eq!(resolve_node_path(None, Some(&dir)), "node");
-        // 显式指定优先于本地安装目录。
-        assert_eq!(
-            resolve_node_path(Some(" /opt/node/bin/node "), Some(&dir)),
-            "/opt/node/bin/node"
-        );
-        let node_dir = dir.join("tools").join("node");
-        let (parent, exe) = if cfg!(windows) {
-            (node_dir.clone(), node_dir.join("node.exe"))
-        } else {
-            (node_dir.join("bin"), node_dir.join("bin").join("node"))
-        };
-        std::fs::create_dir_all(&parent).unwrap();
-        std::fs::write(&exe, b"x").unwrap();
-        assert_eq!(local_node_path(&dir), Some(exe.clone()));
-        assert_eq!(
-            resolve_node_path(None, Some(&dir)),
-            exe.to_string_lossy().to_string()
-        );
-        assert_eq!(
-            resolve_node_path(Some("explicit-node"), Some(&dir)),
-            "explicit-node"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn embedded_backend_without_feature_is_rejected_at_assembly() {
-        // feature 关 → 明确报错（文案给出下一步动作），不是静默回退 node；
-        // feature 开 → 直接放行。
-        let got = check_backend_available(LxBackend::Embedded);
-        if cfg!(feature = "lx-rquickjs") {
-            assert!(got.is_ok(), "feature 打开时应可用：{got:?}");
-        } else {
-            let err = got.expect_err("feature 关闭时 Embedded 必须在装配期被拒绝");
-            assert!(err.contains("lx-rquickjs"), "{err}");
-            assert!(err.contains("TINGYU_LX_BACKEND=node"), "应给出动作：{err}");
-        }
-        // node / auto 永远放行（auto 会在运行时按可用性选路）。
-        assert!(check_backend_available(LxBackend::Node).is_ok());
-        assert!(check_backend_available(LxBackend::Auto).is_ok());
-    }
-
-    #[test]
     fn attempt_timeout_shrinks_with_budget_and_keeps_floor() {
         let cfg = LxConfig::default();
         let big = Budget::new(Duration::from_secs(30));
@@ -839,10 +489,8 @@ mod tests {
     #[test]
     fn config_defaults_are_sane() {
         let cfg = LxConfig::default();
-        assert_eq!(cfg.backend, LxBackend::Auto);
         assert_eq!(cfg.wave, 32);
         assert_eq!(cfg.cheap_top, 4);
-        assert_eq!(cfg.port, 0, "默认让宿主自己挑端口");
     }
 
     // ── t117：SY_PREVIEW_MIN_KBPS（对齐 Go 的 lxPreviewFloorKbps）──────
@@ -977,14 +625,11 @@ mod tests {
         p
     }
 
-    /// 测试用引擎：把宿主指到一个不存在的 node 可执行文件——`NodeBackend::ensure`
-    /// 在 `spawn` 时立刻失败，`list_script` 直接回 Err（不起真子进程、不等超时），
-    /// 正好覆盖「探不到声明也能更新正文」这条分支。
+    /// 测试用引擎：测试二进制不带内嵌引擎时 `list_script` 直接回 Err，
+    /// 正好覆盖「探不到声明也能更新正文」这条分支；带 feature 时假脚本没有 inited，同样回 Err。
     fn engine_for(dir: &std::path::Path) -> LxEngine {
         let store = Arc::new(LxStore::open(dir).unwrap());
         let mut cfg = LxConfig::default();
-        cfg.backend = LxBackend::Node;
-        cfg.node_path = "tingyu-no-such-node-binary".to_string();
         cfg.fetch_timeout = Duration::from_secs(5);
         LxEngine::new(store, cfg).unwrap()
     }

@@ -427,17 +427,6 @@ class Server:
                     self.proc.wait(timeout=5)
                 except Exception:
                     pass
-        # LX 的 node 宿主是被服务端拉起来的子进程，terminate 服务端不一定带走它，
-        # 而它 cwd 落在 data 目录里 → 留着会让下一次 copy_tree/rmtree 撞句柄。
-        try:
-            subprocess.run(
-                ["powershell", "-NoProfile", "-Command",
-                 "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | "
-                 f"Where-Object {{ $_.CommandLine -like '*{os.path.basename(self.data_dir)}*' }} | "
-                 "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"],
-                capture_output=True, timeout=20)
-        except Exception:
-            pass
         if self.meter:
             self.meter.close()
             self.meter = None
@@ -1260,7 +1249,6 @@ class Probe:
             "HTTP_TIMEOUT": "2",
             "SEARCH_BUDGET": "2",
             "SY_ONLINE_DIRECT_ANY": "1",
-            "TINGYU_NODE": self.args.node or "",
         }
         print("BEGIN|online", flush=True)
         srv = Server(self.bin, work, tag="online", env=env, log_dir=os.path.join(self.root, "logs"))
@@ -1416,7 +1404,7 @@ class Probe:
             self.record("lx.play.cold", "lx",
                         {"p50_ms": 0.0, "p95_ms": 0.0, "max_ms": ms(max(cold_lat)), "n_ok": 3,
                          "value": f"statuses={cold_st} samples={[round(ms(x), 1) for x in cold_lat]}"},
-                        note="前 3 次（含 node 宿主冷启）")
+                        note="前 3 次（含内嵌引擎首次装载）")
 
             warm_lat, warm_st = post_lat("/api/lx/play", play_body, max(5, self.args.online_n))
             ok_lat = [x for x, st in zip(warm_lat, warm_st) if 200 <= st < 300]
@@ -1426,7 +1414,7 @@ class Probe:
                          "min_ms": ms(s_play["min"]), "max_ms": ms(s_play["max"]),
                          "stdev_ms": ms(s_play["stdev"]), "n_ok": s_play["n"],
                          "value": f"statuses={sorted(set(warm_st))}"},
-                        note="node 宿主 dispatch + 直链校验（本地 stub 200）")
+                        note="内嵌引擎 dispatch + 直链校验（本地 stub 200）")
 
             dead_lat, dead_st = post_lat("/api/lx/play",
                                          dict(play_body, id="dead-1"), 1)
@@ -1691,7 +1679,6 @@ def main() -> int:
     ap.add_argument("--idle-min", type=float, default=10.0, help="常驻 RSS 观测时长（分钟）")
     ap.add_argument("--tmp", default="", help="临时根目录（默认 %%TEMP%%/tingyu-perf）")
     ap.add_argument("--json", default="", help="结果落盘路径")
-    ap.add_argument("--node", default="", help="LX node 后端用的 node.exe（写进 TINGYU_NODE）")
     ap.add_argument("--env", default="", help="额外环境变量，K=V,K2=V2（所有自起实例继承）")
     ap.add_argument("--kind", default="rust", choices=["rust", "go"], help="被测二进制是哪一版")
     ap.add_argument("--clean", action="store_true", help="清掉临时夹具后退出")
