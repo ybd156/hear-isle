@@ -57,22 +57,22 @@ Subsonic 覆盖 `ping` / `getArtists` / `getAlbumList2` / `search3` / `stream` /
 
 ### Docker Compose（推荐）
 
-镜像由 GitHub Actions 构建并推送到 GHCR（`linux/amd64`）：**`ghcr.io/ybd156/tingyu:latest`**（主程序 + 内嵌 Web 界面）。仓库根目录的 [`docker-compose.yml`](docker-compose.yml) 是终端用户部署文件：
+镜像由 GitHub Actions 构建并推送到 GHCR（`linux/amd64`）：**`ghcr.io/ybd156/tingyu:latest`**（主程序 + 内嵌 Web 界面）。终端用户部署文件是 [`docker/docker-compose.yml`](docker/docker-compose.yml)：
 
 ```bash
 # 1. 准备环境变量：至少修改 SY_ADMIN_PASS（至少 8 位）与 MUSIC_DIR（宿主机曲库目录）
-cp .env.example .env
+cp docker/.env.example docker/.env
 
 # 2. 数据目录（索引、封面、缓存、下载、日志）交给容器用户 uid 10001
-mkdir -p data && sudo chown -R 10001:10001 data
+mkdir -p docker/data && sudo chown -R 10001:10001 docker/data
 
 # 3. 启动
-docker compose up -d
+docker compose -f docker/docker-compose.yml --env-file docker/.env up -d
 ```
 
-- **访问**：容器内监听 `:52100`，宿主机默认只绑定 `127.0.0.1:52100`（建议与反向代理同机部署）。需要局域网/公网直连时，在 `.env` 里把 `TINGYU_BIND=0.0.0.0` 后再 `docker compose up -d`。用户名默认 `admin`，口令为 `.env` 中的 `SY_ADMIN_PASS`（仅首次启动写入，之后以 `/data` 里的库为准）
-- **挂载**：`${MUSIC_DIR:-/opt/music}:/music:ro` 为只读曲库；`./data:/data` 存放索引、封面、远程封面缓存、下载、备份、日志，重建容器不丢
-- **升级**：`docker compose pull && docker compose up -d`
+- **访问**：容器内监听 `:52100`，宿主机默认只绑定 `127.0.0.1:52100`（建议与反向代理同机部署）。需要局域网/公网直连时，在 `docker/.env` 里把 `TINGYU_BIND=0.0.0.0` 后再执行 `docker compose -f docker/docker-compose.yml --env-file docker/.env up -d`。用户名默认 `admin`，口令为 `docker/.env` 中的 `SY_ADMIN_PASS`（仅首次启动写入，之后以 `/data` 里的库为准）
+- **挂载**：`${MUSIC_DIR:-/opt/music}:/music:ro` 为只读曲库；`${DATA_DIR:-./data}:/data` 存放索引、封面、远程封面缓存、下载、备份、日志，重建容器不丢
+- **升级**：`docker compose -f docker/docker-compose.yml --env-file docker/.env pull && docker compose -f docker/docker-compose.yml --env-file docker/.env up -d`
 - **离线安装**：CI 的 Actions artifact 会附带镜像 `tar.gz`，下载后 `docker load` 即可
 - **反向代理**：程序只监听明文 HTTP，HTTPS 由反代（1Panel / nginx / Caddy）终结。开启 `SY_TRUST_PROXY=1` 时必须同时配置 `SY_TRUSTED_CIDRS`（只列真正在链路上的反代网段，如 docker 默认网桥 `172.17.0.0/16`），否则启动告警并强制关闭信任
 
@@ -212,16 +212,14 @@ rust/                       Rust 工作区（5 个 crate）
   crates/tingyu-server/     HTTP 层：原生 API、Subsonic、飞牛兼容层、静态资源
   crates/tingyu-cli/        命令行工具
   crates/tingyu-web/        前端（Leptos 0.7 CSR / WASM + trunk）
-docker/                     从源码构建镜像：Dockerfile、compose、.env.example
+docker/                     部署与镜像：Dockerfile、docker-compose.yml、.env.example
 docs/                       契约、验收、安全、性能、兼容层等文档（入口 docs/README.md）
   audit/                    历史 UI/UX 验收与审计记录
   design/                   UI 设计稿与布局方案
   ops/                      运维与缓存相关说明
-  reference/                外部参考说明（飞牛客户端上游链接）
   verification/             阶段性验证记录
 tools/verify/               验收与门禁脚本（run-e2e.ps1 是总入口）
 .github/workflows/          CI：构建镜像并推送 GHCR
-docker-compose.yml          终端用户部署文件（拉现成镜像）
 ```
 
 ---
