@@ -291,6 +291,37 @@ fn make_thumb(src: &FsPath, width: u32) -> Result<(Vec<u8>, &'static str), Strin
     }
 }
 
+/// 把内存里的图片缩到 `width` 以内（在线封面缓存用）。
+///
+/// 原图已经不超过 `width` 时返回 `None`，调用方直接发原图；解码/编码失败也返回
+/// `None`，不阻塞封面本身的下发。
+pub(crate) fn resize_cover_bytes(bytes: &[u8], width: u32) -> Option<(Vec<u8>, &'static str)> {
+    let img = image::load_from_memory(bytes).ok()?;
+    if img.width() <= width && img.height() <= width {
+        return None;
+    }
+    let small = img.resize(width, width, image::imageops::FilterType::Lanczos3);
+    let mut out = Vec::new();
+    if small.color().has_alpha() {
+        small
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .ok()?;
+        Some((out, "png"))
+    } else {
+        let rgb = small.to_rgb8();
+        let mut enc =
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, THUMB_JPEG_QUALITY);
+        enc.encode(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .ok()?;
+        Some((out, "jpg"))
+    }
+}
+
 /// 原子写缩略图（先写 `.tmp` 同目录再 rename），并清掉另一种扩展名的旧档。
 async fn write_thumb(
     dir: &FsPath,
@@ -1552,6 +1583,33 @@ mod tests {
         let mut late = vec![b' '; 1024];
         late.extend_from_slice(b"<svg/>");
         assert_eq!(cover_mime(&late), "image/jpeg");
+    }
+
+    /// 在线封面缩略图：大图会缩到目标边长以内；已经够小的图不重复编码。
+    #[test]
+    fn resize_cover_bytes_shrinks_large_and_skips_small() {
+        let big = image::RgbImage::from_fn(800, 600, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        });
+        let mut raw = Vec::new();
+        image::DynamicImage::ImageRgb8(big)
+            .write_to(&mut std::io::Cursor::new(&mut raw), image::ImageFormat::Jpeg)
+            .unwrap();
+        let (thumb, ext) = resize_cover_bytes(&raw, 96).expect("大图应生成缩略图");
+        assert_eq!(ext, "jpg");
+        assert!(thumb.len() < raw.len());
+        let decoded = image::load_from_memory(&thumb).unwrap();
+        assert!(decoded.width() <= 96 && decoded.height() <= 96);
+
+        let small = image::RgbImage::from_fn(64, 64, |_, _| image::Rgb([10, 20, 30]));
+        let mut raw_small = Vec::new();
+        image::DynamicImage::ImageRgb8(small)
+            .write_to(
+                &mut std::io::Cursor::new(&mut raw_small),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        assert!(resize_cover_bytes(&raw_small, 96).is_none());
     }
 
     /// `/api/proxy-image`：上游头**只有落在位图白名单里**才采信，其余按字节重判。

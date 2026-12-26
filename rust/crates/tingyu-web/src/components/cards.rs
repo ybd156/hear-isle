@@ -41,7 +41,7 @@ pub fn RailCard(album: Album) -> impl IntoView {
                     when=move || has_cover
                     fallback=move || view! { <span class="rail-ph" aria-hidden="true"><BrandDot /></span> }
                 >
-                    <img src=cover_img.clone() alt="" loading="lazy" />
+                    <img src=cover_img.clone() alt="" loading="lazy" decoding="async" />
                 </Show>
             </a>
             <button
@@ -155,7 +155,7 @@ pub fn AlbumCard(album: Album, #[prop(optional)] pick: Option<CardPick>) -> impl
                         when=move || has_cover
                         fallback=move || view! { <span class="rail-ph" aria-hidden="true"><BrandDot /></span> }
                     >
-                        <img src=cover_img.clone() alt="" loading="lazy" />
+                        <img src=cover_img.clone() alt="" loading="lazy" decoding="async" />
                     </Show>
                 </a>
                 <Show when=move || !picking.get() fallback=|| ()>
@@ -209,7 +209,7 @@ pub fn ArtistCard(artist: Artist) -> impl IntoView {
                             view! { <span class="rail-ph" aria-hidden="true"><Icon name="i-artist" /></span> }
                         }
                     >
-                        <img src=cover_img.clone() alt="" loading="lazy" />
+                        <img src=cover_img.clone() alt="" loading="lazy" decoding="async" />
                     </Show>
                 </a>
                 <button
@@ -264,7 +264,7 @@ pub fn PlaylistCard(pl: Playlist) -> impl IntoView {
                         when=move || has_cover
                         fallback=move || view! { <span class="rail-ph" aria-hidden="true"><Icon name="i-queue" /></span> }
                     >
-                        <img src=cover_img.clone() alt="" loading="lazy" />
+                        <img src=cover_img.clone() alt="" loading="lazy" decoding="async" />
                     </Show>
                 </a>
                 <button

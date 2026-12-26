@@ -20,7 +20,7 @@ use leptos::prelude::*;
 use crate::api::{StatItem, Track};
 use crate::logic::library;
 use crate::state::{store, Store};
-use crate::util::{fmt_dur, track_artist, track_cover, track_title};
+use crate::util::{fmt_dur, track_artist, track_cover_size, track_title, COVER_SMALL};
 
 /// 副信息标签：格式 / 码率 / 在线平台来源。
 ///
@@ -80,7 +80,7 @@ fn title_cell(
                     .map(|src| {
                         view! {
                             <span class="row-cover">
-                                <img src=src alt="" loading="lazy" />
+                                <img src=src alt="" loading="lazy" decoding="async" />
                             </span>
                         }
                     })}
@@ -112,7 +112,7 @@ fn compact_row(t: Track, s: Store, list: Vec<Track>, idx: usize) -> impl IntoVie
     let artist = track_artist(&t);
     let album = t.album.clone();
     let dur = fmt_dur(t.duration as f64);
-    let cover = track_cover(&t);
+    let cover = track_cover_size(&t, COVER_SMALL);
     // 本地曲目（磁盘上有文件）统一加「本地歌曲」徽标；即使回填了 onlineSource
     // 做来源追溯，也不再显示在线平台来源 chip——它已经是本地文件了。
     let is_local = crate::util::is_local_track(&t);
@@ -214,7 +214,8 @@ fn stat_row(it: StatItem, s: Store) -> impl IntoView {
     } else {
         it.album.clone()
     };
-    let cover = (!it.cover.is_empty()).then(|| crate::util::img_src(&it.cover));
+    let cover = (!it.cover.is_empty())
+        .then(|| crate::util::img_src_size(&it.cover, crate::util::COVER_SMALL));
     let plays = it.plays;
     let meta = meta_view(meta_chips(&it.format, it.bitrate as i64, &it.online_source))
         .map(|v| v.into_any());

@@ -239,10 +239,11 @@ fn if_none_match<'a>(inm: Option<&'a str>, etag: &str) -> bool {
 //    在线 `preview` 都是边下边发的大体量响应，压它们等于把「边下边播」改成
 //    「攒够一块再编码」，内存与首字节双输。做法是**白名单**（只压 text/* 与几种
 //    明确文本的 application/*），而不是黑名单——将来新增音频/视频 MIME 不会被误伤。
-// 2. **上限 8 MiB**：开发机上的 `dist/tingyu-web_bg.wasm` 是 debug 产物（≈99 MB，
-//    这是 trunk 不带 `--release` 的结果），release 产物约 2.17 MB。对 99 MB 的
+// 2. **上限 32 MiB**：开发机上的 `dist/tingyu-web_bg.wasm` 是 debug 产物（≈99 MB，
+//    这是 trunk 不带 `--release` 的结果），release 产物约 4.8 MB。对 99 MB 的
 //    body 逐块 gzip 会让单请求 CPU 飙到秒级、并且几乎吃掉一个核；超过上限就
 //    原样发（浏览器自己会缓存），release dist 仍在阈值内、照常受益。
+//    32 MiB 的上限同时覆盖 24 MB 的 `ffmpeg/ffmpeg-core.wasm`：压缩后约 8-9 MB。
 // 3. **已经编码过的响应不再套一层**（`Content-Encoding` 已存在），否则客户端解两次。
 //
 // `Cache-Control` / `ETag` / `304` 都不受影响：304 没有 body，压缩层直接跳过；
@@ -253,7 +254,7 @@ fn if_none_match<'a>(inm: Option<&'a str>, etag: &str) -> bool {
 pub const COMPRESS_MIN_BYTES: usize = 1024;
 
 /// 超过这个体积不压（见上面第 2 条：debug wasm / 病态大 JSON）。
-pub const COMPRESS_MAX_BYTES: usize = 8 * 1024 * 1024;
+pub const COMPRESS_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// 这个 MIME 是不是「可压的文本」。
 ///

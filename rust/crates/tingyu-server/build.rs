@@ -27,10 +27,12 @@ use std::path::{Path, PathBuf};
 #[path = "src/sha256.rs"]
 mod sha256;
 
-/// 与运行期 `web.rs` 的压缩窗口保持一致：小于 1 KiB 不值得压，大于 8 MiB
+/// 与运行期 `web.rs` 的压缩窗口保持一致：小于 1 KiB 不值得压，大于 32 MiB
 /// （debug wasm 等）不压，避免构建时间与二进制体积失控。
+/// 32 MiB 上限是为了让 24 MB 的 `ffmpeg/ffmpeg-core.wasm` 也能预压缩：
+/// 浏览器端解码器首次加载从 24 MB 降到约 8-9 MB（br/gzip）。
 const COMPRESS_MIN_BYTES: u64 = 1024;
-const COMPRESS_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const COMPRESS_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 /// 这个相对路径是不是可预压缩的文本类资源（与 `web.rs::is_textual` 同口径）。
 fn compressible_rel(rel: &str) -> bool {
