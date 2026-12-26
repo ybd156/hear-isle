@@ -67,6 +67,8 @@ pub struct StreamOpts {
     #[allow(dead_code)]
     pub if_range: String,
     pub head_only: bool,
+    /// 只取原始文件字节，不做服务端转码（浏览器端自行解码非原生格式时使用）。
+    pub raw: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,16 +248,21 @@ impl Playback {
         let ffmpeg = self.ffmpeg_available();
 
         if let Some(path) = local {
-            if !want_format.is_empty() && want_format != track.format.to_ascii_lowercase() && ffmpeg {
-                return self.transcode(&path, &want_format, &opts.bitrate).await;
-            }
-            if !opts.download
-                && ffmpeg
-                && !web_playable(&track.format)
-                && want_format.is_empty()
-            {
-                let target = self.playback_format();
-                return self.transcode(&path, &target, &opts.bitrate).await;
+            if !opts.raw {
+                if !want_format.is_empty()
+                    && want_format != track.format.to_ascii_lowercase()
+                    && ffmpeg
+                {
+                    return self.transcode(&path, &want_format, &opts.bitrate).await;
+                }
+                if !opts.download
+                    && ffmpeg
+                    && !web_playable(&track.format)
+                    && want_format.is_empty()
+                {
+                    let target = self.playback_format();
+                    return self.transcode(&path, &target, &opts.bitrate).await;
+                }
             }
             return self.serve_file(&path, track, opts).await;
         }
@@ -803,6 +810,45 @@ mod tests {
             .is_none());
         assert!(t0.elapsed() < Duration::from_secs(1), "没有映射不应等待扫库");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 浏览器端解码（ape/wma 等）拉原始流时带 `raw=1`：即使服务端有 ffmpeg，
+    /// 也必须跳过转码直接返回原文件字节。
+    #[tokio::test]
+    async fn raw_stream_skips_server_transcode() {
+        let dir = tmp_dir("raw");
+        let file = dir.join("raw.ape");
+        let bytes = b"RAW-APE-BYTES-0123456789".to_vec();
+        std::fs::write(&file, &bytes).expect("写本地音频文件");
+        let path = file.to_string_lossy().to_string();
+        let fake_ffmpeg = dir.join("ffmpeg");
+        std::fs::write(&fake_ffmpeg, b"#!/bin/sh\nexit 1\n").expect("写假 ffmpeg");
+        let db = Arc::new(Db::open(dir.join("data")).expect("打开曲库"));
+        let mut t = local_track("local-raw", &path);
+        t.format = "ape".to_string();
+        db.upsert_track(t.clone());
+        let play = Playback::new(
+            db,
+            PlaybackConfig {
+                ffmpeg: fake_ffmpeg.to_string_lossy().to_string(),
+                ..Default::default()
+            },
+        );
+        assert!(play.ffmpeg_available(), "假 ffmpeg 文件存在即视为可用");
+        let resp = play
+            .stream(
+                &t,
+                &StreamOpts {
+                    raw: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("raw=1 应直接出原始文件");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.expect("读流").to_bytes();
+        assert_eq!(body.as_ref(), bytes.as_slice());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

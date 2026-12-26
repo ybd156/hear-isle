@@ -1,6 +1,6 @@
 //! `<audio>` 封装：播放/暂停、进度、音量、Media Session、下一首、历史记录。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use leptos::prelude::*;
 use wasm_bindgen::closure::Closure;
@@ -50,6 +50,8 @@ thread_local! {
     static LYRIC_RAF_RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// 最近一次 `requestAnimationFrame` 的句柄，暂停/结束时用来取消。
     static LYRIC_RAF_ID: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    /// 浏览器端解码任务的代号：切歌/取消时递增，旧任务完成时据此丢弃结果。
+    static DECODE_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
 /// 取得全站唯一的 `<audio>`：先复用 `index.html` 里已写好的 `<audio id="audio">`，
@@ -812,6 +814,107 @@ fn revoke_object_url(u: &str) {
     })();
 }
 
+fn bump_decode_gen() -> u64 {
+    DECODE_GEN.with(|g| {
+        let v = g.get().wrapping_add(1);
+        g.set(v);
+        v
+    })
+}
+
+fn window_fn(name: &str) -> Option<js_sys::Function> {
+    let win = web_sys::window()?;
+    js_sys::Reflect::get(win.as_ref(), &JsValue::from_str(name))
+        .ok()?
+        .dyn_into::<js_sys::Function>()
+        .ok()
+}
+
+fn cancel_browser_decode() {
+    if let Some(f) = window_fn("tyDecodeCancel") {
+        let _ = f.call0(&JsValue::NULL);
+    }
+}
+
+/// 取消当前浏览器解码任务并作废旧代号（切歌/清空队列/暂停时调用）。
+fn abort_browser_decode(s: Store) {
+    bump_decode_gen();
+    cancel_browser_decode();
+    s.decoding.set(false);
+}
+
+fn js_err_text(e: JsValue) -> String {
+    if let Some(msg) = js_sys::Reflect::get(&e, &JsValue::from_str("message"))
+        .ok()
+        .and_then(|v| v.as_string())
+    {
+        if !msg.trim().is_empty() {
+            return msg;
+        }
+    }
+    if let Some(s) = e.as_string() {
+        return s;
+    }
+    format!("{e:?}")
+}
+
+/// 让主线程的 `window.tyDecodeAudio` 在 Worker 里把原始音频解成 WAV Blob URL。
+async fn decode_in_browser(url: &str, ext: &str) -> Result<(String, u32), String> {
+    let f = window_fn("tyDecodeAudio").ok_or_else(|| "浏览器解码组件未加载".to_string())?;
+    let pv = f
+        .call2(&JsValue::NULL, &JsValue::from_str(url), &JsValue::from_str(ext))
+        .map_err(js_err_text)?;
+    let promise: js_sys::Promise = pv.dyn_into().map_err(|_| "解码接口返回异常".to_string())?;
+    let val = wasm_bindgen_futures::JsFuture::from(promise)
+        .await
+        .map_err(js_err_text)?;
+    let url_v = js_sys::Reflect::get(&val, &JsValue::from_str("url")).map_err(js_err_text)?;
+    let url_s = url_v
+        .as_string()
+        .ok_or_else(|| "解码结果缺少地址".to_string())?;
+    if url_s.is_empty() {
+        return Err("解码结果为空".to_string());
+    }
+    let bytes = js_sys::Reflect::get(&val, &JsValue::from_str("bytes"))
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0) as u32;
+    Ok((url_s, bytes))
+}
+
+/// 对当前元素发起 `play()`，并处理被拒时把 UI 落回暂停态。
+fn kick_play(s: Store, a: &HtmlAudioElement, want_id: &str) {
+    match a.play() {
+        Ok(promise) => {
+            let a2 = a.clone();
+            let want = want_id.to_string();
+            leptos::task::spawn_local(async move {
+                if wasm_bindgen_futures::JsFuture::from(promise).await.is_ok() {
+                    return;
+                }
+                let same_track = {
+                    let i = s.qindex.get_untracked();
+                    i >= 0
+                        && s.queue
+                            .get_untracked()
+                            .get(i as usize)
+                            .map(|c| c.id == want)
+                            .unwrap_or(false)
+                };
+                if same_track && a2.paused() && is_active(&a2) {
+                    s.end_loading();
+                    s.playing.set(false);
+                }
+            });
+        }
+        Err(_) => {
+            s.end_loading();
+            s.playing.set(false);
+        }
+    }
+    s.playing.set(true);
+}
+
 /// 预取的下一首是不是已经整份在内存里（可以立刻出声）。
 fn blob_ready(id: &str) -> bool {
     PREFETCH_BLOB.with(|c| {
@@ -1025,13 +1128,22 @@ pub fn restore_current(s: Store, pos: f64) {
         // 先登记再 load：元数据事件是异步的，但登记在 load 之前最稳。
         RESTORE_SEEK.with(|c| *c.borrow_mut() = Some((t.id.clone(), pos)));
     }
+    let need_decode = crate::util::needs_browser_decode(&t);
+    if need_decode {
+        // 需要浏览器解码的格式先不设 src：用户点播放时由 load_current 走解码分支。
+        a.set_src("");
+        let _ = a.load();
+    } else {
         a.set_src(&play_src(&t));
         let _ = a.load();
         let _ = a.pause();
+    }
     if let Some(u) = prev_blob {
         revoke_object_url(&u);
     }
-    crate::audio_fx::on_track_loaded(&play_src(&t));
+    if !need_decode {
+        crate::audio_fx::on_track_loaded(&play_src(&t));
+    }
     s.playing.set(false);
     s.end_loading();
     s.dur.set(t.duration as f64);
@@ -1097,10 +1209,80 @@ pub fn install_media_session(s: Store) {
 pub fn load_current(s: Store) {
     let Some(t) = s.current() else { return };
     // 手动换歌：丢弃上一次会话恢复的待定位（哪怕它还没等到 loadedmetadata）。
+    let pending_seek = RESTORE_SEEK.with(|c| c.borrow().clone());
     RESTORE_SEEK.with(|c| *c.borrow_mut() = None);
     // 手动换歌 / 点播放：预取的东西不再对应目标曲目，立刻丢弃（省一倍流量）
     clear_prefetch();
     let Some(a) = audio() else { return };
+    // 浏览器原生不能播的本地格式（ape / wma / dsf / aiff 等）：下载原始流，
+    // 在 Worker 里用 ffmpeg.wasm 解成 WAV 再交给 <audio>，不占服务端转码槽位。
+    if crate::util::needs_browser_decode(&t) {
+        let gen = bump_decode_gen();
+        s.begin_loading();
+        s.decoding.set(true);
+        let prev_blob = ACTIVE_BLOB.with(|c| c.borrow_mut().take());
+        let _ = a.pause();
+        a.set_src("");
+        let _ = a.load();
+        if let Some(u) = prev_blob {
+            revoke_object_url(&u);
+        }
+        s.pos.set(0.0);
+        s.dur.set(t.duration as f64);
+        s.playing.set(true);
+        s.lyric_for.set(t.id.clone());
+        crate::lyrics::load(s, &t);
+        crate::online_info::load(s, &t);
+        install_media_session(s);
+        let want_id = t.id.clone();
+        let raw_url = crate::util::raw_stream_url(&t.id);
+        let ext = t.format.clone();
+        let t_decode = t.clone();
+        leptos::task::spawn_local(async move {
+            let result = decode_in_browser(&raw_url, &ext).await;
+            let still_same = DECODE_GEN.with(|g| g.get()) == gen && {
+                let i = s.qindex.get_untracked();
+                i >= 0
+                    && s.queue
+                        .get_untracked()
+                        .get(i as usize)
+                        .map(|c| c.id == want_id)
+                        .unwrap_or(false)
+            };
+            if !still_same {
+                if let Ok((url, _)) = result {
+                    revoke_object_url(&url);
+                }
+                return;
+            }
+            s.decoding.set(false);
+            let src = match result {
+                Ok((url, _bytes)) => {
+                    ACTIVE_BLOB.with(|c| *c.borrow_mut() = Some(url.clone()));
+                    url
+                }
+                Err(err) => {
+                    web_sys::console::warn_1(
+                        &format!("[decode] 浏览器解码失败，回退服务端转码：{err}").into(),
+                    );
+                    play_src(&t_decode)
+                }
+            };
+            if let Some((sid, pos)) = pending_seek.clone() {
+                if sid == t_decode.id {
+                    RESTORE_SEEK.with(|c| *c.borrow_mut() = Some((sid, pos)));
+                }
+            }
+            a.set_src(&src);
+            let _ = a.load();
+            crate::audio_fx::on_track_loaded(&src);
+            crate::persist::save(s);
+            report_history(s, &t_decode);
+            maybe_prefetch(s, 0.0);
+            kick_play(s, &a, &want_id);
+        });
+        return;
+    }
     s.begin_loading();
     // 正在播时切歌：先停掉旧曲再换源（不 pause 直接 load 时部分浏览器会把旧曲的
     // 缓冲/播放状态拖进新曲，表现为切歌后一直转圈）。
@@ -1115,38 +1297,7 @@ pub fn load_current(s: Store) {
     s.pos.set(0.0);
     s.dur.set(t.duration as f64);
     let want_id = t.id.clone();
-    let s2 = s;
-    match a.play() {
-        Ok(promise) => {
-            // 播放被拒（自动播放策略 / 被下一次切歌打断 / 源不可用）时别把 UI
-            // 永远卡在「播放中 · 加载中」：还是同一首且元素没在播，就落回暂停态。
-            let a2 = a.clone();
-            leptos::task::spawn_local(async move {
-                if wasm_bindgen_futures::JsFuture::from(promise).await.is_ok() {
-                    return;
-                }
-                let same_track = {
-                    let i = s2.qindex.get_untracked();
-                    i >= 0
-                        && s2
-                            .queue
-                            .get_untracked()
-                            .get(i as usize)
-                            .map(|c| c.id == want_id)
-                            .unwrap_or(false)
-                };
-                if same_track && a2.paused() && is_active(&a2) {
-                    s2.end_loading();
-                    s2.playing.set(false);
-                }
-            });
-        }
-        Err(_) => {
-            s.end_loading();
-            s.playing.set(false);
-        }
-    }
-    s.playing.set(true);
+    kick_play(s, &a, &want_id);
     s.lyric_for.set(t.id.clone());
     crate::lyrics::load(s, &t);
     crate::online_info::load(s, &t);
@@ -1186,6 +1337,12 @@ fn report_history(s: Store, t: &Track) {
 pub fn toggle(s: Store) {
     let Some(a) = audio() else { return };
     if a.paused() {
+        if s.decoding.get() {
+            abort_browser_decode(s);
+            s.end_loading();
+            s.playing.set(false);
+            return;
+        }
         if a.src().is_empty() {
             if s.qindex.get() < 0 && !s.queue.get().is_empty() {
                 s.qindex.set(0);
@@ -1370,6 +1527,7 @@ pub fn remove_at(s: Store, idx: usize) {
     let len = q.len() as i32;
     s.queue.set(q);
     if empty {
+        abort_browser_decode(s);
         s.qindex.set(-1);
         s.playing.set(false);
         s.end_loading();
@@ -1392,6 +1550,7 @@ pub fn remove_at(s: Store, idx: usize) {
 
 pub fn clear_queue(s: Store) {
     clear_prefetch();
+    abort_browser_decode(s);
     s.queue.set(Vec::new());
     s.qindex.set(-1);
     s.playing.set(false);

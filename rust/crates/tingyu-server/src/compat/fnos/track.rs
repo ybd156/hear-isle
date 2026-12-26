@@ -391,6 +391,7 @@ pub async fn stream(
             .unwrap_or("")
             .to_string(),
         head_only: false,
+        raw: false,
     };
 
     // 在线曲目（无本地文件）：缓存命中走本地文件，否则交给在线层取链，302 过去。

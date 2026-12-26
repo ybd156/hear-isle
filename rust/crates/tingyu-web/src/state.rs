@@ -169,6 +169,8 @@ pub struct Store {
     /// player.rs 维护：load_current 置 true；当前出声元素的
     /// playing/canplay/ended/error/pause 或停止播放时置 false。
     pub loading: RwSignal<bool>,
+    /// 当前曲目正在由浏览器端 ffmpeg.wasm 解码（ape / wma 等非原生格式）。
+    pub decoding: RwSignal<bool>,
     /// 本轮加载的开始时刻（`js_sys::Date::now()` 毫秒时间戳，0 = 未在加载）。
     /// 播放页与底栏的「已等 Ns」都从这里算，多处显示保持一致。
     pub loading_since: RwSignal<f64>,
@@ -250,6 +252,7 @@ impl Store {
             qindex: RwSignal::new(-1),
             playing: RwSignal::new(false),
             loading: RwSignal::new(false),
+            decoding: RwSignal::new(false),
             loading_since: RwSignal::new(0.0),
             pos: RwSignal::new(0.0),
             dur: RwSignal::new(0.0),

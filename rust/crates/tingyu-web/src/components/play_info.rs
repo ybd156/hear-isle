@@ -131,7 +131,13 @@ pub fn LoadingHint(
         >
             <span class="ty-loading-main">
                 {move || {
-                    let head = if resolved.get() { "正在加载音频…" } else { "正在解析音源…" };
+                    let head = if s.decoding.get() {
+                        "正在浏览器解码…"
+                    } else if resolved.get() {
+                        "正在加载音频…"
+                    } else {
+                        "正在解析音源…"
+                    };
                     format!("{head} · 已等 {}s", secs.get())
                 }}
             </span>

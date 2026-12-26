@@ -20,7 +20,7 @@
  * index/wasm 是新的）。bump 一次，让这些浏览器自动换新。 */
 /* ty-v3 → ty-v4：静态产物改为内容哈希文件名（filehash=true），缓存策略切到
  * index/导航网络优先 + 哈希 js/wasm 缓存优先，旧缓存整批清理。 */
-const VERSION = 'ty-v6';
+const VERSION = 'ty-v7';
 const CACHE = `tingyu-${VERSION}`;
 
 /* 预缓存：只放「离线降级也需要」和「没有 SRI 的小文件」 */
@@ -47,6 +47,8 @@ const SHELL = [
   '/css/wb-library.css',
   '/css/wb-misc.css',
   '/css/fnos-settings.css',
+  '/ffmpeg/decode-main.js',
+  '/ffmpeg/decode-worker.js',
 ];
 
 /* 网络优先、失败回落缓存的入口文件（文件名无哈希，每次构建都可能变） */
@@ -126,6 +128,24 @@ self.addEventListener('fetch', (ev) => {
           return res;
         })
         .catch(() => caches.match(req).then((r) => r || Response.error())),
+    );
+    return;
+  }
+
+  // 3b) 浏览器端解码组件：按需加载，第一次取到后缓存（24MB 的 wasm 不预装，
+  //     避免每个用户安装 SW 时就下载；更新组件时靠 VERSION bump 清旧缓存）。
+  if (url.pathname.startsWith('/ffmpeg/')) {
+    ev.respondWith(
+      caches.match(req).then((hit) => {
+        if (hit) return hit;
+        return fetch(req).then((res) => {
+          if (res && res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
+          }
+          return res;
+        });
+      }),
     );
     return;
   }

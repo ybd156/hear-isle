@@ -53,6 +53,7 @@ async fn play(cx: &Ctx<'_>, download: bool) -> Response {
         range: header_of(cx, "range"),
         if_range: header_of(cx, "if-range"),
         head_only: cx.head,
+        raw: false,
     };
     match cx.st.play.stream(&track, &opts).await {
         Ok(resp) => respond::no_sniff(resp),

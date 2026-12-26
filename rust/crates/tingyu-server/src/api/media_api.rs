@@ -32,6 +32,7 @@ fn stream_opts(q: &HashMap<String, String>, headers: &HeaderMap) -> StreamOpts {
         range: get("range").unwrap_or_default(),
         if_range: get("if-range").unwrap_or_default(),
         head_only: false,
+        raw: crate::util::q_flag(q, "raw"),
     }
 }
 

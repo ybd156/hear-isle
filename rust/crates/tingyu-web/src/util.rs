@@ -598,6 +598,44 @@ pub(crate) fn stream_url_with(id: &str, token: Option<&str>) -> String {
     }
 }
 
+/// 浏览器端自行解码时使用的原始文件流地址（`raw=1`，服务端不做转码）。
+pub fn raw_stream_url(id: &str) -> String {
+    #[cfg(target_arch = "wasm32")]
+    let token = crate::api::token();
+    #[cfg(not(target_arch = "wasm32"))]
+    let token: Option<String> = None;
+    stream_url_raw_with(id, token.as_deref())
+}
+
+pub(crate) fn stream_url_raw_with(id: &str, token: Option<&str>) -> String {
+    let base = format!("/api/stream/{}?raw=1", enc(id));
+    match token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!("{base}&token={}", enc(t)),
+        None => base,
+    }
+}
+
+/// 浏览器 `<audio>` 原生能播的格式（与服务端 `web_playable` 保持一致）。
+pub fn web_playable_format(fmt: &str) -> bool {
+    matches!(
+        fmt.trim().trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "mp3" | "flac" | "m4a" | "mp4" | "aac" | "ogg" | "opus" | "wav"
+    )
+}
+
+/// 本地曲目且格式浏览器原生不能播（ape / wma / dsf / aiff 等）：交给浏览器端
+/// ffmpeg.wasm 解码，不再占用服务端转码槽位。
+pub fn needs_browser_decode(t: &crate::api::Track) -> bool {
+    if !is_local_track(t) {
+        return false;
+    }
+    let fmt = t.format.trim().trim_start_matches('.');
+    if fmt.is_empty() {
+        return false;
+    }
+    !web_playable_format(fmt)
+}
+
 /// 本地曲目统一徽标文案：下载入库、扫描入库的本地文件都用同一个标签。
 pub const LOCAL_BADGE: &str = "本地歌曲";
 
@@ -1431,6 +1469,30 @@ mod play_src_tests {
         assert_eq!(super::stream_url_with("abc/1", Some("   ")), base);
         let with = super::stream_url_with("abc/1", Some("t k"));
         assert_eq!(with, "/api/stream/abc%2F1?token=t%20k");
+    }
+
+    #[test]
+    fn raw_stream_url_adds_raw_flag_and_token() {
+        assert_eq!(super::stream_url_raw_with("abc/1", None), "/api/stream/abc%2F1?raw=1");
+        assert_eq!(
+            super::stream_url_raw_with("abc/1", Some("t k")),
+            "/api/stream/abc%2F1?raw=1&token=t%20k"
+        );
+    }
+
+    #[test]
+    fn browser_decode_only_for_non_web_local_formats() {
+        assert!(super::web_playable_format("MP3"));
+        assert!(super::web_playable_format(".flac"));
+        assert!(!super::web_playable_format("ape"));
+        let mut t = crate::api::Track::default();
+        t.format = "mp3".into();
+        t.path = "/music/a.mp3".into();
+        assert!(!super::needs_browser_decode(&t));
+        t.format = "wma".into();
+        assert!(super::needs_browser_decode(&t));
+        t.path.clear();
+        assert!(!super::needs_browser_decode(&t), "在线曲目走在线试听，不本地解码");
     }
 
     #[test]
