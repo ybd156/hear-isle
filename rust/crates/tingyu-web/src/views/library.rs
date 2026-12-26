@@ -775,8 +775,8 @@ pub fn History() -> impl IntoView {
     let vs = state_view::derive_state(loading, err, count, "还没有播放记录", retry);
 
     view! {
-        // 反馈第 6 项：最近播放页专用作用域（.wb-hist-page）——只有这一页的紧凑表
-        // 面板是 85% 透明并横向贴边，样式见 wb-tables.css 第 4 节，不影响首页 / 下载页。
+        // 页级紧凑表与其他页级曲目列表共用 85% 透明贴边样式（wb-tables.css 第 4 节）；
+        // wb-hist-page 仅作为最近播放页的语义作用域保留。
         <div class="ty-page wb-hist-page">
             <PageHead title="最近播放" />
             <div class="ty-toolbar wb-l-toolbar">

@@ -474,8 +474,8 @@ mod tests {
         );
     }
 
-    /// 反馈第 6 项：最近播放页用专用 `.wb-hist-page` 作用域，把紧凑表面板改成约 85% 透明
-    /// （底色 alpha 约 15%）并横向贴边；首页 / 下载页的共享 `.wb-h-wrap` 不受影响。
+    /// 页级曲目列表（歌曲/收藏/专辑/歌单/最近播放/下载）统一为约 85% 透明并横向贴边；
+    /// 首页卡片内嵌的 `.wb-h-card` 表格不受影响。
     #[test]
     fn history_page_panel_is_translucent_and_edge_to_edge() {
         const TABLES_CSS: &str = include_str!("../../assets/css/wb-tables.css");
@@ -499,8 +499,8 @@ mod tests {
         );
         // 面板：底色 alpha 约 15%（≈85% 透明）、去毛玻璃/阴影、去左右边框与圆角
         let rule_at = TABLES_CSS
-            .find(".ty-shell .wb-hist-page .wb-h-wrap {")
-            .expect("wb-tables.css 应定义 .wb-hist-page .wb-h-wrap 规则");
+            .find(".ty-shell .ty-page > .wb-h-wrap {")
+            .expect("wb-tables.css 应定义页级 .wb-h-wrap 统一规则");
         let rule = &TABLES_CSS[rule_at..];
         let rule = &rule[..rule.find('}').expect("规则应有闭合括号")];
         for needle in [
@@ -511,12 +511,22 @@ mod tests {
             "border-radius: 0;",
             "backdrop-filter: none;",
         ] {
-            assert!(rule.contains(needle), "最近播放页面板规则缺少：{needle}");
+            assert!(rule.contains(needle), "页级列表面板规则缺少：{needle}");
         }
+        // 歌曲/收藏/下载等页级表格同样套用（TrackTable 带 .tracks-wrap）
+        assert!(
+            TABLES_CSS.contains(".ty-shell .ty-page > .tracks-wrap,"),
+            "歌曲/收藏/下载等页级 .tracks-wrap 也应统一为透明贴边面板"
+        );
+        // 透明表头吸顶会在滚动时浮出面板，页级表格的表头应静态排版
+        assert!(
+            TABLES_CSS.contains("position: static;"),
+            "页级表格表头应取消 sticky"
+        );
         // 贴边量跟随 .ty-main 的水平内边距断点（workbench.css：≤980px 16px、≤620px 12px）
         assert!(TABLES_CSS.contains("margin-inline: -16px;"));
         assert!(TABLES_CSS.contains("margin-inline: -12px;"));
-        // 共享的 .wb-h-wrap 基础规则不带底色与负边距：首页 / 下载页不会被这次改动影响
+        // 共享的 .wb-h-wrap 基础规则不带底色与负边距：首页卡片内嵌表格不受影响
         let shared_at = TABLES_CSS
             .find(".ty-shell .wb-h-wrap {")
             .expect("共享 .wb-h-wrap 基础规则存在");
