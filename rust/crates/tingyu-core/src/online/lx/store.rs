@@ -89,6 +89,12 @@ impl LxStat {
         self.streak += 1;
         if self.ok == 0 && self.fail >= DEAD_FAILS {
             self.cool_until = now + DEAD_COOLDOWN_SECS;
+        } else if self.ok == 0 && self.fail >= 2 {
+            // 从未成功过的脚本不陪跑三次：历史失败已经证明它不可用，
+            // 这次一失败就先冷却，后续连续失败再翻倍。
+            let step = (self.streak.saturating_sub(2)).clamp(0, 6) as u32;
+            let secs = (FAIL_COOLDOWN_BASE_SECS << step).min(FAIL_COOLDOWN_MAX_SECS);
+            self.cool_until = now + secs;
         } else if self.streak >= FAIL_STREAK_START {
             let step = (self.streak - FAIL_STREAK_START).min(6) as u32;
             let secs = (FAIL_COOLDOWN_BASE_SECS << step).min(FAIL_COOLDOWN_MAX_SECS);
@@ -1261,8 +1267,7 @@ mod tests {
         let mut st = LxStat::default();
         let now = 1_000_000;
         st.record(false, now);
-        st.record(false, now);
-        assert!(!st.cooling(now), "连续失败 2 次还不熔断");
+        assert!(!st.cooling(now), "第一次失败先给一次机会");
         st.record(false, now);
         assert_eq!(st.cool_until, now + FAIL_COOLDOWN_BASE_SECS);
         assert!(st.cooling(now));
@@ -1272,6 +1277,14 @@ mod tests {
         assert_eq!(st.streak, 0);
         assert_eq!(st.cool_until, 0);
         assert!(!st.cooling(now + 1));
+    }
+
+    #[test]
+    fn historically_dead_script_cools_on_first_new_failure() {
+        let mut st = LxStat { ok: 0, fail: 12, ..Default::default() };
+        let now = 3_000_000;
+        st.record(false, now);
+        assert_eq!(st.cool_until, now + FAIL_COOLDOWN_BASE_SECS, "老失败累计的脚本一次失败即冷却");
     }
 
     #[test]
