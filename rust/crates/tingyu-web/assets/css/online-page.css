@@ -1575,3 +1575,70 @@
   color: var(--content-secondary);
   font-variant-numeric: tabular-nums;
 }
+
+/* ==========================================================================
+   手机端在线搜索（反馈第 2 项）：
+   - 顶栏右侧版本/主题入口在极窄屏让位给搜索框，头像固定 32px 不再被挤压；
+   - 结果行操作区固定 118px，四个按钮 28px，不再向左溢出压住时长/音质；
+   - 歌名按钮补足触控高度，点歌名与点整行走同一播放入口。
+   ========================================================================== */
+.ty-shell .ty-top .ty-user {
+    flex: 0 0 auto;
+}
+
+.ty-shell .ty-top .ty-avatar {
+    flex: 0 0 32px;
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    overflow: hidden;
+}
+
+@media (max-width: 480px) {
+    .ty-shell .ty-top .wb-top-tools {
+        display: none;
+    }
+}
+
+@media (max-width: 640px) {
+    .oas {
+        --oas-cols: 32px minmax(0, 1fr) 78px 118px;
+    }
+
+    .oas .oas-row-dur {
+        gap: 4px;
+        min-width: 0;
+        overflow: hidden;
+    }
+
+    .oas .oas-row-durv,
+    .oas .oas-q {
+        flex: 0 0 auto;
+    }
+
+    .oas .oas-row-acts {
+        gap: 2px;
+        min-width: 0;
+    }
+
+    .oas .oas-row .oas-act {
+        flex: 0 0 28px;
+        width: 28px;
+        height: 28px;
+    }
+
+    .oas .oas-row-title {
+        display: flex;
+        align-items: center;
+        min-height: 26px;
+        cursor: pointer;
+        touch-action: manipulation;
+    }
+}
+
+@media (pointer: coarse) and (max-width: 640px) {
+    .oas .oas-row .oas-act {
+        width: 28px;
+        height: 28px;
+    }
+}

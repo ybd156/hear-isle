@@ -406,7 +406,12 @@ mod tests {
         e.enabled.insert(source.to_string(), true);
         e.stats.insert(
             source.to_string(),
-            crate::online::lx::store::LxStat { ok, fail, at },
+            crate::online::lx::store::LxStat {
+                ok,
+                fail,
+                at,
+                ..Default::default()
+            },
         );
         e
     }
@@ -526,6 +531,7 @@ mod tests {
                 ok: 0,
                 fail: 50,
                 at: now,
+                ..Default::default()
             },
         );
         let h = Health {

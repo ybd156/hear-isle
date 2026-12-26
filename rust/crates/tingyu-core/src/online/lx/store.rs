@@ -34,6 +34,13 @@ const SCRIPTS_DIR: &str = "scripts";
 const DEAD_FAILS: i64 = 20;
 /// 「最近坏过」的时间窗：6 小时。
 const DEAD_WINDOW_SECS: i64 = 6 * 3600;
+/// 连续失败几次开始熔断。
+const FAIL_STREAK_START: i64 = 3;
+/// 熔断退避起点：30 秒，之后每次翻倍，封顶 30 分钟。
+const FAIL_COOLDOWN_BASE_SECS: i64 = 30;
+const FAIL_COOLDOWN_MAX_SECS: i64 = 30 * 60;
+/// 从未成功且失败累计到 DEAD_FAILS 的脚本：冷却 6 小时再试探。
+const DEAD_COOLDOWN_SECS: i64 = DEAD_WINDOW_SECS;
 
 /// 单个源上的成功率统计。
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -45,6 +52,12 @@ pub struct LxStat {
     /// 最后一次更新的 unix 秒。
     #[serde(default)]
     pub at: i64,
+    /// 最近连续失败次数（成功清零）。
+    #[serde(default)]
+    pub streak: i64,
+    /// 熔断截止时间（unix 秒）；0/过去表示可用。
+    #[serde(default)]
+    pub cool_until: i64,
 }
 
 impl LxStat {
@@ -55,6 +68,32 @@ impl LxStat {
 
     pub fn total(&self) -> i64 {
         self.ok + self.fail
+    }
+
+    /// 当前是否处于熔断冷却期。
+    pub fn cooling(&self, now: i64) -> bool {
+        self.cool_until > now
+    }
+
+    /// 记一次结果并计算退避：连续失败 3 次起熔断，30s→60s→…→30min；
+    /// 从未成功且累计失败到 DEAD_FAILS 的坏脚本冷却 6 小时。
+    pub fn record(&mut self, ok: bool, now: i64) {
+        self.at = now;
+        if ok {
+            self.ok += 1;
+            self.streak = 0;
+            self.cool_until = 0;
+            return;
+        }
+        self.fail += 1;
+        self.streak += 1;
+        if self.ok == 0 && self.fail >= DEAD_FAILS {
+            self.cool_until = now + DEAD_COOLDOWN_SECS;
+        } else if self.streak >= FAIL_STREAK_START {
+            let step = (self.streak - FAIL_STREAK_START).min(6) as u32;
+            let secs = (FAIL_COOLDOWN_BASE_SECS << step).min(FAIL_COOLDOWN_MAX_SECS);
+            self.cool_until = now + secs;
+        }
     }
 }
 
@@ -185,6 +224,8 @@ pub struct EnabledScript {
     pub source: String,
     pub rank: i32,
     pub rate: f64,
+    /// 是否处于健康度熔断冷却期（调度时排到最后再试）。
+    pub cooling: bool,
 }
 
 /// 设置页「各平台优先匹配顺序」的固定平台表：key 与展示名。
@@ -433,6 +474,7 @@ impl LxStore {
     /// 某个源上启用中的脚本，按 `lx_before` 排好序；文件缺失的跳过。
     pub fn enabled_for(&self, source: &str) -> OnlineResult<Vec<EnabledScript>> {
         let guard = self.read()?;
+        let now = now_secs();
         let mut out: Vec<(EnabledScript, &ScriptEntry)> = Vec::new();
         for entry in guard.iter() {
             let Some((declared, data_key)) = enabled_keys_for(entry, source) else {
@@ -450,6 +492,7 @@ impl LxStore {
                     source: declared,
                     rank: entry.rank_of(&data_key),
                     rate: entry.stat_of(&data_key).rate(),
+                    cooling: entry.stat_of(&data_key).cooling(now),
                 },
                 entry,
             ));
@@ -532,6 +575,7 @@ impl LxStore {
                         source: declared,
                         rank,
                         rate: st.rate(),
+                        cooling: st.cooling(now_secs()),
                     };
                     on.push((script, entry, es));
                 } else {
@@ -627,6 +671,7 @@ impl LxStore {
                 source: sa,
                 rank: a.rank_of(&ka),
                 rate: a.stat_of(&ka).rate(),
+                cooling: a.stat_of(&ka).cooling(now_secs()),
             };
             let eb = EnabledScript {
                 id: b.id.clone(),
@@ -635,6 +680,7 @@ impl LxStore {
                 source: sb,
                 rank: b.rank_of(&kb),
                 rate: b.stat_of(&kb).rate(),
+                cooling: b.stat_of(&kb).cooling(now_secs()),
             };
             before(&ea, &eb, a, b)
         });
@@ -680,12 +726,7 @@ impl LxStore {
             return;
         };
         let mut st = entry.stat_of(&key);
-        if ok {
-            st.ok += 1;
-        } else {
-            st.fail += 1;
-        }
-        st.at = now_secs();
+        st.record(ok, now_secs());
         entry.stats.insert(key.clone(), st);
         if let Err(e) = self.save_locked(&guard) {
             tracing::warn!(error = %e, script = id, source = key, "记录 LX 脚本结果失败");
@@ -1189,6 +1230,7 @@ mod tests {
                 ok: 0,
                 fail: DEAD_FAILS,
                 at: now - 10,
+                ..Default::default()
             },
         );
         assert!(e.dead_recent("wy", now));
@@ -1198,6 +1240,7 @@ mod tests {
                 ok: 1,
                 fail: DEAD_FAILS,
                 at: now - 10,
+                ..Default::default()
             },
         );
         assert!(!e.dead_recent("wy", now), "成功过就不算坏");
@@ -1207,9 +1250,39 @@ mod tests {
                 ok: 0,
                 fail: DEAD_FAILS,
                 at: now - DEAD_WINDOW_SECS - 1,
+                ..Default::default()
             },
         );
         assert!(!e.dead_recent("wy", now), "窗口外自动恢复");
+    }
+
+    #[test]
+    fn fail_streak_backoff_and_success_reset() {
+        let mut st = LxStat::default();
+        let now = 1_000_000;
+        st.record(false, now);
+        st.record(false, now);
+        assert!(!st.cooling(now), "连续失败 2 次还不熔断");
+        st.record(false, now);
+        assert_eq!(st.cool_until, now + FAIL_COOLDOWN_BASE_SECS);
+        assert!(st.cooling(now));
+        st.record(false, now);
+        assert_eq!(st.cool_until, now + FAIL_COOLDOWN_BASE_SECS * 2, "失败越久退避越长");
+        st.record(true, now + 1);
+        assert_eq!(st.streak, 0);
+        assert_eq!(st.cool_until, 0);
+        assert!(!st.cooling(now + 1));
+    }
+
+    #[test]
+    fn never_succeeded_dead_script_gets_long_cooldown() {
+        let mut st = LxStat::default();
+        let now = 2_000_000;
+        for _ in 0..DEAD_FAILS {
+            st.record(false, now);
+        }
+        assert!(st.cooling(now));
+        assert_eq!(st.cool_until, now + DEAD_COOLDOWN_SECS);
     }
 
     #[test]

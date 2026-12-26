@@ -139,7 +139,7 @@ pub fn FieldErr(key: &'static str) -> impl IntoView {
 #[component]
 pub fn SettingsPage(#[prop(into, default = String::new())] group: String) -> impl IntoView {
     let s = crate::state::store();
-    let g = if group.is_empty() {
+    let default_group = || {
         // 默认落在当前账号能看的第一个分组：管理员仍进「通用」，
         // 没有任何设置权限的普通用户进「账号」（自助改密）。
         if can_group(s, "general") {
@@ -151,6 +151,11 @@ pub fn SettingsPage(#[prop(into, default = String::new())] group: String) -> imp
                 .map(|(k, _, _)| (*k).to_string())
                 .unwrap_or_else(|| "account".to_string())
         }
+    };
+    let g = if group.is_empty() || !can_group(s, &group) {
+        // 空分组（`#/settings`）或没有权限的分组（旧书签 / 手敲 hash）都回退到
+        // 可访问的默认分组，不再渲染一整页「没有权限」。
+        default_group()
     } else {
         group
     };

@@ -463,6 +463,7 @@ lx.on('request', (source, action, info) => {})
             source: "wy".into(),
             rank: 1,
             rate: 0.5,
+            cooling: false,
         };
         (engine, dir, script)
     }
@@ -561,6 +562,7 @@ lx.send(lx.EVENT_NAMES.inited, {
             source: "wy".into(),
             rank: 1,
             rate: 0.5,
+            cooling: false,
         };
         let req = HostRequest {
             source: "wy".into(),

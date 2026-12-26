@@ -880,6 +880,20 @@ html[data-theme="dark"] .ty-shell .wb-m-now-ctl {
     color: var(--signal);
 }
 
+/* 解析失败短句：只占一行，超出用省略号；完整聚合错误在 title 里 */
+.ty-shell .wb-m-now .wb-m-ni .ni-chip.ni-err-short {
+    max-width: 100%;
+    min-width: 0;
+}
+
+.ty-shell .wb-m-now .wb-m-ni .ni-chip.ni-err-short .ni-v {
+    min-width: 0;
+    max-width: min(260px, 62vw);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
 .ty-shell .wb-m-now .wb-m-ni .ni-chip.ni-pending {
     border-style: dashed;
     border-color: var(--accent);
@@ -1667,7 +1681,9 @@ html[data-theme="dark"] .ty-shell .wb-m-now-cmt {
 
 .ty-shell .wb-m-now-line:hover {
     color: var(--content);
-    background: var(--row-hover);
+    /* 只提亮文字，不再铺底色：当前行（.on）已经有整条高亮，
+       鼠标停到下一句时再铺一层灰底会看起来像「两行同时高亮」。 */
+    background: transparent;
 }
 
 .ty-shell .wb-m-now-line.next {
@@ -4383,9 +4399,22 @@ html[data-theme="dark"] .ty-shell .wb-m-now-side .wb-m-now-cmt {
     line-height: 1.6;
 }
 
+/* 列表本身不是滚动容器：滚动只交给外层 .wb-m-now-queue-body。
+   - 必须写 `overflow: visible`（两轴一起）：app.css 的 `.q-list` 设了 `overflow: hidden`，
+     只写 `overflow-y: visible` 时 overflow-x 仍是 hidden，按规范 visible 会被计算成 auto，
+     ul 就变成一个「内容刚好不溢出、滚不动」的滚动容器；又因为 `.wb-m-queue-list`
+     带 `overscroll-behavior: contain`，滚轮落在列表上时事件被它吞掉、不再上抛给
+     .wb-m-now-queue-body —— 这就是鼠标滚轮滚不动的根因。
+   - 同时清掉 `.q-list` 继承下来的 `background: var(--line)` / 1px 边框 / 圆角：
+     列表项本身是透明的，ul 的底色会整块露出来（浅色 #dde1e7 / 深色 #262b33），
+     在玻璃卡片上就是一块与背景不协调的灰板。 */
 .ty-shell .wb-m-now-queue-list {
-    overflow-y: visible;
+    overflow: visible;
+    overscroll-behavior: auto;
     gap: 2px;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
 }
 
 .ty-shell .wb-m-now-side-fab {
@@ -5083,4 +5112,235 @@ html[data-theme="dark"] .ty-shell .wb-m-now .wb-ls-chip.on {
     background: var(--accent);
     border-color: var(--accent);
     color: #fff;
+}
+
+/* ==========================================================================
+   12. 全屏播放页移动端适配（≤1100 抽屉 / ≤860 卡片流 / ≤640 控制条）
+   --------------------------------------------------------------------------
+   - ≤1100：`.wb-m-now-lyr` 的 backdrop-filter 会给 fixed 后代创建包含块，
+     导致右侧抽屉被裁成歌词卡高度（390x844 下仅 204px 高）。移动端去掉该
+     卡片的 blur（fixed 归视口定位），并把抽屉底色改为不透明，避免盖住歌词
+     时文字透出。
+   - ≤860：`.wb-m-now-body` 原先把隐式行均分到整屏高度，单列后左卡内容被
+     压扁溢出、歌词卡/控制条互相挤压。改为内容高度、页面自然滚动；左卡
+     改成横向「封面 + 信息」，封面收到 116px。
+   - ≤640：歌词高度收窄，偏移/倍速 footer 每行不换行、隐藏公式提示；
+     控制条把音量独占一行，音质/音效/换源并排，播放列表按钮回到主按钮行。
+     侧栏入口浮到顶栏右侧，不再压住第一行歌词。
+   ========================================================================== */
+@media (max-width: 1100px) {
+    .ty-shell .wb-m-now-lyr,
+    .ty-shell .wb-m-now-lyr.side-closed {
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+    }
+
+    .ty-shell .wb-m-now-side {
+        background: var(--surface-raised);
+    }
+
+    html.dark .ty-shell .wb-m-now-side,
+    html[data-theme="dark"] .ty-shell .wb-m-now-side {
+        background: var(--surface-sunken);
+    }
+}
+
+@media (max-width: 860px) {
+    .ty-shell .wb-m-now-body {
+        flex: none;
+        grid-auto-rows: auto;
+        align-items: start;
+    }
+
+    .ty-shell .wb-m-now-left {
+        flex-direction: row;
+        align-items: center;
+        gap: 12px;
+        padding: 12px;
+        text-align: left;
+    }
+
+    .ty-shell .wb-m-now-cover {
+        flex: 0 0 116px;
+        width: 116px;
+        max-width: 116px;
+        border-radius: 14px;
+        align-self: center;
+    }
+
+    .ty-shell .wb-m-now-cover::after {
+        border-radius: 14px;
+    }
+
+    .ty-shell .wb-m-now-meta {
+        flex: 1 1 auto;
+        width: auto;
+        min-width: 0;
+        align-items: flex-start;
+        text-align: left;
+    }
+
+    .ty-shell .wb-m-now-title,
+    .ty-shell .wb-m-now-sub {
+        max-width: 100%;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    .ty-shell .wb-m-now-actions {
+        justify-content: flex-start;
+        flex-wrap: wrap;
+        gap: 6px;
+    }
+}
+
+@media (max-width: 640px) {
+    /* 全屏播放页在手机上整页滚动，隐藏滚动条避免挤掉卡片宽度 */
+    .ty-shell.now-open .wb-m-now {
+        scrollbar-width: none;
+    }
+
+    .ty-shell.now-open .wb-m-now::-webkit-scrollbar {
+        width: 0;
+        height: 0;
+    }
+
+    .ty-shell .wb-m-now-lines,
+    .ty-shell .wb-m-now-plain {
+        height: clamp(150px, 26vh, 260px);
+        min-height: 150px;
+    }
+
+    .ty-shell .wb-m-now-lxcalc {
+        display: none;
+    }
+
+    .ty-shell .wb-m-now-lxfoot {
+        justify-content: flex-start;
+        gap: 6px 10px;
+        padding: 8px 12px 10px;
+    }
+
+    .ty-shell .wb-m-now-lxrow {
+        flex-wrap: nowrap;
+        justify-content: flex-start;
+        gap: 4px;
+        width: 100%;
+    }
+
+    .ty-shell .wb-m-now-scope {
+        flex: none;
+    }
+
+    .ty-shell .wb-m-now-offset-ctl {
+        flex: 1 1 auto;
+        flex-wrap: nowrap;
+        justify-content: flex-end;
+        gap: 2px;
+        min-width: 0;
+        padding: 2px;
+    }
+
+    .ty-shell .wb-m-now-offset-ctl .btn {
+        width: auto;
+        min-width: 26px;
+        height: 26px;
+        min-height: 26px;
+        padding: 0 6px;
+        border-radius: var(--r-pill);
+        font-size: 11px;
+        white-space: nowrap;
+    }
+
+    .ty-shell .wb-m-now-off {
+        min-width: 0;
+        padding: 0 6px;
+        font-size: 11px;
+        white-space: nowrap;
+    }
+
+    .ty-shell .wb-m-now-ctl {
+        gap: 8px;
+        padding: 10px 12px;
+    }
+
+    .ty-shell .wb-m-now-btns {
+        gap: 6px 8px;
+        row-gap: 8px;
+    }
+
+    /* 尾部组合拆成控制条的直接 flex 子项，按行排布 */
+    .ty-shell .wb-m-now-btns .wb-m-now-tail {
+        display: contents;
+    }
+
+    .ty-shell .wb-m-now-btns .wb-m-now-ctl-sep {
+        display: none;
+    }
+
+    .ty-shell .wb-m-now-btns .wb-m-now-vol {
+        order: 5;
+        flex: 1 1 100%;
+        width: 100%;
+        max-width: none;
+        margin: 0;
+        padding: 3px 10px 3px 3px;
+    }
+
+    .ty-shell .wb-m-now-btns .wb-m-now-quality {
+        order: 6;
+    }
+
+    .ty-shell .wb-m-now-btns .wb-m-now-fxbtn {
+        order: 6;
+    }
+
+    .ty-shell .wb-m-now-btns .btn.wb-m-now-srcbtn {
+        order: 6;
+    }
+
+    .ty-shell .wb-m-now-btns .btn.wb-m-now-queuebtn {
+        order: 3;
+        height: 38px;
+        min-height: 38px;
+        padding: 0 10px 0 9px;
+        font-size: 12px;
+    }
+
+    .ty-shell .wb-m-now-side-fab {
+        position: fixed;
+        top: calc(env(safe-area-inset-top) + 10px);
+        right: 12px;
+        z-index: 5;
+        flex-wrap: nowrap;
+        gap: 4px;
+    }
+
+    .ty-shell .wb-m-now-side-fab .btn {
+        height: 30px;
+        min-height: 30px;
+        padding: 0 8px;
+        font-size: 11.5px;
+    }
+}
+
+/* ==========================================================================
+   手机底部标签栏：去掉选中态残留的圆角框 / 下划线（反馈第 1 项）。
+   工作台桌面的 .ty-tab 有 2px accent 边框与 12px 圆角，窄屏底栏是图标+文字列，
+   选中时只应靠 accent 色区分，不能出现半截圆角框。
+   ========================================================================== */
+.ty-shell .ty-tabbar .ty-tab,
+.ty-shell .ty-tabbar .ty-tab:hover,
+.ty-shell .ty-tabbar .ty-tab:active,
+.ty-shell .ty-tabbar .ty-tab.on,
+.ty-shell .ty-tabbar .ty-tab.active {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    height: auto;
+    min-height: 48px;
 }

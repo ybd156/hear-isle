@@ -206,12 +206,28 @@ pub async fn link_for(
             q.name, detail
         )));
     }
+    // 健康度熔断：冷却中的脚本（持久统计熔断或 20 秒短冷却）排到最后，
+    // 让健康脚本先占并发波次和预算；**不丢弃**，全量阶段仍会兜底重试，
+    // 避免死脚本每个都吃满 8 秒把预算拖光。top_only 保持「用户指定的第 1 个」语义。
+    if !q.top_only {
+        let mut healthy = Vec::with_capacity(scripts.len());
+        let mut cooling = Vec::new();
+        for s in scripts.drain(..) {
+            if s.cooling || host.script_cooling(&s.id, &s.source) {
+                cooling.push(s);
+            } else {
+                healthy.push(s);
+            }
+        }
+        healthy.extend(cooling);
+        scripts = healthy;
+    }
     // 失败短冷却只用于「廉价快试」阶段：连续播放时先跳过刚失败的脚本，快速出结果。
     // 全量阶段与 top_only 永远不跳过冷却中的脚本 —— 用户点重试、以及廉价阶段失败后
     // 的全量补位，都必须把每个脚本真正试一遍（廉价阶段失败的脚本在全量阶段要重试）。
     let cheap_mode = q.cheap && !q.top_only;
     if cheap_mode {
-        scripts.retain(|s| !host.script_cooling(&s.id, &s.source));
+        scripts.retain(|s| !s.cooling && !host.script_cooling(&s.id, &s.source));
         if scripts.is_empty() {
             return Err(OnlineError::network(format!(
                 "{} 的自定义源脚本刚失败过，稍后再试（{} 秒内不重复尝试）",
@@ -682,6 +698,7 @@ mod tests {
             source: "wy".to_string(),
             rank: 1,
             rate: 0.5,
+            cooling: false,
         }
     }
 
@@ -917,6 +934,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cooling_scripts_are_tried_after_healthy_ones() {
+        let mut cold = script("s1", "甲", "/a.js");
+        cold.cooling = true;
+        let host = FakeHost::new(vec![cold, script("s2", "乙", "/b.js")])
+            .reply("s1", "https://a.test/1.flac")
+            .reply("s2", "https://a.test/2.flac");
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(10));
+        let link = link_for(&host, &cfg, &q(), &budget).await.unwrap();
+        assert_eq!(link.script_id, "s2", "健康脚本应先于熔断脚本尝试");
+        assert!(
+            host.invokes().iter().all(|i| i.starts_with("s2:")),
+            "健康脚本成功时不该再打熔断脚本：{:?}",
+            host.invokes()
+        );
+    }
+
+    #[tokio::test]
+    async fn full_stage_falls_back_to_cooling_script_when_healthy_fail() {
+        let mut cold = script("s1", "甲", "/a.js");
+        cold.cooling = true;
+        let host = FakeHost::new(vec![cold, script("s2", "乙", "/b.js")])
+            .reply("s1", "https://a.test/1.flac")
+            .fail("s2", "request", "接口 403");
+        let cfg = LxConfig::default();
+        let budget = Budget::new(Duration::from_secs(10));
+        let link = link_for(&host, &cfg, &q(), &budget).await.unwrap();
+        assert_eq!(link.script_id, "s1", "健康脚本全失败后仍要兜底重试熔断脚本");
+    }
+
+    #[tokio::test]
     async fn falls_through_to_next_script() {
         let host = FakeHost::new(vec![script("s1", "甲", "/a.js"), script("s2", "乙", "/b.js")])
             .fail("s1", "request", "接口 403")
@@ -1103,14 +1151,14 @@ mod tests {
         let s1_calls = host.invokes().iter().filter(|i| i.starts_with("s1:")).count();
         assert_eq!(s1_calls, 1, "冷却中的 s1 不该被重打：{:?}", host.invokes());
 
-        // 全量阶段（用户重试 / 廉价失败后的补位）：冷却不挡路，s1 必须重新被尝试。
+        // 全量阶段：健康脚本 s2 已经给出直链时，冷却中的 s1 排后不再浪费一次尝试。
         let budget = Budget::new(Duration::from_secs(10));
         link_for(&host, &cfg, &q2, &budget).await.unwrap();
         let s1_calls = host.invokes().iter().filter(|i| i.starts_with("s1:")).count();
         assert_eq!(
             s1_calls,
-            2,
-            "全量阶段必须重试冷却中的脚本：{:?}",
+            1,
+            "健康脚本成功时不该再重打冷却中的脚本：{:?}",
             host.invokes()
         );
     }
@@ -1432,7 +1480,7 @@ mod tests {
         );
     }
 
-    /// 超时脚本进短冷却：后续廉价快试跳过它；全量阶段仍会重新尝试它（不丢脚本）。
+    /// 超时脚本进短冷却：后续廉价快试跳过它；全量阶段把它排到健康脚本之后。
     #[tokio::test]
     async fn timeout_script_is_cooled_cheap_skips_but_full_retries() {
         let host = FakeHost::new(vec![script("s1", "甲", "/a.js"), script("s2", "乙", "/b.js")])
@@ -1466,13 +1514,13 @@ mod tests {
             host.invokes()
         );
 
-        // 全量阶段：冷却不挡路，s1 必须重新尝试。
+        // 全量阶段：健康脚本 s2 成功即收口，冷却中的 s1 排在后面不再浪费尝试。
         let budget = Budget::new(Duration::from_secs(10));
         link_for(&host, &cfg, &q2, &budget).await.unwrap();
         assert_eq!(
             host.invokes().iter().filter(|i| i.starts_with("s1:")).count(),
-            2,
-            "全量阶段必须重试冷却中的脚本：{:?}",
+            1,
+            "健康脚本成功时不该再重打冷却中的脚本：{:?}",
             host.invokes()
         );
     }

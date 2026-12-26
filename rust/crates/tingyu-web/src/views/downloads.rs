@@ -72,9 +72,9 @@ pub fn Downloads() -> impl IntoView {
         });
     };
 
-    // 停留本页期间的轻量轮询：有活动任务（含等待解析）2s 一拍，出错 8s 一拍。
-    // 空闲时不轮询；之后每次全局刷新（新增等待下载 / 下载任务等）会重新拉取并
-    // 在确实有活动任务时重新启动轮询。切走路由或组件卸载即退出。
+    // 停留本页期间的轻量轮询：有活动任务（含等待解析）2s 一拍，空闲 5s 一拍，
+    // 出错 8s 一拍；每次全局刷新（新增等待下载 / 下载任务等）也会立即重新拉取。
+    // 切走路由或组件卸载即退出。
     let stop = Arc::new(AtomicBool::new(false));
     on_cleanup({
         let stop = Arc::clone(&stop);
@@ -98,18 +98,17 @@ pub fn Downloads() -> impl IntoView {
                         .iter()
                         .any(|p| p.state == "waiting" || p.state == "resolving");
                     let active = c.pending + c.running + c.paused > 0 || pending_active;
-                    // 没有活动任务且已首屏加载完成：结束本轮轮询；
-                    // 之后新任务由全局 s.reload 触发重新拉取与重启。
-                    if loaded.get_untracked() && err.get_untracked().is_empty() && !active {
-                        polling.store(false, Ordering::Relaxed);
-                        return;
-                    }
+                    // 空闲时也保留慢速轮询：从别的页面点「下载 / 全部下载」后，
+                    // 若本页首屏请求恰好早于入队请求返回，只看 s.reload 会一直停在
+                    // 空列表（用户看到「下载页一点东西都没有」）。5s 一拍兜住这个竞态。
                     let wait = if !loaded.get_untracked() {
                         500
                     } else if !err.get_untracked().is_empty() {
                         8_000
-                    } else {
+                    } else if active {
                         2_000
+                    } else {
+                        5_000
                     };
                     gloo_timers::future::TimeoutFuture::new(wait).await;
                     if stop.load(Ordering::Relaxed)

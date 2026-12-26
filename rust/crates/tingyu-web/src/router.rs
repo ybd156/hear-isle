@@ -150,7 +150,10 @@ pub fn parse(hash: &str) -> Route {
     if let Some(rest) = rest_after(h, "/settings") {
         let g = rest.trim_start_matches('/');
         let g = g.split('?').next().unwrap_or("");
-        return Route::Settings(if g.is_empty() { "server".into() } else { g.to_string() });
+        // 空分组交给 SettingsPage 按当前账号权限选默认页（管理员 → 通用，
+        // 普通用户 → 账号）。这里不能再写死旧分组 "server"，否则普通用户
+        // 点侧栏「设置」会直接看到「没有权限」。
+        return Route::Settings(g.to_string());
     }
     if h.starts_with("/downloads") {
         return Route::Downloads;

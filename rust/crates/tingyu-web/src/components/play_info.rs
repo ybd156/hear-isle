@@ -9,6 +9,48 @@ use leptos::prelude::*;
 
 use crate::state::store;
 
+/// 非 compact 全屏播放页上，解析失败短句最多保留的字数。
+const ERROR_SHORT_MAX: usize = 40;
+
+/// 把后端聚合后的解析失败文本压成一句可读短句：
+/// - 折叠换行/连续空白，只取第一段（`；` 分隔的是各脚本的失败原因）；
+/// - 超长时按字符截断并加 `…`；
+/// - 完整原文由调用方放进 `title`，悬停/长按仍能看到全部细节。
+fn short_error(err: &str, max_chars: usize) -> String {
+    let flat = err.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return "未知原因".to_string();
+    }
+    let mut segments = flat.split('；').map(str::trim).filter(|seg| !seg.is_empty());
+    let head = segments.next().unwrap_or("");
+    let more = segments.next().is_some();
+    let max_chars = max_chars.max(1);
+    let mut out = String::new();
+    let mut cut = false;
+    for ch in head.chars() {
+        if out.chars().count() >= max_chars {
+            cut = true;
+            break;
+        }
+        out.push(ch);
+    }
+    if (cut || more) && !out.ends_with('…') {
+        out.push('…');
+    }
+    out
+}
+
+/// 当前 `<audio>` 是否已经载入可用音源（在暂停时也能复播，不要求正在出声）。
+fn audio_load_usable(paused: bool, ready_state: u16, has_error: bool) -> bool {
+    !has_error && (!paused || ready_state >= 2)
+}
+
+/// 解析失败块是否该让位于「这首歌能播」的事实：
+/// 已有解析直链，或播放器已经载入了可用音源（正在播放/可续播）。
+fn hide_resolve_error(has_url: bool, playable_audio: bool) -> bool {
+    has_url || playable_audio
+}
+
 /// 当前加载中要显示的「平台 · 曲名 - 歌手」。
 pub fn loading_detail(s: crate::state::Store) -> String {
     let Some(t) = s.current() else {
@@ -122,6 +164,32 @@ pub fn NowInfoView(#[prop(default = false)] compact: bool) -> impl IntoView {
         let _ = (s.queue.get(), s.qindex.get());
         s.current().map(|t| t.duration).unwrap_or(0)
     };
+    // 当前音频是否已经有可用音源：读 `playing`/`loading` 让信号变化时重新求值；
+    // `error` 走 JS 反射，避免为了一个只读判断去动 web-sys feature 清单。
+    let audio_usable = move || {
+        let _ = s.playing.get();
+        if s.loading.get() {
+            return false;
+        }
+        let Some(a) = crate::player::audio() else {
+            return false;
+        };
+        let has_error = js_sys::Reflect::get(a.as_ref(), &wasm_bindgen::JsValue::from_str("error"))
+            .ok()
+            .map(|v| !v.is_null() && !v.is_undefined())
+            .unwrap_or(false);
+        audio_load_usable(a.paused(), a.ready_state(), has_error)
+    };
+    // compact 播放条保持原样；只有全屏页在「能播」时把刺眼的解析失败块藏掉。
+    let hide_error = move || {
+        if compact {
+            return false;
+        }
+        let Some(ni) = info() else {
+            return false;
+        };
+        ni.error.is_some() && hide_resolve_error(ni.has_url, audio_usable())
+    };
     let body = move || {
         let ni = info()?;
         // 播放条（compact）：只给一行摘要——长错误/多枚 chip 会撑破 64px 的底栏被裁掉。
@@ -177,8 +245,18 @@ pub fn NowInfoView(#[prop(default = false)] compact: bool) -> impl IntoView {
             }.into_any());
         }
         if let Some(err) = ni.error.clone() {
+            // 解析接口失败只说明拿不到直链/下载信息，不代表不能播——播放走
+            // `/api/online/preview`。正在播放或已有可用音源时不再展示失败块。
+            if hide_resolve_error(ni.has_url, audio_usable()) {
+                return None;
+            }
+            let full = format!("解析失败：{err}");
+            let short = short_error(&err, ERROR_SHORT_MAX);
             return Some(view! {
-                <span class="ni-chip ni-err" role="alert">"解析失败：" {err}</span>
+                <span class="ni-chip ni-err ni-err-short" role="alert" title=full>
+                    <span class="ni-k">"解析失败"</span>
+                    <span class="ni-v">{short}</span>
+                </span>
             }.into_any());
         }
         let platform = ni.platform_label();
@@ -236,11 +314,57 @@ pub fn NowInfoView(#[prop(default = false)] compact: bool) -> impl IntoView {
         <div
             class="now-info wb-m-ni"
             class:compact=compact
-            class:hidden=move || !has_info()
+            class:hidden=move || !has_info() || hide_error()
             aria-label="在线播放信息"
         >
             {body}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_error_takes_first_aggregated_reason_and_marks_more() {
+        let err = "晴天 取链失败：脚本A 超时\n；脚本B 无版权；脚本C 502 Bad Gateway";
+        assert_eq!(
+            short_error(err, ERROR_SHORT_MAX),
+            "晴天 取链失败：脚本A 超时…"
+        );
+    }
+
+    #[test]
+    fn short_error_collapses_whitespace_and_keeps_short_text() {
+        assert_eq!(short_error("  脚本超时\n  请稍后重试  ", 40), "脚本超时 请稍后重试");
+        assert_eq!(short_error("\t\n ", 40), "未知原因");
+    }
+
+    #[test]
+    fn short_error_truncates_by_chars_with_ellipsis() {
+        let err = "这是一个非常非常非常非常非常非常非常非常非常非常长的解析失败原因";
+        let short = short_error(err, 10);
+        assert_eq!(short.chars().count(), 11);
+        assert!(short.ends_with('…'));
+        assert_eq!(short.chars().take(10).collect::<String>(), err.chars().take(10).collect::<String>());
+    }
+
+    #[test]
+    fn hide_error_when_link_or_audio_is_usable() {
+        assert!(hide_resolve_error(true, false));
+        assert!(hide_resolve_error(false, true));
+        assert!(hide_resolve_error(true, true));
+        assert!(!hide_resolve_error(false, false));
+    }
+
+    #[test]
+    fn audio_load_usable_requires_loaded_media_without_error() {
+        assert!(audio_load_usable(false, 2, false)); // 正在出声
+        assert!(audio_load_usable(true, 2, false)); // 已加载，暂停后可续播
+        assert!(audio_load_usable(true, 4, false));
+        assert!(!audio_load_usable(true, 1, false)); // 只有元数据，还没载入可播数据
+        assert!(!audio_load_usable(false, 4, true)); // 音频元素报错
     }
 }
 

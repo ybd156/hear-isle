@@ -1319,6 +1319,10 @@ impl Resolver {
                 (true, false) => singer.to_string(),
                 (true, true) => unreachable!(),
             };
+            // 网易云搜索硬限制 60 字（超了直接 `q is too long`）。歌名+歌手拼起来
+            // 经常超长，这里按字符截断，保证评论兜底能发出请求。
+            let keyword: String = keyword.chars().take(60).collect();
+            let keyword = keyword.trim().to_string();
             let req = SearchRequest::new(&keyword)
                 .with_sources([tingyu_sources::KEY_WY])
                 .with_limit(5)

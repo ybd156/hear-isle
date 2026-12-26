@@ -57,6 +57,10 @@ thread_local! {
     /// 在线页最近一次曲目搜索结果快照：从歌单详情返回时直接恢复，不重新发一遍搜索。
     static LAST_SEARCH: std::cell::RefCell<Option<SearchCache>> =
         const { std::cell::RefCell::new(None) };
+    /// 在线页最近一次「搜歌单」结果快照：从歌单详情返回（`?tab=pls&q=…`）时恢复
+    /// 结果与滚动位置，不重新搜索。
+    static LAST_PL_SEARCH: std::cell::RefCell<Option<PlSearchCache>> =
+        const { std::cell::RefCell::new(None) };
     /// 榜单/歌单详情前端缓存：key = `source:id`。进入详情页先渲染缓存，
     /// 再后台静默刷新；点「刷新」才带 `fresh=1` 强制回源。
     static CHART_CACHE: std::cell::RefCell<std::collections::HashMap<String, api::OnlineChart>> =
@@ -82,6 +86,16 @@ struct SearchCache {
     done: Option<(usize, i64, bool)>,
     errors: Vec<String>,
     page: usize,
+}
+
+/// 歌单搜索的最后结果（进歌单详情再返回时复用）。
+#[derive(Clone, Default)]
+struct PlSearchCache {
+    term: String,
+    hits: Vec<(String, api::OnlineItem)>,
+    searched: bool,
+    err: String,
+    scroll: f64,
 }
 
 fn run_search() {
@@ -964,16 +978,18 @@ fn OnlineRow(
                     </span>
                 </button>
             </div>
-            <div class="oas-row-main">
+            <div
+                class="oas-row-main"
+                on:click=move |ev| {
+                    ev.stop_propagation();
+                    let it = it.get_value();
+                    play_online(&it);
+                }
+            >
                 <button
                     class="oas-row-title"
                     type="button"
                     title="点击播放"
-                    on:click=move |ev| {
-                        ev.stop_propagation();
-                        let it = it.get_value();
-                        play_online(&it);
-                    }
                 >
                     {item.name.clone()}
                 </button>
@@ -1411,6 +1427,10 @@ pub fn Online() -> impl IntoView {
         let ds = do_search.clone();
         Effect::new(move |_| {
             let h = crate::util::current_hash();
+            // 歌单搜索返回（`tab=pls`）由下方专门的 Effect 处理，这里不抢关键词。
+            if hash_query_value(&h, "tab") == Some("pls") {
+                return;
+            }
             let hash_q = h.split_once("?q=").map(|(_, tail)| {
                 let raw = tail.split('&').next().unwrap_or("");
                 crate::util::dec(raw).trim().to_string()
@@ -1701,14 +1721,114 @@ pub fn Online() -> impl IntoView {
             if pl_gen.get_untracked() != my {
                 return;
             }
-            pl_hits.set(out);
-            if !errs.is_empty() {
-                pl_err.set(errs.join("；"));
+            let err_text = errs.join("；");
+            pl_hits.set(out.clone());
+            if !err_text.is_empty() {
+                pl_err.set(err_text.clone());
             }
+            // 记下快照：从歌单详情返回时按词恢复结果（滚动位置在离开页面时补写）。
+            LAST_PL_SEARCH.with(|c| {
+                *c.borrow_mut() = Some(PlSearchCache {
+                    term: term.clone(),
+                    hits: out,
+                    searched: true,
+                    err: err_text,
+                    scroll: 0.0,
+                });
+            });
             pl_busy.set(false);
             pl_searched.set(true);
         });
     };
+
+    // 从歌单详情返回（`#/online?tab=pls&q=…`）：先用上一轮歌单搜索快照恢复结果与
+    // 滚动位置，没有快照才重新搜。挂载时消费一次 query 并还原地址栏。
+    {
+        Effect::new(move |_| {
+            let h = crate::util::current_hash();
+            if hash_query_value(&h, "tab") != Some("pls") {
+                return;
+            }
+            let term = hash_query_value(&h, "q")
+                .map(crate::util::dec)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if term.is_empty() {
+                return;
+            }
+            if let Ok(history) = crate::util::win().history() {
+                let _ = history.replace_state_with_url(
+                    &wasm_bindgen::JsValue::NULL,
+                    "",
+                    Some("#/online"),
+                );
+            }
+            kw.set(term.clone());
+            tab.set("pls");
+            let hit = LAST_PL_SEARCH.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .filter(|x| x.term == term)
+                    .cloned()
+            });
+            if let Some(c) = hit {
+                pl_hits.set(c.hits);
+                pl_searched.set(c.searched);
+                pl_err.set(c.err);
+                let target = c.scroll;
+                if target > 1.0 {
+                    spawn_local(async move {
+                        for _ in 0..16 {
+                            gloo_timers::future::TimeoutFuture::new(100).await;
+                            let Some(main) =
+                                crate::util::doc().query_selector(".ty-main").ok().flatten()
+                            else {
+                                continue;
+                            };
+                            let max =
+                                (main.scroll_height() - main.client_height()).max(0) as f64;
+                            if max <= 0.0 {
+                                continue;
+                            }
+                            let target = target.min(max);
+                            main.set_scroll_top(target as i32);
+                            if (main.scroll_top() as f64) >= target - 2.0 {
+                                break;
+                            }
+                        }
+                    });
+                }
+            } else {
+                do_pl_search();
+            }
+        });
+    }
+
+    // 离开在线页时记下歌单搜索状态与滚动位置（`.ty-main` 是滚动容器），供详情返回恢复。
+    on_cleanup(move || {
+        if tab.get_untracked() != "pls" {
+            return;
+        }
+        let term = kw.get_untracked().trim().to_string();
+        if term.is_empty() {
+            return;
+        }
+        let scroll = crate::util::doc()
+            .query_selector(".ty-main")
+            .ok()
+            .flatten()
+            .map(|m| m.scroll_top() as f64)
+            .unwrap_or(0.0);
+        LAST_PL_SEARCH.with(|c| {
+            *c.borrow_mut() = Some(PlSearchCache {
+                term,
+                hits: pl_hits.get_untracked(),
+                searched: pl_searched.get_untracked(),
+                err: pl_err.get_untracked(),
+                scroll,
+            });
+        });
+    });
 
     let pl_hit_cards = move || {
         pl_hits
@@ -1721,7 +1841,7 @@ pub fn Online() -> impl IntoView {
                     format!("#/online/pl/{}?source={}", enc(&it.id), enc(&src))
                 } else {
                     format!(
-                        "#/online/pl/{}?source={}&from=online&q={}",
+                        "#/online/pl/{}?source={}&from=online&q={}&tab=pls",
                         enc(&it.id),
                         enc(&src),
                         enc(&term)
@@ -3766,9 +3886,12 @@ pub fn OnlinePlaylistPage(
     let detail_hash = crate::util::current_hash();
     let from_charts = is_from_charts(&detail_hash);
     let from_online = hash_query_value(&detail_hash, "from") == Some("online");
+    let from_pls = hash_query_value(&detail_hash, "tab") == Some("pls");
     let back_q = hash_query_value(&detail_hash, "q").unwrap_or("").to_string();
     let back_href: String = if from_charts {
         "#/charts".to_string()
+    } else if from_online && from_pls && !back_q.trim().is_empty() {
+        format!("#/online?tab=pls&q={}", back_q.trim())
     } else if from_online && !back_q.trim().is_empty() {
         format!("#/online?q={}", back_q.trim())
     } else {

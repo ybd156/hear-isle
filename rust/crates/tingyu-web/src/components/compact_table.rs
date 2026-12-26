@@ -438,7 +438,7 @@ mod tests {
             ".ty-shell .wb-h-table .wb-h-chip {",
             ".ty-shell .wb-h-table.wb-dl-table thead tr,",
             ".ty-shell .wb-dl-wrap {",
-            "grid-template-columns: minmax(0, 1fr) minmax(0, 32%) 48px;",
+            "grid-template-columns: minmax(0, 1fr) 48px;",
         ] {
             assert!(TABLES_CSS.contains(sel), "wb-tables.css 缺少共享规则：{sel}");
         }
@@ -472,5 +472,59 @@ mod tests {
             SW_JS.contains("'/css/wb-tables.css'"),
             "sw.js 预缓存应包含 wb-tables.css"
         );
+    }
+
+    /// 反馈第 6 项：最近播放页用专用 `.wb-hist-page` 作用域，把紧凑表面板改成约 85% 透明
+    /// （底色 alpha 约 15%）并横向贴边；首页 / 下载页的共享 `.wb-h-wrap` 不受影响。
+    #[test]
+    fn history_page_panel_is_translucent_and_edge_to_edge() {
+        const TABLES_CSS: &str = include_str!("../../assets/css/wb-tables.css");
+        let hist_at = LIBRARY_SRC
+            .find(concat!("pub fn ", "History()"))
+            .expect("History 组件存在");
+        let hist = &LIBRARY_SRC[hist_at..];
+        let hist_end = hist
+            .find(concat!("pub fn ", "Folders"))
+            .unwrap_or(hist.len());
+        let hist = &hist[..hist_end];
+        // 专用 class 只加在最近播放页根节点，不扩散到其他页面
+        assert!(
+            hist.contains("ty-page wb-hist-page"),
+            "History 页根节点应带专用 class wb-hist-page"
+        );
+        assert_eq!(
+            LIBRARY_SRC.matches("ty-page wb-hist-page").count(),
+            1,
+            "wb-hist-page 只应出现在 History 页"
+        );
+        // 面板：底色 alpha 约 15%（≈85% 透明）、去毛玻璃/阴影、去左右边框与圆角
+        let rule_at = TABLES_CSS
+            .find(".ty-shell .wb-hist-page .wb-h-wrap {")
+            .expect("wb-tables.css 应定义 .wb-hist-page .wb-h-wrap 规则");
+        let rule = &TABLES_CSS[rule_at..];
+        let rule = &rule[..rule.find('}').expect("规则应有闭合括号")];
+        for needle in [
+            "background: color-mix(in srgb, var(--surface-raised) 15%, transparent);",
+            "margin-inline: -22px;",
+            "border-left: 0;",
+            "border-right: 0;",
+            "border-radius: 0;",
+            "backdrop-filter: none;",
+        ] {
+            assert!(rule.contains(needle), "最近播放页面板规则缺少：{needle}");
+        }
+        // 贴边量跟随 .ty-main 的水平内边距断点（workbench.css：≤980px 16px、≤620px 12px）
+        assert!(TABLES_CSS.contains("margin-inline: -16px;"));
+        assert!(TABLES_CSS.contains("margin-inline: -12px;"));
+        // 共享的 .wb-h-wrap 基础规则不带底色与负边距：首页 / 下载页不会被这次改动影响
+        let shared_at = TABLES_CSS
+            .find(".ty-shell .wb-h-wrap {")
+            .expect("共享 .wb-h-wrap 基础规则存在");
+        let shared = &TABLES_CSS[shared_at..];
+        let shared = &shared[..shared.find('}').expect("规则应有闭合括号")];
+        assert!(!shared.contains("background"));
+        assert!(!shared.contains("margin-inline"));
+        // 降级：系统要求降低透明度时退回实底
+        assert!(TABLES_CSS.contains("prefers-reduced-transparency: reduce"));
     }
 }
