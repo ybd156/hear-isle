@@ -35,6 +35,8 @@ thread_local! {
     /// 结果是 2 首 240KB 的曲子下成 480KB。改用 Blob：一次 `fetch` 拿到内存，交接时
     /// `src` 指向 `blob:` URL，媒体管线直接从内存读，不会再走网络。
     static PREFETCH_BLOB: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+    /// 正在进行的整首预取控制器：切歌/丢弃预取时 abort，避免旧请求继续占带宽。
+    static PREFETCH_CTRL: RefCell<Option<web_sys::AbortController>> = const { RefCell::new(None) };
     /// 会话恢复时的「待定位」：(曲目 id, 秒)。
     ///
     /// 只在对应曲目的 `loadedmetadata` 上消费一次并清空。早先这里是
@@ -662,6 +664,9 @@ fn clear_prefetch_state_only() {
 fn clear_prefetch() {
     clear_prefetch_state_only();
     PREFETCHED.with(|c| c.borrow_mut().clear());
+    if let Some(ctrl) = PREFETCH_CTRL.with(|c| c.borrow_mut().take()) {
+        ctrl.abort();
+    }
     // 丢掉还没用上的 Blob（它的 objectURL 也要一起释放，否则内存泄漏）
     if let Some((_, u)) = PREFETCH_BLOB.with(|c| c.borrow_mut().take()) {
         revoke_object_url(&u);
@@ -703,13 +708,28 @@ fn start_blob_prefetch(track: &crate::api::Track) {
     let Some(win) = web_sys::window() else { return };
     let id = track.id.clone();
     let url = play_src(track);
+    // 先停掉上一份还在路上的预取，别让两个后台下载叠加。
+    if let Some(old) = PREFETCH_CTRL.with(|c| c.borrow_mut().take()) {
+        old.abort();
+    }
     let fetched = (|| -> Option<js_sys::Promise> {
-        let f = js_sys::Reflect::get(win.as_ref(), &JsValue::from_str("fetch")).ok()?;
-        let f = f.dyn_into::<js_sys::Function>().ok()?;
-        f.call1(win.as_ref(), &JsValue::from_str(&url))
-            .ok()?
-            .dyn_into::<js_sys::Promise>()
-            .ok()
+        let ctrl = web_sys::AbortController::new().ok()?;
+        let init = web_sys::RequestInit::new();
+        init.set_method("GET");
+        init.set_mode(web_sys::RequestMode::SameOrigin);
+        init.set_signal(Some(&ctrl.signal()));
+        if let Some(t) = api::token() {
+            if let Ok(h) = web_sys::Headers::new() {
+                if h.set("Authorization", &format!("Bearer {t}")).is_ok() {
+                    let hv: JsValue = h.into();
+                    init.set_headers(&hv);
+                }
+            }
+        }
+        let req = web_sys::Request::new_with_str_and_init(&url, &init).ok()?;
+        let p = win.fetch_with_request(&req);
+        PREFETCH_CTRL.with(|c| *c.borrow_mut() = Some(ctrl));
+        Some(p)
     })();
     let Some(fetched) = fetched else { return };
     let want = id.clone();
@@ -841,6 +861,15 @@ fn maybe_prefetch(s: Store, pos: f64) {
     };
     // 下一首若记有替换版本，预取/播放地址必须按替换版本来（id 仍为原曲 id）
     crate::util::swap_apply(&mut next);
+    // 本地曲目不做整首 Blob 预取：本地文件直接从服务端流式播放；把下一首
+    // （动辄 20~40MB 的无损）整份 fetch 到内存会和正在播放的曲目抢带宽与
+    // 内存，手机/远程访问时反而表现为「一卡一卡」。在线曲目才预取，因为
+    // 在线取链/代理的等待才是下一首卡顿的主因。
+    if !crate::util::is_online_track(&next) {
+        PLAN.with(|c| *c.borrow_mut() = None);
+        PREFETCHED.with(|c| *c.borrow_mut() = cur.id.clone());
+        return;
+    }
     let Some(aux) = aux_audio(s) else { return };
     // 已经备过同一首（Blob 已在内存）：只记计划，不重复下载
     if AUX_TRACK.with(|c| c.borrow().as_str() == next.id.as_str()) && blob_ready(&next.id) {

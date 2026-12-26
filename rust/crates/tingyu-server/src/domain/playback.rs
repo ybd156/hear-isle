@@ -357,7 +357,9 @@ impl Playback {
                 .map_err(|_| StreamError::Unreadable)?;
         }
         let reader = file.take(count);
-        let stream = ReaderStream::new(reader);
+        // 64KB 一帧：4KB 小包在高延迟/反代链路下吞吐和抖动都差，手机端听无损
+        // 会出现周期性供不上数据；加大帧只多占几十 KB 内存。
+        let stream = ReaderStream::with_capacity(reader, 64 * 1024);
         builder
             .body(Body::from_stream(stream))
             .map_err(|_| StreamError::Unreadable)
