@@ -67,7 +67,12 @@ pub fn meta_view(chips: Vec<(String, String)>) -> Option<impl IntoView> {
 /// 紧凑表「曲名」格：28px 小封面（`None` = 无封面不占位）+ 曲名 + 副信息行。
 ///
 /// 曲目表与统计表共用这一格，保证两处标题字号 / 行距 / chip 排布完全一致。
-fn title_cell(title: String, cover: Option<String>, meta: Option<AnyView>) -> impl IntoView {
+fn title_cell(
+    title: String,
+    artist: Option<String>,
+    cover: Option<String>,
+    meta: Option<AnyView>,
+) -> impl IntoView {
     view! {
         <td class="wb-h-c-title">
             <div class="tt">
@@ -81,6 +86,9 @@ fn title_cell(title: String, cover: Option<String>, meta: Option<AnyView>) -> im
                     })}
                 <span class="tt-txt">
                     <span class="tt-name">{title}</span>
+                    {artist
+                        .filter(|a| !a.trim().is_empty())
+                        .map(|a| view! { <span class="tt-artist">{a}</span> })}
                     {meta}
                 </span>
             </div>
@@ -132,7 +140,7 @@ fn compact_row(t: Track, s: Store, list: Vec<Track>, idx: usize) -> impl IntoVie
                 }
             }
         >
-            {title_cell(title, Some(cover), meta)}
+            {title_cell(title, Some(artist.clone()), Some(cover), meta)}
             <td class="wb-h-c-artist">{dim_text(artist)}</td>
             <td class="wb-h-c-album">{dim_text(album)}</td>
             <td class="num wb-h-c-dur">{dur}</td>
@@ -226,7 +234,7 @@ fn stat_row(it: StatItem, s: Store) -> impl IntoView {
                 }
             }
         >
-            {title_cell(title, cover, meta)}
+            {title_cell(title, Some(artist.clone()), cover, meta)}
             <td class="wb-h-c-artist">{dim_text(artist)}</td>
             <td class="wb-h-c-album">{dim_text(album)}</td>
             <td class="num wb-h-c-plays">{plays}</td>

@@ -306,9 +306,20 @@ pub fn Home() -> impl IntoView {
             .collect_view()
     };
 
+    // 移动端首屏问候（桌面隐藏，见 uplift.css 的 .wb-m-greet）
+    let hour = js_sys::Date::new_0().get_hours();
+    let greeting = match hour {
+        0..=4 => "夜深了",
+        5..=8 => "早上好",
+        9..=11 => "上午好",
+        12..=17 => "下午好",
+        _ => "晚上好",
+    };
+
     view! {
         <div class="ty-page ty-home wb-home">
             <header class="ty-page-head">
+                <span class="wb-m-greet">{greeting}</span>
                 <h1>"资料库"</h1>
                 <p class="sub">"歌曲、专辑与播放统计的本地总览"</p>
                 <div class="ty-actions">

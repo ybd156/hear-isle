@@ -1690,3 +1690,293 @@ html[data-theme="dark"] .ty-shell .wb-m-now-bg::after {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
 }
+
+/* ==========================================================================
+   移动端 App 化首页（2026-12-26 反馈）：问候标题 + 双快捷按钮 + 封面曲目行
+   桌面端保持原样；以下规则只在 ≤760px 生效。
+   ========================================================================== */
+.wb-m-greet,
+.tt-artist {
+  display: none;
+}
+
+@media (max-width: 760px) {
+  /* ---------- 外壳：更轻的顶栏，悬浮感更强的迷你播放器 ---------- */
+  .ty-shell .ty-top {
+    background: color-mix(in srgb, var(--surface) 62%, transparent);
+    border-bottom-color: transparent;
+    box-shadow: none;
+  }
+
+  .ty-shell .ty-top.scrolled {
+    background: color-mix(in srgb, var(--surface-raised) 82%, transparent);
+    border-bottom-color: var(--uplift-border);
+    box-shadow: 0 8px 24px -22px rgba(0, 0, 0, 0.55);
+  }
+
+  .ty-shell .player {
+    border-color: var(--uplift-border);
+    border-radius: 18px;
+    background: color-mix(in srgb, var(--surface-raised) 80%, transparent);
+    box-shadow: 0 16px 38px -22px rgba(0, 0, 0, 0.6);
+  }
+
+  .ty-shell .ty-tabbar {
+    background: color-mix(in srgb, var(--surface-raised) 82%, transparent);
+    border-top-color: var(--uplift-border);
+    box-shadow: 0 -14px 32px -28px rgba(0, 0, 0, 0.55);
+  }
+
+  /* ---------- 首页：大问候标题 ---------- */
+  .ty-shell .wb-home {
+    gap: 12px;
+  }
+
+  .ty-shell .wb-home .ty-page-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    padding: 2px 2px 2px;
+  }
+
+  .ty-shell .wb-home .ty-page-head::after {
+    display: none;
+  }
+
+  .ty-shell .wb-m-greet {
+    display: block;
+    font-size: 28px;
+    font-weight: 800;
+    line-height: 1.12;
+    letter-spacing: -0.035em;
+    color: var(--content);
+  }
+
+  .ty-shell .wb-home .ty-page-head h1,
+  .ty-shell .wb-home .ty-page-head .sub {
+    display: none;
+  }
+
+  .ty-shell .wb-home .ty-page-head .ty-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 10px;
+    width: 100%;
+  }
+
+  .ty-shell .wb-home .ty-page-head .ty-actions .ty-btn {
+    width: 100%;
+    height: 46px;
+    justify-content: center;
+    gap: 7px;
+    border-radius: 14px;
+    font-size: 14px;
+    font-weight: 600;
+  }
+
+  /* ---------- 曲库统计：一行三格，数字在上、标签在下 ---------- */
+  .ty-shell .wb-home .wb-h-stats {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    padding: 0;
+    border-radius: 18px;
+    background: color-mix(in srgb, var(--surface-raised) 74%, transparent);
+  }
+
+  .ty-shell .wb-home .wb-h-stat {
+    flex: none;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 1px;
+    min-height: 58px;
+    padding: 8px 6px;
+    border-left: 1px solid var(--uplift-border);
+  }
+
+  .ty-shell .wb-home .wb-h-stat:first-child {
+    border-left: 0;
+  }
+
+  .ty-shell .wb-home .wb-h-stat .num {
+    font-size: 21px;
+    font-weight: 700;
+    line-height: 1.2;
+  }
+
+  .ty-shell .wb-home .wb-h-stat .lbl {
+    font-size: 11px;
+    color: var(--content-secondary);
+  }
+
+  /* ---------- 首页卡片：更圆润，头部更轻 ---------- */
+  .ty-shell .wb-home .wb-h-card {
+    gap: 6px;
+    padding: 12px 12px 8px;
+    border-radius: 22px;
+    background: color-mix(in srgb, var(--surface-raised) 78%, transparent);
+  }
+
+  .ty-shell .wb-home .wb-h-card > .ty-sec-head {
+    padding: 2px 2px 6px;
+    border-bottom: 0;
+  }
+
+  .ty-shell .wb-home .wb-h-card > .ty-sec-head h2 {
+    font-size: 17px;
+    letter-spacing: -0.02em;
+  }
+
+  .ty-shell .wb-home .wb-h-tabs {
+    padding: 3px;
+    border-radius: 11px;
+    background: color-mix(in srgb, var(--surface-sunken) 78%, transparent);
+  }
+
+  .ty-shell .wb-home .wb-h-tab {
+    height: 30px;
+    padding: 0 14px;
+    border-radius: 8px;
+    font-size: 13px;
+  }
+
+  .ty-shell .wb-home .wb-h-tab.on {
+    background: var(--surface-raised);
+    color: var(--content);
+    box-shadow: 0 3px 10px -6px rgba(0, 0, 0, 0.45);
+  }
+
+  /* ---------- 首页表格 → 主流 App 的封面曲目行 ---------- */
+  .ty-shell .wb-home .wb-h-card .tracks-wrap,
+  .ty-shell .wb-home .wb-h-card .wb-h-wrap {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  .ty-shell .wb-home .wb-h-table {
+    display: block;
+    width: 100%;
+    border: 0;
+    background: transparent;
+  }
+
+  .ty-shell .wb-home .wb-h-table thead {
+    display: none;
+  }
+
+  .ty-shell .wb-home .wb-h-table tbody {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .ty-shell .wb-home .wb-h-table tbody tr,
+  .ty-shell .wb-home .wb-h-table.wb-h-table-cont tbody tr,
+  .ty-shell .wb-home .wb-h-table.wb-h-table-stat tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 12px;
+    height: auto;
+    min-height: 64px;
+    padding: 8px 2px;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+
+  .ty-shell .wb-home .wb-h-table tbody tr + tr {
+    border-top: 1px solid color-mix(in srgb, var(--uplift-border) 62%, transparent);
+  }
+
+  .ty-shell .wb-home .wb-h-table tbody tr:hover {
+    background: transparent;
+  }
+
+  .ty-shell .wb-home .wb-h-table tbody td {
+    display: block;
+    height: auto;
+    padding: 0;
+    border: 0;
+    line-height: normal;
+  }
+
+  .ty-shell .wb-home .wb-h-table td.wb-h-c-artist,
+  .ty-shell .wb-home .wb-h-table td.wb-h-c-album {
+    display: none;
+  }
+
+  .ty-shell .wb-home .wb-h-table td.wb-h-c-plays,
+  .ty-shell .wb-home .wb-h-table td.wb-h-c-dur {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    min-width: 34px;
+    font-family: var(--font-num);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: var(--content-secondary);
+  }
+
+  .ty-shell .wb-home .wb-h-table td.wb-h-c-plays::after {
+    content: " 次";
+    font-size: 11px;
+    opacity: 0.72;
+  }
+
+  .ty-shell .wb-home .wb-h-table td.wb-h-c-title .tt,
+  .ty-shell .wb-home .wb-h-table td.wb-h-c-title .tt {
+    gap: 12px;
+    align-items: center;
+  }
+
+  .ty-shell .wb-home .wb-h-table .row-cover {
+    flex: 0 0 50px;
+    width: 50px;
+    height: 50px;
+    border-radius: 12px;
+    box-shadow: 0 8px 18px -12px rgba(0, 0, 0, 0.6);
+  }
+
+  .ty-shell .wb-home .wb-h-table .row-cover img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  .ty-shell .wb-home .wb-h-table .tt-txt {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .ty-shell .wb-home .wb-h-table .tt-name {
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.3;
+    letter-spacing: -0.015em;
+    color: var(--content);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ty-shell .wb-home .wb-h-table .tt-artist {
+    display: block;
+    font-size: 12px;
+    line-height: 1.3;
+    color: var(--content-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* 手机上隐藏 FLAC / 码率 / 来源等技术标签，把位置让给歌手 */
+  .ty-shell .wb-home .wb-h-table .wb-h-meta {
+    display: none;
+  }
+}
