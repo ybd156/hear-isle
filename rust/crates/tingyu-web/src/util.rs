@@ -577,7 +577,25 @@ pub fn artist_cover(a: &crate::api::Artist) -> String {
 }
 
 pub fn stream_url(id: &str) -> String {
-    format!("/api/stream/{}", enc(id))
+    #[cfg(target_arch = "wasm32")]
+    let token = crate::api::token();
+    #[cfg(not(target_arch = "wasm32"))]
+    let token: Option<String> = None;
+    stream_url_with(id, token.as_deref())
+}
+
+/// 拼本地音频流地址（纯函数便于单测）：有非空 token 才追加 `?token=`。
+///
+/// `<audio>` 和 `<img>` 一样无法附加 `Authorization` 头，只能靠 Cookie；但
+/// 浏览器拦截第三方 Cookie（如被 fnOS 桌面以 iframe 嵌入）或 Cookie 过期时，
+/// 本地歌曲会 401 触发 error，而在线试听地址带了 `?token=` 仍能播。这里同样
+/// 把当前会话 token 带在查询串里，服务端 `auth::token_from` 支持 `?token=`。
+pub(crate) fn stream_url_with(id: &str, token: Option<&str>) -> String {
+    let base = format!("/api/stream/{}", enc(id));
+    match token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!("{base}?token={}", enc(t)),
+        None => base,
+    }
 }
 
 /// 本地曲目统一徽标文案：下载入库、扫描入库的本地文件都用同一个标签。
@@ -1404,6 +1422,15 @@ mod play_src_tests {
         );
         let with = super::online_preview_url("kuwo", "abc/1", Some("t k"));
         assert_eq!(with, format!("{base}&token=t%20k"));
+    }
+
+    #[test]
+    fn stream_url_appends_token_only_when_present() {
+        let base = super::stream_url_with("abc/1", None);
+        assert_eq!(base, "/api/stream/abc%2F1");
+        assert_eq!(super::stream_url_with("abc/1", Some("   ")), base);
+        let with = super::stream_url_with("abc/1", Some("t k"));
+        assert_eq!(with, "/api/stream/abc%2F1?token=t%20k");
     }
 
     #[test]
