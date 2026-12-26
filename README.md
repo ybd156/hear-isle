@@ -76,28 +76,9 @@ docker compose -f docker/docker-compose.yml --env-file docker/.env up -d
 - **离线安装**：CI 的 Actions artifact 会附带镜像 `tar.gz`，下载后 `docker load` 即可
 - **反向代理**：程序只监听明文 HTTP，HTTPS 由反代（1Panel / nginx / Caddy）终结。开启 `SY_TRUST_PROXY=1` 时必须同时配置 `SY_TRUSTED_CIDRS`（只列真正在链路上的反代网段，如 docker 默认网桥 `172.17.0.0/16`），否则启动告警并强制关闭信任
 
-### 从源码构建镜像
+### 构建与发布
 
-[`docker/Dockerfile`](docker/Dockerfile) + [`docker/docker-compose.yml`](docker/docker-compose.yml) 用于自行构建（默认仍拉取 GHCR 镜像，可切换 `build`）。构建顺序不能反：先 `trunk build --release` 生成 `rust/crates/tingyu-web/dist`，再由 `cargo build` 把 dist 内嵌进二进制，最后 `docker build` 装载。也可直接多阶段构建：
-
-```bash
-trunk build --release --manifest-path rust/crates/tingyu-web/Cargo.toml
-docker build -f docker/Dockerfile -t tingyu:local .
-```
-
-### 本机运行
-
-需要 Rust 1.88+（`tingyu-web` 的 `rust-version`，工作区最低 1.80）、`wasm32-unknown-unknown` target 与 [trunk](https://trunkrs.dev/)（仅重建前端时需要）。
-
-```powershell
-cd rust
-cargo build --release -p tingyu-server
-.\target\release\tingyu.exe -music "D:\Music" -data ".\data" -addr ":52100" -pass 你的口令
-```
-
-改了前端（`rust/crates/tingyu-web/`）要先 `trunk build`（产物在 `crates/tingyu-web/dist/`，由 `build.rs` 内嵌进二进制；缺 `dist/` 时只 warn，运行时页面走「503 + 提示」分支）。只改后端不必重建 dist。
-
-常用运行参数：`-data <dir>`（数据目录，多实例必须不同）、`-web <dist>`（用磁盘 dist，免重编）、`-addr 127.0.0.1:52100`、`-reset-admin`（重置管理员口令）、`-no-compat`（关闭飞牛兼容层）。
+二进制、前端与镜像均由 GitHub Actions 统一构建、测试并发布到 GHCR；仓库不提供本地编译或本地运行说明。部署时直接拉取现成镜像即可。
 
 ---
 
@@ -224,26 +205,9 @@ tools/verify/               验收与门禁脚本（run-e2e.ps1 是总入口）
 
 ---
 
-## 开发与测试
+## 构建与验证
 
-```bash
-cd rust
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --offline
-cargo check -p tingyu-web --target wasm32-unknown-unknown --offline
-```
-
-```bash
-cd rust
-cargo test -p tingyu-core --offline
-cargo test -p tingyu-server --offline
-cargo test -p tingyu-web --lib --offline
-pwsh ../tools/verify/run-e2e.ps1          # 端到端验收（自建 target、起服务、跑全部断言、清理）
-```
-
-- `run-e2e.ps1` 是验收总入口，用法见 `pwsh tools/verify/run-e2e.ps1 -Help`，断言表与判读方式见 [`docs/acceptance.md`](docs/acceptance.md)，以 `RESULT: PASS (TOTAL=… FAIL=0 …)` 为准
-- 其余门禁脚本：`authz_matrix.py`（越权矩阵）、`cover_backfill_check.py`（封面回填）、`dist_freshness.py`（前端产物完整性）、`probe_purity_check.py`（事件闭包纯净度）、`perf_probe.py`（性能基线）等，见 [`docs/README.md`](docs/README.md)
-- 参与贡献请阅读 [`CONTRIBUTING.md`](.github/CONTRIBUTING.md)；社区行为准则见 [`CODE_OF_CONDUCT.md`](.github/CODE_OF_CONDUCT.md)
+编译、测试与镜像发布只在 GitHub Actions 中执行；用户部署直接使用 GHCR 镜像。参与贡献请阅读 [`CONTRIBUTING.md`](.github/CONTRIBUTING.md)；社区行为准则见 [`CODE_OF_CONDUCT.md`](.github/CODE_OF_CONDUCT.md)。
 
 ---
 

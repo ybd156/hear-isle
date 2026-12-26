@@ -6,24 +6,10 @@
 #   mkdir -p docker/data && sudo chown -R 10001:10001 docker/data
 #   docker compose -f docker/docker-compose.yml --env-file docker/.env up -d
 #
-# 从源码构建镜像（默认仍拉取 GHCR，可取消下面 build 注释）：
-#   1. cargo build --release -p tingyu-server --locked
-#      cp rust/target/release/tingyu docker/tingyu-linux-amd64
-#   2. 打开 build: target: runtime，然后
-#      docker compose -f docker/docker-compose.yml --env-file docker/.env up -d --build
-#
 # 数据目录（索引、封面、缓存、下载、日志）位于 docker/data，重建容器不丢。
 services:
   tingyu:
     image: "${TINGYU_IMAGE:-ghcr.io/ybd156/tingyu:latest}"
-    # ── 想就地构建时取消注释（二选一）─────────────────────────────────────────
-    # build:
-    #   context: ..
-    #   dockerfile: docker/Dockerfile
-    #   # target: runtime      # 装载 docker/tingyu-linux-amd64（CI 产物或 cargo build 后拷过来）
-    #   target: from-source    # 容器内 cargo build --locked；要求 rust/crates/tingyu-web/dist 已生成
-    #   args:
-    #     RUST_IMAGE: rust:1.88-bookworm
     container_name: tingyu
     restart: unless-stopped
     ports:
