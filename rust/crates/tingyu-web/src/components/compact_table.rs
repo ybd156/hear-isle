@@ -474,11 +474,12 @@ mod tests {
         );
     }
 
-    /// 页级曲目列表（歌曲/收藏/专辑/歌单/最近播放/下载）统一为约 85% 透明并横向贴边；
-    /// 首页卡片内嵌的 `.wb-h-card` 表格不受影响。
+    /// 页级曲目列表（歌曲/收藏/专辑/歌单/最近播放/下载）保留外层面板：
+    /// 不再覆盖为透明贴边，统一使用 uplift.css 的圆角玻璃卡片与正常边距。
     #[test]
-    fn history_page_panel_is_translucent_and_edge_to_edge() {
+    fn page_level_lists_keep_glass_card_panel() {
         const TABLES_CSS: &str = include_str!("../../assets/css/wb-tables.css");
+        const UPLIFT_CSS: &str = include_str!("../../assets/css/uplift.css");
         let hist_at = LIBRARY_SRC
             .find(concat!("pub fn ", "History()"))
             .expect("History 组件存在");
@@ -487,54 +488,39 @@ mod tests {
             .find(concat!("pub fn ", "Folders"))
             .unwrap_or(hist.len());
         let hist = &hist[..hist_end];
-        // 专用 class 只加在最近播放页根节点，不扩散到其他页面
+        // 最近播放页保留语义 class，但不再有专属透明贴边规则
         assert!(
             hist.contains("ty-page wb-hist-page"),
-            "History 页根节点应带专用 class wb-hist-page"
+            "History 页根节点应带语义 class wb-hist-page"
         );
         assert_eq!(
             LIBRARY_SRC.matches("ty-page wb-hist-page").count(),
             1,
             "wb-hist-page 只应出现在 History 页"
         );
-        // 面板：底色 alpha 约 15%（≈85% 透明）、去毛玻璃/阴影、去左右边框与圆角
-        let rule_at = TABLES_CSS
-            .find(".ty-shell .ty-page > .wb-h-wrap {")
-            .expect("wb-tables.css 应定义页级 .wb-h-wrap 统一规则");
-        let rule = &TABLES_CSS[rule_at..];
-        let rule = &rule[..rule.find('}').expect("规则应有闭合括号")];
+        // 页级列表不得再剥离外层面板的边框 / 圆角 / 负边距
+        assert!(
+            !TABLES_CSS.contains(".ty-shell .ty-page > .tracks-wrap"),
+            "wb-tables.css 不应再覆盖页级 .tracks-wrap 的外层面板样式"
+        );
+        assert!(
+            !TABLES_CSS.contains(".ty-shell .ty-page > .wb-h-wrap"),
+            "wb-tables.css 不应再覆盖页级 .wb-h-wrap 的外层面板样式"
+        );
+        // 共享卡片面板保留描边、圆角、玻璃底与阴影
+        let panel_at = UPLIFT_CSS
+            .find(".ty-shell .tracks-wrap,")
+            .expect("uplift.css 应定义 .tracks-wrap 外层面板");
+        let panel = &UPLIFT_CSS[panel_at..];
+        let panel = &panel[..panel.find('}').expect("规则应有闭合括号")];
         for needle in [
-            "background: color-mix(in srgb, var(--surface-raised) 15%, transparent);",
-            "margin-inline: -22px;",
-            "border-left: 0;",
-            "border-right: 0;",
-            "border-radius: 0;",
-            "backdrop-filter: none;",
+            "border: 1px solid var(--uplift-border);",
+            "border-radius: 20px;",
+            "background: var(--uplift-glass-soft);",
+            "box-shadow:",
+            "backdrop-filter: blur(18px) saturate(140%);",
         ] {
-            assert!(rule.contains(needle), "页级列表面板规则缺少：{needle}");
+            assert!(panel.contains(needle), "外层面板规则缺少：{needle}");
         }
-        // 歌曲/收藏/下载等页级表格同样套用（TrackTable 带 .tracks-wrap）
-        assert!(
-            TABLES_CSS.contains(".ty-shell .ty-page > .tracks-wrap,"),
-            "歌曲/收藏/下载等页级 .tracks-wrap 也应统一为透明贴边面板"
-        );
-        // 透明表头吸顶会在滚动时浮出面板，页级表格的表头应静态排版
-        assert!(
-            TABLES_CSS.contains("position: static;"),
-            "页级表格表头应取消 sticky"
-        );
-        // 贴边量跟随 .ty-main 的水平内边距断点（workbench.css：≤980px 16px、≤620px 12px）
-        assert!(TABLES_CSS.contains("margin-inline: -16px;"));
-        assert!(TABLES_CSS.contains("margin-inline: -12px;"));
-        // 共享的 .wb-h-wrap 基础规则不带底色与负边距：首页卡片内嵌表格不受影响
-        let shared_at = TABLES_CSS
-            .find(".ty-shell .wb-h-wrap {")
-            .expect("共享 .wb-h-wrap 基础规则存在");
-        let shared = &TABLES_CSS[shared_at..];
-        let shared = &shared[..shared.find('}').expect("规则应有闭合括号")];
-        assert!(!shared.contains("background"));
-        assert!(!shared.contains("margin-inline"));
-        // 降级：系统要求降低透明度时退回实底
-        assert!(TABLES_CSS.contains("prefers-reduced-transparency: reduce"));
     }
 }

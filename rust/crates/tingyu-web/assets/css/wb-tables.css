@@ -447,52 +447,6 @@
     }
 }
 
-/* ==========================================================================
-   4. 页级曲目列表统一样式：面板 85% 透明 + 横向边缘贴合页面
-   歌曲 / 收藏 / 专辑 / 歌单 / 最近播放 / 下载等页面根节点 `.ty-page` 下的曲目表统一使用；
-   首页卡片内的嵌套表（.wb-h-card 里的 .tracks-wrap / .wb-h-wrap）不受影响。
-   - 底色只留约 15% alpha（≈85% 透明），去掉毛玻璃与阴影，让环境光透出来；
-   - 负左右外边距抵消 `.ty-main` 的水平内边距（默认 22px、≤980px 16px、≤620px 12px）；
-   - 表头取消吸顶：透明表头吸顶会在滚动时浮在面板外面。
-   ========================================================================== */
-
-.ty-shell .ty-page > .tracks-wrap,
-.ty-shell .ty-page > .wb-h-wrap {
-    margin-inline: -22px;
-    border-left: 0;
-    border-right: 0;
-    border-radius: 0;
-    background: color-mix(in srgb, var(--surface-raised) 15%, transparent);
-    box-shadow: none;
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-}
-
-.ty-shell .ty-page > .tracks-wrap thead,
-.ty-shell .ty-page > .wb-h-wrap thead {
-    position: static;
-    background: transparent;
-    box-shadow: none;
-}
-
-@media (max-width: 980px) {
-    .ty-shell .ty-page > .tracks-wrap,
-    .ty-shell .ty-page > .wb-h-wrap {
-        margin-inline: -16px;
-    }
-}
-
-@media (max-width: 620px) {
-    .ty-shell .ty-page > .tracks-wrap,
-    .ty-shell .ty-page > .wb-h-wrap {
-        margin-inline: -12px;
-    }
-}
-
-/* 系统要求降低透明度时退回实底，保证可读性（与 uplift.css 的降级段一致）。 */
-@media (prefers-reduced-transparency: reduce) {
-    .ty-shell .ty-page > .tracks-wrap,
-    .ty-shell .ty-page > .wb-h-wrap {
-        background: var(--surface-raised);
-    }
-}
+/* 页级曲目列表（歌曲 / 收藏 / 专辑 / 歌单 / 最近播放 / 下载等）不再覆盖外层面板样式：
+   统一沿用 uplift.css 的 `.tracks-wrap` 玻璃卡片（描边、圆角、阴影与正常页面边距），
+   表头恢复默认吸顶。此前的透明贴边规则已移除以保留外层窗口。 */

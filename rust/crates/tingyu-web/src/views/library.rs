@@ -775,7 +775,7 @@ pub fn History() -> impl IntoView {
     let vs = state_view::derive_state(loading, err, count, "还没有播放记录", retry);
 
     view! {
-        // 页级紧凑表与其他页级曲目列表共用 85% 透明贴边样式（wb-tables.css 第 4 节）；
+        // 页级紧凑表与其他页级曲目列表共用标准圆角玻璃面板（uplift.css 的 .tracks-wrap）；
         // wb-hist-page 仅作为最近播放页的语义作用域保留。
         <div class="ty-page wb-hist-page">
             <PageHead title="最近播放" />
