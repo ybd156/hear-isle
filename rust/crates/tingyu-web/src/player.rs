@@ -1343,7 +1343,14 @@ pub fn toggle(s: Store) {
             s.playing.set(false);
             return;
         }
-        if a.src().is_empty() {
+        // 注意：`<audio>.src` 是 IDL 属性，`set_src("")` 后它会被解析成页面地址，
+        // 并不为空。这里要看内容属性，判断当前元素是否真的还没挂上音源
+        // （会话恢复时，需要浏览器解码的曲目就是这种空 src 状态）。
+        let no_src = a
+            .get_attribute("src")
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true);
+        if no_src {
             if s.qindex.get() < 0 && !s.queue.get().is_empty() {
                 s.qindex.set(0);
             }
