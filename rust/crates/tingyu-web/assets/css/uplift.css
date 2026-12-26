@@ -1980,3 +1980,442 @@ html[data-theme="dark"] .ty-shell .wb-m-now-bg::after {
     display: none;
   }
 }
+
+/* ==========================================================================
+   移动端专项：全屏播放页 + 迷你播放条（只作用于窄屏，桌面端不受影响）
+   ========================================================================== */
+@media (max-width: 760px) {
+  :root,
+  html[data-theme="light"],
+  html.dark,
+  html[data-theme="dark"] {
+    --player-h: 68px;
+  }
+
+  /* ---------- 迷你播放条 ---------- */
+  .ty-shell .player {
+    left: 10px;
+    right: 10px;
+    height: var(--player-h);
+    padding: 0 12px 0 14px;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "left btns";
+    column-gap: 10px;
+    border-radius: 20px;
+  }
+
+  .ty-shell .player .pl-left {
+    gap: 11px;
+    align-items: center;
+    padding-bottom: 6px;
+  }
+
+  .ty-shell .player .pl-cover {
+    width: 46px;
+    height: 46px;
+    flex: 0 0 46px;
+    border-radius: 13px;
+  }
+
+  .ty-shell .player .pl-title {
+    font-size: 15px;
+    font-weight: 650;
+    line-height: 1.25;
+  }
+
+  .ty-shell .player .pl-sub {
+    font-size: 12px;
+    line-height: 1.35;
+  }
+
+  .ty-shell .player .pl-btns {
+    gap: 2px;
+    height: auto;
+    min-height: 0;
+    padding-bottom: 6px;
+  }
+
+  .ty-shell .player .pl-btns .icon-btn {
+    width: 38px;
+    height: 38px;
+    min-width: 38px;
+    min-height: 38px;
+  }
+
+  .ty-shell .player .pl-btns .icon-btn.play {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .ty-shell .player .pl-btns .icon-btn .ico {
+    width: 18px;
+    height: 18px;
+  }
+
+  .ty-shell .player .pl-btns .icon-btn.play .ico {
+    width: 19px;
+    height: 19px;
+  }
+
+  .ty-shell .player .pl-seek {
+    position: absolute;
+    left: 16px;
+    right: 16px;
+    bottom: 0;
+    display: block;
+    width: auto;
+    min-width: 0;
+    height: 18px;
+    overflow: visible;
+  }
+
+  .ty-shell .player .pl-seek .range {
+    display: block;
+    width: 100%;
+    height: 18px;
+    min-height: 18px;
+  }
+
+  .ty-shell .player .pl-seek .range::-webkit-slider-runnable-track {
+    height: 3px;
+  }
+
+  .ty-shell .player .pl-seek .range::-webkit-slider-thumb {
+    width: 7px;
+    height: 7px;
+    margin-top: -2px;
+    box-shadow: none;
+  }
+
+  .ty-shell .player .pl-seek .range::-moz-range-track {
+    height: 3px;
+  }
+
+  .ty-shell .player .pl-seek .range::-moz-range-thumb {
+    width: 7px;
+    height: 7px;
+    border: 0;
+    box-shadow: none;
+  }
+}
+
+@media (max-width: 700px) {
+  /* ---------- 全屏播放页：一屏放完，歌词吃剩余高度并内部滚动 ---------- */
+  .ty-shell.now-open .wb-m-now {
+    height: 100%;
+    max-height: 100%;
+    min-height: 0;
+    padding: 8px 12px calc(10px + env(safe-area-inset-bottom));
+    overflow: hidden;
+    overflow-x: clip;
+    gap: 0;
+  }
+
+  .ty-shell .wb-m-now-top {
+    flex: none;
+    gap: 8px;
+    min-height: 34px;
+    padding: 0 2px;
+  }
+
+  .ty-shell .wb-m-now-back {
+    height: 34px;
+    min-height: 34px;
+    padding: 0 13px 0 9px;
+    font-size: 12px;
+  }
+
+  .ty-shell .wb-m-now-crumb {
+    height: 26px;
+    padding: 0 10px 0 9px;
+    max-width: 42vw;
+    overflow: hidden;
+    font-size: 11px;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .ty-shell .wb-m-now-body {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    flex: 1 1 auto;
+    width: 100%;
+    max-width: none;
+    min-height: 0;
+    height: auto;
+    margin-top: 8px;
+    gap: 8px;
+  }
+
+  .ty-shell .wb-m-now-left {
+    flex: none;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 12px;
+    min-height: 0;
+    padding: 12px;
+    border-radius: 20px;
+    text-align: left;
+  }
+
+  .ty-shell .wb-m-now-cover {
+    flex: 0 0 84px;
+    width: 84px;
+    height: 84px;
+    max-width: 84px;
+    border-radius: 14px;
+  }
+
+  .ty-shell .wb-m-now-meta {
+    flex: 1 1 0;
+    width: auto;
+    min-width: 0;
+    align-items: flex-start;
+    gap: 3px;
+    padding: 0;
+    text-align: left;
+  }
+
+  .ty-shell .wb-m-now-title {
+    font-size: 20px;
+    line-height: 1.25;
+    white-space: normal;
+  }
+
+  .ty-shell .wb-m-now-sub {
+    font-size: 12.5px;
+    line-height: 1.4;
+    white-space: normal;
+  }
+
+  .ty-shell .wb-m-now .wb-m-now-local-row {
+    margin-top: 2px;
+    font-size: 11px;
+  }
+
+  /* 技术参数胶囊信息密度过高，手机上隐藏（桌面端仍保留） */
+  .ty-shell .wb-m-now-left .wb-m-ni {
+    display: none;
+  }
+
+  .ty-shell .wb-m-now-left .wb-m-now-swap {
+    flex: 1 1 100%;
+    margin: 0;
+    padding: 6px 8px;
+    font-size: 11.5px;
+  }
+
+  .ty-shell .wb-m-now-left .wb-m-now-actions {
+    flex: 1 1 100%;
+    justify-content: flex-start;
+    gap: 6px;
+  }
+
+  .ty-shell .wb-m-now-left .wb-m-now-actions .btn,
+  .ty-shell .wb-m-now-left .wb-m-now-actions button {
+    height: 32px;
+    min-height: 32px;
+    font-size: 12px;
+  }
+
+  .ty-shell .wb-m-now-lyr {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border-radius: 20px;
+  }
+
+  .ty-shell .wb-m-now-lyr-main {
+    flex: 1 1 auto;
+    height: 100%;
+    min-height: 0;
+  }
+
+  .ty-shell .wb-m-now-lyr-head {
+    padding: 10px 14px 8px;
+    gap: 4px 10px;
+  }
+
+  .ty-shell .wb-m-now-lyr-head h2 {
+    font-size: 14px;
+  }
+
+  .ty-shell .wb-m-now-lyr-head .hint {
+    display: none;
+  }
+
+  .ty-shell .wb-m-now-lines,
+  .ty-shell .wb-m-now-plain {
+    flex: 1 1 0;
+    height: auto;
+    min-height: 0;
+    max-height: none;
+    padding: 14px 12px 18px;
+  }
+
+  .ty-shell .wb-m-now-lines {
+    -webkit-mask-image: linear-gradient(
+      to bottom,
+      transparent 0,
+      #000 18px,
+      #000 calc(100% - 24px),
+      transparent 100%
+    );
+    mask-image: linear-gradient(
+      to bottom,
+      transparent 0,
+      #000 18px,
+      #000 calc(100% - 24px),
+      transparent 100%
+    );
+  }
+
+  .ty-shell .wb-m-now-lines .wb-m-lx-line {
+    font-size: 16px;
+    line-height: 1.55;
+    padding: 5px 10px;
+  }
+
+  .ty-shell .wb-m-now-lines .wb-m-lx-line.on {
+    font-size: 17px;
+    font-weight: 650;
+  }
+
+  .ty-shell .wb-m-now-plain {
+    font-size: 14px;
+    line-height: 1.8;
+  }
+
+  .ty-shell .wb-m-now-lxfoot {
+    display: none;
+  }
+
+  .ty-shell .wb-m-now-ctl {
+    flex: none;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 20px;
+  }
+
+  .ty-shell .wb-m-now-seek {
+    gap: 8px;
+    height: 22px;
+  }
+
+  .ty-shell .wb-m-now-seek .t {
+    min-width: 30px;
+    font-size: 11.5px;
+  }
+
+  .ty-shell .wb-m-now-seek .range {
+    min-height: 22px;
+  }
+
+  .ty-shell .wb-m-now-btns {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    row-gap: 8px;
+    min-height: 0;
+    padding-top: 0;
+  }
+
+  .ty-shell .wb-m-now-btns > .icon-btn {
+    width: 42px;
+    height: 42px;
+    min-width: 42px;
+    min-height: 42px;
+  }
+
+  .ty-shell .wb-m-now-btns > .icon-btn .ico {
+    width: 19px;
+    height: 19px;
+  }
+
+  .ty-shell .wb-m-now .wb-m-now-play {
+    width: 54px;
+    height: 54px;
+    min-width: 54px;
+    min-height: 54px;
+    margin: 0 6px;
+  }
+
+  .ty-shell .wb-m-now .wb-m-now-play .ico {
+    width: 23px;
+    height: 23px;
+  }
+
+  .ty-shell .wb-m-now-btns .wb-m-now-tail {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    flex: 1 1 100%;
+    align-items: center;
+    justify-content: stretch;
+    justify-items: stretch;
+    gap: 6px;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .ty-shell .wb-m-now-btns .wb-m-now-tail > * {
+    order: 0;
+    width: 100%;
+    min-width: 0;
+    justify-content: center;
+  }
+
+  .ty-shell .wb-m-now-btns .wb-m-now-vol,
+  .ty-shell .wb-m-now-btns .wb-m-now-ctl-sep {
+    display: none;
+  }
+
+  .ty-shell .wb-m-now-btns .wb-m-now-tail .btn {
+    width: 100%;
+    height: 34px;
+    min-height: 34px;
+    padding: 0 10px;
+    gap: 4px;
+    font-size: 12px;
+    border-radius: 999px;
+  }
+
+  .ty-shell .wb-m-now-btns .wb-m-now-tail .btn .ico {
+    width: 14px;
+    height: 14px;
+  }
+
+  .ty-shell .wb-m-now-quality {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    height: 34px;
+    padding: 0 6px 0 9px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--surface-sunken) 52%, transparent);
+  }
+
+  .ty-shell .wb-m-now-quality .wb-m-now-q-label {
+    font-size: 11px;
+  }
+
+  .ty-shell .wb-m-now-quality .wb-m-now-q-sel {
+    flex: 1 1 0;
+    width: 0;
+    min-width: 0;
+    height: 30px;
+    min-height: 30px;
+    padding: 0 16px 0 2px;
+    font-size: 12px;
+  }
+}
