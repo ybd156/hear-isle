@@ -37,6 +37,8 @@ thread_local! {
     static PREFETCH_BLOB: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
     /// 正在进行的整首预取控制器：切歌/丢弃预取时 abort，避免旧请求继续占带宽。
     static PREFETCH_CTRL: RefCell<Option<web_sys::AbortController>> = const { RefCell::new(None) };
+    /// 当前正在播放的 Blob objectURL：换歌/清空队列时释放，避免每首整份音频常驻内存。
+    static ACTIVE_BLOB: RefCell<Option<String>> = const { RefCell::new(None) };
     /// 会话恢复时的「待定位」：(曲目 id, 秒)。
     ///
     /// 只在对应曲目的 `loadedmetadata` 上消费一次并清空。早先这里是
@@ -591,6 +593,8 @@ fn ready_to_take(a: &HtmlAudioElement) -> bool {
 /// 把预取元素接上来当主播放器：两个元素互换角色，不做 src 重载。
 fn swap_to_prefetched(s: Store, aux: HtmlAudioElement, ni: i32) {
     let old = audio();
+    // 老元素可能正播着一个 Blob：等 old 真正清空后再 revoke，别在它还引用时提前释放。
+    let prev_active = ACTIVE_BLOB.with(|c| c.borrow_mut().take());
     RESTORE_SEEK.with(|c| *c.borrow_mut() = None);
     // 立刻放掉老元素：它已经 ended，不会有第二份声音；拖到之后再 pause
     // 反而实测更差（2.2s 级别的抖动）。
@@ -610,6 +614,7 @@ fn swap_to_prefetched(s: Store, aux: HtmlAudioElement, ni: i32) {
     // 否则为下一首预取时会把「正在播的 URL」当成旧预取释放掉（播放中途卡死）。
     let handoff_blob = PREFETCH_BLOB.with(|c| c.borrow_mut().take());
     if let Some((_, u)) = handoff_blob {
+        ACTIVE_BLOB.with(|c| *c.borrow_mut() = Some(u.clone()));
         aux.set_src(&u);
         let _ = aux.load();
         dbg_count("pf_blob_use");
@@ -647,6 +652,9 @@ fn swap_to_prefetched(s: Store, aux: HtmlAudioElement, ni: i32) {
                 let _ = aux2.play();
             }
         });
+    }
+    if let Some(u) = prev_active {
+        revoke_object_url(&u);
     }
     clear_prefetch_state_only();
     // 新曲目还没为它预取过：清掉「已为哪首预取」的标记，播到后段时才会去备下一首
@@ -1012,6 +1020,7 @@ pub fn update_position_state(s: Store) {
 pub fn restore_current(s: Store, pos: f64) {
     let Some(t) = s.current() else { return };
     let Some(a) = audio() else { return };
+    let prev_blob = ACTIVE_BLOB.with(|c| c.borrow_mut().take());
     if pos > 0.0 {
         // 先登记再 load：元数据事件是异步的，但登记在 load 之前最稳。
         RESTORE_SEEK.with(|c| *c.borrow_mut() = Some((t.id.clone(), pos)));
@@ -1019,6 +1028,9 @@ pub fn restore_current(s: Store, pos: f64) {
         a.set_src(&play_src(&t));
         let _ = a.load();
         let _ = a.pause();
+    if let Some(u) = prev_blob {
+        revoke_object_url(&u);
+    }
     crate::audio_fx::on_track_loaded(&play_src(&t));
     s.playing.set(false);
     s.end_loading();
@@ -1092,9 +1104,13 @@ pub fn load_current(s: Store) {
     s.begin_loading();
     // 正在播时切歌：先停掉旧曲再换源（不 pause 直接 load 时部分浏览器会把旧曲的
     // 缓冲/播放状态拖进新曲，表现为切歌后一直转圈）。
+    let prev_blob = ACTIVE_BLOB.with(|c| c.borrow_mut().take());
     let _ = a.pause();
     a.set_src(&play_src(&t));
     let _ = a.load();
+    if let Some(u) = prev_blob {
+        revoke_object_url(&u);
+    }
     crate::audio_fx::on_track_loaded(&play_src(&t));
     s.pos.set(0.0);
     s.dur.set(t.duration as f64);
@@ -1358,8 +1374,13 @@ pub fn remove_at(s: Store, idx: usize) {
         s.playing.set(false);
         s.end_loading();
         if let Some(a) = audio() {
+            let prev_blob = ACTIVE_BLOB.with(|c| c.borrow_mut().take());
             a.pause().ok();
             a.set_src("");
+            let _ = a.load();
+            if let Some(u) = prev_blob {
+                revoke_object_url(&u);
+            }
         }
     } else if (idx as i32) < cur {
         s.qindex.set(cur - 1);
@@ -1377,8 +1398,13 @@ pub fn clear_queue(s: Store) {
     s.end_loading();
     s.now_info.set(None);
     if let Some(a) = audio() {
+        let prev_blob = ACTIVE_BLOB.with(|c| c.borrow_mut().take());
         a.pause().ok();
         a.set_src("");
+        let _ = a.load();
+        if let Some(u) = prev_blob {
+            revoke_object_url(&u);
+        }
     }
 }
 
