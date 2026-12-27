@@ -14,7 +14,7 @@ use crate::components::state_view::{self, SkeletonKind, StateView};
 use crate::components::tracklist::TrackTable;
 use crate::logic::{library, playlists};
 use crate::state::store;
-use crate::util::{fmt_dur, img_src_size, COVER_LARGE};
+use crate::util::{fmt_dur, img_src};
 use crate::views::Empty;
 
 thread_local! {
@@ -208,7 +208,7 @@ pub fn PlaylistPage(#[prop(into)] id: String) -> impl IntoView {
     let cover = move || {
         detail
             .get()
-            .map(|d| img_src_size(&d.cover, COVER_LARGE))
+            .map(|d| img_src(&d.cover))
             .unwrap_or_default()
     };
 

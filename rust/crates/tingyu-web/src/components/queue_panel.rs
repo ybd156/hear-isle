@@ -8,7 +8,7 @@ use leptos::prelude::*;
 use crate::components::icons::Icon;
 use crate::player;
 use crate::state::store;
-use crate::util::{fmt_dur, track_cover_size, COVER_SMALL};
+use crate::util::{fmt_dur, track_cover};
 
 #[component]
 pub fn QueuePanel() -> impl IntoView {
@@ -28,7 +28,7 @@ pub fn QueuePanel() -> impl IntoView {
             .into_iter()
             .enumerate()
             .map(|(i, t)| {
-                let cover = track_cover_size(&t, COVER_SMALL);
+                let cover = track_cover(&t);
                 let title = t.title.clone();
                 let sub = if t.artist.is_empty() {
                     t.album.clone()

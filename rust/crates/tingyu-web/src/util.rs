@@ -480,20 +480,10 @@ fn with_img_token(url: String) -> String {
 }
 
 pub fn cover_url(key: &str) -> String {
-    cover_url_size(key, COVER_LARGE)
-}
-
-/// 封面缩略图宽度档位（服务端只识别 160 / 320，其它值回落原图）。
-pub const COVER_SMALL: u32 = 160;
-pub const COVER_LARGE: u32 = 320;
-
-/// 本地封面地址，带缩略图宽度。列表/队列/迷你播放条用 `COVER_SMALL`，
-/// 全屏播放页、详情页、环境背景用 `COVER_LARGE`，避免每个小图都下原图。
-pub fn cover_url_size(key: &str, size: u32) -> String {
     if key.is_empty() {
         COVER_PLACEHOLDER.to_string()
     } else {
-        with_img_token(format!("/api/cover/{}?size={}", enc(key), size))
+        with_img_token(format!("/api/cover/{}", enc(key)))
     }
 }
 
@@ -519,24 +509,9 @@ pub fn img_src(u: &str) -> String {
     }
 }
 
-/// 给已有的本地封面地址补上缩略图宽度（`/api/cover/...` 才加；在线封面和
-/// 已经是代理/内联的地址原样交给 `img_src`）。
-pub fn img_src_size(u: &str, size: u32) -> String {
-    if u.starts_with("/api/cover/") && !u.contains("size=") {
-        let sep = if u.contains('?') { '&' } else { '?' };
-        img_src(&format!("{u}{sep}size={size}"))
-    } else {
-        img_src(u)
-    }
-}
-
 pub fn track_cover(t: &crate::api::Track) -> String {
-    track_cover_size(t, COVER_LARGE)
-}
-
-pub fn track_cover_size(t: &crate::api::Track, size: u32) -> String {
     if !t.cover_key.is_empty() {
-        cover_url_size(&t.cover_key, size)
+        cover_url(&t.cover_key)
     } else if !t.online_cover.is_empty() {
         img_src(&t.online_cover)
     } else {
@@ -1775,34 +1750,3 @@ pub fn today_stamp() -> String {
 // 极易被误判成产品 bug。去掉探针后同一条路径 20/20 次点击全部正常。
 // 需要观测点击行为时，用 CDP 的 `Network.*` / `DOM.*` / `Page.captureScreenshot`
 // 或给元素加静态 `data-*` 属性，不要在 handler 内部塞探针。
-
-#[cfg(test)]
-mod cover_size_tests {
-    use super::*;
-
-    #[test]
-    fn cover_url_size_adds_size_and_defaults_to_large() {
-        assert_eq!(
-            cover_url_size("v3abc", COVER_SMALL),
-            "/api/cover/v3abc?size=160"
-        );
-        assert_eq!(cover_url("v3abc"), "/api/cover/v3abc?size=320");
-        assert_eq!(cover_url_size("", COVER_SMALL), COVER_PLACEHOLDER);
-    }
-
-    #[test]
-    fn img_src_size_only_sizes_local_covers() {
-        assert_eq!(
-            img_src_size("/api/cover/v3abc", COVER_SMALL),
-            "/api/cover/v3abc?size=160"
-        );
-        assert_eq!(
-            img_src_size("/api/cover/v3abc?size=320", COVER_SMALL),
-            "/api/cover/v3abc?size=320"
-        );
-        assert_eq!(img_src_size("", COVER_SMALL), COVER_PLACEHOLDER);
-        let remote = img_src_size("https://p1.music.126.net/a.jpg", COVER_SMALL);
-        assert!(remote.starts_with("/api/proxy/image?url="), "{remote}");
-        assert!(!remote.contains("size="), "{remote}");
-    }
-}

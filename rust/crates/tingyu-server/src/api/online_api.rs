@@ -271,64 +271,27 @@ pub async fn cover(
         return Err(ApiError::bad_request("缺少 id"));
     }
     let size = crate::util::q_int_opt(&q, "size").unwrap_or(0) as i64;
-    // 在线封面同样做缩略图：搜索结果/歌单行请求 size=96，卡片 160/320。
-    // 首次从源站取原图后缩一次并落盘到 `.online-thumbs/`，之后直接读缓存。
-    let want = matches!(size, 96 | 160 | 320).then_some(size as u32);
-    if let Some(w) = want {
-        let p = online_thumb_path(&st, &id, w);
-        if let Ok(bytes) = tokio::fs::read(&p).await {
-            return Ok(online_cover_response(bytes, Some(w)));
-        }
-    }
     match st.online.cover(&id, size).await {
         Ok(bytes) => {
-            let mut out = bytes;
-            let mut applied = None;
-            if let Some(w) = want {
-                if let Some((thumb, _ext)) = crate::api::media_api::resize_cover_bytes(&out, w) {
-                    let p = online_thumb_path(&st, &id, w);
-                    if let Some(parent) = p.parent() {
-                        let _ = tokio::fs::create_dir_all(parent).await;
-                    }
-                    if tokio::fs::write(&p, &thumb).await.is_ok() {
-                        out = thumb;
-                        applied = Some(w);
-                    }
-                }
+            let mime = crate::util::mime_for_cover(&bytes);
+            let mut resp = Response::new(axum::body::Body::from(bytes));
+            if let Ok(v) = header::HeaderValue::from_str(mime) {
+                resp.headers_mut().insert(header::CONTENT_TYPE, v);
             }
-            Ok(online_cover_response(out, applied))
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("public, max-age=86400"),
+            );
+            // `size` 只是像素提示，服务端没有图片解码器，所以一律返回原图。
+            // 客户端要靠这个头区分「你要的边长」和「我实际给的」，不猜。
+            resp.headers_mut().insert(
+                "X-Cover-Size-Applied",
+                header::HeaderValue::from_static("none"),
+            );
+            Ok(resp)
         }
         Err(e) => Ok(map_err(e).into_response()),
     }
-}
-
-fn online_thumb_path(st: &crate::AppState, id: &str, width: u32) -> std::path::PathBuf {
-    let mut h = crate::sha256::Sha256::new();
-    h.update(id.as_bytes());
-    let name = h.finish_hex();
-    st.covers()
-        .dir()
-        .join(".online-thumbs")
-        .join(format!("{name}@{width}.img"))
-}
-
-/// 在线封面响应：`applied` 为实际缩到的宽度，`None` 表示原图。
-fn online_cover_response(bytes: Vec<u8>, applied: Option<u32>) -> Response {
-    let mime = crate::util::mime_for_cover(&bytes);
-    let mut resp = Response::new(axum::body::Body::from(bytes));
-    if let Ok(v) = header::HeaderValue::from_str(mime) {
-        resp.headers_mut().insert(header::CONTENT_TYPE, v);
-    }
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("public, max-age=86400"),
-    );
-    let applied_val = applied
-        .and_then(|w| header::HeaderValue::from_str(&w.to_string()).ok())
-        .unwrap_or_else(|| header::HeaderValue::from_static("none"));
-    resp.headers_mut()
-        .insert("X-Cover-Size-Applied", applied_val);
-    resp
 }
 
 pub async fn lyric(

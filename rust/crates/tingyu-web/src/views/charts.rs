@@ -11,7 +11,7 @@ use leptos::task::spawn_local;
 use crate::api::{self, OnlineChartEntry};
 use crate::components::icons::Icon;
 use crate::state::store;
-use crate::util::{enc, img_src_size, COVER_LARGE};
+use crate::util::{enc, img_src};
 use crate::views::{Empty, ErrLine, PageHead};
 
 /// 来源展示顺序：网易云 → QQ 音乐 → 酷狗；其它来源排在最后。
@@ -174,7 +174,7 @@ pub fn ChartsPage() -> impl IntoView {
                         view! {
                             <a class="oas-card" href=href>
                                 <div class="oas-card-cover">
-                                    <img src=img_src_size(&c.cover, COVER_LARGE) alt="" loading="lazy" />
+                                    <img src=img_src(&c.cover) alt="" loading="lazy" />
                                     <span class="oas-card-no">{format!("{:02}", i + 1)}</span>
                                 </div>
                                 <div class="oas-card-body">

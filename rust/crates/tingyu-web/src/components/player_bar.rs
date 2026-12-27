@@ -4,7 +4,7 @@ use crate::components::inspector::InspMode;
 use crate::components::icons::Icon;
 use crate::player;
 use crate::state::{store, PlayMode};
-use crate::util::{fmt_dur, track_cover_size, COVER_SMALL};
+use crate::util::{fmt_dur, track_cover};
 
 /// 点封面 / 曲名进入「正在播放」全屏页（t159）：先记住来源页，返回时才回得去。
 fn open_now() {
@@ -29,7 +29,7 @@ pub fn PlayerBar() -> impl IntoView {
         let _ = (s.queue.get(), s.qindex.get());
         s.current()
     };
-    let cover = move || cur().map(|t| track_cover_size(&t, COVER_SMALL)).unwrap_or_default();
+    let cover = move || cur().map(|t| track_cover(&t)).unwrap_or_default();
     // 封面可能为空串（没封面）或 404（在线源挂了）——两种情况都要回落占位图，
     // 不能让 <img src=""> 变成破图图标。失败标记只用一个信号，切曲时复位。
     let cover_fail = RwSignal::new(false);

@@ -145,7 +145,7 @@ pub fn Playlists() -> impl IntoView {
                 let name = highlight(&p.name, &t);
                 let tags = tags_of(&p.comment);
                 let tags_empty = tags.is_empty();
-                let cover = pl_cover(&crate::util::img_src_size(&p.cover, crate::util::COVER_SMALL));
+                let cover = pl_cover(&crate::util::img_src(&p.cover));
                 view! {
                     <a class="wb-l-card wb-l-plcard" href=href title=p.name.clone()>
                         <span class="wb-l-card-cover">{cover}</span>
@@ -176,7 +176,7 @@ pub fn Playlists() -> impl IntoView {
                     format!("{} · {} 首", p.owner, p.track_count)
                 };
                 let name = highlight(&p.name, &t);
-                let cover = pl_cover(&crate::util::img_src_size(&p.cover, crate::util::COVER_SMALL));
+                let cover = pl_cover(&crate::util::img_src(&p.cover));
                 view! {
                     <a class="wb-l-card wb-l-plcard" href=href title=p.name.clone()>
                         <span class="wb-l-card-cover">{cover}</span>

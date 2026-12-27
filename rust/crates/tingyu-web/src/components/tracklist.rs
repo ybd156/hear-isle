@@ -3,7 +3,7 @@ use leptos::prelude::*;
 use crate::api::Track;
 use crate::components::icons::Icon;
 use crate::state::{store, Store};
-use crate::util::{fmt_dur, track_artist, track_cover_size, track_title, COVER_SMALL};
+use crate::util::{fmt_dur, track_artist, track_cover, track_title};
 
 /// 多选态控制（由曲库页注入；`None` = 这个列表不支持多选）。
 ///
@@ -148,7 +148,7 @@ fn TrackRow(
     };
     let dl_sv = StoredValue::new(dl);
     let id_playing = id.clone();
-    let cover = track_cover_size(&track, COVER_SMALL);
+    let cover = track_cover(&track);
     let cover_empty = cover.is_empty();
     let title = track_title(&track);
     let album = track.album.clone();
