@@ -597,24 +597,7 @@ fn play_online(it: &OnlineItem) {
         crate::state::toast_err("在线曲目缺少来源或 ID");
         return;
     }
-    let duration = if it.duration > 0 {
-        it.duration
-    } else {
-        it.duration_s.round() as i64
-    };
-    let virtual_track = crate::api::Track {
-        id: format!("online:{source}:{oid}"),
-        path: String::new(),
-        title: it.name.clone(),
-        artist: it.singer.clone(),
-        album: it.album.clone(),
-        duration,
-        format: it.ext.trim().trim_start_matches('.').to_string(),
-        online_source: source.clone(),
-        online_id: oid.clone(),
-        online_cover: it.cover.clone(),
-        ..Default::default()
-    };
+    let virtual_track = online_item_to_track(it);
     let seq = PLAY_ONLINE_SEQ.with(|c| {
         let n = c.get() + 1;
         c.set(n);
@@ -631,6 +614,62 @@ fn play_online(it: &OnlineItem) {
             }
             _ => store().play_list(vec![virtual_track], 0),
         }
+    });
+}
+
+/// 把在线条目转成播放队列里的虚拟曲目（`path` 为空，走 `/api/online/preview`）。
+fn online_item_to_track(it: &OnlineItem) -> api::Track {
+    let source = it.source.trim().to_string();
+    let oid = it.id.trim().to_string();
+    let duration = if it.duration > 0 {
+        it.duration
+    } else {
+        it.duration_s.round() as i64
+    };
+    api::Track {
+        id: format!("online:{source}:{oid}"),
+        path: String::new(),
+        title: it.name.clone(),
+        artist: it.singer.clone(),
+        album: it.album.clone(),
+        duration,
+        format: it.ext.trim().trim_start_matches('.').to_string(),
+        online_source: source.clone(),
+        online_id: oid.clone(),
+        online_cover: it.cover.clone(),
+        ..Default::default()
+    }
+}
+
+/// 两个在线条目是否是同一首（来源 + 条目 ID；空白差异忽略）。
+#[cfg(test)]
+fn same_online_identity(a: &OnlineItem, b: &OnlineItem) -> bool {
+    a.source.trim() == b.source.trim() && a.id.trim() == b.id.trim()
+}
+
+/// 预热在线曲目直链：不阻塞点击，不弹错误；与 `play_src` 用同一个试听音质档位，
+/// 保证服务端 play_memo 的 key 一致，点击时 `/api/online/preview` 能直接命中。
+fn warm_online(it: &OnlineItem) {
+    let source = it.source.trim().to_string();
+    let oid = it.id.trim().to_string();
+    if source.is_empty() || oid.is_empty() {
+        return;
+    }
+    let duration = if it.duration > 0 {
+        it.duration
+    } else {
+        it.duration_s.round() as i64
+    };
+    let quality = crate::state::try_store()
+        .map(|s| s.settings.get_untracked().preview_quality.trim().to_string())
+        .unwrap_or_default();
+    let token = api::token().unwrap_or_default();
+    let (name, singer, album) = (it.name.clone(), it.singer.clone(), it.album.clone());
+    spawn_local(async move {
+        let _ = api::online_warm(
+            &source, &oid, &name, &singer, &album, duration, &quality, &token,
+        )
+        .await;
     });
 }
 
@@ -892,6 +931,8 @@ fn OnlineRow(
     #[prop(default = None)] format_sig: Option<Signal<String>>,
     /// 可选响应式音质偏好。
     #[prop(default = None)] quality_sig: Option<Signal<String>>,
+    /// 可选：由页面接管点击播放（例如在线歌单整单入队）；缺省只播当前一首。
+    #[prop(default = None)] on_play: Option<Callback<OnlineItem>>,
 ) -> impl IntoView {
     let s = store();
     // 整行只保留一份 `StoredValue<OnlineItem>`：各按钮点击时再取出克隆，
@@ -899,6 +940,16 @@ fn OnlineRow(
     let it = StoredValue::new(item.clone());
     let fmt = StoredValue::new(format);
     let qul = StoredValue::new(quality);
+    // 鼠标移入 / 键盘聚焦 / 触屏按下时提前预热直链，真正点击时服务端已命中 play_memo。
+    // 每行只预热一次；失败静默忽略，点击后的正常取链不受影响。
+    let warmed = RwSignal::new(false);
+    let warm_now = move || {
+        if warmed.get_untracked() {
+            return;
+        }
+        warmed.set(true);
+        warm_online(&it.get_value());
+    };
     // 点击即入队播放后，解析交给 `/api/online/preview` 在后台完成；
     // `quality` 参数留给调用方（下载/偏好）保持一致，这里不再前置 await。
     // 封面：直接给地址 + `loading="lazy"` + `decoding="async"`，并发交给浏览器连接池；
@@ -954,9 +1005,15 @@ fn OnlineRow(
             class="oas-row"
             role="row"
             title="点击播放"
+            on:pointerenter=move |_| warm_now()
+            on:pointerdown=move |_| warm_now()
+            on:focusin=move |_| warm_now()
             on:click=move |_| {
                 let it = it.get_value();
-                play_online(&it);
+                match on_play {
+                    Some(cb) => cb.run(it),
+                    None => play_online(&it),
+                }
             }
         >
             <span class="oas-row-no">{seq}</span>
@@ -969,7 +1026,10 @@ fn OnlineRow(
                     on:click=move |ev| {
                         ev.stop_propagation();
                         let it = it.get_value();
-                        play_online(&it);
+                        match on_play {
+                            Some(cb) => cb.run(it),
+                            None => play_online(&it),
+                        }
                     }
                 >
                     {cover_view}
@@ -983,7 +1043,10 @@ fn OnlineRow(
                 on:click=move |ev| {
                     ev.stop_propagation();
                     let it = it.get_value();
-                    play_online(&it);
+                    match on_play {
+                        Some(cb) => cb.run(it),
+                        None => play_online(&it),
+                    }
                 }
             >
                 <button
@@ -1026,7 +1089,10 @@ fn OnlineRow(
                     on:click=move |ev| {
                         ev.stop_propagation();
                         let it = it.get_value();
-                        play_online(&it);
+                        match on_play {
+                            Some(cb) => cb.run(it),
+                            None => play_online(&it),
+                        }
                     }
                 >
                     <Icon name="i-play" />
@@ -3831,24 +3897,12 @@ pub fn OnlinePlaylistPage(
             })
             .collect()
     });
-    let rows = move || {
-        view! {
-            <For
-                each=move || row_list.get()
-                key=|r: &PlaylistRow| r.key.clone()
-                children=move |r: PlaylistRow| {
-                    view! {
-                        <OnlineRow
-                            item=r.item
-                            idx=r.idx
-                            format_sig=Some(Signal::derive(move || format.get()))
-                            quality_sig=Some(Signal::derive(move || quality.get()))
-                        />
-                    }
-                }
-            />
+    // 当前页一出现就先预热前几首直链；真正点击时服务端已经解析完，首播不必等取链。
+    Effect::new(move |_| {
+        for r in row_list.get().into_iter().take(4) {
+            warm_online(&r.item);
         }
-    };
+    });
     // 歌单总曲目数（分页接口给的 total；回退模式 = 整单条数）。
     let total_sig = Signal::derive(move || {
         if let Some(c) = legacy.get() {
@@ -3879,6 +3933,71 @@ pub fn OnlinePlaylistPage(
             let res = fetch_all_tracks(&src, &pid).await;
             then(res);
         });
+    };
+    // 点击榜单/歌单里任意一首：整单进入待播放列表并立即播放被点的那首。
+    // 分页接口只给了当前页时先以当前页开播，后台拉齐整单后原位扩充队列（不打断当前播放）。
+    let on_play = Callback::new(move |clicked: OnlineItem| {
+        let clicked_id = online_item_to_track(&clicked).id;
+        let legacy_items = legacy.get_untracked().map(|c| c.items);
+        let cur = items.get_untracked();
+        let total_now = total.get_untracked();
+        let mut need_full = false;
+        let base: Vec<OnlineItem> = if let Some(list) = legacy_items {
+            list
+        } else {
+            need_full = total_now == 0 || total_now > cur.len();
+            cur
+        };
+        let tracks: Vec<crate::api::Track> = base
+            .iter()
+            .filter(|it| !it.source.trim().is_empty() && !it.id.trim().is_empty())
+            .map(online_item_to_track)
+            .collect();
+        let Some(start) = tracks.iter().position(|t| t.id == clicked_id) else {
+            play_online(&clicked);
+            return;
+        };
+        store().play_list(tracks, start);
+        if need_full {
+            let src = src_sv.get_value();
+            let pid = id_sv.get_value();
+            spawn_local(async move {
+                match fetch_all_tracks(&src, &pid).await {
+                    Ok(all) => {
+                        let list: Vec<crate::api::Track> = all
+                            .iter()
+                            .filter(|it| !it.source.trim().is_empty() && !it.id.trim().is_empty())
+                            .map(online_item_to_track)
+                            .collect();
+                        if !list.is_empty() {
+                            let _ = store().replace_queue_keep_current(list, 0);
+                        }
+                    }
+                    Err(e) => crate::state::toast_err(&format!(
+                        "完整歌单加载失败，待播放列表仅包含当前页：{e}"
+                    )),
+                }
+            });
+        }
+    });
+    let rows = move || {
+        view! {
+            <For
+                each=move || row_list.get()
+                key=|r: &PlaylistRow| r.key.clone()
+                children=move |r: PlaylistRow| {
+                    view! {
+                        <OnlineRow
+                            item=r.item
+                            idx=r.idx
+                            format_sig=Some(Signal::derive(move || format.get()))
+                            quality_sig=Some(Signal::derive(move || quality.get()))
+                            on_play=Some(on_play)
+                        />
+                    }
+                }
+            />
+        }
     };
     // 返回去向按来源判定：榜单卡片带 `from=charts` 进来就回榜单；
     // 从在线搜索结果带 `from=online&q=<词>` 进来，返回时带回关键词让在线页
@@ -4243,6 +4362,43 @@ mod tests {
             page_cache_key("wy", "42", 30, 0),
             page_cache_key("wy", "42", 30, 30)
         );
+    }
+
+    #[test]
+    fn online_item_maps_to_virtual_track_and_identity() {
+        let it = OnlineItem {
+            source: " wy ".into(),
+            id: " 2163210456 ".into(),
+            name: "两 难".into(),
+            singer: "加木".into(),
+            album: "两难".into(),
+            duration: 0,
+            duration_s: 214.6,
+            cover: "https://example.invalid/c.jpg".into(),
+            ..Default::default()
+        };
+        let t = online_item_to_track(&it);
+        assert_eq!(t.id, "online:wy:2163210456");
+        assert_eq!(t.title, "两 难");
+        assert_eq!(t.artist, "加木");
+        assert_eq!(t.album, "两难");
+        assert_eq!(t.duration, 215);
+        assert_eq!(t.online_source, "wy");
+        assert_eq!(t.online_id, "2163210456");
+        assert!(t.path.is_empty(), "在线曲目应走 /api/online/preview，不伪装成本地文件");
+
+        let same = OnlineItem {
+            source: "wy".into(),
+            id: "2163210456".into(),
+            ..Default::default()
+        };
+        let other = OnlineItem {
+            source: "wy".into(),
+            id: "999".into(),
+            ..Default::default()
+        };
+        assert!(same_online_identity(&it, &same));
+        assert!(!same_online_identity(&it, &other));
     }
 
     #[test]

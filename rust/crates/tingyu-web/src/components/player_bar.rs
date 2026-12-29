@@ -150,6 +150,23 @@ pub fn PlayerBar() -> impl IntoView {
         let q = event_target_value(&ev);
         player::set_preview_quality(s, &q);
     };
+    // 自动档解析完成后，在音质下拉旁显示当前实际拿到的音质（如 FLAC / 320k · mp3）。
+    let actual_quality = move || {
+        if quality() != "auto" {
+            return String::new();
+        }
+        let Some(t) = s.current() else {
+            return String::new();
+        };
+        if !crate::util::is_online_track(&t) {
+            return String::new();
+        }
+        s.now_info
+            .get()
+            .filter(|ni| ni.track_id == t.id)
+            .map(|ni| crate::online_info::quality_badge_text(&ni))
+            .unwrap_or_default()
+    };
 
     view! {
         <footer class="player" aria-label="播放控制">
@@ -371,6 +388,13 @@ pub fn PlayerBar() -> impl IntoView {
                             }}
                         />
                     </select>
+                    <span
+                        class="pl-q-now"
+                        class:hidden=move || actual_quality().is_empty()
+                        title="当前实际音质"
+                    >
+                        {move || actual_quality()}
+                    </span>
                 </label>
                 <span class="pl-vol">
                     <button class="icon-btn" title="静音" on:click=move |_| player::toggle_mute(s)>

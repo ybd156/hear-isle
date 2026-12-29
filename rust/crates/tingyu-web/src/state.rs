@@ -349,6 +349,28 @@ impl Store {
         crate::player::load_current(*self);
     }
 
+    /// 原位替换播放队列，但不重新加载当前曲目。
+    /// 用于在线歌单/榜单：先以当前页立即开播，整单拉齐后把队列扩成完整歌单，
+    /// 保持正在播放的曲目与进度不中断。当前曲不在新列表里时返回 false，不改队列。
+    pub fn replace_queue_keep_current(&self, list: Vec<Track>, start: usize) -> bool {
+        let Some(current) = self.current_raw() else {
+            return false;
+        };
+        if list.is_empty() {
+            return false;
+        }
+        let pos = if start < list.len() && list[start].id == current.id {
+            start
+        } else if let Some(pos) = list.iter().position(|t| t.id == current.id) {
+            pos
+        } else {
+            return false;
+        };
+        self.queue.set(list);
+        self.qindex.set(pos as i32);
+        true
+    }
+
     pub fn enqueue(&self, mut list: Vec<Track>, play_now: bool) {
         if list.is_empty() {
             return;

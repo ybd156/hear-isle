@@ -678,6 +678,23 @@ pub fn NowPage() -> impl IntoView {
         let q = event_target_value(&ev);
         player::set_preview_quality(s, &q);
     };
+    // 自动档解析完成后显示当前实际音质，避免只看到「自动」不知道拿到的档位。
+    let actual_quality = move || {
+        if quality() != "auto" {
+            return String::new();
+        }
+        let Some(t) = s.current() else {
+            return String::new();
+        };
+        if !crate::util::is_online_track(&t) {
+            return String::new();
+        }
+        s.now_info
+            .get()
+            .filter(|ni| ni.track_id == t.id)
+            .map(|ni| crate::online_info::quality_badge_text(&ni))
+            .unwrap_or_default()
+    };
     let seek = move |ev: web_sys::Event| {
         let v = event_target_value(&ev).parse::<f64>().unwrap_or(0.0);
         let d = s.dur.get_untracked();
@@ -1717,6 +1734,13 @@ pub fn NowPage() -> impl IntoView {
                                             }
                                         />
                                     </select>
+                                    <span
+                                        class="wb-m-now-q-now"
+                                        class:hidden=move || actual_quality().is_empty()
+                                        title="当前实际音质"
+                                    >
+                                        {move || actual_quality()}
+                                    </span>
                                 </label>
                                 <button
                                     type="button"

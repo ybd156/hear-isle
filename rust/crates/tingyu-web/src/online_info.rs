@@ -218,6 +218,24 @@ pub fn quality_text(info: &NowInfo) -> String {
     }
 }
 
+/// 播放器上紧凑显示的「当前实际音质」：自动档解析出 flac/mp3 后，
+/// 让用户一眼看到真正拿到的是什么，而不只是「自动」。
+/// 例：flac/flac → `FLAC`；320k/mp3 → `320k · mp3`；空信息 → 空串。
+pub fn quality_badge_text(info: &NowInfo) -> String {
+    let q = info.quality.trim();
+    let e = info.ext.trim();
+    if q.is_empty() {
+        return e.to_ascii_uppercase();
+    }
+    if e.is_empty() || q.eq_ignore_ascii_case(e) {
+        if q.chars().all(|c| c.is_ascii_alphabetic()) {
+            return q.to_ascii_uppercase();
+        }
+        return q.to_string();
+    }
+    format!("{q} · {e}")
+}
+
 /// 「3.4 MB」文件大小；0/未知显示空串。
 pub fn size_text(info: &NowInfo) -> String {
     if info.size == 0 {
@@ -300,12 +318,31 @@ mod tests {
         assert!(info.direct && info.has_url && info.downloadable);
         assert!(info.error.is_none());
         assert_eq!(quality_text(&info), "320k / mp3");
+        assert_eq!(quality_badge_text(&info), "320k · mp3");
         assert_eq!(size_text(&info), "3.4 MB");
         // 3,578,265B / 240s ≈ 119 kbps
         assert_eq!(bitrate_text(&info, 240), "119 kbps");
         assert_eq!(bitrate_text(&info, 0), "");
         assert_eq!(link_kind_text(&info), "LX 直链");
         assert_eq!(script_text(&info), "LX测试源");
+    }
+
+    #[test]
+    fn quality_badge_shows_actual_flac_and_hides_empty() {
+        let flac = NowInfo {
+            quality: "flac".into(),
+            ext: "flac".into(),
+            ..Default::default()
+        };
+        assert_eq!(quality_badge_text(&flac), "FLAC");
+        let bitrate = NowInfo {
+            quality: "320k".into(),
+            ext: "".into(),
+            ..Default::default()
+        };
+        assert_eq!(quality_badge_text(&bitrate), "320k");
+        let empty = NowInfo::default();
+        assert_eq!(quality_badge_text(&empty), "");
     }
 
     #[test]

@@ -2631,6 +2631,34 @@ pub async fn online_resolve(
     .await
 }
 
+/// 预热一首在线曲目：让服务端提前解析直链并写入 play_memo，真正点击/切歌时
+/// `/api/online/preview` 可以直接命中，不用再等源站解析。失败静默忽略，不影响播放。
+pub async fn online_warm(
+    source: &str,
+    id: &str,
+    name: &str,
+    singer: &str,
+    album: &str,
+    duration: i64,
+    quality: &str,
+    token: &str,
+) -> Result<Value, String> {
+    let mut path = format!(
+        "/api/online/warm?source={}&id={}&name={}&singer={}&album={}&quality={}&token={}",
+        crate::util::enc(source),
+        crate::util::enc(id),
+        crate::util::enc(name),
+        crate::util::enc(singer),
+        crate::util::enc(album),
+        crate::util::enc(quality),
+        crate::util::enc(token)
+    );
+    if duration > 0 {
+        path.push_str(&format!("&duration={duration}"));
+    }
+    get(&path).await
+}
+
 /// 在线曲目若已下载过，取对应的本地曲目（`GET /api/online/local` → `data.track`，
 /// 没有则 `null`）。下载完成后用它把队列里的虚拟在线曲目原位换成本地 Track。
 pub async fn online_local(source: &str, id: &str) -> Result<Option<Track>, String> {

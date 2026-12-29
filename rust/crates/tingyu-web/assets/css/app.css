@@ -2075,6 +2075,22 @@ textarea[aria-invalid="true"] {
   border-radius: 6px;
 }
 
+.player .pl-q-now {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  margin-left: 2px;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  background: var(--accent-wash);
+  color: var(--accent);
+  font-family: var(--font-ui);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.01em;
+}
+
 .player .pl-q-sel option,
 .ty-shell .wb-m-now-q-sel option {
   background: var(--surface-raised);
@@ -2123,6 +2139,22 @@ textarea[aria-invalid="true"] {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
   border-radius: 6px;
+}
+
+.ty-shell .wb-m-now-btns .wb-m-now-q-now {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  margin-left: 3px;
+  padding: 0 7px;
+  border-radius: var(--r-pill);
+  background: var(--accent-wash);
+  color: var(--accent);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.01em;
 }
 
 .ty-shell .wb-m-now-btns .btn.wb-m-now-queuebtn {
