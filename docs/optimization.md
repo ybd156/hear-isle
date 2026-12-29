@@ -1,6 +1,6 @@
 # 优化路线图（Linux 基线）
 
-> 依据 2026-12-29 的源码审计与本地 Linux 验证。已完成项见「已落地」；其余按收益/风险排序，未改动前不要当成现有能力。
+> 依据 2026-12-29 的源码审计与验证。已完成项见「已落地」；其余按收益/风险排序，未改动前不要当成现有能力。
 
 ## 已落地
 
@@ -13,41 +13,36 @@
 | 重索引热点 | `store.rs::reindex_locked` | `online_refs` 路径映射从每首 O(m) 查找改为一次建表；去重键预计算并复用 |
 | 设置保存避免整库重建 | `store.rs::set_settings` | 只有 `dedupe` 变化才重建索引 |
 | 本地标记索引复用 | `domain/online.rs`、`core_backend.rs`、`api/online_api.rs` | 原生在线搜索也复用按库代数缓存的 `LocalMarkerIndex`；构建时不再 clone 全库曲目 |
-| 转码读块 | `domain/playback.rs` | ffmpeg 管道读缓冲从默认 4 KiB 提到 64 KiB |
+| **高频写入合并落盘** | `store.rs::DeferredWriter` | `record_play` / `add_history` 只改内存并标脏，单后台写者按 1 秒窗口合并；写盘持 `inner` 读锁，与同步保存（设置/用户/收藏）互斥且不阻塞其他读；`flush()` 与 Drop 都会落盘，崩溃最多丢约 1 秒统计/历史 |
+| **转码断连回收** | `domain/playback.rs` | 响应流被丢弃时 `CancelOnDrop` 发取消信号，等待任务 `start_kill()` 并回收 ffmpeg、立即释放并发 permit；保留 64 KiB 读块 |
+| **首屏 CSS 合并与缓存** | `tingyu-web/scripts/post_build_hash.py`、`assets/sw.js`、`server/src/web.rs` | 构建期把 19 个阻塞 CSS 按原顺序合并为 `css/app-<sha256前16位>.css` 并删除旧文件；单链接 + immutable 长缓存；SW v8 预缓存该哈希文件并缓存优先；实际镜像构建日志：`css bundle: 19 -> 1 (css/app-f8bb3b21564c9c76.css, 647283 bytes)` |
+| 扫描目录缓存 | `tingyu-core/src/scan.rs::DirCache` | 按父目录建表，文件交错遍历时每个目录仍只枚举一次 |
 | Linux RSS 指标 | `api/metrics.rs` | 从 `/proc/self/status` 读取 `VmRSS`，不再恒为 0 |
 | ffmpeg 安装修正 | `api/system_api.rs` | 下载地址改为 Linux 静态构建，落盘后补 `0755` 权限 |
 | 移除 Windows 运行分支 | `instlock.rs`、`system_api.rs`、`metrics.rs`、`domain/ops.rs` 等 | 删除 `cfg(windows)` 与 Win32/注册表实现，Linux 代码路径成为唯一路径 |
 
-## 下一批优化（按优先级）
+## 后续优化（按优先级）
 
-### P0：播放统计与历史写入合并落盘
+### P1：把 Linux E2E 接入 CI
 
-- **证据**：`store.rs::record_play`、`add_history` 每次修改后都在全局写锁内对整个 `Persisted` 执行 `serde_json::to_vec`、写盘与 `fsync`。切歌可能同时触发历史与播放统计两次全量写，库越大阻塞越明显。
-- **改法**：增加单后台写者 + 脏代数，播放统计/历史/收藏只改内存并标脏，按约 1 秒窗口合并；低频率强一致写（用户、设置）保留同步路径；优雅退出前 flush。
-- **验收**：`play_stats_dedupe_and_persist`、`history_tracks_*` 回归；增加「1000 次 record_play 只落盘 ≤ 2 次」的计数测试；`perf_probe.py --only idle` 观察写放大。
+- 当前 `ci.yml` 只跑单测和 WASM 检查，`image.yml` 只做构建；API / 兼容层 / 播放链路验收尚未在 GitHub Actions 自动运行。
+- 增加独立 E2E job：先生成 `dist`，再执行 `python3 tools/verify/run-e2e.py`；可按 PR/夜间或路径过滤触发，控制反馈时长。
 
-### P1：转码断开时显式终止子进程
+### P1：转码结果复用（可选）
 
-- **证据**：`domain/playback.rs` 将 `Child` 交给独立等待任务并持有并发 permit；客户端断开时依赖 ffmpeg 收到 EPIPE 自行退出，缺少显式 kill 与回收超时。
-- **改法**：给响应流加 Drop guard/取消通道，断开时 `kill().await` 并回收，确保 permit 及时释放。
-- **验收**：新增集成测试——请求转码流后立即断开，断言子进程在 1 秒内退出、并发计数归零。
-
-### P1：前端首屏 CSS 合并与内容哈希
-
-- **证据**：`tingyu-web/index.html` 串行引用 19 个 CSS，`assets/css/*.css` 合计约 647 KB；固定文件名走 `no-cache`，Service Worker 对 CSS 也非缓存优先。
-- **改法**：构建期按现有顺序合并、压缩为单个带内容哈希的 CSS；`web.rs` 已有哈希资源 immutable 规则，扩展 Service Worker 的哈希资源匹配即可。
-- **验收**：构建产物引用数 19 → 1；对比首屏 LCP/请求数；确保层叠顺序与相对 `url()` 资源不回归。
+- 当前每次带 `format` 的 `/api/stream` 仍从文件开头转码，拖动进度条会重复编码；断开回收已解决槽位泄漏，但重复 CPU 成本仍在。
+- 可按 `track id + mtime + format + bitrate` 做有界磁盘缓存，命中时直接走 Range 流；需要配额、过期与源文件变更失效策略。
 
 ### P2：WASM 体积与解析优化
 
-- **证据**：`index.html` 设置 `data-wasm-opt="0"`，release 也不执行 `wasm-opt`。
-- **改法**：固定 Binaryen 版本，在 release 构建启用 `wasm-opt -Oz`；记录优化前后 `.wasm` 体积与加载耗时，体积收益不足或构建时间暴涨则回退。
+- `index.html` 仍设置 `data-wasm-opt="0"`，release 不执行 `wasm-opt`。
+- 固定 Binaryen 版本，在 release 构建启用 `wasm-opt -Oz`；记录优化前后 `.wasm` 体积与加载耗时，体积收益不足或构建时间暴涨则回退。
 
 ### P2：持久化模型演进（面向超大曲库）
 
-- **现状**：`library.json` 单文件全量序列化适合个人 NAS 的中小曲库，但曲库达到数万首后，任何设置/历史变更都伴随全量 JSON 写盘。
-- **改法**：短期先做 P0 合并写；中期把播放历史、统计、下载记录拆到独立小文件或 SQLite WAL，曲库主索引保留 JSON 以兼容 Go 版迁移格式。
-- **验收**：5000 / 20000 首夹具下对比 `/api/tracks` 分页、切歌写放大、冷启耗时。
+- `library.json` 仍是单文件全量快照；合并写已降低切歌/历史造成的写放大，但同步保存设置、用户等操作仍是全量写。
+- 曲库达到数万首后，可把播放历史、统计、下载记录拆到独立小文件或 SQLite WAL，曲库主索引保留 JSON 以兼容旧数据。
+- 验收：5000 / 20000 首夹具下对比 `/api/tracks` 分页、切歌写放大、冷启耗时。
 
 ### P2：大文件拆分（有明确边界再做）
 
@@ -71,6 +66,6 @@ python3 tools/verify/perf_probe.py --bin rust/target/release/tingyu --label rele
 
 ## 验证状态（2026-12-29）
 
-- Rust 1.89 的 `cargo check --workspace --locked` 已通过（验证 CI 固定的最低版本）。
-- 本地 Linux debug 单测：`tingyu-core` 618 passed、`tingyu-sources` 208 passed、`tingyu-web` 161 passed；`tingyu-server` 首轮 474 项中 3 项因原测试假设 Windows 行为/缺少 dist 失败，已分别改为 Linux 断言、缺少 dist 时跳过静态资源段，最终结果以 GitHub Actions `ci.yml` 为准。
-- 前端 release 与完整 E2E 不在本地编译；按 `image.yml` / `ci.yml` 在 GitHub Actions 上构建与验证。本地 `rust/target`、`dist` 与临时工具链已清理。
+- GitHub Actions（`23ac675`）：`ci` run `52512749890` success（`cargo test --workspace` + `wasm-check`）；`image` run `52512749914` success（trunk release、server release、内嵌 dist 验证、镜像推送/导出）。
+- 镜像构建日志确认 CSS 合并实际生效：`[post_build_hash] css bundle: 19 -> 1 (css/app-f8bb3b21564c9c76.css, 647283 bytes)`，并将该哈希文件写入 `sw.js` 预缓存。
+- 本地曾用合成 staging 验证构建钩子（`CSS_BUNDLE_OK` / `CSS_SW_OK`）、`py_compile` 与 `node --check`；Rust 1.89 `cargo check --workspace --locked` 通过。最终单测与 release 构建以 GitHub Actions 为准。
