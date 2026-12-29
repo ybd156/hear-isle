@@ -391,20 +391,19 @@ fn read_dir_names(dir: &Path) -> HashMap<String, PathBuf> {
     map
 }
 
-/// 目录快照缓存：只在跨目录时重建。
+/// 目录快照缓存：每个目录只枚举一次。
 ///
-/// 扫描顺序是 WalkDir 的深度优先，同一目录的文件总是连续出现，所以这里只留**一份**
-/// 快照就够了（平目录 1 次、N 个目录 N 次），不需要按目录建整棵树的大 map。
+/// WalkDir 的遍历顺序受文件系统 readdir 顺序影响，同一目录的文件不保证连续出现；
+/// 只留一份「当前目录」快照会在文件交错时反复重建。这里按父目录缓存，保证
+/// 平目录 1 次、N 个目录最多 N 次。
 struct DirCache {
-    dir: PathBuf,
-    names: HashMap<String, PathBuf>,
+    dirs: HashMap<PathBuf, HashMap<String, PathBuf>>,
 }
 
 impl DirCache {
     fn new() -> Self {
         Self {
-            dir: PathBuf::new(),
-            names: HashMap::new(),
+            dirs: HashMap::new(),
         }
     }
 
@@ -419,12 +418,12 @@ impl DirCache {
         let Some(parent) = audio.parent() else {
             return String::new();
         };
-        if self.dir != parent {
-            self.dir = parent.to_path_buf();
-            self.names = read_dir_names(parent);
-        }
+        let names = self
+            .dirs
+            .entry(parent.to_path_buf())
+            .or_insert_with(|| read_dir_names(parent));
         let target = format!("{}.lrc", stem.to_string_lossy()).to_lowercase();
-        self.names
+        names
             .get(&target)
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default()
