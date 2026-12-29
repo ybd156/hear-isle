@@ -48,6 +48,9 @@ const CROSS_SEARCH_BUDGET: Duration = Duration::from_secs(8);
 const CROSS_TRY_LIMIT: usize = 3;
 /// 跨源兜底：单条候选的取链预算上限。
 const CROSS_TRY_BUDGET: Duration = Duration::from_secs(12);
+/// 自动音质下原生只拿到低码率时，最多再花这么久用自定义源尝试升级音质。
+/// 升级失败不影响原生结果，只多等这一小段。
+const LX_QUALITY_UPGRADE_BUDGET: Duration = Duration::from_secs(8);
 /// 取词：按 id 精确取词的阶段上限。整条取词链仍受调用方 `Budget` 约束，
 /// 这里只是把「按 id」阶段截短，给按歌名 + 歌手兜底留出剩余预算（两段
 /// 共用同一个预算，不会叠加超时）。
@@ -251,6 +254,39 @@ pub fn quality_label(bitrate_bps: u32) -> String {
         "128k".to_string()
     } else {
         format!("{kbps}k")
+    }
+}
+
+/// 音质标签的粗粒度档位：0=低/未知，1=192k，2=320k，3=无损及以上。
+/// 只用于「同样匹配时优先更高音质」和自动音质的升级判断。
+fn quality_tier_of_label(raw: &str) -> u8 {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.contains("lossless") || s.contains("flac") || s.contains("hires") || s.contains("master") {
+        3
+    } else if s.contains("320") {
+        2
+    } else if s.contains("192") {
+        1
+    } else {
+        0
+    }
+}
+
+fn playable_quality_tier(p: &Playable) -> u8 {
+    let by_label = quality_tier_of_label(&p.quality);
+    if p.ext.eq_ignore_ascii_case("flac") || p.ext.eq_ignore_ascii_case("alac") {
+        by_label.max(3)
+    } else {
+        by_label
+    }
+}
+
+fn item_quality_tier(item: &Item) -> u8 {
+    let by_label = item.quality.as_deref().map(quality_tier_of_label).unwrap_or(0);
+    if item.ext.eq_ignore_ascii_case("flac") || item.ext.eq_ignore_ascii_case("alac") {
+        by_label.max(3)
+    } else {
+        by_label
     }
 }
 
@@ -727,6 +763,9 @@ impl Resolver {
         ranked.sort_by(|a, b| {
             b.0.cmp(&a.0)
                 .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+                // 同名同歌手同分时，优先拿搜索结果里标称音质更高的那条；
+                // 例如同样匹配到的 320k/FLAC 不应被排在前面的 128k 条目挤掉。
+                .then_with(|| item_quality_tier(&b.2).cmp(&item_quality_tier(&a.2)))
         });
 
         let mut last_err: Option<OnlineError> = None;
@@ -851,7 +890,26 @@ impl Resolver {
         }
 
         match self.play_native(req, budget).await {
-            Ok(p) => Ok(p),
+            Ok(p) => {
+                // 自动音质下原生只给了低码率（常见于跨源回退到酷我/咪咕的免费链接），
+                // 而本机又装了自定义源：再用一小段预算问一次 LX，拿到更高档位就替换。
+                // 这样不会为了「快」直接接受 128k，也不会在 LX 也失败时丢掉原生结果。
+                if is_auto_quality(&req.quality)
+                    && playable_quality_tier(&p) < 2
+                    && self.lx.is_some()
+                    && budget.remaining() > MIN_WAVE_BUDGET
+                {
+                    let cap = budget.remaining().min(LX_QUALITY_UPGRADE_BUDGET);
+                    if cap > MIN_WAVE_BUDGET {
+                        if let Ok(better) = self.play_lx(req, &Budget::new(cap)).await {
+                            if playable_quality_tier(&better) > playable_quality_tier(&p) {
+                                return Ok(better);
+                            }
+                        }
+                    }
+                }
+                Ok(p)
+            }
             Err(err) => {
                 if matches!(
                     err.kind(),
@@ -1579,6 +1637,40 @@ mod tests {
         assert_eq!(quality_label(192_000), "192k");
         assert_eq!(quality_label(128_000), "128k");
         assert_eq!(quality_label(64_000), "64k");
+    }
+
+    #[test]
+    fn quality_tiers_rank_lossless_over_low_bitrate() {
+        let low = Playable {
+            quality: "128k".into(),
+            ext: "mp3".into(),
+            ..Default::default()
+        };
+        let mid = Playable {
+            quality: "320k".into(),
+            ext: "mp3".into(),
+            ..Default::default()
+        };
+        let lossless = Playable {
+            quality: String::new(),
+            ext: "flac".into(),
+            ..Default::default()
+        };
+        assert!(playable_quality_tier(&low) < 2);
+        assert_eq!(playable_quality_tier(&mid), 2);
+        assert_eq!(playable_quality_tier(&lossless), 3);
+        let item = Item {
+            quality: Some("320k".into()),
+            ext: "mp3".into(),
+            ..Default::default()
+        };
+        assert_eq!(item_quality_tier(&item), 2);
+        let flac_item = Item {
+            quality: Some("128k".into()),
+            ext: "flac".into(),
+            ..Default::default()
+        };
+        assert_eq!(item_quality_tier(&flac_item), 3);
     }
 
     #[test]

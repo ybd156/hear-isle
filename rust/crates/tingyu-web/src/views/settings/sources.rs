@@ -23,9 +23,9 @@ use crate::views::settings::{patch, select_options};
 use crate::views::{ErrLine, PageHead, Spinner};
 
 /// 试听音质（t161）：服务端 `previewQuality` 收 `auto` / `flac24bit` / `flac` / `320k` / `128k`；
-/// `auto` 由播放链路按流畅优先取最低可用档，下载仍取源站最高可用音质。
+/// `auto` 由播放链路优先取无损/高码率，拿不到再逐级降级；下载仍取源站最高可用音质。
 const PREVIEW_QUALITIES: &[(&str, &str)] = &[
-    ("auto", "自动（流畅优先，128k）"),
+    ("auto", "自动（优先高音质）"),
     ("flac24bit", "Hi-Res 24bit（如有）"),
     ("flac", "无损 FLAC（如有）"),
     ("320k", "320k"),

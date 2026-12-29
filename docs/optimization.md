@@ -22,6 +22,7 @@
 | **Linux E2E 接入 CI** | `.github/workflows/ci.yml::e2e`、`tools/verify/run-e2e.py` | 独立 job 构建 Trunk release 前端，再由 `run-e2e.py --release --offline` 构建 release 服务端并跑 API/兼容层/播放链路验收；与单测、WASM 编译检查并行。CI 设置 `TINGYU_E2E_NET_OPTIONAL=1`，第三方音源/httpbin 波动只记录不阻断；本地接口、权限、缓存与 SSRF 等断言仍是硬门禁 |
 | **在线首播预热与整单队列** | `views/online.rs`、`api.rs::online_warm`、`state.rs::replace_queue_keep_current` | 在线榜单/歌单行在鼠标移入、键盘聚焦、触屏按下时提前调用 `/api/online/warm` 解析直链并写入 `play_memo`，当前页首屏还会预热前 4 首；点击时 `/api/online/preview` 直接命中记忆，冷启动取链约 0.8–1.2s 的等待明显缩短。点击榜单/歌单任意一首会把整单虚拟曲目放入待播放队列并立即播被点曲目；分页接口只返回当前页时先以当前页开播，后台拉齐整单后原位替换队列且不打断当前播放 |
 | **自动档实际音质显示** | `online_info.rs::quality_badge_text`、`components/player_bar.rs`、`views/now.rs` | 试听音质为「自动」时，底部播放条与全屏播放页的音质下拉旁显示服务端实际返回的音质（如 `FLAC`、`320k · mp3`）；切到固定档位后不再重复显示，只保留所选档位 |
+| **自动音质升级与候选排序** | `tingyu-core/src/online/resolve.rs`、`views/settings/sources.rs` | 原生源在自动档只返回低于 320k 的链接时，再用最多 8 秒预算询问已安装的 LX 脚本，更高音质才替换、失败保留原生结果；跨源兜底同分候选按标称音质优先，避免被排在前面的 128k 条目挤掉；设置页「自动」文案同步改为「优先高音质」 |
 | **大文件测试拆分** | `domain/core_backend_tests/*.rs`、`api/{online_api,media_api}_tests.rs`、`domain/library_tests.rs`、`compat/fnos/fnos_tests.rs` | 将五个大文件的测试模块按 `#[path]` 拆到独立文件，不改公开 API 与响应形状；`core_backend.rs` 由 7,485 行降到约 5,060 行，`online_api.rs` 降到约 2,350 行，`library.rs` 降到约 970 行 |
 | 扫描目录缓存 | `tingyu-core/src/scan.rs::DirCache` | 按父目录建表，文件交错遍历时每个目录仍只枚举一次 |
 | Linux RSS 指标 | `api/metrics.rs` | 从 `/proc/self/status` 读取 `VmRSS`，不再恒为 0 |
