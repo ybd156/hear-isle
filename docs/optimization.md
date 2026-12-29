@@ -56,8 +56,8 @@ python3 tools/verify/perf_probe.py --bin rust/target/release/tingyu --label rele
 
 ## 验证状态（2026-12-30）
 
-- 最终代码提交：`21bfb9f`；`ci` run `52565367807` **success**，`image` run `52565367921` **success**。
+- 最终代码提交：`c8f575a`；`ci` run `52583718654` **success**，`image` run `52583718671` **success**。
 - `ci`：`cargo test --workspace --locked` 通过，`wasm-check` 通过，Linux E2E job 通过；E2E 报告 `TOTAL=185 PASS=176 FAIL=0 SKIP=9 RETRIED=6 FLAKY_FAIL=0`（`RESULT: PASS`）。跳过项为未启动的慢速/可选夹具与 CI 可选外网断言，本地接口、权限、SSRF 白名单等硬断言全部通过。
-- `image`：Trunk release 构建、服务端 release 构建、内嵌 dist 验证与 GHCR 推送全部通过；镜像 digest `sha256:1af087b71544f505c4bfe1b41071165d4263a6046abda0020ef2d0745eecd0fa`。
-- 构建日志确认 WASM 优化实际生效：`wasm-opt -Oz: 4843873 -> 3451573 bytes （-1392300，-28.7%）`；CSS 合并日志：`css bundle: 19 -> 1 (css/app-f8bb3b21564c9c76.css, 647283 bytes)`，哈希 CSS 已写入 `sw.js` 预缓存。
+- `image`：Trunk release 构建、服务端 release 构建、内嵌 dist 验证与 GHCR 推送全部通过；镜像 digest `sha256:d6dfd4ceca604c8032f0249167f6bbe1fd2af29335a9e4e40b907f0126bca66a`。
+- 构建日志确认 WASM 优化实际生效：`wasm-opt -Oz: 4843873 -> 3874240 bytes （-969633，-20.0%）`；CSS 合并日志：`css bundle: 19 -> 1 (css/app-f8bb3b21564c9c76.css, 647283 bytes)`，哈希 CSS 已写入 `sw.js` 预缓存。注：早期 `--all-features` 产物 3,451,573 字节含实验性 compact imports，Chrome 无法实例化；`c8f575a` 改为显式标准特性并拦截该特性，新产物经 Node 与 Chrome 验证可编译，且已部署至 NAS。
 - 本地曾用合成 staging 验证构建钩子（`CSS_BUNDLE_OK` / `CSS_SW_OK`）、`py_compile` 与 `node --check`；Rust 1.89 `cargo check --workspace --locked` 通过。最终单测、E2E 与 release/镜像构建以 GitHub Actions 为准。
