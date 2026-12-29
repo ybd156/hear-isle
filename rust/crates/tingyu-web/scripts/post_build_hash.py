@@ -44,6 +44,10 @@ def find_one(dist: Path, pattern: str, fallback: str) -> str:
 def optimize_wasm(dist: Path, wasm: str) -> None:
     """用固定版本的 wasm-opt 做体积优化（-Oz），减小首屏下载与解析体积。
 
+    只显式启用 Rust 产物实际使用、且主流浏览器已支持的标准特性。
+    不要用 ``--all-features``：Binaryen 134 会因此开启 compact imports
+    等实验特性，产出的 WASM 在 Chrome 中会报 Invalid import kind 127。
+
     TY_WASM_OPT=1：CI 模式，必须找到 wasm-opt 且优化成功，否则构建失败；
     TY_WASM_OPT=0：显式关闭；未设置：本机没有 wasm-opt 时仅告警跳过。
     """
@@ -64,7 +68,13 @@ def optimize_wasm(dist: Path, wasm: str) -> None:
     cmd = [
         exe,
         "-Oz",
-        "--all-features",
+        # 原始 WASM 使用 bulk-memory / nontrapping-fptoint；其余为常见标准特性。
+        # 不启用 GC、异常处理、tail-call、线程、memory64 等实验/较新特性。
+        "--enable-bulk-memory",
+        "--enable-nontrapping-float-to-int",
+        "--enable-mutable-globals",
+        "--enable-sign-ext",
+        "--enable-reference-types",
         "--strip-debug",
         str(path),
         "-o",
@@ -81,6 +91,12 @@ def optimize_wasm(dist: Path, wasm: str) -> None:
         tmp.unlink(missing_ok=True)
         detail = (proc.stderr or proc.stdout or "").strip()[-2000:]
         raise SystemExit(f"[post_build_hash] wasm-opt 失败（exit {proc.returncode}）: {detail}")
+    if b"compact-imports" in tmp.read_bytes():
+        tmp.unlink(missing_ok=True)
+        raise SystemExit(
+            "[post_build_hash] wasm-opt 产物声明了实验性 compact imports，"
+            "浏览器无法实例化；拒绝使用（检查是否误用了 --all-features）"
+        )
     after = tmp.stat().st_size
     if after >= before:
         tmp.unlink(missing_ok=True)
