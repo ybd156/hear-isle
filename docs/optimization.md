@@ -59,9 +59,9 @@ python3 tools/verify/perf_probe.py --bin rust/target/release/tingyu --label rele
 
 ## 验证状态（2026-12-30）
 
-- 最终代码提交：`b62ff5f`；`ci` run `52596127115` **success**，`image` run `52596127026` **success**。
+- 最终代码提交：`118dd74`；`ci` run `52610542151` **success**，`image` run `52610542101` **success**。
 - `ci`：`cargo test --workspace --locked` 通过（core 621、server 472、sources 208、web 163，0 failed），`wasm-check` 通过，Linux E2E job 通过；E2E 报告 `TOTAL=185 PASS=176 FAIL=0 SKIP=9 RETRIED=6 FLAKY_FAIL=0`（`RESULT: PASS`），`PURITY|files=73|handlers=400|hits=0`。跳过项为未启动的慢速/可选夹具与 CI 可选外网断言，本地接口、权限、SSRF 白名单等硬断言全部通过。
-- `image`：Trunk release 构建、服务端 release 构建、内嵌 dist 验证与 GHCR 推送全部通过；镜像 digest `sha256:8a57792962fd05234de0df3c22485e31cde239a4b52aa30e25b283063b682c84`。已拉取到 NAS 并重建 `tingyu` 容器，健康检查 `healthy`，容器镜像 ID 与 digest 一致。
-- 构建日志确认 WASM 优化实际生效：`wasm-opt -Oz: 4859292 -> 3885783 bytes （-973509，-20.0%）`；CSS 合并日志：`css bundle: 19 -> 1 (css/app-b947f148f4c4add6.css, 647964 bytes)`，哈希 CSS 已写入 `sw.js` 预缓存。注：早期 `--all-features` 产物含实验性 compact imports，Chrome 无法实例化；`c8f575a` 改为显式标准特性并拦截该特性；`b62ff5f` 保持同一策略，线上 Chrome 可正常启动到登录界面。
+- `image`：Trunk release 构建、服务端 release 构建、内嵌 dist 验证与 GHCR 推送全部通过；镜像 digest `sha256:d30f30f335ea5ed99aef7997e9d7a86ae1963937d7cf9021ce60a91554331d0f`。
+- 构建日志确认 WASM 优化实际生效：`wasm-opt -Oz: 4859284 -> 3885775 bytes （-973509，-20.0%）`；CSS 合并日志：`css bundle: 19 -> 1 (css/app-b947f148f4c4add6.css, 647964 bytes)`，哈希 CSS 已写入 `sw.js` 预缓存。注：早期 `--all-features` 产物含实验性 compact imports，Chrome 无法实例化；`c8f575a` 改为显式标准特性并拦截该特性，后续提交保持同一策略，线上 Chrome 可正常启动到登录界面。
 - 工作流 Actions 已升级到 Node24 运行时版本（checkout v7、cache v6、upload-artifact v7、setup-buildx v4、login v4），本轮 `ci`/`image` 均通过且日志无 Node.js 20 弃用警告。
 - 本地曾用合成 staging 验证构建钩子（`CSS_BUNDLE_OK` / `CSS_SW_OK`）、`py_compile` 与 `node --check`；Rust 1.89 `cargo check --workspace --locked` 通过。最终单测、E2E 与 release/镜像构建以 GitHub Actions 为准。
