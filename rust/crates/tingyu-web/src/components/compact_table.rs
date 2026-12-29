@@ -476,9 +476,15 @@ mod tests {
             wb_at < tables_at && tables_at < home_at,
             "wb-tables.css 应在 workbench.css 之后、wb-home.css 之前"
         );
+        // 首屏 CSS 在 post-build 合并成 app-<hash>.css，SW 不再逐个预缓存源文件；
+        // 它必须识别合并后的哈希 CSS 走缓存优先（构建钩子会把实际哈希注入 SHELL）。
         assert!(
-            SW_JS.contains("'/css/wb-tables.css'"),
-            "sw.js 预缓存应包含 wb-tables.css"
+            !SW_JS.contains("'/css/wb-tables.css'"),
+            "sw.js 不应再逐个预缓存未合并的 CSS 源文件"
+        );
+        assert!(
+            SW_JS.contains("/css/app-"),
+            "sw.js 应识别合并后的 /css/app-<hash>.css"
         );
     }
 
