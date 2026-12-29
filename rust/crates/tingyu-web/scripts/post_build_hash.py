@@ -19,9 +19,6 @@ def dist_dir() -> Path:
     raw = os.environ.get("TRUNK_STAGING_DIR") or os.environ.get("TRUNK_DIST_DIR")
     if not raw:
         raw = sys.argv[1] if len(sys.argv) > 1 else "dist"
-    # Windows 下 Trunk 可能给出 \\?\C:\... 扩展路径
-    if raw.startswith("\\\\?\\"):
-        raw = raw[4:]
     return Path(raw)
 
 

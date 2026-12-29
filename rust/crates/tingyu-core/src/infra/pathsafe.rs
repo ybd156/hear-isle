@@ -439,20 +439,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
-    fn join_under_catches_symlink_escape() {
-        let root = tmpdir("symlink-root");
-        let outside = tmpdir("symlink-outside");
-        let link = root.join("link");
-        if std::os::windows::fs::symlink_dir(&outside, &link).is_err() {
-            return; // 无权限建符号链接时跳过（Windows 需要开发者模式）
-        }
-        let base = root.to_string_lossy().to_string();
-        let err = join_under(&base, "link/x.mp3").unwrap_err();
-        assert!(err.is_path_outside());
-    }
-
-    #[test]
     #[cfg(unix)]
     fn join_under_catches_symlink_escape() {
         let root = tmpdir("symlink-root");

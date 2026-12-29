@@ -838,12 +838,16 @@ async fn delete_tracks(
     let mut first_err: Option<String> = None;
     // 成功删掉/移走文件的曲目，其下载记录一并清理（lib 模式文件仍在，保留记录）。
     let mut gone_paths: Vec<String> = Vec::new();
+    // 先解析出曲目快照：删除改为循环结束后一次性摘除 + 重建索引，
+    // 避免 500 首批量删除时每首都重建整套索引（O(k²·n)）。
+    let tracks: Vec<(String, tingyu_core::Track)> = ids
+        .iter()
+        .filter_map(|id| st.db.track(id).map(|t| (id.clone(), t)))
+        .collect();
+    let mut to_remove: Vec<String> = Vec::with_capacity(tracks.len());
 
-    for id in ids {
-        let Some(track) = st.db.track(id) else {
-            continue;
-        };
-        let path = st.play.local_path(&track);
+    for (id, track) in &tracks {
+        let path = st.play.local_path(track);
         let mut file_gone = false;
         if mode != "lib" {
             if let Some(p) = &path {
@@ -881,7 +885,7 @@ async fn delete_tracks(
             // 删文件失败时不出库，避免出现"记录还在、文件没了"的半状态。
             continue;
         }
-        st.db.remove_track(id);
+        to_remove.push(id.clone());
         st.coll.purge_track_refs(id);
         // 播放统计跟着曲目走（t127）。这里用**不落盘**的 `forget_play_stat`：
         // 删专辑会一次删几十首，逐首 `save_locked` 等于把整个 `library.json`
@@ -891,6 +895,9 @@ async fn delete_tracks(
         removed += 1;
     }
     let download_records = st.downloads.remove_by_paths(&gone_paths);
+    if !to_remove.is_empty() {
+        st.db.remove_tracks_deferred(&to_remove);
+    }
     st.db.reindex_and_save();
 
     let mut v = json!({

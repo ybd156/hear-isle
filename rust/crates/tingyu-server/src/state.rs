@@ -786,7 +786,7 @@ fn detect_ffmpeg() -> String {
             return v;
         }
     }
-    let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let exe = "ffmpeg";
     if let Ok(path) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path) {
             let p = dir.join(exe);

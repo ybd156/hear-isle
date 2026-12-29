@@ -20,14 +20,21 @@
 
 ## 构建与验证
 
-编译、测试、端到端验收与镜像发布均由 GitHub Actions 完成，仓库不提供本地编译或本地运行流程。提交 PR 后请查看对应 Actions 运行结果。
+PR 会触发 `.github/workflows/ci.yml` 跑 Rust 工作区测试；镜像由 `image.yml` 在 main 上构建发布。本地 Linux / WSL 验证：
+
+```bash
+(cd rust && cargo test --workspace --locked)
+python3 tools/verify/run-e2e.py
+```
+
+需要前端产物时，先在 `rust/crates/tingyu-web` 执行 `trunk build --release`，再构建服务端。
 
 ## 提交规范
 
 - 一个提交只做一件事，提交信息用中文或英文均可，建议带范围前缀，例如 `fix(fnos): ...`、`feat(web): ...`、`docs: ...`。
 - 不要提交 `data/`、日志、临时脚本、构建产物、任何口令或 Token；它们应在 `.gitignore` 之外。
 - 修改 API、协议兼容行为或数据库字段时，同步更新 `docs/` 与相关测试。
-- 修改 `tingyu-web` 或 `tingyu-server` 后，请确保 GitHub Actions 的测试与验收通过。
+- 修改 `tingyu-web` 或 `tingyu-server` 后，请确保 Rust 测试通过；涉及接口或播放链路时同时跑 `run-e2e.py`。
 - 不要顺手格式化无关文件，保持 diff 聚焦。
 - 涉及界面改动时，请同时检查桌面端与手机端布局。
 

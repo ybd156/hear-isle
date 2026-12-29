@@ -188,7 +188,7 @@ rust/                       Rust 工作区（5 个 crate）
   crates/tingyu-core/       领域模型、存储、扫描、在线源抽象、内嵌 LX 引擎
   crates/tingyu-sources/    各在线音源客户端
   crates/tingyu-server/     HTTP 层：原生 API、Subsonic、飞牛兼容层、静态资源
-  crates/tingyu-cli/        命令行工具
+  crates/tingyu-cli/        命令行占位（scan/export/stats 尚未实现）
   crates/tingyu-web/        前端（Leptos 0.7 CSR / WASM + trunk）
 docker/                     部署与镜像：Dockerfile、docker-compose.yml、.env.example
 docs/                       契约、验收、安全、性能、兼容层等文档（入口 docs/README.md）
@@ -196,15 +196,31 @@ docs/                       契约、验收、安全、性能、兼容层等文�
   design/                   UI 设计稿与布局方案
   ops/                      运维与缓存相关说明
   verification/             阶段性验证记录
-tools/verify/               验收与门禁脚本（run-e2e.ps1 是总入口）
-.github/workflows/          CI：构建镜像并推送 GHCR
+tools/verify/               验收与门禁脚本（run-e2e.py 是总入口）
+.github/workflows/          CI：测试、构建镜像并推送 GHCR
 ```
 
 ---
 
 ## 构建与验证
 
-编译、测试与镜像发布只在 GitHub Actions 中执行；用户部署直接使用 GHCR 镜像。参与贡献请阅读 [`CONTRIBUTING.md`](.github/CONTRIBUTING.md)；社区行为准则见 [`CODE_OF_CONDUCT.md`](.github/CODE_OF_CONDUCT.md)。
+GitHub Actions 会运行工作区测试并构建发布镜像；本地 Linux / WSL 环境可按以下命令验证：
+
+```bash
+# Rust 工作区测试（需要 Rust 1.89+）
+(cd rust && cargo test --workspace --locked)
+
+# 前端产物（Trunk + wasm-bindgen-cli 与 Cargo.lock 同版本）
+(cd rust/crates/tingyu-web && trunk build --release)
+
+# 服务端（会内嵌上一步的 dist）
+(cd rust && cargo build --release --locked -p tingyu-server --features lx-rquickjs)
+
+# 端到端验收（自动构建 debug 二进制、起临时实例、跑断言、清理）
+python3 tools/verify/run-e2e.py
+```
+
+参与贡献请阅读 [`CONTRIBUTING.md`](.github/CONTRIBUTING.md)；社区行为准则见 [`CODE_OF_CONDUCT.md`](.github/CODE_OF_CONDUCT.md)。
 
 ---
 

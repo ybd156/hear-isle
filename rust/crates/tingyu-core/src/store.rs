@@ -171,7 +171,19 @@ impl Db {
                 }
             },
             Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // 主文件在「旧主文件改名 .bak → 临时文件换上去」之间崩溃时会缺失，
+                // 此时 .bak 是唯一完整快照，必须恢复而不是按空库启动。
+                if let Ok(rb) = fs::read(dir.join(format!("{DB_FILE}.bak"))) {
+                    if let Ok(prev) = serde_json::from_slice::<Persisted>(&rb) {
+                        tracing::warn!(
+                            "[db] library.json 缺失，已从 library.json.bak 恢复（{} 首）",
+                            prev.tracks.len()
+                        );
+                        data = prev;
+                    }
+                }
+            }
             Err(e) => return Err(e),
         }
 
@@ -236,16 +248,19 @@ impl Db {
         }
         let bak = path.with_extension("json.bak");
         if path.exists() {
-            // Windows 不能直接覆盖已存在的主文件；先挪成 .bak 顺带留一份可回退快照。
-            if let Err(e) = fs::rename(path, &bak) {
-                tracing::warn!("[db] 旧库另存 .bak 失败（继续替换）: {e}");
+            // 先给旧主文件留一份快照，再原子 rename 新文件覆盖主文件：
+            // 主文件路径在任何时刻都至少指向一个完整版本，不会出现「主文件缺失」窗口。
+            let _ = fs::remove_file(&bak);
+            if let Err(e) = fs::hard_link(path, &bak) {
+                if let Err(e2) = fs::copy(path, &bak) {
+                    tracing::warn!("[db] 旧库另存 .bak 失败（继续替换）: hard_link={e}; copy={e2}");
+                }
             }
         }
         if let Err(e) = fs::rename(&tmp, path) {
             tracing::error!("[db] 替换库文件失败: {e}");
-            if !path.exists() {
-                let _ = fs::rename(&bak, path);
-            }
+        } else {
+            sync_parent(path);
         }
     }
 
@@ -406,6 +421,23 @@ impl Db {
         true
     }
 
+    /// 批量删除：只从 `tracks` 摘除，不在每首后面重建索引。
+    ///
+    /// 调用方必须在本轮删除结束后立刻调用 [`Db::reindex_and_save`]（且期间不能再
+    /// 读 `by_id` / `by_album` 等派生索引），否则索引与曲目会短暂不一致。
+    /// 批量上限 500 首时，避免把 O(k·n) 的索引重建放大成 O(k²·n)。
+    pub fn remove_tracks_deferred(&self, ids: &[String]) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let drop_ids: std::collections::HashSet<&str> =
+            ids.iter().map(String::as_str).collect();
+        let mut inner = self.write();
+        let before = inner.data.tracks.len();
+        inner.data.tracks.retain(|t| !drop_ids.contains(t.id.as_str()));
+        before - inner.data.tracks.len()
+    }
+
     /// 扫描收尾：删掉本轮没见到的**本地**曲目（不碰 Ignored 名单）。
     ///
     /// 在线虚拟曲目一律不参与裁剪：
@@ -536,8 +568,12 @@ impl Db {
         let mut inner = self.write();
         let mut s = s;
         s.cross_order = crate::infra::settings_defaults::sanitize_cross_order(&s.cross_order);
+        let dedupe_changed = inner.data.settings.dedupe != s.dedupe;
         inner.data.settings = s;
-        reindex_locked(&mut inner);
+        // 当前 reindex 只依赖 settings.dedupe；改主题/码率等设置时不必重建整库索引。
+        if dedupe_changed {
+            reindex_locked(&mut inner);
+        }
         Self::save_locked(&self.path, &inner.data);
     }
 
@@ -987,6 +1023,14 @@ fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// rename 后同步父目录项，避免掉电后目录项仍指向旧 inode。
+fn sync_parent(path: &Path) {
+    let Some(dir) = path.parent() else { return };
+    if let Ok(f) = fs::File::open(dir) {
+        let _ = f.sync_all();
+    }
+}
+
 fn chrono_like_stamp() -> String {
     // 不引 chrono：这里只要一个不会撞名的后缀。
     let secs = now_unix();
@@ -1105,20 +1149,24 @@ fn reindex_locked(inner: &mut Inner) {
         .filter(|(_, path)| local_paths.contains(path.as_str()))
         .map(|(key, _)| key.clone())
         .collect();
+    // 路径 → 在线来源的映射只建一次，避免每首本地曲目都遍历整张 online_refs。
+    let mut origin_by_path: HashMap<String, (String, String)> = HashMap::new();
+    for (key, path) in &data.online_refs {
+        if !local_paths.contains(path.as_str()) {
+            continue;
+        }
+        if let Some((src, id)) = key.split_once('\0') {
+            origin_by_path
+                .entry(path.clone())
+                .or_insert_with(|| (src.to_string(), id.to_string()));
+        }
+    }
     for t in &mut data.tracks {
         if t.is_virtual() || !t.online_source.is_empty() {
             continue;
         }
         let path = t.path.as_str();
-        let origin = data
-            .online_refs
-            .iter()
-            .find(|(_, p)| p.as_str() == path)
-            .map(|(key, _)| key.split_once('\0'));
-        let (src, id) = match origin {
-            Some(Some((src, id))) => (src.to_string(), id.to_string()),
-            _ => (String::new(), String::new()),
-        };
+        let (src, id) = origin_by_path.get(path).cloned().unwrap_or_default();
         if t.origin_source != src || t.origin_id != id {
             t.origin_source = src;
             t.origin_id = id;
@@ -1134,26 +1182,36 @@ fn reindex_locked(inner: &mut Inner) {
         }
     }
 
+    let dedupe_keys: Vec<Option<String>> = if dedupe {
+        data.tracks
+            .iter()
+            .map(|t| {
+                if t.is_virtual() {
+                    None
+                } else {
+                    Some(dedupe_key(t))
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     if dedupe {
         let mut best: HashMap<String, usize> = HashMap::with_capacity(data.tracks.len());
-        for (i, t) in data.tracks.iter().enumerate() {
-            if t.is_virtual() {
+        for (i, k) in dedupe_keys.iter().enumerate() {
+            let Some(k) = k.as_deref() else {
                 continue; // 在线虚拟曲目不参与去重：它们只活在歌单/收藏里
-            }
-            let k = dedupe_key(t);
-            match best.get(&k).copied() {
-                Some(j) if !better_quality(t, &data.tracks[j]) => {}
+            };
+            match best.get(k).copied() {
+                Some(j) if !better_quality(&data.tracks[i], &data.tracks[j]) => {}
                 _ => {
-                    best.insert(k, i);
+                    best.insert(k.to_string(), i);
                 }
             }
         }
-        for i in 0..data.tracks.len() {
-            if data.tracks[i].is_virtual() {
-                continue;
-            }
-            let k = dedupe_key(&data.tracks[i]);
-            if let Some(&j) = best.get(&k) {
+        for (i, k) in dedupe_keys.iter().enumerate() {
+            let Some(k) = k.as_deref() else { continue };
+            if let Some(&j) = best.get(k) {
                 if j != i {
                     data.tracks[i].hidden = true;
                 }
@@ -1497,6 +1555,55 @@ mod tests {
         fs::write(dir.join(DB_FILE), b"{ not json").unwrap();
         let db2 = Db::open(&dir).unwrap();
         assert!(db2.tracks().len() >= 1, "应从 .bak 恢复");
+    }
+
+    #[test]
+    fn missing_main_file_recovers_from_bak() {
+        let dir = tmpdir("missing-main");
+        let db = Db::open(&dir).unwrap();
+        db.upsert_track(track("a", "X", "A", "One", 100));
+        db.reindex_and_save();
+        db.upsert_track(track("b", "X", "A", "Two", 100));
+        db.reindex_and_save();
+        assert!(dir.join(format!("{DB_FILE}.bak")).is_file(), "第二次保存应留下 .bak");
+
+        fs::remove_file(dir.join(DB_FILE)).unwrap();
+        let db2 = Db::open(&dir).expect("主文件缺失时应从 .bak 恢复");
+        assert_eq!(db2.tracks().len(), 1, "恢复的是上一版完整快照");
+        assert!(db2.track("a").is_some());
+    }
+
+    #[test]
+    fn set_settings_only_reindexes_when_dedupe_changes() {
+        let dir = tmpdir("settings-reindex");
+        let db = Db::open(&dir).unwrap();
+        let g0 = db.generation();
+        let mut s = db.settings();
+        s.scan_interval = "60m".into();
+        db.set_settings(s);
+        assert_eq!(db.generation(), g0, "无关设置不应重建曲库索引");
+
+        let mut s2 = db.settings();
+        s2.dedupe = !s2.dedupe;
+        db.set_settings(s2);
+        assert_ne!(db.generation(), g0, "dedupe 变化必须重建索引");
+    }
+
+    #[test]
+    fn deferred_batch_remove_then_reindex_is_consistent() {
+        let dir = tmpdir("batch-remove");
+        let db = Db::open(&dir).unwrap();
+        for (id, title) in [("t1", "One"), ("t2", "Two"), ("t3", "Three")] {
+            db.upsert_track(track(id, "X", "A", title, 100));
+        }
+        db.reindex_and_save();
+        let removed = db.remove_tracks_deferred(&["t2".into(), "t3".into(), "missing".into()]);
+        assert_eq!(removed, 2);
+        db.reindex_and_save();
+        assert!(db.track("t1").is_some());
+        assert!(db.track("t2").is_none());
+        assert_eq!(db.tracks().len(), 1);
+        assert_eq!(db.albums()[0].track_count, 1);
     }
 
     /// 目录里有没有 `library.json.broken-*`（有就说明整库被判不可读过一次）。

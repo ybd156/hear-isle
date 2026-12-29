@@ -82,6 +82,11 @@ pub(crate) fn embedded_names() -> Vec<&'static str> {
     embedded::all().iter().map(|e| e.0).collect()
 }
 
+/// 当前二进制是否内嵌了前端产物（无 dist 构建的测试环境可据此跳过静态资源断言）。
+pub(crate) fn embedded_available() -> bool {
+    embedded::AVAILABLE
+}
+
 /// 磁盘候选目录（按优先级）。**不含任何 Go 前端路径。**
 fn candidates(cfg: &Config) -> Vec<PathBuf> {
     let mut out = Vec::new();

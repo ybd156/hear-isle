@@ -5,13 +5,10 @@
 //! （`library.json` 后写者赢、封面索引各算各的、下载队列双跑）。
 //!
 //! 实现要点：
-//! - 锁的是**操作系统级**的独占锁（Windows `LockFileEx` / Unix `flock`），不是
-//!   「看 pid 文件猜」。进程被外部 Kill（t88 实测退出码 `-1`）时 OS 会自动释放，
-//!   所以崩溃后能直接重启 —— 不需要「stale lock 强抢」这种会把「两个实例都在跑」
-//!   掩盖掉的动作。
-//! - 只锁 `.lock` 的**第 64 KiB 字节**（EOF 之后的越界区间，`LockFileEx` 允许）。
-//!   整文件锁会让第二个实例读不到文件内容，也就报不出「占用的 pid / 监听地址」；
-//!   把锁放到内容之外，`cat .lock` 就能直接看到是谁占着。
+//! - 锁的是**操作系统级**的独占锁（Linux `flock`），不是「看 pid 文件猜」。
+//!   进程被外部 Kill 时 OS 会自动释放，所以崩溃后能直接重启 —— 不需要
+//!   「stale lock 强抢」这种会把「两个实例都在跑」掩盖掉的动作。
+//! - 元数据仍可 `cat .lock` 查看，但以 flock 为权威。
 //! - 元数据（pid / 启动时间 / 监听地址 / 可执行路径）写在锁文件里，人 cat 一下就能看。
 //! - **锁是唯一权威**：占用时无论对方 pid 是否还活着都不抢，只在文案里提示
 //!   「若该 pid 已不存在说明上次异常退出，可删除 .lock 后重试」。
@@ -26,12 +23,6 @@ pub const LOCK_NAME: &str = ".lock";
 
 /// 元数据从第 0 字节开始写（人可读，运维直接 `cat .lock`）。
 const META_OFFSET: u64 = 0;
-
-/// 锁的锚点：EOF 之后 64 KiB —— 与元数据不重叠，读内容不会被锁挡住。
-/// 只有 Windows 分支（`LockFileEx`）需要指定偏移；Unix 用 `flock` 锁整文件，
-/// 所以这里加 `cfg` 免得 Linux release 构建报 `constant is never used`。
-#[cfg(windows)]
-const LOCK_OFFSET: u64 = 64 * 1024;
 
 /// 锁文件里记录的持有者信息。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -136,8 +127,7 @@ impl LockHandle {
 
 impl Drop for LockHandle {
     fn drop(&mut self) {
-        // 先解锁再关句柄：Windows 上句柄关闭本身也会解锁，但显式解锁能让
-        // 「关闭 → 删文件」之间的窗口更小。
+        // 先解锁再关句柄，缩小「关闭 → 删文件」之间的窗口。
         if let Some(f) = self.file.as_ref() {
             let _ = os::unlock_range0(f);
         }
@@ -197,7 +187,7 @@ fn lock_dir_with_owner(dir: &Path, me: &Owner) -> Result<LockHandle, AcquireErro
 
     // 再按**句柄**看一眼：硬链接是「同一份内容有多个名字」，`symlink_metadata`
     // 看不出区别（它就是个普通文件）。只有句柄级的链接计数能发现：
-    // `.lock` 被 `mklink /H` 指向了受害者文件时，nlink 会是 2 ⇒ 拒绝。
+    // `.lock` 被 `ln` 硬链接到受害者文件时，nlink 会是 2 ⇒ 拒绝。
     // 这一步必须在 `try_lock_range0` / `write_owner` **之前**：写元数据会 truncate。
     match os::link_count(&file) {
         Ok(1) => {}
@@ -322,144 +312,6 @@ pub fn read_owner(dir: &Path) -> Option<Owner> {
     let path = dir.join(LOCK_NAME);
     let mut f = File::open(path).ok()?;
     read_owner_from(&mut f)
-}
-
-#[cfg(windows)]
-mod os {
-    use std::ffi::c_void;
-    use std::fs::File;
-    use std::io;
-    use std::os::windows::io::AsRawHandle;
-
-    /// `OVERLAPPED` 的 C 布局（前 5 个字段，够 `LockFileEx` 用）。
-    #[repr(C)]
-    struct Overlapped {
-        internal: usize,
-        internal_high: usize,
-        offset: u32,
-        offset_high: u32,
-        h_event: *mut c_void,
-    }
-
-    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
-    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
-    /// 目标区间已被别人锁住（`ERROR_LOCK_VIOLATION`）。
-    const ERROR_LOCK_VIOLATION: i32 = 33;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn LockFileEx(
-            file: *mut c_void,
-            flags: u32,
-            reserved: u32,
-            bytes_low: u32,
-            bytes_high: u32,
-            overlapped: *mut Overlapped,
-        ) -> i32;
-        fn UnlockFile(
-            file: *mut c_void,
-            offset_low: u32,
-            offset_high: u32,
-            bytes_low: u32,
-            bytes_high: u32,
-        ) -> i32;
-        fn GetFileInformationByHandle(
-            file: *mut c_void,
-            info: *mut ByHandleFileInformation,
-        ) -> i32;
-    }
-
-    /// `BY_HANDLE_FILE_INFORMATION`（winbase.h）。字段顺序/宽度必须一致 ——
-    /// 结构体对不上时 `nNumberOfLinks` 会读到偏移错位的内存。
-    #[repr(C)]
-    struct ByHandleFileInformation {
-        dw_file_attributes: u32,
-        ft_creation_time: [u32; 2],
-        ft_last_access_time: [u32; 2],
-        ft_last_write_time: [u32; 2],
-        dw_volume_serial_number: u32,
-        n_file_size_high: u32,
-        n_file_size_low: u32,
-        n_number_of_links: u32,
-        n_file_index_high: u32,
-        n_file_index_low: u32,
-    }
-
-    /// 打开句柄的链接数（硬链接会让它 >1）。
-    ///
-    /// 为什么要走句柄而不是 `symlink_metadata`：硬链接在路径层面**就是**普通文件，
-    /// 只有句柄信息里的 `nNumberOfLinks` 能看出「这份内容还有别的名字」。
-    pub fn link_count(f: &File) -> io::Result<u32> {
-        let mut info = ByHandleFileInformation {
-            dw_file_attributes: 0,
-            ft_creation_time: [0; 2],
-            ft_last_access_time: [0; 2],
-            ft_last_write_time: [0; 2],
-            dw_volume_serial_number: 0,
-            n_file_size_high: 0,
-            n_file_size_low: 0,
-            n_number_of_links: 0,
-            n_file_index_high: 0,
-            n_file_index_low: 0,
-        };
-        let ok = unsafe {
-            GetFileInformationByHandle(f.as_raw_handle() as *mut c_void, &mut info)
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(info.n_number_of_links)
-    }
-
-    /// 独占锁住 [`LOCK_OFFSET`] 处的 1 个字节（非阻塞）。返回 `Ok(false)` 表示被别人占着。
-    ///
-    /// 只锁 1 字节、且锁在 EOF 之外是刻意的：文件内容（pid/addr）留给第二个实例，
-    /// 否则它只能报「数据目录被占用」而说不出是谁占的。
-    pub fn try_lock_range0(f: &File) -> io::Result<bool> {
-        let mut ov = Overlapped {
-            internal: 0,
-            internal_high: 0,
-            offset: super::LOCK_OFFSET as u32,
-            offset_high: 0,
-            h_event: std::ptr::null_mut(),
-        };
-        let ok = unsafe {
-            LockFileEx(
-                f.as_raw_handle() as *mut c_void,
-                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-                0,
-                1,
-                0,
-                &mut ov,
-            )
-        };
-        if ok != 0 {
-            return Ok(true);
-        }
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(ERROR_LOCK_VIOLATION) {
-            Ok(false)
-        } else {
-            Err(err)
-        }
-    }
-
-    pub fn unlock_range0(f: &File) -> io::Result<()> {
-        let ok = unsafe {
-            UnlockFile(
-                f.as_raw_handle() as *mut c_void,
-                super::LOCK_OFFSET as u32,
-                0,
-                1,
-                0,
-            )
-        };
-        if ok != 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
 }
 
 #[cfg(unix)]
@@ -700,9 +552,8 @@ mod tests {
 
     /// `.lock` 被预置成指向受害者文件的硬链接时，必须**明确失败**且不写一个字节。
     ///
-    /// 复现同 sec 报告（`mklink /H a\.lock victim.txt`）：`create(true)` 会跟随硬链接，
-    /// 后续 `set_len(0)` 就把受害者清空了。修法是**句柄级** nlink 校验 ——
-    /// 硬链接在路径层面就是普通文件，只有 `GetFileInformationByHandle` / `fstat`
+    /// `create(true)` 会跟随硬链接，后续 `set_len(0)` 就会清空受害者。
+    /// 修法是**句柄级** nlink 校验：硬链接在路径层面就是普通文件，只有 `fstat`
     /// 能看出「这份内容还有第二个名字」。
     #[test]
     fn hardlinked_lock_file_is_rejected_without_touching_the_victim() {
@@ -747,15 +598,9 @@ mod tests {
         std::fs::write(&target, b"target-bytes").expect("写目标文件");
         let lock = dir.join(LOCK_NAME);
 
-        #[cfg(windows)]
-        let made = std::os::windows::fs::symlink_file(&target, &lock);
-        #[cfg(unix)]
         let made = std::os::unix::fs::symlink(&target, &lock);
-        #[cfg(not(any(windows, unix)))]
-        let made: std::io::Result<()> = Err(std::io::Error::other("unsupported platform"));
 
         if let Err(e) = made {
-            // Windows 默认要开发者模式/管理员才能建符号链接 ⇒ SKIP 并说明。
             eprintln!("SKIP symlinked_lock_file_is_rejected：建不了符号链接（{e}）");
             let _ = std::fs::remove_dir_all(&dir);
             return;

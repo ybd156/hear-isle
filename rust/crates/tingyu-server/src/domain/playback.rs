@@ -423,7 +423,8 @@ impl Playback {
             let _ = child.wait().await;
             running.fetch_sub(1, Ordering::Relaxed);
         });
-        let stream = ReaderStream::new(stdout);
+        // 64 KiB 读块与本地文件流对齐，减少转码管道的系统调用与唤醒次数。
+        let stream = ReaderStream::with_capacity(stdout, 64 * 1024);
         Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, mime)

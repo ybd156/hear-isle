@@ -815,11 +815,16 @@ pub async fn track_delete(
     let mut files = 0usize;
     let mut ok_ids: Vec<String> = Vec::new();
     let mut failed = 0usize;
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for id in &ids {
         let Some(t) = st.db.track(id) else {
             failed += 1;
             continue;
         };
+        if !seen.insert(id.clone()) {
+            failed += 1;
+            continue;
+        }
         let path = t.path.trim().to_string();
         if !path.is_empty() && crate::util::within_any(&roots, &path) {
             let p = std::path::Path::new(&path);
@@ -832,14 +837,10 @@ pub async fn track_delete(
                 files += 1;
             }
         }
-        if st.db.remove_track(id) {
-            deleted += 1;
-            ok_ids.push(id.clone());
-        } else {
-            failed += 1;
-        }
+        ok_ids.push(id.clone());
     }
-    if deleted > 0 {
+    if !ok_ids.is_empty() {
+        deleted = st.db.remove_tracks_deferred(&ok_ids);
         st.db.reindex_and_save();
     }
     let task_id = super::task::add("deleteTrack", "删除曲目", ids.len(), ok_ids.len(), failed);

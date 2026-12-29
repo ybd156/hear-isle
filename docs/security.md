@@ -2,6 +2,7 @@
 
 > 本文件合并自原 `security.md`（红队审计正本）与 `security.md`（鉴权对照表）。
 > 前者按攻击面组织、后者按端点组织，冲突时以代码与实测为准。
+> 文中早期实测的 Windows 路径、`%TEMP%`、`tingyu.exe` 与 PowerShell 片段属于历史快照；现行 Linux 复现入口是 `python3 tools/verify/sec_probe.py`。
 
 ---
 
@@ -420,10 +421,10 @@ sec 第二轮发现：`<data>/.lock` 若被预置成指向别的文件的**硬�
 
 环境（t62 实测用的就是这套）：
 
-```powershell
-$env:SY_DATA='.tmp-t62\data'; $env:SY_ADDR='127.0.0.1:52991'
-$env:SY_ADMIN_USER='alice'; $env:SY_ADMIN_PASS='alice12345'; $env:SY_FNOS_COMPAT='1'
-D:\AItool\rust\target-t62\debug\tingyu.exe      # cargo build -p tingyu-server --offline
+```bash
+SY_DATA=.tmp-t62/data SY_ADDR=127.0.0.1:52991 \
+SY_ADMIN_USER=alice SY_ADMIN_PASS=alice12345 SY_FNOS_COMPAT=1 \
+rust/target/debug/tingyu      # cargo build -p tingyu-server --locked
 ```
 
 两个账号：`alice`（初始化管理员）、`bob`（`POST /api/users {"name":"bob","pw":"bob12345"}`，alice Bearer 调用）。

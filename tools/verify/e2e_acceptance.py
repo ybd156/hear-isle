@@ -11,14 +11,14 @@
 
 维护归属（2026-12-14 起）
 ------------------------
-* 本文件与 `run-e2e.ps1` **只由 verify 改**；其他成员要加断言请把 diff 片段交给 verify 合并，
+* 本文件与 `run-e2e.py` **只由 verify 改**；其他成员要加断言请把 diff 片段交给 verify 合并，
   避免并发编辑撞出「调用点已写、def 还没落盘」的中间态（`NameError: _stream_probe` 真实发生过）。
 * verify 自己改的顺序固定为：先落 `def`/常量 → 再改调用点 → 最后删旧代码，保证任意中间态都能跑。
 * 长任务期间在文件头留一行 `# WIP by verify: <一句话>`，收尾时删掉。
 
 用法
 ----
-  # 1) 只造音频 fixture（供 run-e2e.ps1 在启动服务前调用）
+  # 1) 只造音频 fixture（供 run-e2e.py 在启动服务前调用）
   python e2e_acceptance.py prepare --music-dir <临时 music 根>
 
   # 2) 跑断言矩阵
@@ -672,7 +672,7 @@ def check_dist_gate(ctx):
     if ctx.get("skip_purity"):
         ctx["purity_info"] = {"status": "SKIP", "reason": "-skip-purity"}
         rep.purity = ctx["purity_info"]
-        rep.add("purity", "PURITY|hits==0", SKIP, "-", "按 -SkipPurity 跳过（ps1 会单独打印 PURITY| 行）")
+        rep.add("purity", "PURITY|hits==0", SKIP, "-", "按 --skip-purity 跳过（run-e2e.py 会单独打印 PURITY| 行）")
         return
     if not (src_dir and os.path.isdir(src_dir) and os.path.isfile(purity)):
         ctx["purity_info"] = {"status": "SKIP", "reason": "缺 src 目录或脚本"}
@@ -753,7 +753,7 @@ def check_web_meta(ctx):
 def check_single_instance(ctx):
     """同一 `-data` 目录的第二个实例必须 exit 2 且留痕。
 
-    锁是 OS 级独占锁（Windows `LockFileEx` / Unix `flock`，见
+    锁是 OS 级独占锁（Linux `flock`，见
     `rust/crates/tingyu-server/src/instlock.rs`），拿不到就在 `[boot]` 阶段走 `fatal()`：
     打 `ERROR [exit] 数据目录已被另一个听屿实例占用：…` 并以 **2** 退出。
     所以这条断言只看两件事：`returncode == 2`、输出里有那行 `[exit]`。
@@ -2834,7 +2834,7 @@ def check_err_semantics(ctx):
 # ── t75：「日志游标」工具（把某组用例造成的日志段切出来）───────────────────
 # 断言「上游故障不得产生 ERROR 日志」时只能看**这一段**：本轮别的用例会故意制造
 # 上游故障（`check_err_semantics` 的 httpbin 组 404/416/429、proxy 404…），那些
-# 行不属于慢源这组。服务端日志是 run-e2e.ps1 重定向出来的 append-only 文件，
+# 行不属于慢源这组。服务端日志是 run-e2e.py 重定向出来的 append-only 文件，
 # 所以用 `getsize` 当游标（等价于 `/api/logs?lines=` 的窗口，但不需要改服务端）。
 # 级别是**整词**：`ERROR` 前后必须是空白/行首行尾，否则 `NO_ERRORS_HERE`、
 # `ERROR_CODE`、URL 里的 `?q=ERROR` 都会被误计（自测 C 专门钉这一条）。
@@ -2907,7 +2907,7 @@ def check_ssrf(ctx):
     * **全部打本机**，不走 `net_assert` —— 这几条与外网无关，外网抖动不该影响判决；
     * 判据是「4xx + 没有拿到内网内容」，不是「必须 400」：白名单分支与 IP 黑名单分支
       都算拦住，detail 里把 message 打出来，读者一眼能看出命中的是哪一道；
-    * 默认运行时 `run-e2e.ps1` 把 `127.0.0.1` **写进了白名单**
+    * 默认运行时 `run-e2e.py` 把 `127.0.0.1` **写进了白名单**
       （`SY_ONLINE_DIRECT_HOSTS=httpbin.org,127.0.0.1`），所以回环用例能走到 IP 判据，
       这本身就是第 6 条「白名单放行仍拒」的证据 —— 不需要再单起一个实例。
     """
@@ -2963,7 +2963,7 @@ def check_ssrf(ctx):
             "http://169.254.169.254/latest/meta-data/",
             ("error sending request", "ami-id", "meta-data"),
         ),
-        ("ssrf scheme file:// → 4xx", "file:///C:/Windows/win.ini", ()),
+        ("ssrf scheme file:// → 4xx", "file:///etc/passwd", ()),
         ("ssrf scheme gopher:// → 4xx", "gopher://127.0.0.1:6379/_INFO", ()),
     ]
     first = None
@@ -3019,7 +3019,7 @@ def check_ssrf(ctx):
             "ssrf 本机 302→%s 被前置拦截（未跟随）" % label,
             SKIP,
             "-",
-            "本机 stub 未启动（见 run-e2e.ps1 的慢源 stub 段）",
+            "本机 stub 未启动（见 run-e2e.py 的慢源 stub 段）",
         )
 
     # 7b) 真正能测「不跟随」的只有公网跳板：httpbin 302 → 另一个**公网**地址。
@@ -3372,7 +3372,7 @@ def check_preview_slow(ctx):
     auth = {"Authorization": "Bearer " + ctx["token"]} if ctx.get("token") else {}
     tag = "errcode"
     # 6) 慢速/半开上游 → 504（t66）：不再依赖外网，改用本机 SlowUpstream
-    #    （`127.0.0.1` 由 run-e2e.ps1 追加进 SY_ONLINE_DIRECT_HOSTS）。
+    #    （`127.0.0.1` 由 run-e2e.py 追加进 SY_ONLINE_DIRECT_HOSTS）。
     #    这几条是本地可控断言：单次判定、不重试（1KB/2s 的 drip 重试只会白等 30s）。
     slow_base = ctx.get("slow_base") or ""
     names = (
@@ -3383,7 +3383,7 @@ def check_preview_slow(ctx):
     )
     if not slow_base:
         for nm in names:
-            rep.add(tag, nm, SKIP, "-", "本机慢源 stub 未启动（检查 run-e2e.ps1 是否把 127.0.0.1 写进 SY_ONLINE_DIRECT_HOSTS）")
+            rep.add(tag, nm, SKIP, "-", "本机慢源 stub 未启动（检查 run-e2e.py 是否把 127.0.0.1 写进 SY_ONLINE_DIRECT_HOSTS）")
         return
 
     READ_BUDGET = 30.0   # t54：read_timeout(30s) + 外层 timeout(30s)
@@ -3702,7 +3702,7 @@ def mode_run(args):
     http = Http(args.base_url, timeout=args.timeout)
     rep = Report()
 
-    # 服务就绪（ps1 也会等，这里兜底）
+    # 服务就绪（run-e2e.py 也会等，这里兜底）
     deadline = time.time() + args.boot_timeout
     ready = False
     last = ""
@@ -3826,7 +3826,7 @@ def emit(rep, args):
             "total": len(rep.rows),
             "retried": rep.retried,
             "flaky_fail": len(rep.flaky_failed()),
-            # t81：ps1 的 `PURITY|files=…|hits=…` 汇总行直接读这里，避免两个进程各扫一遍
+            # t81：run-e2e.py 的 `PURITY|files=…|hits=…` 汇总行直接读这里，避免两个进程各扫一遍
             "purity": getattr(rep, "purity", None),
             "retry_policy": {
                 "max": RETRY_MAX,
@@ -3913,7 +3913,7 @@ def main(argv=None):
     p2.add_argument(
         "--data-dir",
         default="",
-        help="被测实例的 -data 目录（单实例锁断言要拿它起第二个实例；run-e2e.ps1 会传）",
+        help="被测实例的 -data 目录（单实例锁断言要拿它起第二个实例；run-e2e.py 会传）",
     )
     p2.add_argument("--timeout", type=float, default=25.0)
     p2.add_argument("--boot-timeout", type=float, default=45.0)
@@ -3936,7 +3936,7 @@ def main(argv=None):
     p2.add_argument(
         "--skip-purity",
         action="store_true",
-        help="跳过前端源码纯净度扫描（ps1 的 -SkipPurity；该行记 SKIP，不影响其余断言）",
+        help="跳过前端源码纯净度扫描（run-e2e.py 的 --skip-purity；该行记 SKIP，不影响其余断言）",
     )
 
     sub.add_parser("selftest-log", help="自测：ERROR 窗口断言能不能变红（本地，不起服务）")

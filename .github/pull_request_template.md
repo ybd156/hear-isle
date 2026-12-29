@@ -14,10 +14,9 @@
 
 <!-- 写清跑了什么、结果如何；涉及界面请附截图或页面路径 -->
 
-- [ ] `cargo test -p tingyu-server --offline --features lx-rquickjs`
-- [ ] `cargo test -p tingyu-web --offline`（如改了前端）
+- [ ] `cargo test --workspace --locked`
 - [ ] `trunk build --release`（如改了 `tingyu-web`）
-- [ ] `pwsh -File tools\verify\run-e2e.ps1`
+- [ ] `python3 tools/verify/run-e2e.py`
 
 ## 检查清单
 

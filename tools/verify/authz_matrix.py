@@ -30,7 +30,7 @@ Go 侧 `tingyu/compat.go:212-227` 反思过同一个坑：管理端点如果只�
 
     python tools/verify/authz_matrix.py --base http://127.0.0.1:PORT
 
-只判两张现成会话（供 `run-e2e.ps1 -Authz` 之外的场景复用）：:
+只判两张现成会话（供 `run-e2e.py --authz` 之外的场景复用）：:
 
     python tools/verify/authz_matrix.py --base URL --admin-token T --user-token U
 

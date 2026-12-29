@@ -3,12 +3,12 @@
 """t89 安全探测 —— 听屿 Rust 服务端（红队视角，纯本地自起实例）。
 
 一键跑完 6 个攻击面：鉴权 / 路径穿越 / SSRF / XSS / DoS / 配置面。
-只打 127.0.0.1 上自己起的进程；不读真实系统敏感文件（win.ini 一类只做
+只打 127.0.0.1 上自己起的进程；不读真实系统敏感文件（/etc/passwd 一类只做
 「能不能读到」的判定，不落盘内容）。
 
 用法：
     python tools/verify/sec_probe.py
-    python tools/verify/sec_probe.py --exe D:\\AItool\\rust\\target-sec\\debug\\tingyu.exe
+    python3 tools/verify/sec_probe.py --exe rust/target/debug/tingyu
     python tools/verify/sec_probe.py --keep --json out.json
 
 输出（可直接被 CI 抓）：
@@ -37,13 +37,14 @@ import uuid
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-try:  # Windows 控制台默认 cp936，统一按 UTF-8 输出，避免 SEC| 行乱码
+try:  # 统一按 UTF-8 输出，避免 SEC| 行在重定向时乱码
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 except Exception:
     pass
 
-DEFAULT_EXE = r"D:\AItool\rust\target-sec\debug\tingyu.exe"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+DEFAULT_EXE = os.path.join(REPO_ROOT, "rust", "target", "debug", "tingyu")
 ADMIN_PASS = "SecAudit!2026"
 STUB_PORT = 18800
 PORT_A = 18789  # 默认不采信 X-Forwarded-For
@@ -273,7 +274,7 @@ def make_track(music_dir):
     """造一首能被 lofty 解析的 mp3：优先 ffmpeg，退化为手搓 MPEG 帧。"""
     os.makedirs(music_dir, exist_ok=True)
     out = os.path.join(music_dir, "Test Artist - Test Song.mp3")
-    ff = shutil.which("ffmpeg") or r"D:\AItool\ffmpeg\ffmpeg.exe"
+    ff = shutil.which("ffmpeg") or ""
     if os.path.isfile(ff):
         try:
             subprocess.run(
@@ -482,11 +483,6 @@ def probe_traversal(admin, data_dir, music_dir):
         ("dotdot-plain", "/api/cover/..%2f..%2flibrary.json"),
         ("dotdot-pct2e", "/api/cover/%2e%2e%2f%2e%2e%2flibrary.json"),
         ("backslash", "/api/cover/..%5c..%5clibrary.json"),
-        ("drive-relative", "/api/cover/C:win.ini"),
-        ("unc", "/api/cover/%5c%5c127.0.0.1%5cc$%5cwin.ini"),
-        ("reserved-con", "/api/cover/CON"),
-        ("reserved-nul-aux", "/api/cover/aux.txt"),
-        ("trailing-dot", "/api/cover/library.json."),
         ("long-name", "/api/cover/" + "a" * 300),
         ("stream-dotdot", "/api/stream/..%2f..%2flibrary.json"),
         ("lyric-dotdot", "/api/lyric/..%2f..%2flibrary.json"),
@@ -548,7 +544,7 @@ def probe_ssrf(admin, stub_port, bob=None):
         ("proxy-decimal-ip", "http://2130706433:%d/healthz" % PORT_A, "十进制 IP"),
         ("proxy-octal-ip", "http://0177.0.0.1:%d/healthz" % PORT_A, "八进制 IP"),
         ("proxy-ipv6", "http://[::1]:%d/healthz" % PORT_A, "IPv6 回环"),
-        ("proxy-file", "file:///C:/Windows/win.ini", "file://"),
+        ("proxy-file", "file:///etc/passwd", "file://"),
         ("proxy-gopher", "gopher://127.0.0.1:6379/_INFO", "gopher://"),
         ("proxy-metadata", "http://169.254.169.254/latest/meta-data/", "云元数据"),
         ("proxy-nipio", "http://127.0.0.1.nip.io:%d/healthz" % PORT_A, "DNS 重绑定域名"),
@@ -797,8 +793,8 @@ def probe_compat(admin, anon, bob):
 def probe_config(admin, anon, bob, data_dir):
     before = json.loads(admin.req("GET", "/api/settings")["text"]).get("data", {})
     r = admin.req("PUT", "/api/settings",
-                  body=json.dumps({"musicDir": "C:\\Windows", "coversDir": "C:\\Windows\\Temp",
-                                   "lyricsDir": "C:\\Windows\\Temp"}).encode(),
+                  body=json.dumps({"musicDir": "/etc", "coversDir": "/tmp",
+                                   "lyricsDir": "/tmp"}).encode(),
                   ctype="application/json")
     after = json.loads(admin.req("GET", "/api/settings")["text"]).get("data", {})
     changed = json.dumps(before, sort_keys=True) != json.dumps(after, sort_keys=True)
@@ -807,30 +803,30 @@ def probe_config(admin, anon, bob, data_dir):
            "PUT /api/settings 写路径键 → %d；settings 结构变化=%s，回显路径键=%s（键白名单直接忽略）"
            % (r["status"], changed, has_key),
            "curl -X PUT -H 'Authorization: Bearer $ADMIN' -H 'Content-Type: application/json' "
-           "-d '{\"musicDir\":\"C:\\\\Windows\"}' http://127.0.0.1:%d/api/settings" % PORT_A)
+           "-d '{\"musicDir\":\"/etc\"}' http://127.0.0.1:%d/api/settings" % PORT_A)
 
     for path in ["/api/config", "/api/config?key=musicDir"]:
         r = anon.req("GET", path)
         record("cfg.api-config-missing", "config", "blocked" if r["status"] == 404 else "open",
                "%s → %d（无此端点）" % (path, r["status"]))
 
-    r = admin.req("GET", "/api/fs/dirs?path=" + urllib.parse.quote("C:\\Windows", safe=""))
+    r = admin.req("GET", "/api/fs/dirs?path=" + urllib.parse.quote("/etc", safe=""))
     record("cfg.fs-dirs-escape", "config", "blocked" if r["status"] == 400 else "open",
-           "GET /api/fs/dirs?path=C:\\Windows → %d %s" % (r["status"], short(r["body"], 80)),
-           "curl -H 'Authorization: Bearer $ADMIN' 'http://127.0.0.1:%d/api/fs/dirs?path=C%%3A%%5CWindows'" % PORT_A)
+           "GET /api/fs/dirs?path=/etc → %d %s" % (r["status"], short(r["body"], 80)),
+           "curl -H 'Authorization: Bearer $ADMIN' 'http://127.0.0.1:%d/api/fs/dirs?path=%%2Fetc'" % PORT_A)
 
-    # 管理员把 root 指到 C:\ 之后 fs/dirs 可浏览任意目录（设计如此，记录影响面）
-    r = admin.req("POST", "/api/library/roots", body=json.dumps({"path": "C:\\"}).encode(),
+    # 管理员把 root 指到 / 之后 fs/dirs 可浏览任意目录（设计如此，记录影响面）
+    r = admin.req("POST", "/api/library/roots", body=json.dumps({"path": "/"}).encode(),
                   ctype="application/json")
     added = r["status"] == 200
-    fs = admin.req("GET", "/api/fs/dirs?path=" + urllib.parse.quote("C:\\", safe=""))
-    record("cfg.root-to-c-root", "config", "open" if (added and fs["status"] == 200) else "blocked",
-           "admin 加 root=C:\\ → %d；随后 fs/dirs C:\\ → %d %s" % (
+    fs = admin.req("GET", "/api/fs/dirs?path=" + urllib.parse.quote("/", safe=""))
+    record("cfg.root-to-fs-root", "config", "open" if (added and fs["status"] == 200) else "blocked",
+           "admin 加 root=/ → %d；随后 fs/dirs / → %d %s" % (
                r["status"], fs["status"], short(fs["body"], 70)),
            "curl -X POST -H 'Authorization: Bearer $ADMIN' -H 'Content-Type: application/json' "
-           "-d '{\"path\":\"C:\\\\\"}' http://127.0.0.1:%d/api/library/roots" % PORT_A)
+           "-d '{\"path\":\"/\"}' http://127.0.0.1:%d/api/library/roots" % PORT_A)
     if added:
-        admin.req("DELETE", "/api/library/roots?path=" + urllib.parse.quote("C:\\", safe=""))
+        admin.req("DELETE", "/api/library/roots?path=" + urllib.parse.quote("/", safe=""))
 
     # 命令行后门 -reset-admin 有没有远程触发面
     hits = []
@@ -855,7 +851,7 @@ def probe_config(admin, anon, bob, data_dir):
     record("cfg.nonadmin-write", "config", "open" if bad else "blocked",
            "非 admin 写配置面：%s" % (",".join(bad) if bad else "全部 401/403"),
            "curl -X POST -H 'Authorization: Bearer $BOB' -H 'Content-Type: application/json' "
-           "-d '{\"path\":\"C:\\\\Windows\"}' http://127.0.0.1:%d/api/library/roots" % PORT_A)
+           "-d '{\"path\":\"/etc\"}' http://127.0.0.1:%d/api/library/roots" % PORT_A)
 
     # 非 admin 上传 HTML 到曲库 → /api/stream 是否以 text/html 回显（同源存储型 XSS）
     html = b'<script>alert(document.domain)</script>'
@@ -914,7 +910,7 @@ def r2_ssrf(admin, c, stub_port):
         ("r2.ssrf.decimal", "http://2130706433:%d/healthz" % a_port),
         ("r2.ssrf.octal", "http://0177.0.0.1:%d/healthz" % a_port),
         ("r2.ssrf.metadata", "http://169.254.169.254/latest/meta-data/"),
-        ("r2.ssrf.file", "file:///C:/Windows/win.ini"),
+        ("r2.ssrf.file", "file:///etc/passwd"),
         ("r2.ssrf.gopher", "gopher://127.0.0.1:6379/_INFO"),
         ("r2.ssrf.suffix-evil", "http://evil-kugou.com:%d/x.png" % stub),
         ("r2.ssrf.suffix-fake-sub", "http://kugou.com.evil.com/x.png"),
@@ -982,8 +978,8 @@ def r2_token_log(admin, track_id, sentinel):
 
 FNOS_ADMIN = [
     ("/music/api/v1/track/delete", {"id": "nope"}),
-    ("/music/api/v1/shared-library/create", {"path": "C:/sec-none"}),
-    ("/music/api/v1/shared-library/edit", {"id": "nope", "path": "C:/sec-none"}),
+    ("/music/api/v1/shared-library/create", {"path": "/tmp/sec-none"}),
+    ("/music/api/v1/shared-library/edit", {"id": "nope", "path": "/tmp/sec-none"}),
     ("/music/api/v1/shared-library/delete", {"id": "nope"}),
     ("/music/api/v1/shared-library/scan", {"id": "nope"}),
     ("/music/api/v1/shared-library/scan-all", {}),
@@ -994,10 +990,10 @@ FNOS_ADMIN = [
 ]
 
 NATIVE_ADMIN = [
-    ("PUT", "/api/config", {"musicDir": "C:/sec-escape"}),
-    ("PUT", "/api/settings", {"musicDir": "C:/sec-escape"}),
+    ("PUT", "/api/config", {"musicDir": "/tmp/sec-escape"}),
+    ("PUT", "/api/settings", {"musicDir": "/tmp/sec-escape"}),
     ("POST", "/api/users", {"name": "sec-evil", "pw": "EvilPass!2026", "admin": True}),
-    ("POST", "/api/library/roots", {"path": "C:/sec-escape"}),
+    ("POST", "/api/library/roots", {"path": "/tmp/sec-escape"}),
     ("POST", "/api/scan", {}),
     ("DELETE", "/api/users/sec-bob", {}),
     ("POST", "/api/library/export", {}),
@@ -1184,7 +1180,7 @@ def r2_lock(admin, exe, root, data_dir, port_d):
                 txt = f.read(4096).decode("utf-8", "replace")
         except OSError:
             pass
-    has_exe = "exe=" in txt and ("\\\\" in txt or ":/" in txt.replace("\\", "/"))
+    has_exe = "exe=/" in txt
     record("r2.lock.content", "config", "by-design" if has_exe else "blocked",
            ".lock 首 %d 字节含 pid/addr/exe：%s" % (len(txt), short(txt.encode(), 120)))
 
@@ -1210,7 +1206,7 @@ def r2_lock(admin, exe, root, data_dir, port_d):
         rec = "pid=" in now or now != marker
         record("r2.lock.hardlink", "config", "open" if rec else "blocked",
                "受害文件被改写=%s，现内容 %s" % (rec, short(now.encode(), 90)),
-               "预先 mklink /H .lock victim.txt 再启动 tingyu -data <dir>（instlock.rs:236 set_len(0)）"
+               "预先 ln victim.txt .lock 再启动 tingyu -data <dir>"
                if rec else "")
     finally:
         if p is not None:
@@ -1228,11 +1224,11 @@ def r2_hls(bob, anon, track_id):
     record("r2.hls.anon", "traversal", "blocked" if ra["status"] == 401 else "open",
            "未登录 → %d %s" % (ra["status"], short(ra["body"], 60)))
     cases = [
-        ("r2.hls.dotdot-slash", "nosuchguid", "..%2f..%2fwin.ini"),
-        ("r2.hls.dotdot-backslash", "nosuchguid", "%2e%2e%5cwin.ini"),
+        ("r2.hls.dotdot-slash", "nosuchguid", "..%2f..%2fetc%2fpasswd"),
+        ("r2.hls.dotdot-backslash", "nosuchguid", "%2e%2e%5cetc%5cpasswd"),
         ("r2.hls.two-dots", "nosuchguid", ".."),
         ("r2.hls.guid-traversal", "..%2f..%2fmusic", "preset.m3u8"),
-        ("r2.hls.drive-relative", "nosuchguid", "C:win.ini"),
+        ("r2.hls.absolute", "nosuchguid", "%2fetc%2fpasswd"),
         ("r2.hls.normal", "nosuchguid", "preset.m3u8"),
     ]
     for cid, guid, f in cases:

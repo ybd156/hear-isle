@@ -1,6 +1,7 @@
 # FNOS 兼容层
 
 > 本文件合并自原 `fnos.md`（客户端行为规格）与 `fnos.md`（端点验收记录）。
+> 文中的 Windows 路径、`tingyu.exe` 与历史实测输出属于 2026-12 的验收快照；现行复现命令已改为 Linux。
 
 ---
 
@@ -616,27 +617,24 @@ crates/tingyu-server
 
 ## 6. 复现命令
 
-```powershell
+```bash
 # 1) 构建
-$env:CARGO_HOME='D:\AItool\rust\cargo'; $env:RUSTUP_HOME='D:\AItool\rust\rustup'
-$env:PATH="D:\AItool\rust\cargo\bin;$env:PATH"
-cd D:\Documents\飞牛音乐\rust
-cargo build -p tingyu-server --offline
-cargo test  -p tingyu-server --offline
+cd rust
+cargo build -p tingyu-server --locked
+cargo test -p tingyu-server --locked
 
 # 2) 起一个干净实例（新数据目录，注入曲库根）
-$root = Join-Path $env:TEMP 'fnos-smoke'
-& D:\AItool\rust\target\debug\tingyu.exe -data "$root\data5" -addr 127.0.0.1:52995 -music "$root\music4"
+root="$(mktemp -d)"
+./target/debug/tingyu -data "$root/data" -addr 127.0.0.1:52995 -music "$root/music" &
 
 # 3) 登录拿 FNOS token（密码是 SHA-256 十六进制，不是明文）
-$hex = (([System.Security.Cryptography.SHA256]::Create()).ComputeHash(
-        [Text.Encoding]::UTF8.GetBytes('admin')) | % { $_.ToString('x2') }) -join ''
-curl.exe -s -X POST http://127.0.0.1:52995/music/api/v1/user/password-login `
-  -H 'Content-Type: application/json' `
-  -d "{`"username`":`"admin`",`"password`":`"$hex`",`"deviceId`":`"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`"}"
+hex="$(printf %s admin | sha256sum | awk '{print $1}')"
+curl -s -X POST http://127.0.0.1:52995/music/api/v1/user/password-login \
+  -H 'Content-Type: application/json' \
+  -d "{\"username\":\"admin\",\"password\":\"$hex\",\"deviceId\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
 
 # 4) 带 Cookie 打任意端点
-curl.exe -s -H 'Cookie: music-token=<userToken>' "http://127.0.0.1:52995/music/api/v1/track/list?page=1&size=50"
+curl -s -H 'Cookie: music-token=<userToken>' "http://127.0.0.1:52995/music/api/v1/track/list?page=1&size=50"
 ```
 
 ## 7. 播放链路 / 库管理 / 任务端点（t28 补齐，27 个）
@@ -713,15 +711,15 @@ curl.exe -s -H 'Cookie: music-token=<userToken>' "http://127.0.0.1:52995/music/a
 
 ### 7.3 验证
 
-```powershell
+```bash
 # 编译 / 单测（t28 基线：check 0 error，test 119 passed）
-cd D:\Documents\飞牛音乐\rust
-cargo check -p tingyu-server --all-targets --offline
-cargo test  -p tingyu-server --offline
+cd rust
+cargo check -p tingyu-server --all-targets --locked
+cargo test -p tingyu-server --locked
 
 # 端到端（含本节 27 个端点的信封/字段/401 断言）
-cd D:\Documents\飞牛音乐
-pwsh -File tools\verify\run-e2e.ps1
+cd ..
+python3 tools/verify/run-e2e.py
 ```
 
 t28 实测：`TOTAL=97 PASS=93 FAIL=0 SKIP=4`，其中 SKIP 为「网易云该曲无封面」「合成 WAV 无内嵌封面」；

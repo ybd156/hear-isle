@@ -2,7 +2,7 @@
 name = "tingyu-web"
 version.workspace = true
 edition.workspace = true
-rust-version = "1.88"
+rust-version = "1.89"
 license.workspace = true
 description = "听屿 Web 前端（Leptos 0.7 CSR / WASM）"
 

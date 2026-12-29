@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// t67 · 收藏链路真鼠标回归（CDP）。默认由 run-e2e.ps1 -UiProbe 调用，也可单独跑。
+// t67 · 收藏链路真鼠标回归（CDP）。默认由 run-e2e.py --ui-probe 调用，也可单独跑。
 //
 // 背景（docs/ui.md §9.1 第 2 条）：t65 证明「收藏偶发不触发」是诊断探针
 // 自己把 wasm 打 trap（`assertion failed: old_size > 0` @ `__wbindgen_realloc`），
@@ -11,16 +11,16 @@
 //     ③ 全程 console / exception 里 0 条 `old_size > 0` / panic / `RuntimeError: unreachable`
 //
 // 前置条件
-//   * Chrome（默认 `C:\Program Files\Google\Chrome\Application\chrome.exe`，可用 --chrome 覆盖）
-//   * 被测服务已在跑，且 `/` 提供最新 `dist`（run-e2e.ps1 会自己起临时实例并传 --url）
+//   * Chrome/Chromium（自动从 PATH 查找，也可用 --chrome 或 CHROME 环境变量覆盖）
+//   * 被测服务已在跑，且 `/` 提供最新 `dist`（run-e2e.py 会自己起临时实例并传 --url）
 //   * 服务上至少有一条曲目（`-UiProbe` 会先用 e2e 的 fixture 扫描）
 //   * Node ≥ 20（用到全局 fetch / WebSocket；本机 v24）
 //
 // 收尾（§9.2 硬规矩）
-//   * 一次性 profile：`%TEMP%\uiprobe-<随机>`，结束时递归删
+//   * 一次性 profile：系统临时目录下的 `uiprobe-<随机>`，结束时递归删
 //   * `--remote-debugging-port=0`，从 `DevToolsActivePort` 读真实端口，不写死
-//   * try/finally：`Browser.close()` → 不行就 `taskkill /PID <pid> /T /F`
-//   * 只杀自己起的 chrome（认 --user-data-dir），不按进程名一把梭
+//   * try/finally：`Browser.close()` → 不行就向自己的进程组发 SIGKILL
+//   * 只杀自己起的 chrome 进程组，不按进程名一把梭
 //
 // 用法
 //   node tools/verify/ui_favorite_probe.mjs --url http://127.0.0.1:PORT [--clicks 10]
@@ -42,7 +42,7 @@ function parseArgs(argv) {
     clicks: 10,
     user: "admin",
     pass: "admin",
-    chrome: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    chrome: "",
     headed: false,
     keepProfile: false,
     jsonOut: "",
@@ -176,12 +176,42 @@ async function waitFor(cdp, expression, deadline, label) {
   throw new Error("等待超时: " + label);
 }
 
+function findChrome() {
+  const candidates = [
+    process.env.CHROME,
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/snap/bin/chromium",
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (c.includes("/") && existsSync(c)) return c;
+    if (!c.includes("/")) {
+      for (const dir of (process.env.PATH || "").split(":")) {
+        const p = join(dir, c);
+        if (existsSync(p)) return p;
+      }
+    }
+  }
+  return "";
+}
+
 function killTree(pid) {
   return new Promise((resolve) => {
     if (!pid) return resolve();
-    const p = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" });
-    p.on("exit", () => resolve());
-    p.on("error", () => resolve());
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        /* already gone */
+      }
+    }
+    resolve();
   });
 }
 
@@ -192,6 +222,11 @@ async function main() {
     process.exit(2);
   }
   const base = args.url.replace(/\/+$/, "");
+  if (!args.chrome) args.chrome = findChrome();
+  if (!args.chrome) {
+    console.error("UIPROBE|ERROR|chrome not found（安装 chromium 或用 --chrome / CHROME 指定）");
+    process.exit(2);
+  }
   if (!existsSync(args.chrome)) {
     console.error("UIPROBE|ERROR|chrome not found: " + args.chrome);
     process.exit(2);
@@ -231,7 +266,7 @@ async function main() {
   let cleanupNote = "";
 
   try {
-    child = spawn(args.chrome, chromeArgs, { stdio: "ignore", windowsHide: true });
+    child = spawn(args.chrome, chromeArgs, { stdio: "ignore", detached: true });
     const deadline = Date.now() + args.timeoutMs;
     const port = await waitForDevToolsPort(profile, deadline);
     result.devtools_port = port;
@@ -418,7 +453,7 @@ async function main() {
     result.errors.push(String(e && e.message ? e.message : e));
     result.result = "ERROR";
   } finally {
-    // Browser.close 优先，兜底 taskkill
+    // Browser.close 优先，兜底向自己的进程组发 SIGKILL
     try {
       if (cdp) {
         await cdp.send("Browser.close").catch(() => {});

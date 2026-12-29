@@ -4064,6 +4064,7 @@ fn mark_lx_search_body(mut body: Value, sources: &[String]) -> Value {
 ///
 /// 前端据此在列表里打「本地」徽标；点击播放时先走 `/api/online/local` 解析本地
 /// 曲目，命中就播本地文件而不是继续在线换链。
+#[cfg(test)]
 pub fn annotate_local_items(db: &Db, value: &mut Value) {
     // 没有任何 source+id 条目时不必整库建索引（大量接口只返回状态/配置）。
     if !has_track_pair(value) {
@@ -4074,6 +4075,7 @@ pub fn annotate_local_items(db: &Db, value: &mut Value) {
 }
 
 /// 在线曲目条目判定：JSON 对象上同时有非空 `source` 与 `id`。
+#[cfg(test)]
 fn has_track_pair(value: &Value) -> bool {
     match value {
         Value::Object(map) => {
@@ -4125,19 +4127,22 @@ impl LocalMarkerIndex {
     fn build(db: &Db) -> Self {
         let mut by_online = std::collections::HashMap::new();
         let mut by_path = std::collections::HashMap::new();
-        for t in db.visible_tracks() {
-            let p = t.path.trim();
-            if p.is_empty() {
-                continue;
+        // 在读锁内直接借用曲目切片，避免 visible_tracks() 整库 clone。
+        db.with_tracks(|tracks| {
+            for t in tracks.iter().filter(|t| !t.hidden) {
+                let p = t.path.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                if t.online_source.is_empty() {
+                    by_path.entry(p.to_string()).or_insert_with(|| t.id.clone());
+                } else if !t.online_id.trim().is_empty() {
+                    by_online
+                        .entry((t.online_source.trim().to_ascii_lowercase(), t.online_id.trim().to_string()))
+                        .or_insert_with(|| (t.id.clone(), p.to_string()));
+                }
             }
-            if t.online_source.is_empty() {
-                by_path.entry(p.to_string()).or_insert_with(|| t.id.clone());
-            } else if !t.online_id.trim().is_empty() {
-                by_online
-                    .entry((t.online_source.trim().to_ascii_lowercase(), t.online_id.trim().to_string()))
-                    .or_insert_with(|| (t.id.clone(), p.to_string()));
-            }
-        }
+        });
         Self { by_online, by_path }
     }
 
@@ -4212,6 +4217,11 @@ fn annotate_local_with(db: &Db, index: &LocalMarkerIndex, value: &mut Value) {
 impl OnlineBackend for CoreBackend {
     fn name(&self) -> &'static str {
         "tingyu-core"
+    }
+
+    fn annotate_local(&self, db: &Db, value: &mut Value) {
+        let index = self.cached_local_index(db);
+        annotate_local_with(db, &index, value);
     }
 
     fn call<'a>(&'a self, op: &'a str, req: &'a Value) -> BackendFuture<'a> {

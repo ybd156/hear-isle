@@ -269,7 +269,7 @@ pub fn Storage() -> impl IntoView {
                     <label for="st-storage-1">"添加目录"</label>
                     <input id="st-storage-1"
                         type="text"
-                        placeholder="/music 或 D:\\Music"
+                        placeholder="/music 或 /mnt/music"
                         prop:value=move || new_root.get()
                         on:input=move |ev| new_root.set(event_target_value(&ev))
                     />

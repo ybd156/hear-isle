@@ -174,7 +174,8 @@ pub async fn search(
         .map_err(|e| map_err(e.to_string()))?;
     let mut body = shape_search(outcome.to_json(), page, limit);
     // 已下载过的在线曲目补 `local` / `localPath` / `localId`（列表徽标 + 本地优先播放）。
-    crate::domain::core_backend::annotate_local_items(st.db.as_ref(), &mut body);
+    // 走门面的缓存实现：库代数不变时复用本地索引，避免每次原生搜索都重建两张 HashMap。
+    st.online.annotate_local(st.db.as_ref(), &mut body);
     Ok(ok(body))
 }
 
@@ -2120,18 +2121,16 @@ enum PreviewFault {
 /// 把 `reqwest::Error` 归到「挂起」还是「不可达」。判据顺序：先 `is_connect()`
 /// 再 `is_timeout()`。
 ///
-/// 两个口径都是实测出来的（Windows 本机，见 `mod tests` 的三条用例）：
+/// 两个口径由 `mod tests` 的三条用例锁定：
 ///
 /// | 场景 | `is_connect` | `is_timeout` | 我们报 |
 /// |------|--------------|--------------|--------|
 /// | DNS 解析失败（`*.invalid`） | true | false | 502 源站不可达 |
 /// | 已建连但上游不吐数据（半开） | false | true | 504 源站响应超时 |
-/// | loopback 死端口（OS 丢 SYN） | false | true | 504 源站响应超时 |
+/// | loopback 死端口（Linux 回 RST） | true | false | 502 源站不可达 |
 ///
-/// 第三行是这台机器上的真实行为：Windows 不主动回 RST，于是「连接被拒」在
-/// reqwest 眼里就是一次建连超时。**不去猜它到底是不是连上了**——客户端看到
-/// 504 + 「源站响应超时」已经能正确行动（重试/换源），而我们也不会为了漂亮的
-/// 分类去伪造一个「不可达」。
+/// 第三行是 Linux 的真实行为：对端立即拒绝连接，reqwest 归类为建连错误。
+/// **不去猜它到底是不是连上了**——客户端看到 502 + 「源站不可达」就能换源。
 fn send_fault(e: reqwest::Error) -> PreviewFault {
     if e.is_connect() {
         PreviewFault::connect(e)
@@ -3114,13 +3113,9 @@ mod tests {
         );
     }
 
-    /// 已建连不吐数据的邻居语义（loopback 死端口）。
-    ///
-    /// 这台 Windows 上 OS 不给 RST，于是 reqwest 把它报成建连超时——所以本用例
-    /// 锁的是「**不要**硬把它说成 502/不可达」：504 + 超时文案才是真实现状。
-    /// 哪天真能区分开（Linux 上会回 RST），改 `send_fault` 即可，本断言会提醒。
+    /// loopback 死端口：Linux 立即回 RST，reqwest 归类为建连失败，应报 502 不可达。
     #[tokio::test]
-    async fn dead_loopback_port_is_504_not_502() {
+    async fn dead_loopback_port_is_502_on_linux() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("测试端口应当可绑");
@@ -3132,11 +3127,11 @@ mod tests {
             .expect_err("死端口必须报错");
         assert_eq!(
             fault.status(),
-            StatusCode::GATEWAY_TIMEOUT,
-            "Windows 丢 SYN ⇒ reqwest 报建连超时，我们如实回 504"
+            StatusCode::BAD_GATEWAY,
+            "Linux 回 RST ⇒ reqwest 报建连失败，应回 502 源站不可达"
         );
         let msg = fault.message(&url);
-        assert!(msg.starts_with("源站响应超时（"), "实际：{msg}");
+        assert!(msg.starts_with("源站不可达："), "实际：{msg}");
     }
 
     /// 响应头已发出时**状态码不能再改**：流式代理只能中断连接让客户端看截断。

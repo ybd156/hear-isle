@@ -2,7 +2,6 @@
 # 判断标准：能被「重新生成/重新下载/重新扫描」出来的，都不进来。
 
 # ---- 构建产物 ----
-**/*.exe~
 dist/
 
 # ---- Rust 主镜像（docker/Dockerfile）----
@@ -42,8 +41,6 @@ docs/legacy/
 # ---- 编辑器 / 系统 ----
 .vscode/
 .idea/
-Thumbs.db
-desktop.ini
 .DS_Store
 
 # 交叉编译产物（构建机生成，别进库）

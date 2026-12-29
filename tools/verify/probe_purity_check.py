@@ -42,7 +42,7 @@ handler 当场被打断：不发请求、不改 `aria-pressed`、不写日志—
 用法：
     python tools/verify/probe_purity_check.py
     python tools/verify/probe_purity_check.py --root rust/crates/tingyu-web/src
-    python tools/verify/probe_purity_check.py --json-out %TEMP%\\purity.json
+    python3 tools/verify/probe_purity_check.py --json-out /tmp/purity.json
     python tools/verify/probe_purity_check.py --list-handlers   # 打印识别到的处理器
 """
 

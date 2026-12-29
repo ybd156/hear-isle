@@ -1278,9 +1278,9 @@ mod tests {
 
     /// 改前/改后各跑一次，把「当时的答案」落盘（不写仓库，路径由环境变量给）。
     ///
-    /// ```powershell
-    /// $env:T101_N='5000'; $env:T101_DUMP='D:\AItool\rust\t101-before.json'
-    /// cargo test -p tingyu-server --offline t101_dump_page_fixture -- --nocapture
+    /// ```bash
+    /// T101_N=5000 T101_DUMP=/tmp/t101-before.json \
+    ///   cargo test -p tingyu-server --locked t101_dump_page_fixture -- --nocapture
     /// ```
     #[test]
     fn t101_dump_page_fixture() {
@@ -1995,8 +1995,8 @@ mod tests {
 
     /// t140 性能对照（手动跑，release）。
     ///
-    /// ```powershell
-    /// cargo test -p tingyu-server --release --offline --bin tingyu t140_perf -- --ignored --nocapture
+    /// ```bash
+    /// cargo test -p tingyu-server --release --locked --bin tingyu t140_perf -- --ignored --nocapture
     /// ```
     #[test]
     #[ignore]

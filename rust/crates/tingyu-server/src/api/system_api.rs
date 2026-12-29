@@ -223,7 +223,7 @@ pub async fn system_restart(
 // ── 外部工具（ffmpeg / node） ─────────────────────────────────────────────
 
 const FFMPEG_URL: &str =
-    "https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-win32-x64.gz";
+    "https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-linux-x64.gz";
 
 fn tools_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("tools")
@@ -231,33 +231,17 @@ fn tools_dir(data_dir: &Path) -> PathBuf {
 
 fn which(name: &str) -> String {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let exts: Vec<String> = if cfg!(windows) {
-        vec![
-            "exe".to_string(),
-            "cmd".to_string(),
-            "bat".to_string(),
-            String::new(),
-        ]
-    } else {
-        vec![String::new()]
-    };
     for dir in std::env::split_paths(&path) {
-        for ext in exts.iter() {
-            let cand = if ext.is_empty() {
-                dir.join(name)
-            } else {
-                dir.join(format!("{name}.{ext}"))
-            };
-            if cand.is_file() {
-                return cand.to_string_lossy().to_string();
-            }
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return cand.to_string_lossy().to_string();
         }
     }
     String::new()
 }
 
 fn ffmpeg_path(data_dir: &Path) -> String {
-    let local = tools_dir(data_dir).join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+    let local = tools_dir(data_dir).join("ffmpeg");
     if local.is_file() {
         return local.to_string_lossy().to_string();
     }
@@ -432,24 +416,26 @@ async fn download_ffmpeg(dir: &Path) -> Result<(), String> {
     let mut buf: Vec<u8> = Vec::new();
     gz.read_to_end(&mut buf)
         .map_err(|e| format!("解压失败：{e}"))?;
-    let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
     let tmp = dir.join("ffmpeg.tmp");
     std::fs::write(&tmp, &buf).map_err(|e| format!("写入失败：{e}"))?;
-    let final_path = dir.join(name);
+    let final_path = dir.join("ffmpeg");
     if final_path.exists() {
         let _ = std::fs::remove_file(&final_path);
     }
     std::fs::rename(&tmp, &final_path).map_err(|e| format!("写入失败：{e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&final_path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("设置可执行权限失败：{e}"))?;
+    }
     Ok(())
 }
 
-// ── 开机自启（Windows 写 HKCU Run） ───────────────────────────────────────
-
-const AUTOSTART_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-const AUTOSTART_VALUE: &str = "tingyu";
+// ── 开机自启（Linux 部署由 systemd / 容器 restart 策略管理） ────────────────
 
 fn autostart_supported() -> bool {
-    cfg!(windows)
+    false
 }
 
 fn autostart_command() -> String {
@@ -465,70 +451,11 @@ fn autostart_command() -> String {
 }
 
 fn autostart_state() -> (bool, String) {
-    if !cfg!(windows) {
-        return (false, String::new());
-    }
-    let out = std::process::Command::new("reg")
-        .args(["query", AUTOSTART_KEY, "/v", AUTOSTART_VALUE])
-        .output();
-    let Ok(out) = out else {
-        return (false, String::new());
-    };
-    if !out.status.success() {
-        return (false, String::new());
-    }
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    // 输出形如：  tingyu    REG_SZ    "C:\path\tingyu.exe" -data ...
-    for line in text.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix(AUTOSTART_VALUE) {
-            if let Some(idx) = rest.find("REG_SZ") {
-                return (true, rest[idx + "REG_SZ".len()..].trim().to_string());
-            }
-        }
-    }
-    (true, String::new())
+    (false, String::new())
 }
 
-fn autostart_set(on: bool) -> Result<(), String> {
-    if on {
-        let cmd = autostart_command();
-        if cmd.is_empty() {
-            return Err("取不到的当前程序路径".to_string());
-        }
-        let out = std::process::Command::new("reg")
-            .args([
-                "add",
-                AUTOSTART_KEY,
-                "/v",
-                AUTOSTART_VALUE,
-                "/t",
-                "REG_SZ",
-                "/d",
-                &cmd,
-                "/f",
-            ])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-        }
-        Ok(())
-    } else {
-        let out = std::process::Command::new("reg")
-            .args(["delete", AUTOSTART_KEY, "/v", AUTOSTART_VALUE, "/f"])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            // 值本来就不存在：删不掉的报错等于「已经是关的」，不当失败。
-            if err.contains("找不到") || err.to_lowercase().contains("unable to find") {
-                return Ok(());
-            }
-            return Err(err);
-        }
-        Ok(())
-    }
+fn autostart_set(_on: bool) -> Result<(), String> {
+    Err("Linux 请使用 systemd 或容器 restart 策略管理开机自启".to_string())
 }
 
 pub async fn autostart_get(
@@ -576,39 +503,6 @@ pub async fn autostart_set_handler(
 
 // ── 缓存与临时文件 ────────────────────────────────────────────────────────
 
-#[cfg(windows)]
-fn disk_free(path: &Path) -> i64 {
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetDiskFreeSpaceExW(
-            dir: *const u16,
-            free_to_caller: *mut u64,
-            total: *mut u64,
-            total_free: *mut u64,
-        ) -> i32;
-    }
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    wide.push(0);
-    let mut free_to_caller: u64 = 0;
-    let mut total: u64 = 0;
-    let mut total_free: u64 = 0;
-    let ok = unsafe {
-        GetDiskFreeSpaceExW(
-            wide.as_ptr(),
-            &mut free_to_caller,
-            &mut total,
-            &mut total_free,
-        )
-    };
-    if ok == 0 {
-        0
-    } else {
-        free_to_caller as i64
-    }
-}
-
-#[cfg(unix)]
 fn disk_free(path: &Path) -> i64 {
     use std::ffi::{c_char, c_int, CString};
     use std::os::unix::ffi::OsStrExt;
@@ -631,11 +525,6 @@ fn disk_free(path: &Path) -> i64 {
     let block_size = if buf[1] > 0 { buf[1] } else { buf[0] };
     let free = (buf[4] as u128).saturating_mul(block_size as u128);
     free.min(i64::MAX as u128) as i64
-}
-
-#[cfg(not(any(windows, unix)))]
-fn disk_free(_path: &Path) -> i64 {
-    0
 }
 
 struct DirStat {
@@ -1072,8 +961,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// Linux 分支必须返回真实可用空间（旧实现恒为 0）。
-    #[cfg(any(windows, unix))]
+    /// Linux 必须返回真实可用空间（旧实现恒为 0）。
     #[test]
     fn disk_free_reports_positive_space() {
         let dir = temp_dir("free");

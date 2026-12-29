@@ -1,5 +1,7 @@
 # tingyu（Rust 版）性能基线 · 2026-12-15
 
+> **历史说明**：本文是 2026-12-15 在 Windows 开发机上的历史基线，保留原始数字用于追溯；现行 Linux 复跑命令见第 8 节。
+
 > 本文件是**可复算**的基线，不是印象分。每个数字都由 `tools/verify/perf_probe.py` 在同一台机器上跑出来，
 > 原始 JSON 在 `%TEMP%\tingyu-perf\perf-*.json`，本文所有表格都能用第 9 节的命令重跑。
 > 唯一没有对照的项（Go 的 cover / 在线 / LX）在表里明确写「未对照」，不做估算填充。
@@ -509,30 +511,25 @@ Rust 每首成本是常数，说明瓶颈在序列化而不在「找」）。
 
 ## 8. 怎么重跑（一条命令）
 
-```powershell
-# 环境（本机固定）
-$env:CARGO_HOME='D:\AItool\rust\cargo'; $env:RUSTUP_HOME='D:\AItool\rust\rustup'
-$env:PATH="D:\AItool\rust\cargo\bin;$env:PATH"; $env:CARGO_TARGET_DIR='D:\AItool\rust\target-perf'
-$env:PYTHONIOENCODING='utf-8'
-
+```bash
 # 构建（本轮用到的两个变体，互不干扰）
-cargo build --release -p tingyu-server                      # → release（109.71 MB）
-cargo build --release -p tingyu-server --features lx-rquickjs --target-dir D:\AItool\rust\target-perf\rq
+cd rust
+CARGO_TARGET_DIR=target-perf cargo build --release --locked -p tingyu-server
+CARGO_TARGET_DIR=target-perf/rq cargo build --release --locked -p tingyu-server --features lx-rquickjs
+cd ..
 
 # 同夹具的读路径闭环（Rust vs Go，见 §8.2）：1000 专辑 × 5 首，带 ID3
-python tools\verify\perf_probe.py --kind rust --bin D:\AItool\rust\target-perf\release\tingyu.exe `
+python3 tools/verify/perf_probe.py --kind rust --bin rust/target-perf/release/tingyu \
   --only apiread --albums 1000 --per-album 5 --fmt mp3 --spot-n 30 --label rust-apiread
-python tools\verify\perf_probe.py --kind go  --bin "$env:TEMP\tingyu-perf-go\tingyu-go.exe" `
-  --only apiread --albums 1000 --per-album 5 --fmt mp3 --spot-n 30 --label go-apiread
 
 # 核心项：启动 / 扫描 / 目录形状 / 并发阶梯（含扫描期 contention）
-python tools\verify\perf_probe.py --bin D:\AItool\rust\target-perf\release\tingyu.exe --label release `
-  --only boot,scan,shapes,ladder --lib 5000 --qps 100,200 --load-secs 5 `
-  --json "$env:TEMP\tingyu-perf\perf-release.json"
+python3 tools/verify/perf_probe.py --bin rust/target-perf/release/tingyu --label release \
+  --only boot,scan,shapes,ladder --lib 5000 --qps 100,200 --load-secs 5 \
+  --json /tmp/tingyu-perf/perf-release.json
 
-# 在线 + LX（node 后端；preview ttfb 分 1MB / 1MB+Range / 8MB 三档，另含 resolve 取链）
-python tools\verify\perf_probe.py --bin D:\AItool\rust\target-perf\release\tingyu.exe --label release `
-  --only online --online-n 5 --json "$env:TEMP\tingyu-perf\perf-online.json"
+# 在线 + LX（preview ttfb 分 1MB / 1MB+Range / 8MB 三档，另含 resolve 取链）
+python3 tools/verify/perf_probe.py --bin rust/target-perf/release/tingyu --label release \
+  --only online --online-n 5 --json /tmp/tingyu-perf/perf-online.json
 
 # 在线 + LX（rquickjs 后端）
 python tools\verify\perf_probe.py --bin D:\AItool\rust\target-perf\rq\release\tingyu.exe --label rq `

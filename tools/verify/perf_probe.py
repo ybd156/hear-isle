@@ -4,17 +4,17 @@
 
 用途：一条命令复算 docs/performance.md 里的核心数字。
 
-    python tools/verify/perf_probe.py \
-        --bin D:/AItool/rust/target-perf/release/tingyu.exe --label release
+    python3 tools/verify/perf_probe.py \
+        --bin rust/target/release/tingyu --label release
 
 设计要点
 --------
-* **只打 127.0.0.1 上自己起的实例**，端口自动挑，数据目录在 %TEMP% 下，测完可 `--clean`。
+* **只打 127.0.0.1 上自己起的实例**，端口自动挑，数据目录在系统临时目录下，测完可 `--clean`。
 * **开放回路（open-loop）限速**：按固定 QPS 排时刻表发请求，而不是「N 个线程猛打」。
   线程池一饱和延迟就会自我掩盖，看不出真实的服务端排队。这里用一个全局 slot 计数器，
   每个 slot 有自己的发送时刻 t0 + i/qps；worker 抢 slot 后睡到点再打。
 * **每线程一条 keep-alive 连接**（真实客户端行为），不搞「每请求重新三次握手」。
-* RSS / CPU 用 Win32 `GetProcessMemoryInfo` / `GetProcessTimes`，采样线程与压测并行。
+* RSS / CPU 从 Linux `/proc/<pid>/status` 与 `/proc/<pid>/stat` 读取，采样线程与压测并行。
 * 输出两类：人看的表格行 `PERF|case=…|p50=…|p95=…|rss=…`，以及 `--json` 落盘的原始明细。
 
 夹具
@@ -28,7 +28,7 @@
 用法示例
 --------
     # 全量（约 6~10 分钟，release）
-    python tools/verify/perf_probe.py --bin .../release/tingyu.exe --label release
+    python3 tools/verify/perf_probe.py --bin rust/target/release/tingyu --label release
 
     # 只测 API 阶梯
     python tools/verify/perf_probe.py --bin ... --only ladder
@@ -47,6 +47,7 @@ import http.client
 import json
 import os
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -56,91 +57,34 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-# ─────────────────────────────── 平台计量 ────────────────────────────────
-IS_WIN = os.name == "nt"
+# ─────────────────────────────── Linux 进程计量 ────────────────────────────────
+class ProcMeter:
+    """一个 Linux 进程的 RSS / CPU 秒数读数（/proc）。"""
 
-if IS_WIN:
-    import ctypes
-    from ctypes import wintypes as wt
+    def __init__(self, pid: int):
+        self.pid = pid
 
-    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _psapi = ctypes.WinDLL("psapi", use_last_error=True)
-
-    class _PMC(ctypes.Structure):
-        _fields_ = [
-            ("cb", wt.DWORD),
-            ("PageFaultCount", wt.DWORD),
-            ("PeakWorkingSetSize", ctypes.c_size_t),
-            ("WorkingSetSize", ctypes.c_size_t),
-            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-            ("PagefileUsage", ctypes.c_size_t),
-            ("PeakPagefileUsage", ctypes.c_size_t),
-            ("PrivateUsage", ctypes.c_size_t),
-        ]
-
-    class _FT(ctypes.Structure):
-        _fields_ = [("lo", wt.DWORD), ("hi", wt.DWORD)]
-
-        def secs(self) -> float:
-            return ((self.hi << 32) | self.lo) / 1e7
-
-    class ProcMeter:
-        """一个进程的 RSS / CPU 秒数读数。"""
-
-        def __init__(self, pid: int):
-            self.pid = pid
-            self.handle = _k32.OpenProcess(0x1000 | 0x0400, False, pid)
-            if not self.handle:
-                raise OSError(f"OpenProcess({pid}) 失败: {ctypes.get_last_error()}")
-
-        def rss(self) -> int:
-            pmc = _PMC()
-            pmc.cb = ctypes.sizeof(_PMC)
-            if not _psapi.GetProcessMemoryInfo(self.handle, ctypes.byref(pmc), pmc.cb):
-                return 0
-            return int(pmc.WorkingSetSize)
-
-        def cpu(self) -> float:
-            c, e, k, u = _FT(), _FT(), _FT(), _FT()
-            if not _k32.GetProcessTimes(
-                self.handle, ctypes.byref(c), ctypes.byref(e), ctypes.byref(k), ctypes.byref(u)
-            ):
-                return 0.0
-            return k.secs() + u.secs()
-
-        def close(self) -> None:
-            if self.handle:
-                _k32.CloseHandle(self.handle)
-                self.handle = 0
-
-else:  # pragma: no cover - 只为让脚本在非 Windows 上不炸
-    class ProcMeter:  # type: ignore
-        def __init__(self, pid: int):
-            self.pid = pid
-
-        def rss(self) -> int:
-            try:
-                with open(f"/proc/{self.pid}/status", "r", encoding="utf-8") as fh:
-                    for line in fh:
-                        if line.startswith("VmRSS:"):
-                            return int(line.split()[1]) * 1024
-            except OSError:
-                pass
-            return 0
-
-        def cpu(self) -> float:
-            try:
-                with open(f"/proc/{self.pid}/stat", "r", encoding="utf-8") as fh:
-                    parts = fh.read().split()
-                return (int(parts[13]) + int(parts[14])) / os.sysconf("SC_CLK_TCK")
-            except (OSError, IndexError, ValueError):
-                return 0.0
-
-        def close(self) -> None:
+    def rss(self) -> int:
+        try:
+            with open(f"/proc/{self.pid}/status", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("VmRSS:"):
+                        return int(line.split()[1]) * 1024
+        except OSError:
             pass
+        return 0
+
+    def cpu(self) -> float:
+        try:
+            with open(f"/proc/{self.pid}/stat", "r", encoding="utf-8") as fh:
+                stat = fh.read()
+            parts = stat[stat.rfind(")") + 2 :].split()
+            return (int(parts[11]) + int(parts[12])) / os.sysconf("SC_CLK_TCK")
+        except (OSError, IndexError, ValueError):
+            return 0.0
+
+    def close(self) -> None:
+        pass
 
 
 # ─────────────────────────────── 统计工具 ────────────────────────────────
@@ -277,7 +221,7 @@ class ServerDied(RuntimeError):
 
 
 class Server:
-    """自起一个 tingyu.exe，负责就绪探测 / 停止 / 日志落盘。
+    """自起一个 tingyu 进程，负责就绪探测 / 停止 / 日志落盘。
 
     `Server.kind` 决定命令行形状：`rust`（-port，`-music`）或 `go`（-addr host:port，`-library`）。
     """
@@ -320,8 +264,8 @@ class Server:
             if self.music:
                 c += ["-library", self.music]
             return c
-        c = [self.exe, "-data", self.data_dir, "-addr", "127.0.0.1", "-port", str(self.port),
-             "-log", "warn", "-scan-interval", "0"]
+        c = [self.exe, "-data", self.data_dir, "-addr", f"127.0.0.1:{self.port}",
+             "-log", self.log_path, "-scan-interval", "0"]
         if self.music:
             c += ["-music", self.music]
         return c
@@ -357,9 +301,6 @@ class Server:
         """返回「进程启动 → /healthz 可用」秒数。"""
         os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
         self._logfh = open(self.log_path, "wb")
-        flags = 0
-        if IS_WIN:
-            flags = 0x08000000  # CREATE_NO_WINDOW
         t0 = time.perf_counter()
         self.proc = subprocess.Popen(
             self.cmd(),
@@ -367,7 +308,7 @@ class Server:
             env=self._env,
             stdout=self._logfh,
             stderr=subprocess.STDOUT,
-            creationflags=flags,
+            start_new_session=True,
         )
         self.meter = ProcMeter(self.proc.pid)
         deadline = t0 + timeout
@@ -416,14 +357,14 @@ class Server:
             self.clerk = None
         if self.proc and self.proc.poll() is None:
             try:
-                self.proc.terminate()
+                os.killpg(self.proc.pid, signal.SIGTERM)
             except Exception:
                 pass
             try:
                 self.proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 try:
-                    self.proc.kill()
+                    os.killpg(self.proc.pid, signal.SIGKILL)
                     self.proc.wait(timeout=5)
                 except Exception:
                     pass
@@ -792,7 +733,7 @@ class Probe:
 
         合成帧只够 Go 版读标签：Rust 侧的 lofty 在帧不合法时整体解析失败，
         专辑/艺术家会退化成空串（实测 `album="" artist=""`，全部并成「未知专辑」）。
-        所以用 ffmpeg 造过一次的小模板（`%TEMP%\\tingyu-perf-mp3top\\tpl.mp3`，
+        所以用 ffmpeg 造过一次的小模板（`/tmp/tingyu-perf-mp3top/tpl.mp3`，
         0.2 s 静音、32 kbps、1.7 KB），之后每首只重写前面的 ID3 标签、复用这段音频。
         """
         tpl = os.path.join(tempfile.gettempdir(), "tingyu-perf-mp3top", "tpl.mp3")
@@ -1599,23 +1540,16 @@ class Probe:
             k, _, v = kv.partition("=")
             os.environ[k.strip()] = v.strip()
             print(f"EXTRA_ENV|{k.strip()}={v.strip()}", flush=True)
-        name = os.environ.get("COMPUTERNAME", "")
-        self.meta["host"] = name
-        if IS_WIN:
-            try:
-                self.meta["os"] = subprocess.run(
-                    ["cmd", "/c", "ver"], capture_output=True, text=True, timeout=10
-                ).stdout.strip()
-            except Exception:
-                self.meta["os"] = "unknown"
-            try:
-                self.meta["ram_gib"] = round(
-                    int(subprocess.run(
-                        ["wmic", "ComputerSystem", "get", "TotalPhysicalMemory"],
-                        capture_output=True, text=True, timeout=10).stdout.split()[1]
-                    ) / (1024 ** 3), 2)
-            except Exception:
-                pass
+        self.meta["host"] = os.uname().nodename
+        self.meta["os"] = f"{os.uname().sysname} {os.uname().release}"
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("MemTotal:"):
+                        self.meta["ram_gib"] = round(int(line.split()[1]) / (1024 ** 2), 2)
+                        break
+        except OSError:
+            pass
         print(f"ENV|label={self.label}|bin={self.meta['bin_mb']}MB|mtime={self.meta['bin_mtime']}"
               f"|cpu={self.meta['cpu_count']}|tmp={self.meta['tmp_dir']}", flush=True)
 
@@ -1677,7 +1611,7 @@ def main() -> int:
     ap.add_argument("--online-n", type=int, default=5, help="在线/LX 每档采样次数")
     ap.add_argument("--boot-samples", type=int, default=5, help="冷启动重复次数")
     ap.add_argument("--idle-min", type=float, default=10.0, help="常驻 RSS 观测时长（分钟）")
-    ap.add_argument("--tmp", default="", help="临时根目录（默认 %%TEMP%%/tingyu-perf）")
+    ap.add_argument("--tmp", default="", help="临时根目录（默认系统临时目录/tingyu-perf）")
     ap.add_argument("--json", default="", help="结果落盘路径")
     ap.add_argument("--env", default="", help="额外环境变量，K=V,K2=V2（所有自起实例继承）")
     ap.add_argument("--kind", default="rust", choices=["rust", "go"], help="被测二进制是哪一版")

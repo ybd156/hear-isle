@@ -1,5 +1,7 @@
 # 听屿 Web（Rust 重写版）全站巡检
 
+> **历史说明**：本文记录的 `tingyu.exe`、Windows 临时目录与 PowerShell 清理命令属于 2026-12 的 Windows 实测快照；现行浏览器探针为 `node tools/verify/ui_favorite_probe.mjs`，通过 `python3 tools/verify/run-e2e.py --ui-probe` 调用。
+
 > 巡检对象：`rust/crates/tingyu-web`（Leptos 0.7 CSR + trunk）构建出的 `dist/`，由 `tingyu-server` 的 `-web` 直接托管。
 > 巡检时间：2026-12-14。巡检人：web（AgentTeams 成员）。
 > 结论先说：**19 个页面全部能渲染**；发现 **3 个「功能点直接不可用」级缺陷（登录、收藏、加歌单）**，均已定位到具体文件与行，且都已按「1~2 行笔误」范围修掉并复验；另有 6 条只报未改的建议。

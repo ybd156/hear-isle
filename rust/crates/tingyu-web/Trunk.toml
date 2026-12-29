@@ -19,7 +19,7 @@ offline = true
 # 钩子 cwd = 本目录，dist 路径从 Trunk 注入的 TRUNK_DIST_DIR 读取。
 [[hooks]]
 stage = "post_build"
-command = "python"
+command = "python3"
 command_arguments = ["scripts/post_build_hash.py"]
 
 [watch]

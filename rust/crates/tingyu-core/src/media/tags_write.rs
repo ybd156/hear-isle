@@ -398,6 +398,20 @@ mod tests {
 
     #[test]
     fn readonly_file_fails_and_rolls_back() {
+        #[cfg(unix)]
+        if std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("Uid:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|v| v.parse::<u32>().ok())
+            })
+            == Some(0)
+        {
+            eprintln!("SKIP readonly_file_fails_and_rolls_back：root 会绕过只读权限");
+            return;
+        }
         let dir = temp_dir("ro");
         let path = write_mp3(&dir);
         let before = std::fs::read(&path).expect("读原文件");

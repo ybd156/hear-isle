@@ -103,6 +103,10 @@ pub trait OnlineBackend: Send + Sync {
     fn call<'a>(&'a self, _op: &'a str, _req: &'a Value) -> BackendFuture<'a> {
         Box::pin(async { Err(NOT_CONFIGURED.to_string()) })
     }
+
+    /// 给返回体里的在线曲目补「已下载到本地」标识。默认无操作；
+    /// 有真实后端的实现可复用按库代数缓存的本地索引。
+    fn annotate_local(&self, _db: &tingyu_core::Db, _value: &mut Value) {}
 }
 
 pub const NOT_CONFIGURED: &str = "在线音源未配置";
@@ -208,6 +212,10 @@ impl Online {
     }
     pub async fn call(&self, op: &str, req: &Value) -> Result<Value, String> {
         counted(op, self.backend.call(op, req).await)
+    }
+
+    pub fn annotate_local(&self, db: &tingyu_core::Db, value: &mut Value) {
+        self.backend.annotate_local(db, value);
     }
 }
 

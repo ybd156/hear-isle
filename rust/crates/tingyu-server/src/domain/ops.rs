@@ -483,7 +483,7 @@ impl Ops {
         let path = if raw.trim().is_empty() {
             match roots.first() {
                 Some(r) => parent_of(r),
-                None => if cfg!(windows) { "C:\\".to_string() } else { "/".to_string() },
+                None => "/".to_string(),
             }
         } else {
             raw.trim().to_string()
@@ -646,12 +646,7 @@ fn plausible_root(raw: &str) -> bool {
     if raw.is_empty() || raw.contains('\0') {
         return false;
     }
-    if cfg!(windows) {
-        let bytes = raw.as_bytes();
-        bytes.len() >= 2 && bytes[1] == b':'
-    } else {
-        raw.starts_with('/')
-    }
+    raw.starts_with('/')
 }
 
 fn absolutize(raw: &str) -> Option<PathBuf> {
@@ -696,13 +691,7 @@ fn fs_allowed(roots: &[String], abs: &str) -> bool {
             return true;
         }
     }
-    // 盘符根 / POSIX 根
-    if cfg!(windows) {
-        let s = abs_clean.trim_end_matches('/');
-        s.len() == 2 && s.as_bytes()[1] == b':'
-    } else {
-        abs_clean == "/"
-    }
+    abs_clean == "/"
 }
 
 #[cfg(test)]

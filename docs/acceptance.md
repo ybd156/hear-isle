@@ -1,5 +1,7 @@
 # 听屿 Rust 版端到端验收报告（原生 API / Subsonic / FNOS / 在线链路）
 
+> **历史说明**：本文保留 2026-12-14～16 的实测快照，原始环境为 Windows；其中的 `D:\...`、`tingyu.exe`、`pwsh` 等只属于历史证据。现行 Linux 验收入口是 `python3 tools/verify/run-e2e.py`，现行命令见本文第 2 节与 [`docs/README.md`](README.md)。
+
 > **最新（t163：数值型设置键的边界/越界往返，debug `tingyu.exe` 35,270,656 B / mtime 2026-12-16 11:57:20，`BUILD_TARGET_DIR=D:\AItool\rust\target`、`-SkipBuild`）**：
 > `TOTAL=182 PASS=177 FAIL=0 SKIP=5 RETRIED=0 FLAKY_FAIL=0`（59.9s）→ **`RESULT: PASS`**。新增 `settings` 组 **15 行**（§3.15）：5 个数值键 ×「合法边界值往返（min 与 max 各写一次、都要 200 且 `GET /api/settings` 回读一致）」+「两个越界值各 400 且 message **逐字**带中文原因」。`GIT_DIRTY_COUNT=8`。
 >
@@ -52,7 +54,7 @@
 
 - 验收对象：`tingyu-server`（Rust 全量重写）worktree 当前状态，HEAD = `3bfb1a0`
 - 源码快照（基线运行前后一致）：`git status --porcelain` = **48 行**（工作区未提交项，含本轮的 docs/tools 改动）；关键源码 mtime 均早于 exe 的 18:11:54 构建时间
-- 验收工具：`tools/verify/run-e2e.ps1`（一键构建 + 起停服务）+ `tools/verify/e2e_acceptance.py`（断言矩阵：t33 打开时 65 条 → 收口 97 条 → t37 复核 102 条）
+- 验收工具：`tools/verify/run-e2e.py`（一键构建 + 起停服务）+ `tools/verify/e2e_acceptance.py`（断言矩阵：t33 打开时 65 条 → 收口 97 条 → t37 复核 102 条）
 - 结论：**RESULT: PASS** —— 在线搜索/取链/歌词/封面/榜单/设置自检、曲库扫描、Subsonic、FNOS 全部 PASS；启动日志 0 panic / 0 ERROR。
 - 与脚本输出一致：本报告逐项数据取自 2026-12-14 18:11:54 那次完整运行，`TOTAL=65 PASS=63 FAIL=0 SKIP=2`（2 条 SKIP：无内嵌封面的合成 WAV、外部下载任务，见 §4）。
 
@@ -72,49 +74,49 @@
 | 外部网络 | 可达（`https://music.163.com/` → 200） |
 | 隔离方式 | 每次运行新建临时 `data` + 临时 `music` 根 + 随机空闲回环端口（本次 63441），跑完 kill 进程并删除目录 |
 
-> 复验提示：本报告对应 **2026-12-14 18:11:54** 那次构建。源码仍在并行改动，任何 `.rs` 变更后都必须重跑 `pwsh -NoProfile -File tools\verify\run-e2e.ps1` 才算复验。文中行号已按该版本源码逐条校正过（见 §5.1/§5.2），但源码还会继续漂移——**认符号名，行号只作导航**。
+> 复验提示：本报告对应 **2026-12-14 18:11:54** 那次构建。源码仍在并行改动，任何 `.rs` 变更后都必须重跑 `python3 tools/verify/run-e2e.py` 才算复验。文中行号已按该版本源码逐条校正过（见 §5.1/§5.2），但源码还会继续漂移——**认符号名，行号只作导航**。
 
 ---
 
 ## 2. 一键运行
 
-```powershell
-# 全流程：构建 + 验收（首次约 46s：构建 15~22s + 验收 23~26s）
-pwsh -NoProfile -File tools\verify\run-e2e.ps1
+```bash
+# 全流程：构建 + 验收（Linux / WSL）
+python3 tools/verify/run-e2e.py
 
-# ① 日常推荐：显式指定共享构建目录，永远不跟别人的 exe 抢
-pwsh -NoProfile -File tools\verify\run-e2e.ps1 -BuildDir D:\AItool\rust\target-e2e-shared
+# 指定独立构建目录，避免和别人的构建互相占用
+python3 tools/verify/run-e2e.py --build-dir /tmp/tingyu-target
 
-# ② 并发场景：默认目录被占时脚本自动落到同一个共享目录（不产生时间戳目录、不杀别人进程）
-pwsh -NoProfile -File tools\verify\run-e2e.ps1
-
-# 复用已构建的 exe（改脚本后调试用）
-pwsh -NoProfile -File tools\verify\run-e2e.ps1 -SkipBuild
+# 复用已构建的二进制（改脚本后调试用）
+python3 tools/verify/run-e2e.py --skip-build
 
 # 保留临时目录与日志（排障用）
-pwsh -NoProfile -File tools\verify\run-e2e.ps1 -SkipBuild -KeepTemp
+python3 tools/verify/run-e2e.py --skip-build --keep-temp
 
-# 唯一会删东西的开关：先 DryRun 看清单，再真删（只认 target-e2e-YYYYMMDD-HHMMSS）
-pwsh -NoProfile -File tools\verify\run-e2e.ps1 -SkipBuild -CleanStale -DryRun
-pwsh -NoProfile -File tools\verify\run-e2e.ps1 -SkipBuild -CleanStale
+# 只清理 target-e2e-YYYYMMDD-HHMMSS 历史目录：先预览，再真删
+python3 tools/verify/run-e2e.py --clean-stale --dry-run
+python3 tools/verify/run-e2e.py --clean-stale
+
+# 附加越权矩阵 / 封面回填 / 浏览器收藏回归
+python3 tools/verify/run-e2e.py --authz --backfill --ui-probe
 ```
 
-参数：`-Exe`（默认 `D:\AItool\rust\target\debug\tingyu.exe`）、`-BuildDir`（强制 `CARGO_TARGET_DIR`）、`-Port`（默认 0 = 随机空闲端口）、`-SkipBuild`、`-CleanStale`、`-KeepTemp`、`-BootTimeoutSec`（默认 45）、`-Python`（默认 `python`）。
+参数：`--exe`（默认由构建目录推导为 `debug/tingyu` 或 `release/tingyu`）、`--build-dir`（强制 `CARGO_TARGET_DIR`）、`--port`（默认 0 = 随机空闲端口）、`--skip-build`、`--release`、`--offline`、`--clean-stale`、`--keep-temp`、`--boot-timeout`（默认 45）、`--python`（默认当前解释器）。
 
-**构建目录约定（三条，按优先级）**：`-BuildDir` 显式指定 → 默认 `D:\AItool\rust\target`（未被占用时）→ 固定共享目录 `D:\AItool\rust\target-e2e-shared`（自动创建并**复用**，首次全量编译约 100s / 2.0 GB，之后 `cargo build` 0.28s 直接复用）。日志用 `BUILD_REUSED=default|explicit|shared|first` 区分「首次编译」与「复用」，用 `BUILD_SWITCHED=` 记录为什么要切。
+**构建目录约定（按优先级）**：`--build-dir` 显式指定 → `CARGO_TARGET_DIR` 或 `rust/target` → 默认产物被占用时自动切到 `rust/target-e2e-shared`。日志用 `BUILD_REUSED=default|explicit|shared|first` 区分来源，用 `BUILD_SWITCHED=` 记录切换原因。
 
-脚本行为（与 `docs/fnos.md` 第 5 节一致）：
+脚本行为：
 
-1. `cargo build -p tingyu-server --offline`（`CARGO_HOME` / `RUSTUP_HOME` / `PATH` 由脚本注入）；
-2. **exe 占用预检**：`FileShare.None` 独占打开 + `Get-Process tingyu` 的 `Path` 比对双判据；被占用时不报错、不停别人的进程，而是切到固定共享目录 `target-e2e-shared` 构建（否则 cargo 会以 `os error 5` 失败）；
-3. `python e2e_acceptance.py prepare --music-dir <tmp>\music` 用 `wave` 现场合成 3 个 1 秒静音 WAV（含中文文件名与两级专辑目录，用于验证扫描/标签回填）；
-4. `tingyu.exe -data <tmp>\data -addr 127.0.0.1:<port> -music <tmp>\music`，stdout/stderr 重定向到临时文件（`PYTHONIOENCODING=utf-8`，避免中文乱码）；
-5. 轮询 `/healthz` 至 200（实测 0.0s 就绪）；
-6. `python e2e_acceptance.py run --base-url ... --log stderr.log --log stdout.log --json-out result.json`；
-7. `finally` 中 `taskkill /T /F` 兜底 kill，未加 `-KeepTemp` 时删除临时目录；
-8. 末尾打印 `RESULT: PASS/FAIL`，退出码 = 0/1（**有 FAIL 即非零，CI 可直接用**）。
+1. `cargo build -p tingyu-server --locked`（`--release` 时追加 `--release`，`--offline` 时追加 `--offline`）；
+2. 扫描 `/proc` 判断默认二进制是否正被运行；被占用时不停止别人的进程，而是切到固定共享目录 `target-e2e-shared`；
+3. `e2e_acceptance.py prepare --music-dir <tmp>/music` 用 `wave` 合成 3 个静音 WAV fixture；
+4. 启动 `tingyu -data <tmp>/data -addr 127.0.0.1:<port> -music <tmp>/music`，stdout/stderr 写入临时日志；
+5. 轮询 `/healthz` 至 200，端口冲突时最多重试 3 次；
+6. 运行 `e2e_acceptance.py run ... --json-out result.json`，可选跑越权、回填与 UI 探针；
+7. `finally` 中只向本次启动的进程组发 SIGTERM/SIGKILL，未加 `--keep-temp` 时删除临时目录；
+8. 末尾打印 `RESULT: PASS/FAIL`，退出码 = 0/1（有 FAIL 即非零，CI 可直接用）。
 
-结果产物（`-KeepTemp` 时保留）：`result.json`（`base_url` / `generated_at` / `counts{PASS,FAIL,SKIP}` / `rows[{area,name,status,http,detail}]`）、`stderr.log`（服务日志）、`stdout.log`、`data\`（`library.json`、`fnos-cred.json`）。
+结果产物（`--keep-temp` 时保留）：`result.json`（`base_url` / `generated_at` / `counts{PASS,FAIL,SKIP}` / `rows[{area,name,status,http,detail}]`）、`stderr.log`、`stdout.log`、`data/`（`library.json`、`fnos-cred.json`）。
 
 ---
 

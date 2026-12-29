@@ -540,11 +540,11 @@ mod tests {
     /// `?file=` 只认 data_dir 内相对路径。
     #[test]
     fn file_arg_must_stay_inside_data_dir() {
-        let dir = FsPath::new("D:/TingyuData");
+        let dir = FsPath::new("/var/lib/tingyu");
         assert!(resolve_inside(dir, "dump.json").is_ok());
         assert!(resolve_inside(dir, "sub/dump.json").is_ok());
         assert!(resolve_inside(dir, "../escape.json").is_err());
-        assert!(resolve_inside(dir, "D:/Windows/win.ini").is_err());
+        assert!(resolve_inside(dir, "/etc/passwd").is_err());
         assert!(resolve_inside(dir, "").is_err());
     }
 

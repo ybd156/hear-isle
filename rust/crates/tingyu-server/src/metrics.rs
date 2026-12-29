@@ -144,47 +144,18 @@ pub fn bump_online_op(op: &str) {
 
 /// 进程常驻内存（RSS，字节）。
 ///
-/// 直接 `extern "system"` 声明 Win32，不引 `windows-sys`：离线 registry 里未必有，
-/// 而这里只需要一个函数。非 Windows 返回 0（信噪比优先，不假装有数）。
-#[cfg(windows)]
+/// Linux 直接从 `/proc/self/status` 读 `VmRSS`；读不到时返回 0（不假装有数）。
 pub fn rss_bytes() -> u64 {
-    #[repr(C)]
-    #[allow(non_snake_case)]
-    struct ProcessMemoryCounters {
-        cb: u32,
-        PageFaultCount: u32,
-        PeakWorkingSetSize: usize,
-        WorkingSetSize: usize,
-        QuotaPeakPagedPoolUsage: usize,
-        QuotaPagedPoolUsage: usize,
-        QuotaPeakNonPagedPoolUsage: usize,
-        QuotaNonPagedPoolUsage: usize,
-        PagefileUsage: usize,
-        PeakPagefileUsage: usize,
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
+                return kb.saturating_mul(1024);
+            }
+        }
     }
-
-    extern "system" {
-        fn GetCurrentProcess() -> isize;
-        // Win7 起在 kernel32 里以 K32 前缀导出（`GetProcessMemoryInfo` 只是 psapi 别名）。
-        fn K32GetProcessMemoryInfo(
-            handle: isize,
-            counters: *mut ProcessMemoryCounters,
-            cb: u32,
-        ) -> i32;
-    }
-
-    let mut c: ProcessMemoryCounters = unsafe { std::mem::zeroed() };
-    c.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
-    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    if ok == 0 {
-        0
-    } else {
-        c.WorkingSetSize as u64
-    }
-}
-
-#[cfg(not(windows))]
-pub fn rss_bytes() -> u64 {
     0
 }
 

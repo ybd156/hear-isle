@@ -20,7 +20,7 @@
 用法：
     python tools/verify/webmeta_check.py --base http://127.0.0.1:53917 \
         --dist rust/crates/tingyu-web/dist
-    python tools/verify/webmeta_check.py --base ... --json-out %TEMP%\\webmeta.json
+    python3 tools/verify/webmeta_check.py --base ... --json-out /tmp/webmeta.json
 退出码：0 = PASS/SKIP；1 = FAIL；2 = 用法/网络错误。
 """
 

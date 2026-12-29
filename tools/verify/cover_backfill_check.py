@@ -21,9 +21,9 @@ t46 修的是「曲目没封面 → 源站取图 → 落盘 → 写库」这条�
 用法
 ----
     python tools/verify/cover_backfill_check.py --base http://127.0.0.1:PORT \
-        --data-dir C:\\...\\temp\\data [--limit 5] [--source kugou]
+        --data-dir /tmp/tingyu-e2e/data [--limit 5] [--source kugou]
 
-嵌进 `run-e2e.ps1 -Backfill` 时由 ps1 传 `--base`/`--data-dir`。
+嵌进 `run-e2e.py --backfill` 时由 runner 传 `--base`/`--data-dir`。
 退出码：0 = 四段全 PASS（允许封面直链不可达记 SKIP）；1 = 有 FAIL；2 = 前置失败。
 """
 

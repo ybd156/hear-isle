@@ -766,6 +766,11 @@ mod router_tests {
         one_nosniff(&headers, "Subsonic 二进制口 /rest/getCoverArt.view（错误分支）");
 
         // ⑧ 静态资源：SPA 壳、wasm 胶水、wasm 本体（名字可能是 trunk 哈希后的）。
+        // 无 dist 的纯后端测试构建不内嵌页面，跳过该段；发布构建与带 dist 的单测仍会执行。
+        if !crate::web::embedded_available() {
+            eprintln!("SKIP 静态资源 nosniff 断言：本次构建未内嵌 dist");
+            return;
+        }
         let names = crate::web::embedded_names();
         let js = names
             .iter()

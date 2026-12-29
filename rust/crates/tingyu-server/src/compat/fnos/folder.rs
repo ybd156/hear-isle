@@ -170,6 +170,8 @@ pub async fn folder_delete(
     let mut removed = 0usize;
     let mut failed = 0usize;
     let mut trashed = 0usize;
+    let mut to_remove: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     // 先按曲目删：走到回收站或真删，然后从库里摘掉。
     for id in &track_ids {
@@ -177,6 +179,10 @@ pub async fn folder_delete(
             failed += 1;
             continue;
         };
+        if !seen.insert(id.clone()) {
+            failed += 1;
+            continue;
+        }
         let path = t.path.trim().to_string();
         if !path.is_empty() && crate::util::within_any(&roots, &path) {
             let p = std::path::Path::new(&path);
@@ -186,9 +192,10 @@ pub async fn folder_delete(
                 trashed += 1;
             }
         }
-        if st.db.remove_track(id) {
-            removed += 1;
-        }
+        to_remove.push(id.clone());
+    }
+    if !to_remove.is_empty() {
+        removed += st.db.remove_tracks_deferred(&to_remove);
     }
     // 再按目录删：目录必须落在曲库根内，否则直接算失败。
     for raw in &folder_paths {

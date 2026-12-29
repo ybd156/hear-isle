@@ -34,16 +34,14 @@
 #        见下方守卫；只想打 API-only 镜像（页面 503）要显式传
 #        `--build-arg ALLOW_MISSING_DIST=1`）
 #
-# 验证状态：本机 docker daemon 未运行（npipe 连不上），**未做镜像构建验证**；
-# 可用的验证命令见上两行与 README「部署」一节。
+# 本地验证命令见 README「构建与验证」。
 
 # ── 源码构建阶段（只在 target=from-source 时执行；runtime 目标会跳过它）────────────
-# rust-version 见 rust/Cargo.toml（1.80），网页 crate 要 1.88（tingyu-web/Cargo.toml:4），取大者。
-ARG RUST_IMAGE=rust:1.88-bookworm
+# 工作区 MSRV 为 1.89（依赖 uuid 1.29 要求）。
+ARG RUST_IMAGE=rust:1.89-bookworm
 FROM ${RUST_IMAGE} AS builder
 
-# .cargo/config.toml 里 target-dir 写死了 Windows 路径（D:/AItool/rust/target），
-# 容器里必须用环境变量盖掉，否则产物会落到 /src/rust/D:/AItool/...
+# 源码构建统一把产物放到 /src/target。
 ENV CARGO_TARGET_DIR=/src/target
 WORKDIR /src/rust
 # 版本号与更新记录在仓库根目录，服务端用 include_str! 内嵌，源码构建时要一起带入。
