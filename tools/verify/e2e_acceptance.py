@@ -404,9 +404,15 @@ def net_assert(rep, area, name, fn):
         time.sleep(wait)
         status, code, detail = _once()
 
+    if status == FAIL and os.environ.get("TINGYU_E2E_NET_OPTIONAL") == "1":
+        # CI 公网验收只做冒烟：第三方音源/ httpbin 的波动不应阻断构建，
+        # 但保留原始失败明细与重试次数，方便从日志判断是上游还是本机问题。
+        detail = "CI 外网断言不阻断（仅记录）：retry=%d %s" % (tries, detail)
+        status = SKIP
+
     if tries and status == PASS:
         detail = "retry=%d 首败原因=%s | %s" % (tries, brief(first_fail, 90), detail)
-    elif tries:
+    elif tries and status == FAIL:
         detail = "retry=%d 仍失败 首败原因=%s | %s" % (tries, brief(first_fail, 90), detail)
     rep.add(area, name, status, code, detail, retried=tries)
 

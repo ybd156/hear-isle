@@ -51,3 +51,58 @@ jobs:
       - name: check wasm target
         working-directory: rust
         run: cargo check --locked -p tingyu-web --target wasm32-unknown-unknown
+
+  e2e:
+    # Linux 端到端验收：先构建真实 release 前端（Trunk），再由 run-e2e.py
+    # 构建 release 服务端并跑 e2e_acceptance.py（含源码纯净度扫描）。
+    # 工具链用 stable：trunk / wasm-bindgen-cli 是构建工具，不承担 MSRV 门禁；
+    # MSRV 由 test job 固定 1.89.0 验证。
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target
+          key: cargo-e2e-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: cargo-e2e-${{ runner.os }}-
+      - name: fetch dependencies (host + wasm targets)
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+          cargo fetch --locked --target wasm32-unknown-unknown
+      - name: install trunk
+        run: |
+          set -euo pipefail
+          if ! command -v trunk >/dev/null; then
+            cargo install --locked trunk
+          fi
+          trunk --version
+      - name: install wasm-bindgen-cli (offline trunk 需要 pre-installed 二进制)
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          VER=$(awk '/^name = "wasm-bindgen"$/{f=1} f && /^version = /{gsub(/["[:space:]]/,"",$3); print $3; exit}' Cargo.lock)
+          echo "Cargo.lock 里的 wasm-bindgen = ${VER}"
+          if ! command -v wasm-bindgen >/dev/null || [ "$(wasm-bindgen --version | awk '{print $2}')" != "$VER" ]; then
+            cargo install --locked wasm-bindgen-cli --version "$VER"
+          fi
+          wasm-bindgen --version
+      - name: build web dist (trunk release)
+        working-directory: rust/crates/tingyu-web
+        run: |
+          set -euo pipefail
+          trunk build --release
+          test -f dist/index.html
+      - name: Linux E2E acceptance
+        env:
+          # 外网音源/httpbin 抖动只记录不阻断；本地接口、权限、缓存等断言仍是硬门禁。
+          TINGYU_E2E_NET_OPTIONAL: "1"
+        run: python3 tools/verify/run-e2e.py --release --offline

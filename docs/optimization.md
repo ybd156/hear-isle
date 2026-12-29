@@ -16,6 +16,11 @@
 | **高频写入合并落盘** | `store.rs::DeferredWriter` | `record_play` / `add_history` 只改内存并标脏，单后台写者按 1 秒窗口合并；写盘持 `inner` 读锁，与同步保存（设置/用户/收藏）互斥且不阻塞其他读；`flush()` 与 Drop 都会落盘，崩溃最多丢约 1 秒统计/历史 |
 | **转码断连回收** | `domain/playback.rs` | 响应流被丢弃时 `CancelOnDrop` 发取消信号，等待任务 `start_kill()` 并回收 ffmpeg、立即释放并发 permit；保留 64 KiB 读块 |
 | **首屏 CSS 合并与缓存** | `tingyu-web/scripts/post_build_hash.py`、`assets/sw.js`、`server/src/web.rs` | 构建期把 19 个阻塞 CSS 按原顺序合并为 `css/app-<sha256前16位>.css` 并删除旧文件；单链接 + immutable 长缓存；SW v8 预缓存该哈希文件并缓存优先；实际镜像构建日志：`css bundle: 19 -> 1 (css/app-f8bb3b21564c9c76.css, 647283 bytes)` |
+| **播放活动拆分落盘** | `store.rs`（`activity.json`、`ActivityView`、`Db::save_locked`） | `history` / `playStats` / `playHours` 从 `library.json` 拆到独立小文件；高频合并写只重写活动文件，不再反复序列化整库。旧库首次打开自动迁移并清理主库旧字段；两份文件各自原子替换并保留 `.bak` |
+| **转码结果缓存与 Range 复用** | `domain/playback.rs`、`state.rs` | 以源路径/大小/mtime、目标格式/码率/编码器/封装及 ffmpeg 路径生成 SHA-1 键；首次边转边写 `.tmp`，ffmpeg 正常退出后原子换入；后续 Range/HEAD 请求直接走本地文件（206/Content-Range），不再启动 ffmpeg。默认上限 512 MiB（`SY_TRANSCODE_CACHE_MB` 调整），按 mtime 从旧到新淘汰，半截缓存自动清理 |
+| **WASM 体积优化** | `post_build_hash.py::optimize_wasm`、`.github/workflows/image.yml`、`index.html` | 镜像构建固定安装 Binaryen `version_134.a` 并校验 SHA-256，对 Trunk staging 的 wasm 执行 `wasm-opt -Oz --all-features --strip-debug`；`TY_WASM_OPT=1` 时找不到/优化失败直接阻断构建，优化无收益则保留原文件；`decode-main.js` 改为 `defer`，不阻塞首屏解析 |
+| **Linux E2E 接入 CI** | `.github/workflows/ci.yml::e2e` | 独立 job 构建 Trunk release 前端，再由 `run-e2e.py --release --offline` 构建 release 服务端并跑 API/兼容层/播放链路验收；与单测、WASM 编译检查并行 |
+| **大文件测试拆分** | `domain/core_backend_tests/*.rs`、`api/{online_api,media_api}_tests.rs`、`domain/library_tests.rs`、`compat/fnos/fnos_tests.rs` | 将五个大文件的测试模块按 `#[path]` 拆到独立文件，不改公开 API 与响应形状；`core_backend.rs` 由 7,485 行降到约 5,060 行，`online_api.rs` 降到约 2,350 行，`library.rs` 降到约 970 行 |
 | 扫描目录缓存 | `tingyu-core/src/scan.rs::DirCache` | 按父目录建表，文件交错遍历时每个目录仍只枚举一次 |
 | Linux RSS 指标 | `api/metrics.rs` | 从 `/proc/self/status` 读取 `VmRSS`，不再恒为 0 |
 | ffmpeg 安装修正 | `api/system_api.rs` | 下载地址改为 Linux 静态构建，落盘后补 `0755` 权限 |
@@ -23,31 +28,16 @@
 
 ## 后续优化（按优先级）
 
-### P1：把 Linux E2E 接入 CI
-
-- 当前 `ci.yml` 只跑单测和 WASM 检查，`image.yml` 只做构建；API / 兼容层 / 播放链路验收尚未在 GitHub Actions 自动运行。
-- 增加独立 E2E job：先生成 `dist`，再执行 `python3 tools/verify/run-e2e.py`；可按 PR/夜间或路径过滤触发，控制反馈时长。
-
-### P1：转码结果复用（可选）
-
-- 当前每次带 `format` 的 `/api/stream` 仍从文件开头转码，拖动进度条会重复编码；断开回收已解决槽位泄漏，但重复 CPU 成本仍在。
-- 可按 `track id + mtime + format + bitrate` 做有界磁盘缓存，命中时直接走 Range 流；需要配额、过期与源文件变更失效策略。
-
-### P2：WASM 体积与解析优化
-
-- `index.html` 仍设置 `data-wasm-opt="0"`，release 不执行 `wasm-opt`。
-- 固定 Binaryen 版本，在 release 构建启用 `wasm-opt -Oz`；记录优化前后 `.wasm` 体积与加载耗时，体积收益不足或构建时间暴涨则回退。
-
 ### P2：持久化模型演进（面向超大曲库）
 
-- `library.json` 仍是单文件全量快照；合并写已降低切歌/历史造成的写放大，但同步保存设置、用户等操作仍是全量写。
-- 曲库达到数万首后，可把播放历史、统计、下载记录拆到独立小文件或 SQLite WAL，曲库主索引保留 JSON 以兼容旧数据。
+- 播放历史/统计已拆到 `activity.json`，高频切歌/记录播放只重写活动文件；`library.json` 仍是曲库主索引的单文件快照，设置、用户、收藏、下载记录等同步保存仍会全量重写。
+- 曲库达到数万首后，可继续把下载记录、收藏等独立成文件，或迁移到 SQLite WAL；`library.json` 保留兼容读取。
 - 验收：5000 / 20000 首夹具下对比 `/api/tracks` 分页、切歌写放大、冷启耗时。
 
 ### P2：大文件拆分（有明确边界再做）
 
-- `core_backend.rs` 7,475 行、`views/online.rs` 4,513 行、`api/online_api.rs` 3,442 行、`views/settings/sources.rs` 3,131 行。
-- 优先按「在线搜索」「歌单缓存」「LX 管理」拆子模块，不改变公开路由与响应形状；每次只搬一个域并跑对应测试。
+- 测试模块已从 `core_backend.rs`（约 5,060 行）、`online_api.rs`（约 2,350 行）、`library.rs`（约 970 行）、`media_api.rs`（约 1,530 行）、`compat/fnos/mod.rs`（约 450 行）拆出；生产代码仍集中在这些文件。
+- 下一步优先按「在线搜索」「歌单缓存」「LX 管理」拆生产子模块；`views/online.rs`、`views/settings/sources.rs` 等前端大文件同样只按明确边界拆，不改变公开路由与响应形状；每次只搬一个域并跑对应测试。
 
 ## 复测命令
 

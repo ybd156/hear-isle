@@ -7,17 +7,23 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use futures::StreamExt;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use futures::{stream, StreamExt};
+use sha1::{Digest, Sha1};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 use tingyu_core::{Db, Track};
 
 use super::library::{Library, TrackQuery};
+
+/// 同一缓存键可能被多个并发请求同时生成；临时文件必须每请求唯一，
+/// 否则两个 ffmpeg 会交错写同一个 `.tmp`。最终 rename 到同一个目标文件，
+/// 后完成者原子覆盖先完成者（内容等价），不会留下半截文件。
+static CACHE_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 /// 转码会话（飞牛 App 的 create/heartbeat/quit 三件套）。
 #[derive(Debug, Clone, serde::Serialize)]
@@ -37,6 +43,10 @@ pub struct PlaybackConfig {
     pub ffmpeg: String,
     pub transcode_max: usize,
     pub lyrics_dir: PathBuf,
+    /// 转码结果缓存目录；为空或上限为 0 时禁用（测试默认禁用）。
+    pub transcode_cache_dir: PathBuf,
+    /// 转码缓存总大小上限（字节）；超出按最近最少使用（mtime）淘汰。
+    pub transcode_cache_max_bytes: u64,
 }
 
 impl Default for PlaybackConfig {
@@ -45,6 +55,8 @@ impl Default for PlaybackConfig {
             ffmpeg: String::new(),
             transcode_max: transcode_max_from_env(),
             lyrics_dir: PathBuf::from("data/lyrics"),
+            transcode_cache_dir: PathBuf::new(),
+            transcode_cache_max_bytes: 0,
         }
     }
 }
@@ -265,7 +277,9 @@ impl Playback {
                     && want_format != track.format.to_ascii_lowercase()
                     && ffmpeg
                 {
-                    return self.transcode(&path, &want_format, &opts.bitrate).await;
+                    return self
+                        .transcode_with_opts(&path, &want_format, &opts.bitrate, opts)
+                        .await;
                 }
                 if !opts.download
                     && ffmpeg
@@ -273,7 +287,9 @@ impl Playback {
                     && want_format.is_empty()
                 {
                     let target = self.playback_format();
-                    return self.transcode(&path, &target, &opts.bitrate).await;
+                    return self
+                        .transcode_with_opts(&path, &target, &opts.bitrate, opts)
+                        .await;
                 }
             }
             return self.serve_file(&path, track, opts).await;
@@ -291,11 +307,21 @@ impl Playback {
         track: &Track,
         opts: &StreamOpts,
     ) -> Result<Response, StreamError> {
+        let mime = crate::util::mime_for_ext(&track.format);
+        self.serve_file_with_mime(path, track, opts, &mime).await
+    }
+
+    async fn serve_file_with_mime(
+        &self,
+        path: &Path,
+        track: &Track,
+        opts: &StreamOpts,
+        mime: &str,
+    ) -> Result<Response, StreamError> {
         let meta = tokio::fs::metadata(path)
             .await
             .map_err(|_| StreamError::Unreadable)?;
         let len = meta.len();
-        let mime = crate::util::mime_for_ext(&track.format);
         // 内容版本：mtime（秒+纳秒）+ 文件大小。文件被替换后 ETag 必然变化，
         // 客户端带旧 If-Range 来续传时会拿到完整 200，而不是新旧文件拼接。
         let etag = {
@@ -391,12 +417,46 @@ impl Playback {
         format: &str,
         bitrate: &str,
     ) -> Result<Response, StreamError> {
+        self.transcode_with_opts(path, format, bitrate, &StreamOpts::default())
+            .await
+    }
+
+    /// 带 Range/HEAD 选项的转码入口：命中磁盘缓存时直接按本地文件响应（支持 206），
+    /// 未命中则启动 ffmpeg，边转边发同时写缓存，正常结束才原子换入。
+    async fn transcode_with_opts(
+        &self,
+        path: &Path,
+        format: &str,
+        bitrate: &str,
+        opts: &StreamOpts,
+    ) -> Result<Response, StreamError> {
         let (codec, mime, container) = codec_for(format).ok_or(StreamError::BadFormat)?;
         let bitrate = if bitrate.trim().is_empty() {
             self.db.settings().transcode_bitrate
         } else {
             bitrate.trim().to_string()
         };
+        let cache_paths = self
+            .transcode_cache_paths(path, format, &bitrate, &codec, container)
+            .await;
+        if let Some((target, _)) = &cache_paths {
+            if tokio::fs::metadata(target)
+                .await
+                .map(|m| m.is_file())
+                .unwrap_or(false)
+            {
+                let mut cached = Track::default();
+                cached.path = format!("transcode.{container}");
+                cached.title = "转码".to_string();
+                if let Ok(resp) = self
+                    .serve_file_with_mime(target, &cached, opts, mime)
+                    .await
+                {
+                    return Ok(resp);
+                }
+                // 缓存刚被清理或读取失败：继续走 ffmpeg 重新生成。
+            }
+        }
         // 最多等 3 秒，抢不到槽位就让客户端稍后重试。
         let permit = match tokio::time::timeout(
             Duration::from_secs(3),
@@ -429,32 +489,188 @@ impl Playback {
         let stdout = child.stdout.take().ok_or(StreamError::BadFormat)?;
         self.running.fetch_add(1, Ordering::Relaxed);
         let running = self.running.clone();
-        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
-        // 客户端断开时响应流被 Drop → CancelOnDrop 发取消信号 → 这里显式 kill
-        // ffmpeg 并回收，避免子进程和并发 permit 一直挂到自然结束。
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(8);
+        let cache_dir = self.cfg.transcode_cache_dir.clone();
+        let cache_max = self.cfg.transcode_cache_max_bytes;
+        // 单个任务同时负责：读 ffmpeg stdout → 转发响应 → 写缓存临时文件 →
+        // 取消时 kill 并回收。客户端断开时 mpsc 发送失败，同样会 kill 并清掉半截缓存。
         tokio::spawn(async move {
             let _permit = permit;
-            tokio::select! {
-                _ = child.wait() => {}
-                _ = cancel_rx => {
-                    let _ = child.start_kill();
-                    let _ = child.wait().await;
+            let (tmp_path, target_path) = match cache_paths {
+                Some((target, tmp)) => (Some(tmp), Some(target)),
+                None => (None, None),
+            };
+            let mut cache_file = match &tmp_path {
+                Some(p) => tokio::fs::File::create(p).await.ok(),
+                None => None,
+            };
+            let mut reader = ReaderStream::with_capacity(stdout, 64 * 1024);
+            let mut canceled = false;
+            loop {
+                tokio::select! {
+                    _ = &mut cancel_rx => {
+                        let _ = child.start_kill();
+                        let _ = child.wait().await;
+                        canceled = true;
+                        break;
+                    }
+                    chunk = reader.next() => {
+                        match chunk {
+                            Some(Ok(bytes)) => {
+                                if let Some(file) = cache_file.as_mut() {
+                                    if let Err(e) = file.write_all(&bytes).await {
+                                        tracing::warn!("[transcode] 缓存写入失败，降级直通: {e}");
+                                        cache_file = None;
+                                        if let Some(p) = &tmp_path {
+                                            let _ = tokio::fs::remove_file(p).await;
+                                        }
+                                    }
+                                }
+                                if tx.send(Ok(bytes)).await.is_err() {
+                                    let _ = child.start_kill();
+                                    let _ = child.wait().await;
+                                    canceled = true;
+                                    break;
+                                }
+                            }
+                            Some(Err(e)) => {
+                                let _ = tx.send(Err(e)).await;
+                                let _ = child.start_kill();
+                                let _ = child.wait().await;
+                                canceled = true;
+                                break;
+                            }
+                            None => break,
+                        }
+                    }
                 }
+            }
+            if canceled {
+                drop(cache_file);
+                if let Some(p) = &tmp_path {
+                    let _ = tokio::fs::remove_file(p).await;
+                }
+            } else if let Some(mut file) = cache_file {
+                let _ = file.flush().await;
+                let _ = file.sync_all().await;
+                drop(file);
+                let ok = matches!(child.wait().await, Ok(status) if status.success());
+                if ok {
+                    if let (Some(tmp), Some(target)) = (&tmp_path, &target_path) {
+                        if tokio::fs::rename(tmp, target).await.is_ok() {
+                            Playback::prune_transcode_cache(&cache_dir, cache_max);
+                        } else {
+                            let _ = tokio::fs::remove_file(tmp).await;
+                        }
+                    }
+                } else if let Some(p) = &tmp_path {
+                    let _ = tokio::fs::remove_file(p).await;
+                }
+            } else {
+                let _ = child.wait().await;
             }
             running.fetch_sub(1, Ordering::Relaxed);
         });
         // 64 KiB 读块与本地文件流对齐，减少转码管道的系统调用与唤醒次数。
         let guard = CancelOnDrop(Some(cancel_tx));
-        let stream = ReaderStream::with_capacity(stdout, 64 * 1024).map(move |chunk| {
-            let _keep_alive = &guard;
-            chunk
+        let body_stream = stream::unfold((rx, guard), |(mut rx, guard)| async move {
+            rx.recv().await.map(|item| (item, (rx, guard)))
         });
         Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, mime)
             .header(header::CACHE_CONTROL, "no-store")
-            .body(Body::from_stream(stream))
+            .body(Body::from_stream(body_stream))
             .map_err(|_| StreamError::Unreadable)
+    }
+
+    /// 计算缓存目标 `<cache>/<sha1>.<container>` 与临时文件 `.tmp`。
+    /// 键包含源文件路径/大小/mtime、目标格式/码率、编码器/封装及 ffmpeg 路径，
+    /// 源文件替换或转码参数变化都会自然换键，无需手工失效。
+    async fn transcode_cache_paths(
+        &self,
+        path: &Path,
+        format: &str,
+        bitrate: &str,
+        codec: &str,
+        container: &str,
+    ) -> Option<(PathBuf, PathBuf)> {
+        let dir = &self.cfg.transcode_cache_dir;
+        if dir.as_os_str().is_empty() || self.cfg.transcode_cache_max_bytes == 0 {
+            return None;
+        }
+        let meta = tokio::fs::metadata(path).await.ok()?;
+        let (secs, nanos) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+            .unwrap_or((0, 0));
+        let mut h = Sha1::new();
+        h.update(path.to_string_lossy().as_bytes());
+        h.update([0]);
+        h.update(meta.len().to_le_bytes());
+        h.update(secs.to_le_bytes());
+        h.update(nanos.to_le_bytes());
+        h.update(format.as_bytes());
+        h.update([0]);
+        h.update(bitrate.as_bytes());
+        h.update([0]);
+        h.update(codec.as_bytes());
+        h.update([0]);
+        h.update(container.as_bytes());
+        h.update([0]);
+        h.update(self.cfg.ffmpeg.as_bytes());
+        let key = hex::encode(h.finalize());
+        tokio::fs::create_dir_all(dir).await.ok()?;
+        let target = dir.join(format!("{key}.{container}"));
+        let tmp = dir.join(format!(
+            "{key}.{container}.{}.{}.tmp",
+            std::process::id(),
+            CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        Some((target, tmp))
+    }
+
+    /// 按 mtime 从旧到新淘汰，把缓存目录压回上限以内；失败只忽略（缓存是加速项）。
+    fn prune_transcode_cache(dir: &Path, max_bytes: u64) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+        let mut total = 0u64;
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("tmp") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            total = total.saturating_add(meta.len());
+            entries.push((
+                p,
+                meta.len(),
+                meta.modified().unwrap_or(UNIX_EPOCH),
+            ));
+        }
+        if total <= max_bytes {
+            return;
+        }
+        entries.sort_by_key(|(_, _, modified)| *modified);
+        for (p, len, _) in entries {
+            if total <= max_bytes {
+                break;
+            }
+            if std::fs::remove_file(&p).is_ok() {
+                total = total.saturating_sub(len);
+            }
+        }
     }
 
     fn playback_format(&self) -> String {
@@ -918,6 +1134,99 @@ mod tests {
         assert!(
             play.slots.clone().try_acquire_owned().is_ok(),
             "断开后并发 permit 必须释放"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 转码结果落盘复用：第二次请求（带 Range）不再启动 ffmpeg，直接按本地文件 206 返回。
+    #[tokio::test]
+    async fn transcode_cache_is_reused_with_range_without_spawning_ffmpeg() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp_dir("cache-reuse");
+        let input = dir.join("song.flac");
+        std::fs::write(&input, b"fake-audio").expect("写输入");
+        let runs = dir.join("runs.log");
+        let fake_ffmpeg = dir.join("ffmpeg");
+        let script = format!(
+            "#!/bin/sh\necho run >> '{}'\nprintf 'CACHED-AUDIO-BYTES-0123456789'\n",
+            runs.to_string_lossy()
+        );
+        std::fs::write(&fake_ffmpeg, script).expect("写假 ffmpeg");
+        std::fs::set_permissions(&fake_ffmpeg, std::fs::Permissions::from_mode(0o755))
+            .expect("设可执行");
+        let db = Arc::new(Db::open(dir.join("data")).expect("打开曲库"));
+        let input_path = input.to_string_lossy().to_string();
+        let mut t = local_track("cache-track", &input_path);
+        t.format = "flac".to_string();
+        db.upsert_track(t.clone());
+        let play = Playback::new(
+            db,
+            PlaybackConfig {
+                ffmpeg: fake_ffmpeg.to_string_lossy().to_string(),
+                transcode_max: 1,
+                transcode_cache_dir: dir.join("cache"),
+                transcode_cache_max_bytes: 1024 * 1024,
+                ..Default::default()
+            },
+        );
+        let opts = StreamOpts {
+            format: "mp3".into(),
+            bitrate: "128k".into(),
+            ..Default::default()
+        };
+        let resp = play.stream(&t, &opts).await.expect("首次应转码");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.expect("读流").to_bytes();
+        assert_eq!(body.as_ref(), b"CACHED-AUDIO-BYTES-0123456789");
+        assert_eq!(
+            std::fs::read_to_string(&runs).unwrap().lines().count(),
+            1,
+            "首次应只启动一次 ffmpeg"
+        );
+
+        let opts_range = StreamOpts {
+            format: "mp3".into(),
+            bitrate: "128k".into(),
+            range: "bytes=2-7".into(),
+            ..Default::default()
+        };
+        let resp2 = play.stream(&t, &opts_range).await.expect("缓存命中");
+        assert_eq!(resp2.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp2
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 2-7/29")
+        );
+        let body2 = resp2.into_body().collect().await.expect("读流").to_bytes();
+        assert_eq!(body2.as_ref(), b"CHED-A");
+        assert_eq!(
+            std::fs::read_to_string(&runs).unwrap().lines().count(),
+            1,
+            "缓存命中不应再启动 ffmpeg"
+        );
+
+        let opts_head = StreamOpts {
+            format: "mp3".into(),
+            bitrate: "128k".into(),
+            head_only: true,
+            ..Default::default()
+        };
+        let resp3 = play.stream(&t, &opts_head).await.expect("缓存 HEAD");
+        assert_eq!(resp3.status(), StatusCode::OK);
+        assert_eq!(
+            resp3
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("29")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&runs).unwrap().lines().count(),
+            1,
+            "HEAD 也不应启动 ffmpeg"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

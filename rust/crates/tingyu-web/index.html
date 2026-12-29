@@ -75,7 +75,10 @@
 <!-- 视觉焕新层：氛围光、玻璃面板、排版与动效，须在全部样式之后 -->
 <link rel="stylesheet" href="/css/uplift.css" />
 <!-- 浏览器端解码入口（仅对浏览器不能直接播放的本地格式按需加载 ffmpeg.wasm） -->
-<script src="/ffmpeg/decode-main.js"></script>
+<!-- 仅注册全局解码入口，延后到 DOM 解析后执行，避免阻塞首屏解析；真正 Worker 仍按需加载。 -->
+<script defer src="/ffmpeg/decode-main.js"></script>
+<!-- wasm-opt 由 post_build_hash.py 在 Trunk 产物上执行（CI 固定 Binaryen 版本），
+     这里保持 Trunk 自带优化关闭，避免依赖 Trunk 下载工具链。 -->
 <link data-trunk rel="rust" data-wasm-opt="0" />
 </head>
 <body>

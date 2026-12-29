@@ -404,7 +404,9 @@ def main(argv: list[str] | None = None) -> int:
             py_args.append("--authz")
         if args.skip_purity:
             py_args.append("--skip-purity")
-        exit_code = subprocess.run(py_args).returncode
+        # 验收脚本里的 SSRF 白名单断言会读取同一个环境变量判断服务端行为；
+        # 之前只传给了服务端，导致 CI 上该断言误报（SY_ONLINE_DIRECT_HOSTS 为空）。
+        exit_code = subprocess.run(py_args, env=env).returncode
 
         if result_json.is_file():
             try:

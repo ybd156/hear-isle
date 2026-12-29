@@ -15,6 +15,8 @@ Trunk.toml 里 filehash = true 时，产物名是
 import hashlib
 import os
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -37,6 +39,60 @@ def find_one(dist: Path, pattern: str, fallback: str) -> str:
     if (dist / fallback).is_file():
         return fallback
     raise SystemExit(f"[post_build_hash] no {pattern} or {fallback} in {dist}")
+
+
+def optimize_wasm(dist: Path, wasm: str) -> None:
+    """用固定版本的 wasm-opt 做体积优化（-Oz），减小首屏下载与解析体积。
+
+    TY_WASM_OPT=1：CI 模式，必须找到 wasm-opt 且优化成功，否则构建失败；
+    TY_WASM_OPT=0：显式关闭；未设置：本机没有 wasm-opt 时仅告警跳过。
+    """
+    mode = os.environ.get("TY_WASM_OPT", "").strip().lower()
+    if mode == "0":
+        print("[post_build_hash] wasm-opt skipped (TY_WASM_OPT=0)")
+        return
+    exe = shutil.which("wasm-opt")
+    if not exe:
+        msg = "[post_build_hash] wasm-opt not found; 跳过体积优化"
+        if mode == "1":
+            raise SystemExit(msg + "（TY_WASM_OPT=1 要求必须优化）")
+        print(msg)
+        return
+    path = dist / wasm
+    before = path.stat().st_size
+    tmp = dist / (wasm + ".opt.wasm")
+    cmd = [
+        exe,
+        "-Oz",
+        "--all-features",
+        "--strip-debug",
+        str(path),
+        "-o",
+        str(tmp),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+    except OSError as exc:
+        if mode == "1":
+            raise SystemExit(f"[post_build_hash] wasm-opt 执行失败: {exc}")
+        print(f"[post_build_hash] WARN wasm-opt 执行失败，跳过: {exc}")
+        return
+    if proc.returncode != 0 or not tmp.is_file():
+        tmp.unlink(missing_ok=True)
+        detail = (proc.stderr or proc.stdout or "").strip()[-2000:]
+        raise SystemExit(f"[post_build_hash] wasm-opt 失败（exit {proc.returncode}）: {detail}")
+    after = tmp.stat().st_size
+    if after >= before:
+        tmp.unlink(missing_ok=True)
+        print(f"[post_build_hash] wasm-opt 无收益，保留原文件（{before} bytes）")
+        return
+    os.replace(tmp, path)
+    saved = before - after
+    pct = saved * 100.0 / before if before else 0.0
+    print(
+        f"[post_build_hash] wasm-opt -Oz: {before} -> {after} bytes "
+        f"（-{saved}，-{pct:.1f}%）"
+    )
 
 
 LINK_RE = re.compile(r"[ \t]*<link\b[^>]*>\s*\n?", re.IGNORECASE)
@@ -115,6 +171,7 @@ def main() -> int:
 
     js = find_one(dist, "tingyu-web-*.js", "tingyu-web.js")
     wasm = find_one(dist, "tingyu-web-*_bg.wasm", "tingyu-web_bg.wasm")
+    optimize_wasm(dist, wasm)
     html = index.read_text(encoding="utf-8")
 
     for token in ("__TY_WASM__", "__TY_JS__"):

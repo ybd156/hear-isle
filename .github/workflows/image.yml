@@ -91,6 +91,24 @@ jobs:
           fi
           wasm-bindgen --version
 
+      # 体积优化用固定版本 Binaryen，校验 SHA-256 后安装到 PATH；
+      # post_build_hash.py 会在 Trunk staging 阶段对 wasm 执行 wasm-opt -Oz。
+      - name: install binaryen (wasm-opt, pinned)
+        run: |
+          set -euo pipefail
+          VER=version_134.a
+          TARBALL=binaryen-${VER}-x86_64-linux.tar.gz
+          BASE="https://github.com/WebAssembly/binaryen/releases/download/${VER}"
+          curl -fsSL -o "/tmp/${TARBALL}" "${BASE}/${TARBALL}"
+          curl -fsSL -o "/tmp/${TARBALL}.sha256" "${BASE}/${TARBALL}.sha256"
+          (cd /tmp && sha256sum -c "${TARBALL}.sha256")
+          rm -rf /tmp/binaryen && mkdir -p /tmp/binaryen
+          tar -xzf "/tmp/${TARBALL}" -C /tmp/binaryen
+          WASM_OPT=$(find /tmp/binaryen -type f -path '*/bin/wasm-opt' | head -n1)
+          test -n "${WASM_OPT}"
+          sudo install -m 0755 "${WASM_OPT}" /usr/local/bin/wasm-opt
+          wasm-opt --version
+
       # 前端产物 dist/ 被 .gitignore 忽略、不进 git，但 build.rs 会把它**编译期内嵌**进
       # 二进制（rust/crates/tingyu-server/build.rs:73-103）。不跑这一步，镜像里的二进制
       # 就只有 API、页面 503。所以这一步失败就让整个构建红掉，不许悄悄产出「没前端」的镜像。
@@ -98,6 +116,8 @@ jobs:
       #   （把这两步对调会打出「old 前端 / 没前端」的镜像，t107 的登录 P0 就是 old 前端。）
       - name: build web dist (trunk)
         working-directory: rust/crates/tingyu-web
+        env:
+          TY_WASM_OPT: "1"
         run: |
           set -euo pipefail
           trunk build --release

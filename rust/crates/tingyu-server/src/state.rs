@@ -108,6 +108,13 @@ impl AppState {
                 .filter(|n| *n > 0)
                 .unwrap_or(3),
             lyrics_dir: cfg.lyrics_dir(),
+            transcode_cache_dir: cfg.data_dir.join("transcode-cache"),
+            transcode_cache_max_bytes: std::env::var("SY_TRANSCODE_CACHE_MB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|n| *n > 0)
+                .map(|mb| mb.saturating_mul(1024 * 1024))
+                .unwrap_or(512 * 1024 * 1024),
         };
 
         let shares = Arc::new(ShareStore::open(cfg.share_file()));
