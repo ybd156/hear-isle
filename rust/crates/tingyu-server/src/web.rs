@@ -774,6 +774,10 @@ mod tests {
             cache_of("tingyu-web-c2ad91ad8ef8f031_bg.wasm"),
             "public, max-age=31536000, immutable"
         );
+        assert_eq!(
+            cache_of("css/app-1d417e8078f1e933.css"),
+            "public, max-age=31536000, immutable"
+        );
         // 不被 SRI 覆盖的静态素材仍可长缓存。
         assert_eq!(cache_of("favicon.svg"), "public, max-age=3600");
         assert_eq!(cache_of("fonts/x.woff2"), "public, max-age=3600");
@@ -781,6 +785,7 @@ mod tests {
         assert!(!is_hashed_asset("tingyu-web-abc.js"));
         assert!(!is_hashed_asset("tingyu-web-zzzzzzzz.js"));
         assert!(!is_hashed_asset("tingyu-web-1d417e8078f1e933.json"));
+        assert!(!is_hashed_asset("css/app-abc.css"));
     }
 
     #[test]

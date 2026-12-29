@@ -12,6 +12,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use futures::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 use tingyu_core::{Db, Track};
@@ -77,6 +78,17 @@ pub enum StreamError {
     Unreadable,
     BadFormat,
     Busy,
+}
+
+/// 响应体被丢弃（客户端断开/切歌）时通知等待任务终止 ffmpeg。
+struct CancelOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
 }
 
 /// `/api/online/local` 等后台扫库把下载文件收进曲目表的步长与步数（合计约 4.5s，
@@ -417,14 +429,26 @@ impl Playback {
         let stdout = child.stdout.take().ok_or(StreamError::BadFormat)?;
         self.running.fetch_add(1, Ordering::Relaxed);
         let running = self.running.clone();
-        // 子进程必须在 body 结束后回收，否则会留下僵尸。
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        // 客户端断开时响应流被 Drop → CancelOnDrop 发取消信号 → 这里显式 kill
+        // ffmpeg 并回收，避免子进程和并发 permit 一直挂到自然结束。
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = child.wait().await;
+            tokio::select! {
+                _ = child.wait() => {}
+                _ = cancel_rx => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                }
+            }
             running.fetch_sub(1, Ordering::Relaxed);
         });
         // 64 KiB 读块与本地文件流对齐，减少转码管道的系统调用与唤醒次数。
-        let stream = ReaderStream::with_capacity(stdout, 64 * 1024);
+        let guard = CancelOnDrop(Some(cancel_tx));
+        let stream = ReaderStream::with_capacity(stdout, 64 * 1024).map(move |chunk| {
+            let _keep_alive = &guard;
+            chunk
+        });
         Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, mime)
@@ -850,6 +874,51 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = resp.into_body().collect().await.expect("读流").to_bytes();
         assert_eq!(body.as_ref(), bytes.as_slice());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 客户端断开转码流后：必须主动 kill ffmpeg，并立即释放并发 permit。
+    #[tokio::test]
+    async fn dropping_transcode_body_kills_ffmpeg_and_releases_slot() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp_dir("cancel");
+        let input = dir.join("input.flac");
+        std::fs::write(&input, b"fake-audio").expect("写输入");
+        let fake_ffmpeg = dir.join("ffmpeg");
+        std::fs::write(&fake_ffmpeg, b"#!/bin/sh\nexec sleep 30\n").expect("写假 ffmpeg");
+        std::fs::set_permissions(&fake_ffmpeg, std::fs::Permissions::from_mode(0o755))
+            .expect("设可执行");
+        let db = Arc::new(Db::open(dir.join("data")).expect("打开曲库"));
+        let play = Playback::new(
+            db,
+            PlaybackConfig {
+                ffmpeg: fake_ffmpeg.to_string_lossy().to_string(),
+                transcode_max: 1,
+                ..Default::default()
+            },
+        );
+
+        let resp = play
+            .transcode(&input, "mp3", "128k")
+            .await
+            .expect("应启动转码进程");
+        assert_eq!(play.running.load(Ordering::Relaxed), 1);
+        drop(resp);
+
+        let mut released = false;
+        for _ in 0..100 {
+            if play.running.load(Ordering::Relaxed) == 0 {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(released, "断开后 2 秒内应回收转码进程");
+        assert!(
+            play.slots.clone().try_acquire_owned().is_ok(),
+            "断开后并发 permit 必须释放"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

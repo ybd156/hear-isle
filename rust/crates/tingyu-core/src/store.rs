@@ -13,9 +13,14 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 pub const DB_FILE: &str = "library.json";
+
+/// 高频写入合并窗口：`record_play` / `add_history` 在一秒内的多次修改只落盘一次。
+const DEFERRED_FLUSH_DELAY: Duration = Duration::from_secs(1);
 
 /// 播放统计的一行（t127）。
 ///
@@ -139,7 +144,108 @@ pub struct Snapshot {
 
 pub struct Db {
     path: PathBuf,
-    inner: RwLock<Inner>,
+    inner: Arc<RwLock<Inner>>,
+    writer: DeferredWriter,
+}
+
+#[derive(Default)]
+struct WriterState {
+    dirty: bool,
+    stop: bool,
+}
+
+struct WriterShared {
+    path: PathBuf,
+    inner: Arc<RwLock<Inner>>,
+    state: Mutex<WriterState>,
+    cv: Condvar,
+}
+
+/// 单个后台写者：合并高频内存修改，按固定窗口落盘；退出时 flush 未写数据。
+struct DeferredWriter {
+    shared: Arc<WriterShared>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl DeferredWriter {
+    fn start(path: PathBuf, inner: Arc<RwLock<Inner>>) -> io::Result<Self> {
+        let shared = Arc::new(WriterShared {
+            path,
+            inner,
+            state: Mutex::new(WriterState::default()),
+            cv: Condvar::new(),
+        });
+        let thread_shared = Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("tingyu-db-writer".into())
+            .spawn(move || Self::run(thread_shared))?;
+        Ok(Self {
+            shared,
+            handle: Mutex::new(Some(handle)),
+        })
+    }
+
+    fn schedule(&self) {
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.dirty = true;
+        self.shared.cv.notify_one();
+    }
+
+    fn run(shared: Arc<WriterShared>) {
+        loop {
+            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            while !st.dirty && !st.stop {
+                st = shared.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            if st.stop && !st.dirty {
+                break;
+            }
+            if !st.stop {
+                let deadline = Instant::now() + DEFERRED_FLUSH_DELAY;
+                while st.dirty && !st.stop {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let (next, _) = shared
+                        .cv
+                        .wait_timeout(st, deadline - now)
+                        .unwrap_or_else(|e| e.into_inner());
+                    st = next;
+                }
+            }
+            if !st.dirty {
+                if st.stop {
+                    break;
+                }
+                continue;
+            }
+            st.dirty = false;
+            drop(st);
+            // 与同步保存共用 inner 的写锁互斥：写盘期间不阻塞其他读请求，
+            // 同时保证不会把旧快照覆盖到更新的同步保存之上。
+            let inner = shared.inner.read().unwrap_or_else(|e| e.into_inner());
+            Db::save_locked(&shared.path, &inner.data);
+        }
+    }
+}
+
+impl Drop for DeferredWriter {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.stop = true;
+            self.shared.cv.notify_all();
+        }
+        let handle = self
+            .handle
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
 }
 
 impl Db {
@@ -200,12 +306,15 @@ impl Db {
             }
         }
 
+        let inner = Arc::new(RwLock::new(Inner {
+            data,
+            ..Default::default()
+        }));
+        let writer = DeferredWriter::start(path.clone(), Arc::clone(&inner))?;
         let db = Self {
             path,
-            inner: RwLock::new(Inner {
-                data,
-                ..Default::default()
-            }),
+            inner,
+            writer,
         };
         db.reindex();
         Ok(db)
@@ -231,6 +340,15 @@ impl Db {
     pub fn save(&self) {
         let inner = self.write();
         Self::save_locked(&self.path, &inner.data);
+    }
+
+    /// 立即把当前内存状态落盘，并等待后台写者已开始的写盘完成。
+    pub fn flush(&self) {
+        self.save();
+    }
+
+    fn schedule_save(&self) {
+        self.writer.schedule();
     }
 
     fn save_locked(path: &Path, data: &Persisted) {
@@ -643,14 +761,16 @@ impl Db {
     }
 
     pub fn add_history(&self, entry: HistoryEntry) {
-        let mut inner = self.write();
-        inner.data.history.push(entry);
-        // 只留最近 500 条，与 Go 版一致（更早的没有展示入口）。
-        let len = inner.data.history.len();
-        if len > 500 {
-            inner.data.history.drain(0..len - 500);
+        {
+            let mut inner = self.write();
+            inner.data.history.push(entry);
+            // 只留最近 500 条，与 Go 版一致（更早的没有展示入口）。
+            let len = inner.data.history.len();
+            if len > 500 {
+                inner.data.history.drain(0..len - 500);
+            }
         }
-        Self::save_locked(&self.path, &inner.data);
+        self.schedule_save();
     }
 
     pub fn history(&self, user: &str, limit: usize) -> Vec<HistoryEntry> {
@@ -718,15 +838,17 @@ impl Db {
         if id.is_empty() {
             return false;
         }
-        let mut inner = self.write();
-        let entry = inner.data.play_stats.entry(id.to_string()).or_default();
-        if entry.last_played_at > 0 && at.saturating_sub(entry.last_played_at) < dedupe_secs {
-            return false;
+        {
+            let mut inner = self.write();
+            let entry = inner.data.play_stats.entry(id.to_string()).or_default();
+            if entry.last_played_at > 0 && at.saturating_sub(entry.last_played_at) < dedupe_secs {
+                return false;
+            }
+            entry.plays += 1;
+            entry.last_played_at = at;
+            bump_play_hour(&mut inner.data, at);
         }
-        entry.plays += 1;
-        entry.last_played_at = at;
-        bump_play_hour(&mut inner.data, at);
-        Self::save_locked(&self.path, &inner.data);
+        self.schedule_save();
         true
     }
 
@@ -1859,6 +1981,8 @@ mod tests {
         assert_eq!(st.last_played_at, 1_005, "lastPlayedAt 跟最后一次走");
 
         // 重启后仍在：`playStats` 落盘了，老库缺这个键也不影响打开。
+        db.flush();
+        drop(db);
         let db2 = Db::open(&dir).unwrap();
         assert_eq!(db2.play_stat("a").map(|s| s.plays), Some(2), "重启后 plays 不丢");
         let all = db2.play_stats();
@@ -1943,6 +2067,30 @@ mod tests {
         let first = db.history_tracks("admin", 1);
         assert_eq!(first[0].title, "一");
         assert_eq!(first[0].artist, "甲");
+    }
+
+    /// 高频写入走合并落盘：不显式 flush 时，Drop 也必须把历史和播放统计写完。
+    #[test]
+    fn deferred_history_and_play_flush_on_drop() {
+        let dir = tmpdir("deferred-drop");
+        {
+            let db = Db::open(&dir).unwrap();
+            db.upsert_track(track("a", "艺人", "专辑", "歌", 200));
+            db.reindex_and_save();
+            db.add_history(HistoryEntry {
+                track_id: "a".into(),
+                at: 10,
+                source: "web".into(),
+                user: "admin".into(),
+                ..Default::default()
+            });
+            assert!(db.record_play("a", 1_000, 3));
+            assert!(db.record_play("a", 1_005, 3));
+            // db 在这里 Drop；后台写者应停止前把 dirty 状态落盘。
+        }
+        let db2 = Db::open(&dir).unwrap();
+        assert_eq!(db2.history("admin", 10).len(), 1);
+        assert_eq!(db2.play_stat("a").map(|s| s.plays), Some(2));
     }
 
     /// 在线虚拟曲目只在歌单/收藏里出现：不能把它的专辑/歌手塞进资料库索引，

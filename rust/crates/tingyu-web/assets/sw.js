@@ -9,7 +9,8 @@
  *     文件名由内容决定（Trunk filehash=true），同一 URL 的字节永远不变，可以放心长缓存；
  *     服务端对它们下发 `public, max-age=31536000, immutable`。发版后新 index 引用新哈希名，
  *     旧条目随 VERSION bump 清掉。
- *  4. 静态资源（css / 图标）：缓存优先 + 后台刷新；它们文件名无哈希，靠后台刷新收敛到新版本。
+ *  4. 首屏 CSS 已由构建期合并成 `/css/app-<hash>.css`，与 js/wasm 一样缓存优先；
+ *     其它无哈希小件（图标等）网络优先，失败回落缓存。
  *
  * 版本号变了才会重建缓存：改资源后记得 bump VERSION。
  */
@@ -20,7 +21,8 @@
  * index/wasm 是新的）。bump 一次，让这些浏览器自动换新。 */
 /* ty-v3 → ty-v4：静态产物改为内容哈希文件名（filehash=true），缓存策略切到
  * index/导航网络优先 + 哈希 js/wasm 缓存优先，旧缓存整批清理。 */
-const VERSION = 'ty-v7';
+/* ty-v7 → ty-v8：19 个首屏 CSS 合并为单文件内容哈希资源，缓存策略切到哈希缓存优先。 */
+const VERSION = 'ty-v8';
 const CACHE = `tingyu-${VERSION}`;
 
 /* 预缓存：只放「离线降级也需要」和「没有 SRI 的小文件」 */
@@ -30,23 +32,6 @@ const SHELL = [
   '/favicon.svg',
   '/icon-192.png',
   '/icon-512.png',
-  '/css/tokens.css',
-  '/css/themes.css',
-  '/css/base.css',
-  '/css/layout.css',
-  '/css/components.css',
-  '/css/views.css',
-  '/css/responsive.css',
-  '/css/app.css',
-  '/css/ios.css',
-  '/css/lx-sources.css',
-  '/css/online-page.css',
-  '/css/workbench.css',
-  '/css/wb-tables.css',
-  '/css/wb-home.css',
-  '/css/wb-library.css',
-  '/css/wb-misc.css',
-  '/css/fnos-settings.css',
   '/ffmpeg/decode-main.js',
   '/ffmpeg/decode-worker.js',
 ];
@@ -54,8 +39,8 @@ const SHELL = [
 /* 网络优先、失败回落缓存的入口文件（文件名无哈希，每次构建都可能变） */
 const NET_FIRST = ['/index.html'];
 
-/* Trunk filehash 产物：tingyu-web-<hex>.js / tingyu-web-<hex>_bg.wasm（兼容未哈希的旧名） */
-const HASHED_ASSET = /^\/tingyu-web-(?:[0-9a-f]{8,}\.js|[0-9a-f]{8,}_bg\.wasm)$/;
+/* 内容哈希产物：Trunk 的 js/wasm + 构建期合并的 app-<hash>.css */
+const HASHED_ASSET = /^(?:\/tingyu-web-(?:[0-9a-f]{8,}\.js|[0-9a-f]{8,}_bg\.wasm)|\/css\/app-[0-9a-f]{8,}\.css)$/;
 
 self.addEventListener('install', (ev) => {
   ev.waitUntil(
@@ -167,9 +152,7 @@ self.addEventListener('fetch', (ev) => {
     return;
   }
 
-  // 5) 静态小件（CSS / 图标）：网络优先，失败回落缓存。
-  //    CSS 文件名无哈希，之前用「缓存优先 + 后台刷新」会让用户先看到旧样式，
-  //    刷新一两次才收敛；改成网络优先后改版即时生效，离线仍可从缓存读。
+  // 5) 无哈希静态小件（图标等）：网络优先，失败回落缓存。
   if (isShellAsset(url)) {
     ev.respondWith(
       fetch(req)

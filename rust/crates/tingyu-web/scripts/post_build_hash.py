@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Trunk post_build 钩子：把 index.html 的兜底脚本占位符换成 filehash 后的真实文件名。
+"""Trunk post_build 钩子：替换 wasm/js 占位符，并把首屏 CSS 合并成单个哈希文件。
 
 Trunk.toml 里 filehash = true 时，产物名是
   tingyu-web-<16hex>.js / tingyu-web-<16hex>_bg.wasm
 而 index.html 的启动兜底脚本（rescue）需要按文件名 fetch wasm / import 胶水。
 这里在 trunk build 完成后把 __TY_WASM__ / __TY_JS__ 替换成实际产物名；
 若 filehash 被关掉（产物名无哈希）也照样回退到固定名，不阻塞构建。
+
+同时按 index.html 中的引用顺序合并所有本地 `/css/*.css`：
+  - 生成 `/css/app-<sha256前16位>.css`（内容变则 URL 变，服务端给 immutable 长缓存）；
+  - index.html 只保留一条 stylesheet 链接（19 个阻塞请求 → 1 个）；
+  - 合并成功后删除 staging 中不再被引用的旧 CSS，避免镜像里重复打包。
 """
+import hashlib
 import os
 import re
 import sys
@@ -33,6 +39,74 @@ def find_one(dist: Path, pattern: str, fallback: str) -> str:
     raise SystemExit(f"[post_build_hash] no {pattern} or {fallback} in {dist}")
 
 
+LINK_RE = re.compile(r"[ \t]*<link\b[^>]*>\s*\n?", re.IGNORECASE)
+REL_CSS_RE = re.compile(r"""\brel\s*=\s*["']stylesheet["']""", re.IGNORECASE)
+HREF_RE = re.compile(r"""\bhref\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+
+
+def bundle_css(dist: Path, html: str) -> tuple[str, str]:
+    """合并 index.html 引用的本地 CSS，返回 (新 html, 合并后相对路径)。"""
+    matches = []
+    hrefs = []
+    for m in LINK_RE.finditer(html):
+        tag = m.group(0)
+        if not REL_CSS_RE.search(tag):
+            continue
+        hm = HREF_RE.search(tag)
+        if not hm:
+            continue
+        href = hm.group(1)
+        if not (href.startswith("/css/") and href.endswith(".css")):
+            continue
+        if href.startswith("/css/app-"):
+            # 已是构建后的单文件（例如重复运行钩子），保持幂等。
+            return html, href.lstrip("/")
+        matches.append((m, href))
+        hrefs.append(href)
+    if not matches:
+        return html, ""
+
+    parts = []
+    for href in hrefs:
+        path = dist / href.lstrip("/")
+        if not path.is_file():
+            # staging 布局变化时不让构建失败：保留原链接，交给 Trunk 正常复制。
+            print(f"[post_build_hash] WARN css bundle skipped: missing {path}")
+            return html, ""
+        css = path.read_text(encoding="utf-8")
+        parts.append(f"/* {Path(href).name} */\n{css}\n")
+
+    data = "".join(parts).encode("utf-8")
+    digest = hashlib.sha256(data).hexdigest()[:16]
+    out_rel = f"css/app-{digest}.css"
+    out_path = dist / out_rel
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(data)
+
+    pieces = []
+    last = 0
+    inserted = False
+    for m, _href in matches:
+        pieces.append(html[last:m.start()])
+        if not inserted:
+            pieces.append(f'<link rel="stylesheet" href="/{out_rel}" />\n')
+            inserted = True
+        last = m.end()
+    pieces.append(html[last:])
+    new_html = "".join(pieces)
+
+    # 只删除确实被合并的 /css/*.css；其它资源（图标、ffmpeg）不动。
+    for href in set(hrefs):
+        p = dist / href.lstrip("/")
+        try:
+            if p.resolve().parent == (dist / "css").resolve():
+                p.unlink()
+        except OSError:
+            pass
+    print(f"[post_build_hash] css bundle: {len(hrefs)} -> 1 ({out_rel}, {len(data)} bytes)")
+    return new_html, out_rel
+
+
 def main() -> int:
     dist = dist_dir()
     index = dist / "index.html"
@@ -51,6 +125,17 @@ def main() -> int:
     html = html.replace("__TY_WASM__", f"/{wasm}").replace("__TY_JS__", f"/{js}")
     if re.search(r"__TY_[A-Z]+__", html):
         raise SystemExit("[post_build_hash] unreplaced __TY_*__ placeholder remains")
+    html, css_rel = bundle_css(dist, html)
+    if css_rel:
+        sw = dist / "sw.js"
+        if sw.is_file():
+            sw_text = sw.read_text(encoding="utf-8")
+            marker = "const SHELL = [\n"
+            entry = f"  '/{css_rel}',\n"
+            if marker in sw_text and entry not in sw_text:
+                sw_text = sw_text.replace(marker, marker + entry, 1)
+                sw.write_text(sw_text, encoding="utf-8")
+                print(f"[post_build_hash] sw.js precache += /{css_rel}")
     index.write_text(html, encoding="utf-8")
     print(f"[post_build_hash] index.html -> wasm=/{wasm} js=/{js}")
     return 0
