@@ -19,7 +19,7 @@
 | **播放活动拆分落盘** | `store.rs`（`activity.json`、`ActivityView`、`Db::save_locked`） | `history` / `playStats` / `playHours` 从 `library.json` 拆到独立小文件；高频合并写只重写活动文件，不再反复序列化整库。旧库首次打开自动迁移并清理主库旧字段；两份文件各自原子替换并保留 `.bak` |
 | **转码结果缓存与 Range 复用** | `domain/playback.rs`、`state.rs` | 以源路径/大小/mtime、目标格式/码率/编码器/封装及 ffmpeg 路径生成 SHA-1 键；首次边转边写 `.tmp`，ffmpeg 正常退出后原子换入；后续 Range/HEAD 请求直接走本地文件（206/Content-Range），不再启动 ffmpeg。默认上限 512 MiB（`SY_TRANSCODE_CACHE_MB` 调整），按 mtime 从旧到新淘汰，半截缓存自动清理 |
 | **WASM 体积优化** | `post_build_hash.py::optimize_wasm`、`.github/workflows/image.yml`、`index.html` | 镜像构建固定安装 Binaryen `version_134.a` 并校验 SHA-256，对 Trunk staging 的 wasm 执行 `wasm-opt -Oz --all-features --strip-debug`；`TY_WASM_OPT=1` 时找不到/优化失败直接阻断构建，优化无收益则保留原文件；`decode-main.js` 改为 `defer`，不阻塞首屏解析 |
-| **Linux E2E 接入 CI** | `.github/workflows/ci.yml::e2e` | 独立 job 构建 Trunk release 前端，再由 `run-e2e.py --release --offline` 构建 release 服务端并跑 API/兼容层/播放链路验收；与单测、WASM 编译检查并行 |
+| **Linux E2E 接入 CI** | `.github/workflows/ci.yml::e2e`、`tools/verify/run-e2e.py` | 独立 job 构建 Trunk release 前端，再由 `run-e2e.py --release --offline` 构建 release 服务端并跑 API/兼容层/播放链路验收；与单测、WASM 编译检查并行。CI 设置 `TINGYU_E2E_NET_OPTIONAL=1`，第三方音源/httpbin 波动只记录不阻断；本地接口、权限、缓存与 SSRF 等断言仍是硬门禁 |
 | **大文件测试拆分** | `domain/core_backend_tests/*.rs`、`api/{online_api,media_api}_tests.rs`、`domain/library_tests.rs`、`compat/fnos/fnos_tests.rs` | 将五个大文件的测试模块按 `#[path]` 拆到独立文件，不改公开 API 与响应形状；`core_backend.rs` 由 7,485 行降到约 5,060 行，`online_api.rs` 降到约 2,350 行，`library.rs` 降到约 970 行 |
 | 扫描目录缓存 | `tingyu-core/src/scan.rs::DirCache` | 按父目录建表，文件交错遍历时每个目录仍只枚举一次 |
 | Linux RSS 指标 | `api/metrics.rs` | 从 `/proc/self/status` 读取 `VmRSS`，不再恒为 0 |
@@ -54,8 +54,10 @@ python3 tools/verify/perf_probe.py --bin rust/target/release/tingyu --label rele
   --only boot,scan,shapes,ladder --lib 5000 --qps 100,200 --load-secs 5
 ```
 
-## 验证状态（2026-12-29）
+## 验证状态（2026-12-30）
 
-- GitHub Actions（`23ac675`）：`ci` run `52512749890` success（`cargo test --workspace` + `wasm-check`）；`image` run `52512749914` success（trunk release、server release、内嵌 dist 验证、镜像推送/导出）。
-- 镜像构建日志确认 CSS 合并实际生效：`[post_build_hash] css bundle: 19 -> 1 (css/app-f8bb3b21564c9c76.css, 647283 bytes)`，并将该哈希文件写入 `sw.js` 预缓存。
-- 本地曾用合成 staging 验证构建钩子（`CSS_BUNDLE_OK` / `CSS_SW_OK`）、`py_compile` 与 `node --check`；Rust 1.89 `cargo check --workspace --locked` 通过。最终单测与 release 构建以 GitHub Actions 为准。
+- 最终代码提交：`21bfb9f`；`ci` run `52565367807` **success**，`image` run `52565367921` **success**。
+- `ci`：`cargo test --workspace --locked` 通过，`wasm-check` 通过，Linux E2E job 通过；E2E 报告 `TOTAL=185 PASS=176 FAIL=0 SKIP=9 RETRIED=6 FLAKY_FAIL=0`（`RESULT: PASS`）。跳过项为未启动的慢速/可选夹具与 CI 可选外网断言，本地接口、权限、SSRF 白名单等硬断言全部通过。
+- `image`：Trunk release 构建、服务端 release 构建、内嵌 dist 验证与 GHCR 推送全部通过；镜像 digest `sha256:1af087b71544f505c4bfe1b41071165d4263a6046abda0020ef2d0745eecd0fa`。
+- 构建日志确认 WASM 优化实际生效：`wasm-opt -Oz: 4843873 -> 3451573 bytes （-1392300，-28.7%）`；CSS 合并日志：`css bundle: 19 -> 1 (css/app-f8bb3b21564c9c76.css, 647283 bytes)`，哈希 CSS 已写入 `sw.js` 预缓存。
+- 本地曾用合成 staging 验证构建钩子（`CSS_BUNDLE_OK` / `CSS_SW_OK`）、`py_compile` 与 `node --check`；Rust 1.89 `cargo check --workspace --locked` 通过。最终单测、E2E 与 release/镜像构建以 GitHub Actions 为准。
