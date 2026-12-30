@@ -226,7 +226,7 @@
     .ty-shell .player .pl-btns .icon-btn.play svg.ico {
         width: 19px;
         height: 19px;
-        transform: translateX(1px);
+        transform: translateX(2px);
     }
 
     .ty-shell .player .pl-seek { left: 14px; right: 14px; bottom: 0; }
@@ -2094,4 +2094,282 @@
     .ty-shell.now-open .wb-m-now-tail .wb-m-now-fxbtn .ico,
     .ty-shell.now-open .wb-m-now-tail .wb-m-now-srcbtn .ico,
     .ty-shell.now-open .wb-m-now-tail .wb-m-now-queuebtn .ico { width: 16px; height: 16px; margin: 0; }
+
+    /* ---- 顶栏：保留汉堡/搜索/头像功能，去掉重复标题和白色横条 ---- */
+    .ty-shell .ty-top {
+        height: 48px !important;
+        min-height: 48px !important;
+        padding: env(safe-area-inset-top) 8px 0 6px !important;
+        background: color-mix(in srgb, #f3f0ff 46%, transparent) !important;
+        -webkit-backdrop-filter: blur(18px) saturate(140%) !important;
+        backdrop-filter: blur(18px) saturate(140%) !important;
+        border-bottom: 0 !important;
+        box-shadow: none !important;
+    }
+
+    .ty-shell .ty-top .ty-crumbs { display: none !important; }
+    .ty-shell .ty-top .ty-top-right { margin-left: auto !important; }
+    .ty-shell .ty-top .ty-burger,
+    .ty-shell .ty-top .ty-m-search,
+    .ty-shell .ty-top .icon-btn { color: var(--mr-ink) !important; }
+
+    /* ---- 统一主按钮为设计稿的蓝紫渐变 ---- */
+    .ty-shell .ty-btn.primary,
+    .ty-shell .btn.primary,
+    .ty-shell .wb-l-play {
+        border-color: transparent !important;
+        background: var(--mr-grad) !important;
+        color: #fff !important;
+        box-shadow: 0 12px 24px -12px rgba(79, 70, 229, 0.68) !important;
+    }
+
+    /* ---- 专辑列表：与首页最近添加同款的渐变封面卡 ---- */
+    .ty-shell .ty-page > .grid-cards {
+        display: grid !important;
+        grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+        gap: 18px 14px !important;
+    }
+
+    .ty-shell .grid-cards > .card.album-card.wb-l-card {
+        display: block !important;
+        padding: 0 !important;
+        border: 0 !important;
+        border-radius: 22px !important;
+        background: transparent !important;
+        box-shadow: none !important;
+        overflow: visible !important;
+    }
+
+    .ty-shell .grid-cards > .card.album-card.wb-l-card .wb-l-cover-wrap {
+        position: relative;
+        aspect-ratio: 1 / 1;
+        border-radius: 22px !important;
+        overflow: hidden !important;
+        background: linear-gradient(145deg, #d9d3ff, #a5b4ff 55%, #ffc7df);
+        box-shadow: 0 14px 26px -14px rgba(62, 55, 130, 0.5);
+    }
+
+    .ty-shell .grid-cards > .card.album-card.wb-l-card .rail-cover {
+        display: block !important;
+        width: 100% !important;
+        height: 100% !important;
+        aspect-ratio: 1 / 1;
+        border-radius: 22px !important;
+        overflow: hidden !important;
+    }
+
+    .ty-shell .grid-cards > .card.album-card.wb-l-card .rail-ph {
+        display: flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        width: 100% !important;
+        height: 100% !important;
+        border-radius: 22px !important;
+        background: transparent !important;
+    }
+
+    .ty-shell .grid-cards > .card.album-card.wb-l-card:nth-child(4n + 1) .wb-l-cover-wrap {
+        background: conic-gradient(from 140deg at 24% 18%, #ffd7a8 0deg, #ff8fb1 100deg, #8e8bff 235deg, #7ed6ff 360deg);
+    }
+
+    .ty-shell .grid-cards > .card.album-card.wb-l-card:nth-child(4n + 2) .wb-l-cover-wrap {
+        background: linear-gradient(145deg, #b9e4ff 0%, #8f9dff 52%, #d7b6ff 100%);
+    }
+
+    .ty-shell .grid-cards > .card.album-card.wb-l-card:nth-child(4n + 3) .wb-l-cover-wrap {
+        background: linear-gradient(145deg, #ffd2c2 0%, #ff9ac7 50%, #9b8cff 100%);
+    }
+
+    .ty-shell .grid-cards > .card.album-card.wb-l-card:nth-child(4n + 4) .wb-l-cover-wrap {
+        background: linear-gradient(145deg, #c8f5e2 0%, #80c7ff 52%, #b8a4ff 100%);
+    }
+
+    .ty-shell .grid-cards > .card.album-card.wb-l-card .rail-ph .brand-dot {
+        width: 38px !important;
+        height: 38px !important;
+        opacity: 0.72;
+        color: rgba(255, 255, 255, 0.9) !important;
+        background: transparent !important;
+    }
+
+    .ty-shell .grid-cards > .card.album-card.wb-l-card .rail-ph img {
+        width: 100% !important;
+        height: 100% !important;
+        object-fit: cover !important;
+    }
+
+    .ty-shell .grid-cards > .card.album-card.wb-l-card .wb-l-play {
+        position: absolute !important;
+        right: 10px !important;
+        bottom: 10px !important;
+        display: inline-flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        width: 38px !important;
+        height: 38px !important;
+        min-width: 38px !important;
+        min-height: 38px !important;
+        border-radius: 50% !important;
+        opacity: 1 !important;
+        transform: none !important;
+    }
+
+    .ty-shell .grid-cards > .card.album-card.wb-l-card .wb-l-play .ico {
+        width: 18px !important;
+        height: 18px !important;
+        margin-left: 2px;
+    }
+
+    .ty-shell .grid-cards > .card.album-card.wb-l-card > .t {
+        display: block;
+        margin: 10px 2px 0;
+        color: var(--mr-ink) !important;
+        font-size: 15px !important;
+        font-weight: 750 !important;
+        line-height: 1.3 !important;
+        letter-spacing: -0.01em;
+    }
+
+    .ty-shell .grid-cards > .card.album-card.wb-l-card > .s {
+        margin: 2px 2px 0;
+        color: var(--mr-sub) !important;
+        font-size: 11.5px !important;
+        line-height: 1.35 !important;
+    }
+}
+
+/* 首页新增的移动端搜索栏与快捷入口：桌面端完全隐藏 */
+.wb-m-searchbar,
+.wb-m-quick { display: none; }
+
+@media (max-width: 760px) {
+    .ty-shell .wb-home .ty-page-head .sub,
+    .ty-shell .wb-home .ty-page-head .ty-actions { display: none !important; }
+
+    .ty-shell .wb-m-searchbar {
+        display: block;
+        margin: 2px 0 12px;
+    }
+
+    .ty-shell .wb-m-search-form {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        height: 48px;
+        padding: 0 16px;
+        border: 1px solid rgba(255, 255, 255, 0.9);
+        border-radius: 18px;
+        background: rgba(255, 255, 255, 0.72);
+        color: var(--mr-sub);
+        box-shadow: 0 12px 24px -18px rgba(62, 55, 130, 0.45);
+    }
+
+    .ty-shell .wb-m-search-form .ico {
+        flex: none;
+        width: 19px;
+        height: 19px;
+    }
+
+    .ty-shell .wb-m-search-form input {
+        flex: 1 1 auto;
+        min-width: 0;
+        height: 100%;
+        border: 0;
+        outline: 0;
+        background: transparent;
+        color: var(--mr-ink);
+        font-size: 14.5px;
+        font-weight: 550;
+    }
+
+    .ty-shell .wb-m-search-form input::placeholder { color: var(--mr-sub); opacity: 0.82; }
+
+    .ty-shell .wb-m-quick {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 8px;
+        margin: 0 0 16px;
+    }
+
+    .ty-shell .wb-m-quick a,
+    .ty-shell .wb-m-quick .wb-m-qbtn {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 6px;
+        margin: 0;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        color: var(--mr-ink);
+        font: inherit;
+        font-size: 11.5px;
+        font-weight: 650;
+        text-decoration: none;
+        box-shadow: none;
+    }
+
+    .ty-shell .wb-m-quick em { font-style: normal; }
+
+    .ty-shell .wb-m-q-ico {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 46px;
+        height: 46px;
+        border: 1px solid rgba(255, 255, 255, 0.92);
+        border-radius: 50%;
+        background: rgba(255, 255, 255, 0.7);
+        color: var(--mr-accent);
+        box-shadow: 0 10px 20px -14px rgba(62, 55, 130, 0.45);
+    }
+
+    .ty-shell .wb-m-q-ico .ico { width: 21px; height: 21px; }
+    .ty-shell .wb-m-quick a:nth-child(2) .wb-m-q-ico { color: #0b9bd6; }
+    .ty-shell .wb-m-quick a:nth-child(3) .wb-m-q-ico { color: #e0528f; }
+    .ty-shell .wb-m-quick .wb-m-qbtn .wb-m-q-ico { color: #7a5af8; }
+
+    .ty-shell .wb-m-search-form input {
+        -webkit-appearance: none !important;
+        appearance: none !important;
+        padding: 0 !important;
+        background: transparent !important;
+        border: 0 !important;
+        border-radius: 0 !important;
+        box-shadow: none !important;
+    }
+
+    .ty-shell .wb-m-search-form input::-webkit-search-decoration,
+    .ty-shell .wb-m-search-form input::-webkit-search-cancel-button { -webkit-appearance: none; }
+
+    .ty-shell .ty-top .ty-avatar {
+        border: 0 !important;
+        background: var(--mr-grad) !important;
+        color: #fff !important;
+        box-shadow: 0 8px 16px -8px rgba(79, 70, 229, 0.7);
+    }
+
+    /* 曲目页「多选」收成圆形图标，避免把工具栏挤到第三行 */
+    .ty-shell .wb-l-toolbar .ty-actions .ty-btn[aria-pressed] {
+        justify-content: center;
+        width: 38px;
+        min-width: 38px;
+        height: 36px;
+        min-height: 36px;
+        padding: 0;
+        border-radius: 50%;
+        font-size: 0;
+    }
+
+    .ty-shell .wb-l-toolbar .ty-actions .ty-btn[aria-pressed] .ico {
+        width: 17px;
+        height: 17px;
+        margin: 0;
+    }
+
+    .ty-shell .wb-m-set-note {
+        padding: 0 !important;
+        border: 0 !important;
+        background: transparent !important;
+    }
 }

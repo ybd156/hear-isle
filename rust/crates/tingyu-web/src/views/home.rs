@@ -83,6 +83,8 @@ pub fn Home() -> impl IntoView {
     let order = RwSignal::new(prefs::home_cards_shown());
     // 「听歌记录」当前标签：recent = 最近播放，top = 最常听（近 30 天）
     let tab = RwSignal::new("recent");
+    // 移动端首页搜索框（桌面端隐藏；提交后跳到搜索页）
+    let mobile_q = RwSignal::new(String::new());
 
     // 请求代次：只采纳最新一次刷新的结果。reload 连发时旧批次既不能把新数据盖回旧值，
     // 也不能提前把 loading 关掉（旧 Barrier 数满 5 就会回调，让骨架提前消失）。
@@ -342,6 +344,52 @@ pub fn Home() -> impl IntoView {
                 </div>
             </header>
             <ErrLine err=err />
+
+            <div class="wb-m-searchbar">
+                <form
+                    class="wb-m-search-form"
+                    role="search"
+                    on:submit=move |ev| {
+                        ev.prevent_default();
+                        let q = mobile_q.get_untracked().trim().replace(' ', "%20");
+                        if !q.is_empty() {
+                            navigate(&format!("#/search/{q}"));
+                        }
+                    }
+                >
+                    <Icon name="i-search" />
+                    <input
+                        type="search"
+                        placeholder="搜索歌曲、歌手、专辑"
+                        aria-label="搜索歌曲、歌手、专辑"
+                        prop:value=mobile_q
+                        on:input=move |ev| mobile_q.set(event_target_value(&ev))
+                    />
+                </form>
+            </div>
+
+            <div class="wb-m-quick" aria-label="快捷入口">
+                <a href="#/tracks">
+                    <span class="wb-m-q-ico"><Icon name="i-music" /></span>
+                    <em>"歌曲"</em>
+                </a>
+                <a href="#/online">
+                    <span class="wb-m-q-ico"><Icon name="i-cloud" /></span>
+                    <em>"在线"</em>
+                </a>
+                <a href="#/playlists">
+                    <span class="wb-m-q-ico"><Icon name="i-library" /></span>
+                    <em>"歌单"</em>
+                </a>
+                <button
+                    class="wb-m-qbtn"
+                    type="button"
+                    on:click=move |_| library::shuffle_library(s)
+                >
+                    <span class="wb-m-q-ico"><Icon name="i-swap" /></span>
+                    <em>"漫游"</em>
+                </button>
+            </div>
 
             // 曲库规模：紧凑一行（继续听数量由下方「继续听」区块表达，不再重复）
             <section class="wb-h-stats" aria-label="曲库统计">
