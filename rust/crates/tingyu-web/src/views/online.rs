@@ -68,6 +68,9 @@ thread_local! {
     /// 再后台静默刷新；点「刷新」才带 `fresh=1` 强制回源。
     static CHART_CACHE: std::cell::RefCell<std::collections::HashMap<String, api::OnlineChart>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+    /// 歌单首屏预热首数：由 `/api/online/metrics` 的 `effectiveAhead` 自适应，
+    /// 默认 4（当前首 + 后 3 首）。放在线程本地，跨路由保留最近一次观测值。
+    static WARM_PREFETCH: RwSignal<usize> = RwSignal::new(4);
     /// 歌单曲目分页缓存：key = `source:id:offset`。进入详情页/翻页先用它即时渲染，
     /// 再后台静默刷新（内容相同不 set）。
     static TRACKS_CACHE: std::cell::RefCell<
@@ -1008,7 +1011,17 @@ fn OnlineHealthPanel() -> impl IntoView {
         err.set(String::new());
         spawn_local(async move {
             match api::online_metrics().await {
-                Ok(v) => data.set(Some(v)),
+                Ok(v) => {
+                    if let Some(eff) = v
+                        .get("warm")
+                        .and_then(|w| w.get("effectiveAhead"))
+                        .and_then(|x| x.as_i64())
+                    {
+                        let rows = if eff <= 0 { 0 } else { (eff + 1).clamp(2, 7) as usize };
+                        WARM_PREFETCH.with(|s| s.set(rows));
+                    }
+                    data.set(Some(v));
+                }
                 Err(e) => err.set(e),
             }
             loading.set(false);
@@ -4560,7 +4573,8 @@ pub fn OnlinePlaylistPage(
     });
     // 当前页一出现就先预热前几首直链；真正点击时服务端已经解析完，首播不必等取链。
     Effect::new(move |_| {
-        for r in row_list.get().into_iter().take(4) {
+        let n = WARM_PREFETCH.with(|s| s.get());
+        for r in row_list.get().into_iter().take(n) {
             warm_online(&r.item);
         }
     });
