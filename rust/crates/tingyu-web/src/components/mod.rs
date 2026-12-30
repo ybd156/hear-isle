@@ -14,5 +14,6 @@ pub mod queue_panel;
 pub mod state_view;
 pub mod toast;
 pub mod top_tools;
+pub mod track_menu;
 pub mod tracklist;
 pub mod update_modal;

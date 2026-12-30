@@ -74,6 +74,8 @@
 <link rel="stylesheet" href="/css/audio-fx.css" />
 <!-- 视觉焕新层：氛围光、玻璃面板、排版与动效，须在全部样式之后 -->
 <link rel="stylesheet" href="/css/uplift.css" />
+<!-- 手机浏览界面重构：移动优先的窄屏覆盖层，须在 uplift.css 之后 -->
+<link rel="stylesheet" href="/css/mobile.css" />
 <!-- 浏览器端解码入口（仅对浏览器不能直接播放的本地格式按需加载 ffmpeg.wasm） -->
 <!-- 仅注册全局解码入口，延后到 DOM 解析后执行，避免阻塞首屏解析；真正 Worker 仍按需加载。 -->
 <script defer src="/ffmpeg/decode-main.js"></script>
@@ -140,7 +142,9 @@
   <symbol id="i-swap" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8.5h14"/><path d="M14.5 5l3.5 3.5-3.5 3.5"/><path d="M20 15.5H6"/><path d="M9.5 12l-3.5 3.5 3.5 3.5"/></symbol>
   <symbol id="i-music" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></symbol>
   <symbol id="i-volume" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7"/><path d="M19.5 6a8.5 8.5 0 0 1 0 12"/></symbol>
-  <symbol id="i-volume-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M17 9l5 6"/><path d="M22 9l-5 6"/></symbol></svg>
+  <symbol id="i-volume-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M17 9l5 6"/><path d="M22 9l-5 6"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24" fill="currentColor" stroke="none"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></symbol>
+  <symbol id="i-grip" viewBox="0 0 24 24" fill="currentColor" stroke="none"><circle cx="9" cy="6" r="1.6"/><circle cx="15" cy="6" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="18" r="1.6"/><circle cx="15" cy="18" r="1.6"/></symbol></svg>
 <audio id="audio" preload="metadata"></audio>
 <!-- PWA：注册 service worker（只在安全上下文生效：localhost 或 https）。
      注册失败不影响主流程：离线能力是加分项，不是播放的前提。 -->

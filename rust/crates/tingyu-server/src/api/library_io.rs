@@ -328,7 +328,11 @@ pub async fn import(
         if st.db.path().exists() {
             let stamp = crate::util::stamp_compact(crate::util::now_unix());
             let bak = st.cfg.data_dir.join(format!("library.json.bak-{stamp}"));
-            std::fs::copy(st.db.path(), &bak)
+            let snapshot = st
+                .db
+                .export_json_bytes()
+                .map_err(|e| ApiError::internal(format!("备份库失败: {e}")))?;
+            std::fs::write(&bak, snapshot)
                 .map_err(|e| ApiError::internal(format!("备份库失败: {e}")))?;
             backup = Some(
                 bak.file_name()

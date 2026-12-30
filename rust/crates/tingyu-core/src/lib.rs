@@ -10,6 +10,7 @@ pub mod model;
 pub mod online;
 pub mod scan;
 pub mod share;
+mod sqlite_store;
 pub mod store;
 
 pub use model::*;

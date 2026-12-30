@@ -11,6 +11,9 @@ use crate::state::store;
 use crate::util::{enc, fmt_dur, img_src};
 use crate::components::state_view::{self, StateView, ViewState};
 use crate::views::{Empty, ErrLine, PageHead, Spinner};
+use crate::online_info;
+use crate::play_status;
+use crate::source;
 
 /// 在线搜索上下文（sessionStorage）：记录上次搜索关键词。
 /// 歌单详情页返回已改为 `#/online`（不带 `?q=`），避免自动回填旧关键词。
@@ -585,11 +588,12 @@ thread_local! {
     static PLAY_ONLINE_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// 在线曲目试听：本地优先，没下载过才构造成虚拟 Track 交给播放队列。
+/// 在线曲目试听：**点击立即开播**，本地副本查询放到后台。
 ///
-/// 同一在线曲目已经下载入库（`/api/online/local` 命中本地 Track）时直接播放本地
-/// 曲目：队列、底栏与右侧参数面板都显示本地文件与本地参数，走 `/api/stream` 而不是
-/// 在线换链；从没下载过（或查询失败）才退回虚拟在线曲目。
+/// 以前先 `await api::online_local` 再入队：服务端对「有在线 ref 但尚未入库」的曲目
+/// 会阻塞等索引（最长约 4.5 秒），表现为点了没反应/卡很久。现在先以虚拟在线曲目
+/// 立即入队（`/api/online/preview` 服务端本地优先，已入库时自动出本地文件），
+/// 后台查到本地 Track 后只原位替换当前队列项，不重新加载音频、不打断播放。
 fn play_online(it: &OnlineItem) {
     let source = it.source.trim().to_string();
     let oid = it.id.trim().to_string();
@@ -603,17 +607,35 @@ fn play_online(it: &OnlineItem) {
         c.set(n);
         n
     });
+    let vtrack = virtual_track.clone();
+    store().play_list(vec![virtual_track], 0);
     spawn_local(async move {
         let local = api::online_local(&source, &oid).await.ok().flatten();
         if PLAY_ONLINE_SEQ.with(|c| c.get()) != seq {
             return;
         }
-        match local {
-            Some(track) if crate::util::is_local_track(&track) => {
-                store().play_list(vec![track], 0);
-            }
-            _ => store().play_list(vec![virtual_track], 0),
+        let Some(track) = local.filter(|t| crate::util::is_local_track(t)) else {
+            return;
+        };
+        let s = store();
+        let i = s.qindex.get_untracked();
+        if i < 0 {
+            return;
         }
+        let mut q = s.queue.get_untracked();
+        let same = q
+            .get(i as usize)
+            .map(|c| c.id == vtrack.id)
+            .unwrap_or(false);
+        if !same {
+            return;
+        }
+        q[i as usize] = track.clone();
+        s.queue.set(q);
+        // 声音仍在放 preview 流（服务端本地优先），这里只刷新展示状态，不调 load_current。
+        play_status::begin_track(&track);
+        online_info::load(s, &track);
+        crate::persist::save(s);
     });
 }
 
@@ -665,11 +687,16 @@ fn warm_online(it: &OnlineItem) {
         .unwrap_or_default();
     let token = api::token().unwrap_or_default();
     let (name, singer, album) = (it.name.clone(), it.singer.clone(), it.album.clone());
+    play_status::warm_start(&source, &oid);
     spawn_local(async move {
-        let _ = api::online_warm(
+        let started = js_sys::Date::now();
+        let ok = api::online_warm(
             &source, &oid, &name, &singer, &album, duration, &quality, &token,
         )
-        .await;
+        .await
+        .is_ok();
+        let elapsed = (js_sys::Date::now() - started).max(0.0);
+        play_status::warm_finish(&source, &oid, elapsed, ok);
     });
 }
 
@@ -917,6 +944,421 @@ fn row_cover_url(raw: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DockPhase {
+    Resolving,
+    Buffering,
+    Playing,
+    Paused,
+    Failed,
+}
+
+fn dock_phase_label(p: DockPhase) -> &'static str {
+    match p {
+        DockPhase::Resolving => "解析中",
+        DockPhase::Buffering => "缓冲中",
+        DockPhase::Playing => "播放中",
+        DockPhase::Paused => "已暂停",
+        DockPhase::Failed => "播放失败",
+    }
+}
+
+/// 在线播放状态条：把「点了没反应 / 卡很久」变成可解释、可恢复。
+///
+/// 数据来源全部是现有接口与前端可观测事实：
+/// - `NowInfo`（`/api/online/resolve`）：实际来源、脚本、音质、直链与解析失败原因；
+/// - `play_status`：前端计时的取链往返耗时、预热请求状态、播放阶段失败原因；
+/// - 播放器信号：`loading`（解析/缓冲中）、`playing` 与是否已真正出声。
+///
+/// 后端未暴露取链耗时与缓存命中字段，所以这里只展示前端计时与「预热已返回」，
+/// 不会宣称服务端缓存命中。
+#[component]
+fn OnlinePlayDock() -> impl IntoView {
+    let s = store();
+    // `Store::current()` 内部是快照读取；先显式订阅 queue / qindex，切歌时才会重算。
+    let cur = Memo::new(move |_| {
+        let _ = s.queue.get();
+        let _ = s.qindex.get();
+        s.current()
+    });
+    view! {
+        <Show
+            when=move || {
+                cur.get()
+                    .map(|t| crate::util::is_online_track(&t))
+                    .unwrap_or(false)
+            }
+            fallback=|| ()
+        >
+            {move || {
+                cur.get()
+                    .map(|t| view! { <OnlinePlayDockBody track=t /> })
+            }}
+        </Show>
+    }
+}
+
+#[component]
+fn OnlinePlayDockBody(track: api::Track) -> impl IntoView {
+    let s = store();
+    let ps = play_status::status();
+    let now = RwSignal::new(js_sys::Date::now());
+    let handle = leptos::leptos_dom::helpers::set_interval_with_handle(
+        move || now.set(js_sys::Date::now()),
+        std::time::Duration::from_millis(250),
+    );
+    on_cleanup(move || {
+        if let Ok(h) = handle {
+            h.clear();
+        }
+    });
+
+    let req_source = track.online_source.clone();
+    let duration_sec = track.duration;
+    let title_line = format!("{} — {}", track.title.trim(), track.artist.trim());
+    let title_tip = title_line.clone();
+
+    let requested_quality = move || {
+        let q = s.settings.get().preview_quality.trim().to_string();
+        if q.is_empty() || q.eq_ignore_ascii_case("auto") {
+            "自动".to_string()
+        } else {
+            q
+        }
+    };
+
+    let phase = move || {
+        let inf = s.now_info.get();
+        let st = ps.get();
+        let resolve_err = inf.as_ref().map(|i| i.error.is_some()).unwrap_or(false);
+        if resolve_err || st.play_error.is_some() {
+            return DockPhase::Failed;
+        }
+        let pending = inf.as_ref().map(|i| i.pending).unwrap_or(true);
+        let resolving =
+            st.resolve_ms.is_none() && st.resolve_started_ms > 0.0 && pending;
+        if resolving {
+            return DockPhase::Resolving;
+        }
+        let loading = s.loading.get();
+        let playing = s.playing.get();
+        if loading || (playing && !st.started) {
+            DockPhase::Buffering
+        } else if playing {
+            DockPhase::Playing
+        } else {
+            DockPhase::Paused
+        }
+    };
+
+    let wait_since_resolve = move || {
+        let st = ps.get();
+        let start = if st.resolve_started_ms > 0.0 {
+            st.resolve_started_ms
+        } else {
+            s.loading_since.get()
+        };
+        if start > 0.0 {
+            (now.get() - start).max(0.0)
+        } else {
+            0.0
+        }
+    };
+    let wait_since_load = move || {
+        let since = s.loading_since.get();
+        if since > 0.0 {
+            (now.get() - since).max(0.0)
+        } else {
+            0.0
+        }
+    };
+
+    let source_badge = move || {
+        let req_label = source::label(&req_source);
+        match s.now_info.get() {
+            Some(i) if i.pending => format!("来源 {req_label}（解析中）"),
+            Some(i) if i.error.is_some() => format!("来源 {req_label}（解析失败）"),
+            Some(i) => {
+                let actual = i.platform_label();
+                let p = i.platform.trim();
+                if !p.is_empty() && p != i.source.trim() {
+                    format!("来源 {actual}（换源兜底，请求的是 {req_label}）")
+                } else {
+                    format!("来源 {actual}")
+                }
+            }
+            None => format!("来源 {req_label}"),
+        }
+    };
+    let script_badge = move || match s.now_info.get() {
+        Some(i) if i.pending => "脚本 待解析".to_string(),
+        Some(i) if i.error.is_some() && i.script.trim().is_empty() => "脚本 未命中".to_string(),
+        Some(i) => format!("脚本 {}", online_info::script_text(&i)),
+        None => "脚本 待解析".to_string(),
+    };
+    let quality_badge = move || {
+        let req = requested_quality();
+        match s.now_info.get() {
+            Some(i) if i.pending => format!("音质 请求 {req} · 待解析"),
+            Some(i) if i.error.is_some() && !i.has_url => format!("音质 请求 {req} · 未取到"),
+            Some(i) => {
+                let actual = online_info::quality_badge_text(&i);
+                if actual.is_empty() {
+                    format!("音质 请求 {req} · 实际未标注")
+                } else {
+                    format!("音质 实际 {actual}（请求 {req}）")
+                }
+            }
+            None => format!("音质 请求 {req} · 待解析"),
+        }
+    };
+    let detail_tip = move || {
+        let Some(i) = s.now_info.get() else {
+            return "正在等待解析结果".to_string();
+        };
+        let mut parts: Vec<String> = Vec::new();
+        let qt = online_info::quality_text(&i);
+        if !qt.is_empty() {
+            parts.push(format!("音质 {qt}"));
+        }
+        let sz = online_info::size_text(&i);
+        if !sz.is_empty() {
+            parts.push(sz);
+        }
+        let br = online_info::bitrate_text(&i, duration_sec);
+        if !br.is_empty() {
+            parts.push(br);
+        }
+        if i.has_url {
+            parts.push(online_info::link_kind_text(&i).to_string());
+        }
+        if parts.is_empty() {
+            "暂无解析详情".to_string()
+        } else {
+            parts.join(" · ")
+        }
+    };
+    let time_badge = move || {
+        let st = ps.get();
+        match phase() {
+            DockPhase::Resolving => {
+                format!("取链中 · 已等 {}", play_status::fmt_ms(wait_since_resolve()))
+            }
+            DockPhase::Buffering => {
+                let mut out = if s.loading_since.get() > 0.0 {
+                    format!("缓冲中 · 已等 {}", play_status::fmt_ms(wait_since_load()))
+                } else {
+                    "缓冲中…".to_string()
+                };
+                if let Some(ms) = st.resolve_ms {
+                    out.push_str(&format!(" · 取链 {}", play_status::fmt_ms(ms)));
+                }
+                out
+            }
+            _ => match st.resolve_ms {
+                Some(ms) => format!("取链 {}", play_status::fmt_ms(ms)),
+                None => String::new(),
+            },
+        }
+    };
+    let warm_badge = move || {
+        let st = ps.get();
+        if st.warm_done {
+            let ms = st
+                .warm_ms
+                .map(play_status::fmt_ms)
+                .unwrap_or_else(|| "—".to_string());
+            if st.warm_before_load {
+                format!("预热已返回 {ms}（点击前）")
+            } else {
+                format!("预热已返回 {ms}")
+            }
+        } else if st.warm_requested {
+            "预热请求中…".to_string()
+        } else {
+            "未预热".to_string()
+        }
+    };
+    // 用 Signal 持有提示：`when` 与 children 两处都要读取，普通闭包会被第一处
+    // `move` 捕获后无法再按值使用（E0525）。Signal 是 Copy 且会自动订阅时钟/阶段。
+    let slow_hint = Signal::derive(move || match phase() {
+        DockPhase::Resolving if wait_since_resolve() >= 3000.0 => {
+            Some("取链已超过 3 秒：服务端可能正在依次尝试多个源/脚本，可换源、换脚本或重试。")
+        }
+        DockPhase::Buffering if wait_since_load() >= 5000.0 => {
+            Some("缓冲已超过 5 秒：直链可能较慢或不可用，可换源或重试。")
+        }
+        _ => None,
+    });
+    let fail_reason = move || {
+        if let Some(i) = s.now_info.get() {
+            if let Some(e) = i.error {
+                if !e.trim().is_empty() {
+                    return e;
+                }
+            }
+        }
+        if let Some(e) = ps.get().play_error {
+            if !e.trim().is_empty() {
+                return e;
+            }
+        }
+        "未知原因".to_string()
+    };
+
+    let retry = move |_| {
+        play_status::clear_play_error();
+        crate::player::load_current(s);
+    };
+    let swap = move |_| {
+        crate::views::now::open_swap_for_current("当前版本播放失败，请选择其他来源或版本");
+    };
+    let scripts = move |_| {
+        if s.admin.get_untracked() {
+            crate::util::navigate("#/settings/sources");
+        } else {
+            s.toast("在线脚本的启停/顺序需管理员在「设置 → 在线源」调整");
+        }
+    };
+    // StoredValue 句柄是 Copy：让 `download` 闭包保持 Copy，才能被 `<Show>` 的
+    // 多次调用 children 闭包按值捕获（直接捕获 Track 会退化成 FnOnce）。
+    let track_dl = StoredValue::new(track.clone());
+    let download = move |_| {
+        let track_dl = track_dl.get_value();
+        let inf = s.now_info.get();
+        let pick = |v: String, fallback: String| {
+            if v.trim().is_empty() {
+                fallback
+            } else {
+                v
+            }
+        };
+        let item = OnlineItem {
+            source: pick(
+                inf.as_ref().map(|i| i.platform.clone()).unwrap_or_default(),
+                track_dl.online_source.clone(),
+            ),
+            id: pick(
+                inf.as_ref().map(|i| i.play_id.clone()).unwrap_or_default(),
+                track_dl.online_id.clone(),
+            ),
+            token: String::new(),
+            name: pick(
+                inf.as_ref().map(|i| i.play_name.clone()).unwrap_or_default(),
+                track_dl.title.clone(),
+            ),
+            singer: pick(
+                inf.as_ref().map(|i| i.play_singer.clone()).unwrap_or_default(),
+                track_dl.artist.clone(),
+            ),
+            album: track_dl.album.clone(),
+            cover: track_dl.online_cover.clone(),
+            ext: pick(
+                inf.as_ref().map(|i| i.ext.clone()).unwrap_or_default(),
+                track_dl.format.clone(),
+            ),
+            duration: track_dl.duration,
+            duration_s: track_dl.duration as f64,
+            quality: inf.as_ref().map(|i| i.quality.clone()).unwrap_or_default(),
+            songmid: String::new(),
+            rest: Default::default(),
+        };
+        let q = s.settings.get_untracked().preview_quality;
+        online::download(s, &item, "", &q);
+    };
+
+    view! {
+        <section
+            class="oas-dock"
+            role="status"
+            aria-live="polite"
+            aria-label="在线播放状态"
+        >
+            <div class="oas-dock-head">
+                <span
+                    class="oas-dock-phase"
+                    class:is-busy=move || {
+                        matches!(phase(), DockPhase::Resolving | DockPhase::Buffering)
+                    }
+                    class:is-err=move || phase() == DockPhase::Failed
+                    data-phase=move || match phase() {
+                        DockPhase::Resolving => "resolving",
+                        DockPhase::Buffering => "buffering",
+                        DockPhase::Playing => "playing",
+                        DockPhase::Paused => "paused",
+                        DockPhase::Failed => "failed",
+                    }
+                >
+                    <span class="oas-dock-dot" aria-hidden="true"></span>
+                    {move || dock_phase_label(phase())}
+                </span>
+                <span class="oas-dock-track" title=title_tip>
+                    {title_line}
+                </span>
+            </div>
+            <div class="oas-dock-meta">
+                <span class="oas-dock-chip oas-dock-src">{source_badge}</span>
+                <span class="oas-dock-chip oas-dock-script">{script_badge}</span>
+                <span class="oas-dock-chip oas-dock-quality" title=detail_tip>
+                    {quality_badge}
+                </span>
+                <Show when=move || !time_badge().is_empty() fallback=|| ()>
+                    <span class="oas-dock-chip oas-dock-time">{time_badge}</span>
+                </Show>
+                <span
+                    class="oas-dock-chip oas-dock-warm"
+                    title="预热只表示前端已发出 /api/online/warm 并收到返回；后端未暴露缓存命中字段，无法确认服务端是否命中。"
+                >
+                    {warm_badge}
+                </span>
+            </div>
+            <Show when=move || slow_hint.get().is_some() fallback=|| ()>
+                <p class="oas-dock-warn" role="status">
+                    {move || slow_hint.get().unwrap_or("")}
+                </p>
+            </Show>
+            <Show when=move || phase() == DockPhase::Failed fallback=|| ()>
+                <div class="oas-dock-fail" role="alert">
+                    <p class="oas-dock-err">
+                        <strong>"失败原因："</strong>
+                        <span>{fail_reason}</span>
+                    </p>
+                    <div class="oas-dock-acts">
+                        <button
+                            type="button"
+                            class="ty-btn small oas-dock-btn"
+                            on:click=swap
+                        >
+                            "换源"
+                        </button>
+                        <button
+                            type="button"
+                            class="ty-btn ghost small oas-dock-btn"
+                            on:click=scripts
+                        >
+                            "换脚本"
+                        </button>
+                        <button
+                            type="button"
+                            class="ty-btn ghost small oas-dock-btn"
+                            on:click=retry
+                        >
+                            "重试"
+                        </button>
+                        <button
+                            type="button"
+                            class="ty-btn ghost small oas-dock-btn"
+                            on:click=download
+                        >
+                            "下载"
+                        </button>
+                    </div>
+                </div>
+            </Show>
+        </section>
+    }
+}
+
 /// 一行在线曲目
 #[component]
 fn OnlineRow(
@@ -999,10 +1441,20 @@ fn OnlineRow(
     } else {
         String::new()
     };
+    let row_id = format!(
+        "online:{}:{}",
+        item.source.trim(),
+        item.id.trim()
+    );
 
     view! {
         <div
             class="oas-row"
+            class:is-current=move || {
+                let _ = s.queue.get();
+                let _ = s.qindex.get();
+                s.current().map(|t| t.id == row_id).unwrap_or(false)
+            }
             role="row"
             title="点击播放"
             on:pointerenter=move |_| warm_now()
@@ -2479,6 +2931,7 @@ pub fn Online() -> impl IntoView {
                 title="在线音乐"
                 sub="多平台同时搜索，哪个源先回来先显示；搜到即可试听、收藏、加入歌单或下载。"
             />
+            <OnlinePlayDock />
 
             // 一行搜索：输入 + 开搜 + 当前状态读数
             <div class="oas-search">
@@ -4278,6 +4731,7 @@ pub fn OnlinePlaylistPage(
                     </Show>
                 </div>
             </header>
+            <OnlinePlayDock />
             <ErrLine err=err />
             <Show when=move || page_busy.get() fallback=|| ()>
                 <div class="oas-pl-progress" role="status" aria-label="正在加载这一页">

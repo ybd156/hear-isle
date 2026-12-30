@@ -1618,6 +1618,67 @@ pub async fn playlist(id: &str) -> Result<PlaylistDetail, String> {
     get(&format!("/api/playlist/{}", crate::util::enc(id))).await
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct HealthCounts {
+    #[serde(rename = "localMissing")]
+    pub local_missing: usize,
+    #[serde(rename = "noCopyright")]
+    pub no_copyright: usize,
+    #[serde(rename = "resolveFailed")]
+    pub resolve_failed: usize,
+    pub unchecked: usize,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct HealthIssue {
+    #[serde(rename = "trackId")]
+    pub track_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub source: String,
+    #[serde(rename = "onlineId")]
+    pub online_id: String,
+    /// `local_missing` / `no_copyright` / `resolve_failed` / `unchecked`
+    pub kind: String,
+    pub reason: String,
+    pub detail: String,
+    pub position: usize,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct PlaylistHealth {
+    #[serde(rename = "playlistId")]
+    pub playlist_id: String,
+    pub total: usize,
+    pub ok: usize,
+    pub checked: usize,
+    pub counts: HealthCounts,
+    pub issues: Vec<HealthIssue>,
+    pub unchecked: Vec<HealthIssue>,
+    #[serde(rename = "checkedAt")]
+    pub checked_at: i64,
+}
+
+/// `GET /api/playlist/:id/health`：歌单缺歌体检。
+/// `online=false` 只检查本地文件；`limit` 限制单次在线检查的曲目数。
+pub async fn playlist_health(
+    id: &str,
+    online: bool,
+    limit: usize,
+) -> Result<PlaylistHealth, String> {
+    get(&format!(
+        "/api/playlist/{}/health?online={}&limit={}",
+        crate::util::enc(id),
+        if online { 1 } else { 0 },
+        limit
+    ))
+    .await
+}
+
 pub async fn create_playlist(name: &str, ids: &[String]) -> Result<Playlist, String> {
     post(
         "/api/playlists",

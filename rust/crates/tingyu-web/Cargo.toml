@@ -26,6 +26,7 @@ features = [
     "Window",
     "Document",
     "Element",
+    "DomRect",
     "HtmlElement",
     "HtmlInputElement",
     "HtmlTextAreaElement",
@@ -39,6 +40,9 @@ features = [
     "EventTarget",
     "KeyboardEvent",
     "MouseEvent",
+    # 播放队列拖拽排序（HTML5 Drag & Drop）
+    "DragEvent",
+    "DataTransfer",
     "MediaQueryList",
     "console",
     "Node",

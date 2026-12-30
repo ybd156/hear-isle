@@ -1,0 +1,1530 @@
+/* ==========================================================================
+   mobile.css —— 手机浏览界面重构（移动优先的窄屏覆盖层）
+   加载顺序：index.html 中位于 uplift.css 之后，是手机端的最终覆盖层。
+   策略：
+   1) ≤980px：侧栏收为带遮罩的抽屉（触控行高 ≥48px）；
+   2) ≤760px：顶栏 = 菜单 + 大标题 + 搜索入口 + 账号，搜索框让位；
+      内容区统一 16px 边距，底部为「迷你播放器 + 标签栏 + 安全区」留白；
+      曲目表由多列表格变为「封面曲目行 + 更多操作展开区」；
+      详情页 Hero 改为封面 + 信息 + 整行主按钮；
+   3) ≤420px：紧凑尺寸微调，避免 320–390px 横向溢出。
+   ========================================================================== */
+
+/* ---------- 0. 基础：抽屉遮罩默认隐藏 ---------- */
+.ty-shell .ty-side-scrim {
+    display: none;
+}
+
+.ty-shell .ty-m-search {
+    display: none;
+}
+
+.ty-shell .ty-user-pop {
+    display: none;
+}
+
+.ty-shell .ty-avatar-btn {
+    border: 0;
+    padding: 0;
+    font: inherit;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.ty-shell .row-more {
+    display: none;
+}
+
+/* 折叠面板里的操作区：桌面隐藏、窄屏按展开态显示 */
+.ty-shell .wb-l-tracks .track-row > td.act {
+    display: table-cell;
+}
+
+/* ==========================================================================
+   1. ≤980px：抽屉式导航（平板与手机共用）
+   ========================================================================== */
+@media (max-width: 980px) {
+    .ty-shell.side-open .ty-side-scrim {
+        display: block;
+        position: fixed;
+        inset: 0;
+        z-index: calc(var(--z-drawer) - 1);
+        background: rgba(8, 11, 22, 0.46);
+        -webkit-backdrop-filter: blur(3px);
+        backdrop-filter: blur(3px);
+        animation: ty-m-fade 0.2s var(--ease) both;
+    }
+
+    .ty-shell .ty-browse {
+        position: fixed;
+        top: 0;
+        bottom: 0;
+        left: 0;
+        width: min(324px, 86vw);
+        height: 100dvh;
+        padding-top: env(safe-area-inset-top);
+        padding-bottom: env(safe-area-inset-bottom);
+        z-index: var(--z-drawer);
+        transform: translateX(calc(-100% - 16px));
+        transition: transform 0.3s cubic-bezier(0.22, 0.8, 0.24, 1);
+        border-right: 1px solid var(--uplift-border, var(--line));
+        border-radius: 0 26px 26px 0;
+        background: color-mix(in srgb, var(--surface-raised) 96%, transparent);
+        -webkit-backdrop-filter: blur(30px) saturate(160%);
+        backdrop-filter: blur(30px) saturate(160%);
+        box-shadow: 28px 0 64px -24px rgba(0, 0, 0, 0.55);
+        overflow: hidden;
+        will-change: transform;
+    }
+
+    .ty-shell.side-open .ty-browse {
+        transform: none;
+    }
+
+    .ty-shell .ty-browse-head {
+        height: 62px;
+        min-height: 62px;
+        padding: 0 12px 0 18px;
+    }
+
+    .ty-shell .ty-browse-head .ty-brand {
+        font-size: 19px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+    }
+
+    .ty-shell .ty-browse-filter {
+        height: 44px;
+        min-height: 44px;
+        margin: 8px 14px 4px;
+        border-radius: 14px;
+        font-size: 15px;
+    }
+
+    .ty-shell .ty-browse-filter input {
+        font-size: 16px; /* 防 iOS 聚焦自动放大 */
+    }
+
+    .ty-shell .ty-browse .ty-nav {
+        gap: 2px;
+        padding: 6px 10px 4px;
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
+    }
+
+    .ty-shell .ty-browse .ty-nav-title {
+        padding: 10px 10px 4px;
+        font-size: 11px;
+    }
+
+    .ty-shell .ty-browse .ty-nav-item {
+        height: auto;
+        min-height: 48px;
+        padding: 0 12px;
+        gap: 12px;
+        border-radius: 14px;
+        font-size: 15px;
+    }
+
+    .ty-shell .ty-browse .ty-nav-item .ico {
+        width: 20px;
+        height: 20px;
+    }
+
+    .ty-shell .ty-nav-count {
+        font-size: 12px;
+        padding: 2px 8px;
+        border-radius: 999px;
+    }
+
+    .ty-shell .ty-browse-sec {
+        padding: 12px 18px 6px;
+    }
+
+    .ty-shell .ty-browse-albums {
+        padding: 0 8px 10px;
+        -webkit-overflow-scrolling: touch;
+    }
+
+    .ty-shell .ty-browse-album {
+        min-height: 52px;
+        padding: 6px 10px;
+        gap: 12px;
+        border-radius: 13px;
+    }
+
+    .ty-shell .ty-browse-cov {
+        width: 38px;
+        height: 38px;
+        border-radius: 10px;
+    }
+
+    .ty-shell .ty-browse-name {
+        font-size: 14.5px;
+    }
+
+    .ty-shell .ty-browse-n {
+        font-size: 12px;
+    }
+
+    .ty-shell .ty-browse-foot {
+        min-height: 58px;
+        padding: 8px 14px 10px 18px;
+        border-top: 1px solid var(--line);
+    }
+
+    .ty-shell .ty-browse-foot-txt {
+        font-size: 12px;
+    }
+
+    .ty-shell .ty-browse-theme {
+        width: 44px;
+        height: 44px;
+        border-radius: 14px;
+    }
+}
+
+@keyframes ty-m-fade {
+    from { opacity: 0; }
+    to { opacity: 1; }
+}
+
+/* ==========================================================================
+   2. ≤760px：手机主界面
+   ========================================================================== */
+@media (max-width: 760px) {
+    :root,
+    html[data-theme="light"],
+    html.dark,
+    html[data-theme="dark"] {
+        --topbar-h: calc(56px + env(safe-area-inset-top));
+        --tabbar-h: 62px;
+        --player-h: 66px;
+        --player-inset: calc(8px + var(--tabbar-h) + env(safe-area-inset-bottom));
+        --m-pad: 16px;
+        --m-gap: 16px;
+        --m-radius: 22px;
+        --m-clearance: calc(var(--player-h) + var(--tabbar-h) + env(safe-area-inset-bottom) + 28px);
+    }
+
+    html {
+        -webkit-text-size-adjust: 100%;
+    }
+
+    body {
+        overflow-x: hidden;
+    }
+
+    /* ---------- 2.1 主区与页面骨架 ---------- */
+    .ty-shell {
+        --content-max: none;
+        max-width: 100vw;
+        overflow: hidden;
+    }
+
+    .ty-shell .ty-main {
+        padding: 14px var(--m-pad) var(--m-clearance);
+        overflow-x: hidden;
+        -webkit-overflow-scrolling: touch;
+        scroll-padding-top: 12px;
+    }
+
+    .ty-shell .ty-main > * {
+        min-width: 0;
+        max-width: 100%;
+    }
+
+    .ty-shell .ty-page {
+        width: 100%;
+        max-width: 100%;
+        margin: 0;
+        gap: var(--m-gap);
+    }
+
+    .ty-shell .ty-page-head {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        flex-wrap: nowrap;
+        gap: 3px;
+        margin: 0;
+        padding: 2px 2px 0;
+        border-bottom: 0;
+    }
+
+    .ty-shell .ty-page-head::after {
+        display: none;
+    }
+
+    .ty-shell .ty-page-head h1 {
+        font-family: var(--font-display);
+        font-size: 30px;
+        font-weight: 750;
+        line-height: 1.14;
+        letter-spacing: -0.032em;
+        color: var(--content);
+    }
+
+    .ty-shell .ty-page-head .dim,
+    .ty-shell .ty-page-head .sub {
+        font-size: 13px;
+        line-height: 1.45;
+        color: var(--content-secondary);
+    }
+
+    .ty-shell .ty-page-head .ty-actions {
+        margin-left: 0;
+        width: 100%;
+        margin-top: 8px;
+    }
+
+    /* ---------- 2.2 顶栏：菜单 + 大标题 + 搜索入口 + 账号 ---------- */
+    .ty-shell .ty-top {
+        height: var(--topbar-h);
+        min-height: var(--topbar-h);
+        padding: env(safe-area-inset-top) 8px 0 6px;
+        gap: 2px;
+        background: color-mix(in srgb, var(--surface) 88%, transparent);
+        -webkit-backdrop-filter: blur(24px) saturate(160%);
+        backdrop-filter: blur(24px) saturate(160%);
+    }
+
+    .ty-shell .ty-burger {
+        display: inline-flex;
+        width: 44px;
+        height: 44px;
+        min-width: 44px;
+        min-height: 44px;
+        margin: 0;
+        border-radius: 14px;
+        background: transparent;
+        color: var(--content);
+    }
+
+    .ty-shell .ty-burger .ico {
+        width: 23px;
+        height: 23px;
+    }
+
+    .ty-shell .ty-crumbs {
+        display: flex;
+        flex: 1 1 auto;
+        min-width: 0;
+        gap: 0;
+        overflow: hidden;
+        padding-left: 4px;
+    }
+
+    .ty-shell .ty-crumb-parent,
+    .ty-shell .ty-crumb-sep {
+        display: none;
+    }
+
+    .ty-shell .ty-crumb-cur {
+        display: block;
+        flex: 1 1 auto;
+        min-width: 0;
+        max-width: 100%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 22px;
+        font-weight: 750;
+        line-height: 1.15;
+        letter-spacing: -0.028em;
+        color: var(--content);
+    }
+
+    .ty-shell .ty-top .ty-search {
+        display: none;
+    }
+
+    .ty-shell .ty-top-right {
+        flex: none;
+        gap: 0;
+        margin-left: 0;
+        align-items: center;
+    }
+
+    .ty-shell .ty-m-search {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 44px;
+        height: 44px;
+        min-width: 44px;
+        min-height: 44px;
+        border-radius: 14px;
+        color: var(--content);
+        text-decoration: none;
+        -webkit-tap-highlight-color: transparent;
+    }
+
+    .ty-shell .ty-m-search .ico {
+        width: 21px;
+        height: 21px;
+    }
+
+    .ty-shell .ty-m-search:active {
+        background: var(--row-active);
+    }
+
+    .ty-shell .ty-top .wb-top-tools {
+        gap: 0;
+    }
+
+    .ty-shell .ty-top .wb-top-ver {
+        display: none;
+    }
+
+    .ty-shell .ty-top .wb-top-tools .wb-h-metrics-btn {
+        width: 42px;
+        min-width: 42px;
+        height: 42px;
+        min-height: 42px;
+        border-radius: 14px;
+    }
+
+    .ty-shell .ty-user {
+        position: relative;
+        display: flex;
+        align-items: center;
+        gap: 0;
+    }
+
+    .ty-shell .ty-top .ty-avatar {
+        width: 36px;
+        height: 36px;
+        min-width: 36px;
+        font-size: 13.5px;
+        border-radius: 50%;
+    }
+
+    .ty-shell .ty-top .ty-user-name,
+    .ty-shell .ty-top .ty-user > .ty-btn {
+        display: none;
+    }
+
+    .ty-shell .ty-user.menu-open .ty-user-pop {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        position: absolute;
+        top: calc(100% + 10px);
+        right: 0;
+        width: 224px;
+        padding: 12px;
+        z-index: calc(var(--z-drawer) + 5);
+        border: 1px solid var(--uplift-border, var(--line));
+        border-radius: 20px;
+        background: var(--surface-raised);
+        box-shadow: 0 24px 52px -20px rgba(0, 0, 0, 0.55);
+        animation: ty-m-pop 0.16s var(--ease) both;
+    }
+
+    .ty-shell .ty-user-pop-head {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+    }
+
+    .ty-shell .ty-user-pop-head .ty-avatar {
+        width: 36px;
+        height: 36px;
+        font-size: 13.5px;
+    }
+
+    .ty-shell .ty-user-pop-name {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--content);
+    }
+
+    .ty-shell .ty-user-pop-logout {
+        width: 100%;
+        min-height: 42px;
+        border-radius: 13px;
+        justify-content: center;
+        color: var(--danger, #dc2626);
+        background: color-mix(in srgb, var(--danger, #dc2626) 8%, transparent);
+    }
+
+    /* ---------- 2.3 底部标签栏 ---------- */
+    .ty-shell .ty-tabbar {
+        height: calc(var(--tabbar-h) + env(safe-area-inset-bottom));
+        padding: 4px 6px env(safe-area-inset-bottom);
+        background: color-mix(in srgb, var(--surface-raised) 90%, transparent);
+        -webkit-backdrop-filter: blur(26px) saturate(170%);
+        backdrop-filter: blur(26px) saturate(170%);
+        border-top: 1px solid var(--uplift-border, var(--line));
+        box-shadow: 0 -12px 30px -24px rgba(0, 0, 0, 0.5);
+    }
+
+    .ty-shell .ty-tabbar .ty-tab {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 3px;
+        min-height: 50px;
+        padding: 0;
+        border: 0;
+        border-radius: 0;
+        background: transparent;
+        box-shadow: none;
+        color: var(--content-secondary);
+        font-size: 10.5px;
+        font-weight: 500;
+        line-height: 1.1;
+        letter-spacing: 0.01em;
+        -webkit-tap-highlight-color: transparent;
+    }
+
+    .ty-shell .ty-tabbar .ty-tab .ico {
+        width: 22px;
+        height: 22px;
+        transition: transform 0.18s var(--ease);
+    }
+
+    .ty-shell .ty-tabbar .ty-tab.on {
+        color: var(--accent);
+        font-weight: 650;
+    }
+
+    .ty-shell .ty-tabbar .ty-tab.on .ico {
+        transform: translateY(-1px);
+    }
+
+    .ty-shell .ty-tabbar .ty-tab.on::before {
+        content: "";
+        position: absolute;
+        top: 2px;
+        left: 50%;
+        width: 18px;
+        height: 3px;
+        margin-left: -9px;
+        border-radius: 3px;
+        background: var(--accent);
+    }
+
+    .ty-shell .ty-tabbar .ty-tab:active {
+        background: transparent;
+        color: var(--accent);
+    }
+
+    /* ---------- 2.4 迷你播放器 ---------- */
+    .ty-shell .player {
+        left: 10px;
+        right: 10px;
+        bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom) + 8px);
+        height: var(--player-h);
+        padding: 0 10px 0 10px;
+        border-radius: 20px;
+        border: 1px solid var(--uplift-border, var(--line));
+        background: color-mix(in srgb, var(--surface-raised) 88%, transparent);
+        -webkit-backdrop-filter: blur(24px) saturate(170%);
+        backdrop-filter: blur(24px) saturate(170%);
+        box-shadow: 0 18px 40px -20px rgba(0, 0, 0, 0.6);
+    }
+
+    .ty-shell .player .pl-cover {
+        width: 44px;
+        height: 44px;
+        flex: 0 0 44px;
+        border-radius: 12px;
+    }
+
+    .ty-shell .player .pl-title {
+        font-size: 14px;
+        font-weight: 650;
+    }
+
+    .ty-shell .player .pl-sub {
+        font-size: 11.5px;
+    }
+
+    .ty-shell .player .pl-btns .icon-btn.play {
+        width: 42px;
+        height: 42px;
+        min-width: 42px;
+        min-height: 42px;
+        border-radius: 50%;
+        background: var(--accent);
+        color: #fff;
+    }
+
+    .ty-shell .player .pl-btns .icon-btn:nth-child(4) {
+        width: 40px;
+        height: 40px;
+        min-width: 40px;
+        min-height: 40px;
+    }
+
+    /* ---------- 2.5 通用触控尺寸、排版 ---------- */
+    .ty-shell .ty-btn,
+    .ty-shell .btn {
+        min-height: 42px;
+    }
+
+    .ty-shell .icon-btn {
+        min-width: 40px;
+        min-height: 40px;
+    }
+
+    .ty-shell input[type="search"],
+    .ty-shell input[type="text"],
+    .ty-shell input[type="password"],
+    .ty-shell input[type="number"],
+    .ty-shell select,
+    .ty-shell textarea {
+        font-size: 16px; /* 防止 iOS Safari 聚焦时页面放大 */
+    }
+
+    .ty-shell .ty-chip {
+        height: 38px;
+        padding: 0 14px;
+        font-size: 13px;
+    }
+
+    .ty-shell .ty-chips {
+        gap: 8px;
+    }
+
+    /* 页内 tab 条：横向滚动、不换行、两端出血 */
+    .ty-shell .ty-page > .ty-tabs {
+        flex-wrap: nowrap;
+        margin: 0 calc(var(--m-pad) * -1);
+        padding: 4px var(--m-pad) 8px;
+        top: 0;
+        border-bottom: 0;
+        overflow-x: auto;
+        overflow-y: hidden;
+        scrollbar-width: none;
+        -webkit-overflow-scrolling: touch;
+    }
+
+    .ty-shell .ty-page > .ty-tabs::-webkit-scrollbar {
+        display: none;
+    }
+
+    .ty-shell .ty-page > .ty-tabs .ty-tab {
+        flex: 0 0 auto;
+        height: 38px;
+        padding: 0 14px;
+        font-size: 13px;
+    }
+
+    /* ---------- 2.6 分节标题 ---------- */
+    .ty-shell .ty-sec {
+        gap: 10px;
+    }
+
+    .ty-shell .ty-sec-head {
+        align-items: center;
+        padding-bottom: 0;
+        min-height: 30px;
+        border-bottom: 0;
+    }
+
+    .ty-shell .ty-sec-head h2 {
+        font-size: 18px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+    }
+
+    .ty-shell .ty-sec-head .link,
+    .ty-shell .ty-sec-head a {
+        display: inline-flex;
+        align-items: center;
+        min-height: 32px;
+        font-size: 13px;
+    }
+
+    /* ---------- 2.7 工具栏：搜索整行 → 筛选/按钮 → 计数 + 操作 ---------- */
+    .ty-shell .wb-l-toolbar,
+    .ty-shell .ty-toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        row-gap: 8px;
+    }
+
+    .ty-shell .wb-l-toolbar > .wb-l-search,
+    .ty-shell .ty-toolbar > .wb-l-search {
+        flex: 1 1 100%;
+        width: 100%;
+        max-width: none;
+        height: 44px;
+        min-height: 44px;
+        padding: 0 12px 0 14px;
+        border-radius: 15px;
+    }
+
+    .ty-shell .wb-l-search .ico {
+        width: 18px;
+        height: 18px;
+        flex: none;
+    }
+
+    .ty-shell .wb-l-search input {
+        width: 100%;
+        min-width: 0;
+        font-size: 16px;
+    }
+
+    .ty-shell .wb-l-toolbar > .wb-l-select {
+        flex: 1 1 auto;
+        min-width: 0;
+        max-width: 48%;
+        height: 40px;
+        min-height: 40px;
+        padding: 0 30px 0 12px;
+        border-radius: 13px;
+        font-size: 13px;
+    }
+
+    .ty-shell .wb-l-toolbar > .ty-btn {
+        flex: 0 0 auto;
+        height: 40px;
+        min-height: 40px;
+        padding: 0 12px;
+        border-radius: 13px;
+        font-size: 13px;
+    }
+
+    .ty-shell .wb-l-toolbar > .wb-l-count {
+        order: 5;
+        flex: 1 1 auto;
+        min-width: 0;
+        font-size: 12.5px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    .ty-shell .wb-l-toolbar > .ty-actions {
+        order: 6;
+        flex: 0 0 auto;
+        width: auto;
+        margin-left: auto;
+        flex-wrap: nowrap;
+        gap: 6px;
+    }
+
+    .ty-shell .wb-l-toolbar > .ty-actions .ty-btn {
+        height: 40px;
+        min-height: 40px;
+        padding: 0 12px;
+        border-radius: 13px;
+        font-size: 13px;
+    }
+
+    .ty-shell .ty-page > .wb-l-count {
+        font-size: 12.5px;
+    }
+
+    /* ---------- 2.8 卡片网格与类型网格 ---------- */
+    .ty-shell .grid-cards,
+    .ty-shell .wb-l-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(142px, 1fr));
+        gap: 14px 12px;
+    }
+
+    .ty-shell .wb-l-card-cover,
+    .ty-shell .wb-l-cover-wrap {
+        border-radius: 16px;
+    }
+
+    .ty-shell .wb-l-card-name {
+        margin-top: 8px;
+        font-size: 14px;
+        line-height: 1.3;
+    }
+
+    .ty-shell .wb-l-card-sub {
+        font-size: 12px;
+    }
+
+    .ty-shell .wb-l-play {
+        opacity: 1;
+        transform: none;
+        width: 36px;
+        height: 36px;
+        border-radius: 50%;
+        box-shadow: 0 10px 20px -10px rgba(0, 0, 0, 0.55);
+    }
+
+    .ty-shell .wb-l-play .ico {
+        width: 16px;
+        height: 16px;
+    }
+
+    .ty-shell .wb-l-genres {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+        border: 0;
+        border-radius: 0;
+        background: transparent;
+        overflow: visible;
+    }
+
+    .ty-shell .wb-l-genre {
+        min-height: 54px;
+        padding: 0 14px;
+        border: 1px solid var(--line);
+        border-radius: 16px;
+        background: var(--surface-raised);
+        font-size: 14px;
+        font-weight: 550;
+    }
+
+    .ty-shell .wb-l-genre-n {
+        font-size: 12px;
+    }
+
+    /* ---------- 2.9 详情页：返回胶囊 + 紧凑横向 Hero ---------- */
+    .ty-shell .wb-l-crumbs {
+        margin: 0 0 -6px;
+        min-height: 40px;
+    }
+
+    .ty-shell .wb-l-back {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        min-height: 40px;
+        padding: 0 14px 0 8px;
+        border: 1px solid var(--line);
+        border-radius: 999px;
+        background: var(--surface-raised);
+        font-size: 13.5px;
+        font-weight: 550;
+    }
+
+    .ty-shell .wb-l-back .ico {
+        width: 17px;
+        height: 17px;
+    }
+
+    .ty-shell .wb-l-hero {
+        display: grid;
+        grid-template-columns: 96px minmax(0, 1fr);
+        column-gap: 14px;
+        row-gap: 4px;
+        align-items: center;
+        padding: 14px;
+        border-radius: var(--m-radius);
+    }
+
+    .ty-shell .wb-l-hero-cover {
+        grid-column: 1;
+        grid-row: 1 / span 4;
+        align-self: start;
+        width: 96px;
+        height: 96px;
+        flex: none;
+        border-radius: 16px;
+        overflow: hidden;
+    }
+
+    .ty-shell .wb-l-hero-cover img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+    }
+
+    .ty-shell .wb-l-hero-body {
+        display: contents;
+    }
+
+    .ty-shell .wb-l-eyebrow {
+        grid-column: 2;
+        grid-row: 1;
+        align-self: end;
+        margin: 0;
+        font-size: 11px;
+        line-height: 1.2;
+    }
+
+    .ty-shell .wb-l-hero-body h1 {
+        grid-column: 2;
+        grid-row: 2;
+        align-self: center;
+        margin: 0;
+        font-family: var(--font-display);
+        font-size: 20px;
+        font-weight: 720;
+        line-height: 1.25;
+        letter-spacing: -0.02em;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+    }
+
+    .ty-shell .wb-l-meta {
+        grid-column: 2;
+        grid-row: 3;
+        margin: 0;
+        font-size: 12.5px;
+        line-height: 1.45;
+        color: var(--content-secondary);
+    }
+
+    .ty-shell .wb-l-hero-tags {
+        grid-column: 1 / -1;
+        grid-row: 5;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 6px;
+    }
+
+    .ty-shell .wb-l-hero-tags .ty-chip {
+        height: 30px;
+        padding: 0 11px;
+        font-size: 12px;
+    }
+
+    .ty-shell .wb-l-hero-actions {
+        grid-column: 1 / -1;
+        grid-row: 6;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        width: 100%;
+        margin: 8px 0 0;
+    }
+
+    .ty-shell .wb-l-hero-actions .ty-btn {
+        flex: 1 1 0;
+        min-width: 88px;
+        height: 42px;
+        min-height: 42px;
+        padding: 0 10px;
+        border-radius: 14px;
+        font-size: 13px;
+        white-space: nowrap;
+    }
+
+    .ty-shell .wb-l-hero-actions .ty-btn.primary {
+        flex: 1 1 100%;
+        height: 48px;
+        min-height: 48px;
+        border-radius: 16px;
+        font-size: 15px;
+        font-weight: 650;
+    }
+
+    /* ---------- 2.10 曲目列表：多列表格 → 封面曲目行 ---------- */
+    .ty-shell .tracks-wrap.wb-l-tracks {
+        padding: 0 12px;
+        border: 1px solid var(--line);
+        border-radius: var(--m-radius);
+        background: var(--surface-raised);
+        overflow: hidden;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks {
+        display: block;
+        width: 100%;
+        border: 0;
+        background: transparent;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks thead {
+        display: none;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks tbody {
+        display: block;
+        width: 100%;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks tbody tr.track-row {
+        display: grid;
+        grid-template-columns: 26px 58px minmax(0, 1fr) auto;
+        grid-template-areas:
+            "idx title title title"
+            "idx . artist dur"
+            "act act act act";
+        align-items: center;
+        height: auto;
+        min-height: 68px;
+        padding: 8px 0 8px 2px;
+        border: 0;
+        border-radius: 0;
+        background: transparent;
+        box-shadow: none;
+        column-gap: 0;
+        row-gap: 0;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks tbody tr.track-row + tr.track-row {
+        border-top: 1px solid color-mix(in srgb, var(--line) 78%, transparent);
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks tbody tr.track-row:hover,
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks tbody tr.track-row:active {
+        background: transparent;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks tbody tr.track-row.playing {
+        background: transparent;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks tbody td {
+        display: block;
+        height: auto;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        font-size: 13px;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks td.idx {
+        grid-area: idx;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        align-self: center;
+        width: auto;
+        padding: 0;
+        font-size: 12px;
+        color: var(--content-secondary);
+    }
+
+    /* 序号/播放小按钮让位给整行点击；多选态下勾选框仍保留 */
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks td.idx .icon-btn.mini {
+        display: none;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks td.idx .icon-btn.mini:not(.hidden) {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 28px;
+        height: 28px;
+        min-width: 28px;
+        min-height: 28px;
+        border-radius: 9px;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks td.col-title {
+        grid-area: title;
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        min-width: 0;
+        width: auto;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks td.col-title .tt {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        flex: 1 1 auto;
+        min-width: 0;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks .row-cover {
+        width: 46px;
+        height: 46px;
+        flex: 0 0 46px;
+        border-radius: 12px;
+        overflow: hidden;
+        box-shadow: 0 8px 18px -12px rgba(0, 0, 0, 0.55);
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks .row-cover img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks .tt-txt {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 2px;
+        flex: 1 1 auto;
+        min-width: 0;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks .tt-name,
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks .tt-play {
+        display: block;
+        max-width: 100%;
+        width: auto;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        color: var(--content);
+        font-size: 15px;
+        font-weight: 600;
+        line-height: 1.3;
+        letter-spacing: -0.01em;
+        text-align: left;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks tr.playing .tt-name,
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks tr.playing .tt-play {
+        color: var(--accent);
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks .pl-health-badge {
+        display: none;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks .row-more {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex: 0 0 40px;
+        width: 40px;
+        height: 40px;
+        min-width: 40px;
+        min-height: 40px;
+        border: 0;
+        border-radius: 12px;
+        background: transparent;
+        color: var(--content-secondary);
+        transition: background-color 0.18s var(--ease), color 0.18s var(--ease);
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks .row-more .ico {
+        width: 18px;
+        height: 18px;
+        transition: transform 0.2s var(--ease);
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks tr.more-open .row-more {
+        background: var(--accent-wash, var(--accent-soft));
+        color: var(--accent);
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks tr.more-open .row-more .ico {
+        transform: rotate(180deg);
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks td.col-artist {
+        grid-area: artist;
+        align-self: start;
+        min-width: 0;
+        padding: 3px 0 0;
+        font-size: 12.5px;
+        line-height: 1.35;
+        color: var(--content-secondary);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks td.col-artist .dim-2 {
+        display: block;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks td.col-album,
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks td.col-src {
+        display: none;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks td.col-dur {
+        grid-area: dur;
+        align-self: start;
+        padding: 3px 2px 0 10px;
+        text-align: right;
+        font-family: var(--font-num);
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+        color: var(--content-secondary);
+        white-space: nowrap;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks td.act {
+        grid-area: act;
+        display: none;
+        width: auto;
+        padding: 0;
+        text-align: left;
+        white-space: normal;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks tr.more-open > td.act {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-top: 10px;
+        padding: 10px 0 4px;
+        border-top: 1px dashed color-mix(in srgb, var(--line) 85%, transparent);
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks td.act .icon-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        width: auto;
+        height: 40px;
+        min-width: 0;
+        min-height: 40px;
+        padding: 0 12px;
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        background: var(--surface-sunken);
+        color: var(--content);
+        font-size: 12.5px;
+        font-weight: 500;
+        vertical-align: middle;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks td.act .icon-btn + .icon-btn,
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks td.act .btn + .icon-btn {
+        margin-left: 0;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks td.act .icon-btn .ico {
+        width: 16px;
+        height: 16px;
+        flex: none;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks td.act .icon-btn::after {
+        content: attr(title);
+    }
+
+    /* 队友新增的队列/分享菜单按钮：在展开区里给它一个更准确的中文标签 */
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks td.act .icon-btn.q-more::after {
+        content: "队列与分享";
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks td.act .icon-btn[aria-pressed="true"] {
+        border-color: var(--accent-ring, var(--accent));
+        background: var(--accent-wash, var(--accent-soft));
+        color: var(--accent);
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks td.act .icon-btn:active {
+        background: var(--row-active);
+    }
+
+    /* 空态、分页条、简单列表行 */
+    .ty-shell .wb-l-tracks .empty {
+        padding: 28px 12px;
+        text-align: center;
+    }
+
+    .ty-shell .pgbar {
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 8px;
+        padding: 4px 0;
+    }
+
+    .ty-shell .pgbar .ty-btn,
+    .ty-shell .pgbar .btn {
+        min-height: 40px;
+        padding: 0 14px;
+        border-radius: 12px;
+    }
+
+    .ty-shell .wb-l-rows {
+        border-radius: 18px;
+        overflow: hidden;
+    }
+
+    .ty-shell .wb-l-row {
+        min-height: 50px;
+        padding: 0 12px;
+        column-gap: 10px;
+        font-size: 14px;
+    }
+
+    .ty-shell .wb-l-cell-main .ico {
+        width: 20px;
+        height: 20px;
+    }
+
+    /* 歌单命中表 / 文件夹等通用表格：去掉次要列，加大行高 */
+    .ty-shell .wb-l-tablewrap,
+    .ty-shell .ty-tablewrap {
+        border-radius: 18px;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+    }
+
+    .ty-shell .wb-l-table th.wb-l-cell-owner,
+    .ty-shell .wb-l-table td.wb-l-cell-owner {
+        display: none;
+    }
+
+    .ty-shell .wb-l-table th,
+    .ty-shell .wb-l-table td {
+        padding: 12px 10px;
+        font-size: 13.5px;
+    }
+
+    .ty-shell .wb-l-table td.wb-l-cell-main {
+        white-space: normal;
+        word-break: break-word;
+    }
+
+    .ty-shell .wb-l-rootbar,
+    .ty-shell .wb-l-crumbbar {
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        scrollbar-width: none;
+        -webkit-overflow-scrolling: touch;
+    }
+
+    .ty-shell .wb-l-rootbar::-webkit-scrollbar,
+    .ty-shell .wb-l-crumbbar::-webkit-scrollbar {
+        display: none;
+    }
+
+    .ty-shell .wb-l-crumb-up {
+        flex: none;
+        min-height: 40px;
+        padding: 0 12px;
+        border-radius: 12px;
+    }
+
+    /* ---------- 2.11 首页移动端细化 ---------- */
+    .ty-shell .wb-home {
+        gap: 14px;
+    }
+
+    .ty-shell .wb-home .wb-m-greet {
+        font-size: 30px;
+        line-height: 1.12;
+    }
+
+    .ty-shell .wb-home .wb-h-tabs {
+        padding: 3px;
+        border-radius: 12px;
+    }
+
+    .ty-shell .wb-home .wb-h-tab {
+        min-height: 36px;
+        height: 36px;
+        padding: 0 16px;
+        font-size: 13px;
+    }
+
+    .ty-shell .wb-home .wb-h-card {
+        padding: 14px 12px 8px;
+        border-radius: var(--m-radius);
+    }
+
+    .ty-shell .wb-home .wb-h-table tbody tr {
+        min-height: 66px;
+        padding: 8px 2px;
+    }
+
+    .ty-shell .wb-home .wb-h-table .tt-name {
+        font-size: 15px;
+    }
+
+    /* ---------- 2.12 在线页 / 下载页 / 设置页的窄屏收口 ---------- */
+    .ty-shell .online-page {
+        padding-left: 0;
+        padding-right: 0;
+    }
+
+    .ty-shell .online-page .ty-tabs {
+        flex-wrap: nowrap;
+        margin: 0 calc(var(--m-pad) * -1);
+        padding: 4px var(--m-pad) 8px;
+        overflow-x: auto;
+        scrollbar-width: none;
+        -webkit-overflow-scrolling: touch;
+    }
+
+    .ty-shell .online-page .ty-tabs .ty-tab {
+        flex: 0 0 auto;
+        min-height: 40px;
+        height: 40px;
+        padding: 0 14px;
+        font-size: 13px;
+    }
+
+    .ty-shell .online-page .oas-cards {
+        grid-template-columns: repeat(auto-fill, minmax(142px, 1fr));
+        gap: 12px;
+    }
+
+    .ty-shell .online-page .oas-tablewrap {
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        border-radius: 18px;
+    }
+
+    .ty-shell .wb-m-dl-stats {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 8px;
+    }
+
+    .ty-shell .wb-m-dl-stat {
+        min-width: 0;
+        padding: 10px 8px;
+        border-radius: 14px;
+    }
+
+    .ty-shell .wb-m-dl-acts {
+        flex-wrap: wrap;
+        gap: 8px;
+    }
+
+    .ty-shell .wb-m-dl-acts .ty-btn,
+    .ty-shell .wb-m-dl-acts .btn {
+        flex: 1 1 auto;
+        min-height: 42px;
+        border-radius: 13px;
+    }
+
+    .ty-shell .ty-settings .ty-tabs {
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        scrollbar-width: none;
+        -webkit-overflow-scrolling: touch;
+    }
+
+    .ty-shell .ty-settings .ty-tabs .ty-tab {
+        flex: 0 0 auto;
+        min-height: 38px;
+        height: 38px;
+    }
+
+    /* 弹层/抽屉类：窄屏铺满宽度，避免内容被裁切 */
+    .ty-shell .wb-h-metrics-pop,
+    .ty-shell .hx-pop {
+        max-width: calc(100vw - 20px);
+    }
+
+    /* 横屏矮屏：减少顶栏与页头占用 */
+    @media (max-height: 460px) and (orientation: landscape) {
+        .ty-shell .ty-top {
+            --topbar-h: 48px;
+        }
+
+        .ty-shell .ty-page-head h1 {
+            font-size: 24px;
+        }
+
+        .ty-shell .wb-l-hero {
+            grid-template-columns: 72px minmax(0, 1fr);
+        }
+
+        .ty-shell .wb-l-hero-cover {
+            width: 72px;
+            height: 72px;
+        }
+    }
+}
+
+@keyframes ty-m-pop {
+    from { opacity: 0; transform: translateY(-4px) scale(0.98); }
+    to { opacity: 1; transform: none; }
+}
+
+/* ==========================================================================
+   3. ≤420px：小屏手机（iPhone SE / 360px 安卓）微调
+   ========================================================================== */
+@media (max-width: 420px) {
+    :root,
+    html[data-theme="light"],
+    html.dark,
+    html[data-theme="dark"] {
+        --m-pad: 14px;
+    }
+
+    .ty-shell .ty-crumb-cur {
+        font-size: 20px;
+    }
+
+    .ty-shell .ty-page-head h1 {
+        font-size: 27px;
+    }
+
+    .ty-shell .grid-cards,
+    .ty-shell .wb-l-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px 10px;
+    }
+
+    .ty-shell .wb-l-hero {
+        grid-template-columns: 84px minmax(0, 1fr);
+        column-gap: 12px;
+        padding: 12px;
+    }
+
+    .ty-shell .wb-l-hero-cover {
+        width: 84px;
+        height: 84px;
+        border-radius: 14px;
+    }
+
+    .ty-shell .wb-l-hero-body h1 {
+        font-size: 18.5px;
+    }
+
+    .ty-shell .wb-l-hero-actions .ty-btn.ghost {
+        min-width: 0;
+        flex-basis: calc(50% - 4px);
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks {
+        padding: 0 8px;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks tbody tr.track-row {
+        grid-template-columns: 22px 54px minmax(0, 1fr) auto;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks .row-cover {
+        width: 44px;
+        height: 44px;
+        flex-basis: 44px;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks td.act .icon-btn {
+        padding: 0 10px;
+        font-size: 12px;
+    }
+
+    .ty-shell .player {
+        left: 8px;
+        right: 8px;
+    }
+}
+
+/* ==========================================================================
+   4. 动效偏好
+   ========================================================================== */
+@media (prefers-reduced-motion: reduce) {
+    .ty-shell .ty-browse,
+    .ty-shell .ty-tabbar .ty-tab .ico,
+    .ty-shell .tracks .row-more .ico {
+        transition: none;
+    }
+
+    .ty-shell .ty-user.menu-open .ty-user-pop,
+    .ty-shell.side-open .ty-side-scrim {
+        animation: none;
+    }
+}

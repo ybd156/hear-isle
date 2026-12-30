@@ -730,6 +730,12 @@ impl Trash {
 
 // ── 备份（自己拼 zip） ────────────────────────────────────────────────────
 
+/// 已解析但尚未落库的备份内容。`library_json` 必须成功写入 SQLite 后才能丢。
+pub struct RestoredBackup {
+    pub files: usize,
+    pub library_json: Vec<u8>,
+}
+
 pub struct Backup {
     dir: PathBuf,
 }
@@ -798,33 +804,28 @@ impl Backup {
         out
     }
 
-    /// 打包：曲库索引 + 封面 + 歌单/收藏/设置。返回文件路径。
-    pub fn create(&self, data_dir: &Path) -> Result<PathBuf, String> {
+    /// 打包：曲库 JSON 快照（由 SQLite 导出）+ 封面 + 歌单/收藏/设置。返回文件路径。
+    pub fn create(&self, data_dir: &Path, library_json: &[u8]) -> Result<PathBuf, String> {
         std::fs::create_dir_all(&self.dir).map_err(|e| format!("创建目录失败：{e}"))?;
         let name = format!("backup-{}.zip", crate::util::stamp_compact(crate::util::now_unix()));
         let out = self.dir.join(name);
         let file = std::fs::File::create(&out).map_err(|e| format!("创建失败：{e}"))?;
         let mut zip = ZipWriter::new(file);
-        let mut files: Vec<(String, PathBuf)> = Vec::new();
-        let lib = data_dir.join("library.json");
-        if lib.is_file() {
-            files.push(("library.json".to_string(), lib));
-        }
+        zip.add_deflated("library.json", library_json)
+            .map_err(|e| format!("写入曲库快照失败：{e}"))?;
         let covers = data_dir.join("covers");
         if let Ok(rd) = std::fs::read_dir(&covers) {
             for e in rd.flatten() {
                 if e.path().is_file() {
-                    files.push((
-                        format!("covers/{}", e.file_name().to_string_lossy()),
-                        e.path(),
-                    ));
+                    let data = std::fs::read(e.path())
+                        .map_err(|err| format!("读取 {} 失败：{err}", e.path().display()))?;
+                    zip.add_deflated(
+                        &format!("covers/{}", e.file_name().to_string_lossy()),
+                        &data,
+                    )
+                    .map_err(|err| format!("写入 zip 失败：{err}"))?;
                 }
             }
-        }
-        for (name, path) in files {
-            let data = std::fs::read(&path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
-            zip.add_deflated(&name, &data)
-                .map_err(|e| format!("写入 zip 失败：{e}"))?;
         }
         zip.finish().map_err(|e| format!("收尾失败：{e}"))?;
         Ok(out)
@@ -838,11 +839,12 @@ impl Backup {
         std::fs::remove_file(self.dir.join(name)).is_ok()
     }
 
-    /// 解一个备份包回数据目录，返回写出的文件数。
+    /// 读取一个备份包：解析 `library.json` 到内存，只把 `covers/*` 解回数据目录。
     ///
-    /// 只认自己打的包（`library.json` 与 `covers/*`）：别的路径一律跳过，
-    /// 免得一个恶意 zip 把文件写到数据目录外面。
-    pub fn restore(&self, name: &str, data_dir: &Path) -> Result<usize, String> {
+    /// SQLite 是唯一真源，因此这里不直接写 `library.json`——调用方必须先把快照
+    /// 事务性写入 SQLite，成功后再落旧格式文件供回滚/兼容使用。缺少 `library.json`
+    /// 的包（仅封面或损坏包）直接拒绝，避免拿磁盘上的陈旧文件误覆盖曲库。
+    pub fn restore(&self, name: &str, data_dir: &Path) -> Result<RestoredBackup, String> {
         let name = crate::util::file_name_of(name);
         if name.is_empty() || !name.ends_with(".zip") {
             return Err("备份名不合法".to_string());
@@ -852,27 +854,34 @@ impl Backup {
         if entries.is_empty() {
             return Err("备份包里没有文件".to_string());
         }
-        let mut written = 0usize;
-        for (path, data) in entries {
+        let library_json = entries
+            .iter()
+            .find(|(p, _)| p.replace('\\', "/") == "library.json")
+            .map(|(_, data)| data.clone())
+            .ok_or_else(|| "备份包缺少 library.json，无法恢复曲库".to_string())?;
+        let mut covers = Vec::new();
+        for (path, data) in &entries {
             let clean = path.replace('\\', "/");
-            let target = if clean == "library.json" {
-                data_dir.join("library.json")
-            } else if let Some(rest) = clean.strip_prefix("covers/") {
+            if let Some(rest) = clean.strip_prefix("covers/") {
                 if rest.is_empty() || rest.contains('/') || rest.contains("..") {
                     continue;
                 }
-                data_dir.join("covers").join(rest)
-            } else {
-                continue;
-            };
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| format!("建目录失败：{e}"))?;
+                covers.push((rest.to_string(), data));
             }
-            std::fs::write(&target, &data).map_err(|e| format!("写入失败：{e}"))?;
+        }
+        let covers_dir = data_dir.join("covers");
+        std::fs::create_dir_all(&covers_dir).map_err(|e| format!("建目录失败：{e}"))?;
+        let mut written = 1usize; // library.json 计入恢复文件数（稍后由调用方落盘）
+        for (name, data) in covers {
+            let target = covers_dir.join(&name);
+            let tmp = covers_dir.join(format!(".{name}.restore-tmp"));
+            std::fs::write(&tmp, data).map_err(|e| format!("写入封面失败：{e}"))?;
+            std::fs::rename(&tmp, &target).map_err(|e| format!("替换封面失败：{e}"))?;
             written += 1;
         }
-        Ok(written)
+        Ok(RestoredBackup { files: written, library_json })
     }
+
 }
 
 /// 最小 zip 读取器：只支持 stored(0) 与 deflate(8)，够读自己打的包。
@@ -1295,6 +1304,34 @@ mod tests {
         assert!(Backup::new(root.clone()).list_all().is_empty());
         let _ = std::fs::remove_dir_all(&root);
         assert!(Backup::new(root.join("不存在")).list_all().is_empty());
+    }
+
+    /// 备份恢复只解析 library.json 到内存并原子替换封面，不能直接覆盖磁盘旧快照；
+    /// 这样调用方可以先事务性写 SQLite，失败时不会留下半恢复状态。
+    #[test]
+    fn backup_restore_returns_snapshot_without_overwriting_legacy_library() {
+        let root = tmpdir("backup-restore-root");
+        let data = tmpdir("backup-restore-data");
+        std::fs::create_dir_all(data.join("covers")).unwrap();
+        std::fs::write(data.join("covers/a.jpg"), b"cover-bytes").unwrap();
+        std::fs::write(data.join("library.json"), b"old-legacy").unwrap();
+        let backup = Backup::new(root.clone());
+        let path = backup.create(&data, br#"{"version":1}"#).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+
+        std::fs::remove_dir_all(data.join("covers")).unwrap();
+        std::fs::write(data.join("library.json"), b"stale-legacy").unwrap();
+        let restored = backup.restore(&name, &data).unwrap();
+        assert_eq!(restored.library_json, br#"{"version":1}"#);
+        assert_eq!(restored.files, 2, "library.json + 一张封面");
+        assert_eq!(std::fs::read(data.join("covers/a.jpg")).unwrap(), b"cover-bytes");
+        assert_eq!(
+            std::fs::read(data.join("library.json")).unwrap(),
+            b"stale-legacy",
+            "restore 本身不得写 library.json，必须由调用方在 SQLite 提交后处理"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     /// t17：分享按 owner 隔离——普通用户只看到/管理自己的，旧数据（owner 空）

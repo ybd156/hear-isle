@@ -230,6 +230,9 @@ pub struct Store {
     pub now_info: RwSignal<Option<NowInfo>>,
     /// 初次运行引导状态（`GET /api/setup/state`）。`None` = 还没拉到。
     pub setup: RwSignal<Option<api::SetupState>>,
+    /// 曲目行「更多」操作菜单（下一首播放 / 加入播放队列 / 分享）的当前状态。
+    /// `None` = 菜单关闭；由 `components::track_menu::TrackMenuHost` 全局渲染一次。
+    pub track_menu: RwSignal<Option<crate::components::track_menu::TrackMenuState>>,
 }
 
 impl Store {
@@ -287,6 +290,7 @@ impl Store {
             sleep_open: RwSignal::new(false),
             now_info: RwSignal::new(None),
             setup: RwSignal::new(None),
+            track_menu: RwSignal::new(None),
         }
     }
 
@@ -368,6 +372,8 @@ impl Store {
         };
         self.queue.set(list);
         self.qindex.set(pos as i32);
+        // 队列从「当前页」扩成整单后形状变了：立刻落盘，刷新不会退回半截队列
+        crate::persist::save(*self);
         true
     }
 

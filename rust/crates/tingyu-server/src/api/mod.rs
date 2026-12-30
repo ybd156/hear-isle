@@ -142,6 +142,7 @@ pub fn router() -> Router<St> {
             "/api/playlist/:id/tracks/:trackId",
             delete(collections_api::remove_playlist_track),
         )
+        .route("/api/playlist/:id/health", get(collections_api::playlist_health))
         .route(
             "/api/history",
             get(collections_api::history)

@@ -13,6 +13,7 @@
 | 重索引热点 | `store.rs::reindex_locked` | `online_refs` 路径映射从每首 O(m) 查找改为一次建表；去重键预计算并复用 |
 | 设置保存避免整库重建 | `store.rs::set_settings` | 只有 `dedupe` 变化才重建索引 |
 | 本地标记索引复用 | `domain/online.rs`、`core_backend.rs`、`api/online_api.rs` | 原生在线搜索也复用按库代数缓存的 `LocalMarkerIndex`；构建时不再 clone 全库曲目 |
+| **SQLite WAL 主存储** | `tingyu-core/src/sqlite_store.rs`、`store.rs`、`domain/sharing.rs` | 曲库/用户/令牌/歌单/收藏/历史/统计迁到 `tingyu.db`（WAL + `synchronous=NORMAL`），按上一版影子做行级 diff 单事务写入；旧 `library.json` / `activity.json` 首次启动自动迁移并保留。备份改为先事务性写 SQLite、成功后再落旧格式快照；旧备份缺少活动字段时保留当前历史/统计；`export_json_bytes`/`replace_all` 返回错误且恢复失败回滚内存。10,000 首 + 5 个各 2,000 首歌单的迁移/重开测试通过 |
 | **高频写入合并落盘** | `store.rs::DeferredWriter` | `record_play` / `add_history` 只改内存并标脏，单后台写者按 1 秒窗口合并；写盘持 `inner` 读锁，与同步保存（设置/用户/收藏）互斥且不阻塞其他读；`flush()` 与 Drop 都会落盘，崩溃最多丢约 1 秒统计/历史 |
 | **转码断连回收** | `domain/playback.rs` | 响应流被丢弃时 `CancelOnDrop` 发取消信号，等待任务 `start_kill()` 并回收 ffmpeg、立即释放并发 permit；保留 64 KiB 读块 |
 | **首屏 CSS 合并与缓存** | `tingyu-web/scripts/post_build_hash.py`、`assets/sw.js`、`server/src/web.rs` | 构建期把 19 个阻塞 CSS 按原顺序合并为 `css/app-<sha256前16位>.css` 并删除旧文件；单链接 + immutable 长缓存；SW v8 预缓存该哈希文件并缓存优先；实际镜像构建日志：`css bundle: 19 -> 1 (css/app-f8bb3b21564c9c76.css, 647283 bytes)` |
@@ -31,11 +32,10 @@
 
 ## 后续优化（按优先级）
 
-### P2：持久化模型演进（面向超大曲库）
+### P2：持久化模型演进（SQLite 已落地，后续可做脏表跟踪）
 
-- 播放历史/统计已拆到 `activity.json`，高频切歌/记录播放只重写活动文件；`library.json` 仍是曲库主索引的单文件快照，设置、用户、收藏、下载记录等同步保存仍会全量重写。
-- 曲库达到数万首后，可继续把下载记录、收藏等独立成文件，或迁移到 SQLite WAL；`library.json` 保留兼容读取。
-- 验收：5000 / 20000 首夹具下对比 `/api/tracks` 分页、切歌写放大、冷启耗时。
+- 已迁到 SQLite WAL：曲库/用户/令牌/歌单/收藏/历史/统计按行存放，保存时与上一版影子 diff 只写变化行；`library.json` / `activity.json` 仅作首次迁移与导出兼容。
+- 仍可优化：每次保存仍会全量序列化内存 `Persisted` 生成行快照，十万级曲库可进一步做脏表/脏行跟踪；`synchronous=NORMAL` 在掉电时可能丢最近事务，极端持久性要求可改 `FULL`。
 
 ### P2：大文件拆分（有明确边界再做）
 

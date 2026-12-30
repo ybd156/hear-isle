@@ -1,25 +1,26 @@
 //! 状态容器与持久化。
 //!
-//! 设计对齐 Go 版 `store.go`：
-//! - 曲库与账号等低频状态在 `library.json`，高频播放活动在 `activity.json`；
-//! - `Persisted` 仍保留活动字段供内存与旧接口使用，旧 `library.json` 中的活动字段
-//!   在首次打开时自动迁移到 `activity.json`，之后主库不再重复写这些字段；
-//! - 落盘顺序是「写 .tmp → 主文件挪成 .bak → .tmp 换上去」，
-//!   任何一步被杀都不会留下半截主文件；
+//! - 热路径主存储是 SQLite（`tingyu.db`，见 `sqlite_store.rs`）：曲目/用户/令牌/歌单按行存放，
+//!   每次保存与上一版做 diff，只写变化的行；WAL 模式保证写入原子性；
+//! - `Persisted` 仍是内存与接口使用的完整形状；旧版 `library.json` / `activity.json`
+//!   只在首次打开（迁移）或导出备份时读写，迁移后原文件保留便于回滚；
 //! - 派生索引（by_id / by_album / by_artist / albums / artists）每次增删改后整体重建，
 //!   用 O(n) 换「索引永不与曲目漂移」。
 
 use crate::model::*;
+use crate::sqlite_store::{SqliteStore, SQLITE_FILE};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// 旧版 JSON 曲库文件名：只在首次迁移和导出备份时读取/写入。
 pub const DB_FILE: &str = "library.json";
+/// 旧版独立活动文件名：只在首次迁移时读取。
 pub const ACTIVITY_FILE: &str = "activity.json";
 
 /// 高频写入合并窗口：`record_play` / `add_history` 在一秒内的多次修改只落盘一次。
@@ -70,7 +71,7 @@ pub struct Persisted {
     )]
     pub favorites_by_user: HashMap<String, HashMap<String, i64>>,
     /// 播放活动已拆到 `activity.json`；旧库里的同名字段仍可反序列化并自动迁移。
-    #[serde(default, skip_serializing, deserialize_with = "de_default")]
+    #[serde(default, deserialize_with = "de_default")]
     pub history: Vec<HistoryEntry>,
     #[serde(default, deserialize_with = "de_default")]
     pub downloads: Vec<Download>,
@@ -102,7 +103,6 @@ pub struct Persisted {
     #[serde(
         rename = "playStats",
         default,
-        skip_serializing,
         skip_serializing_if = "HashMap::is_empty",
         deserialize_with = "de_default"
     )]
@@ -116,7 +116,6 @@ pub struct Persisted {
     #[serde(
         rename = "playHours",
         default,
-        skip_serializing,
         skip_serializing_if = "Vec::is_empty",
         deserialize_with = "de_default"
     )]
@@ -150,17 +149,6 @@ pub struct Activity {
     pub play_hours: Vec<(i64, i64)>,
 }
 
-/// 只借用内存态序列化，避免每次落盘都克隆历史/统计容器。
-#[derive(Serialize)]
-struct ActivityView<'a> {
-    version: i32,
-    history: &'a [HistoryEntry],
-    #[serde(rename = "playStats")]
-    play_stats: &'a HashMap<String, PlayStat>,
-    #[serde(rename = "playHours")]
-    play_hours: &'a [(i64, i64)],
-}
-
 /// 派生索引。所有下标指向 `data.tracks`，增删后必须 reindex。
 #[derive(Debug, Default)]
 pub struct Inner {
@@ -187,8 +175,7 @@ pub struct Snapshot {
 }
 
 pub struct Db {
-    path: PathBuf,
-    activity_path: PathBuf,
+    store: Arc<SqliteStore>,
     inner: Arc<RwLock<Inner>>,
     writer: DeferredWriter,
 }
@@ -200,8 +187,7 @@ struct WriterState {
 }
 
 struct WriterShared {
-    path: PathBuf,
-    activity_path: PathBuf,
+    store: Arc<SqliteStore>,
     inner: Arc<RwLock<Inner>>,
     state: Mutex<WriterState>,
     cv: Condvar,
@@ -214,14 +200,9 @@ struct DeferredWriter {
 }
 
 impl DeferredWriter {
-    fn start(
-        path: PathBuf,
-        activity_path: PathBuf,
-        inner: Arc<RwLock<Inner>>,
-    ) -> io::Result<Self> {
+    fn start(store: Arc<SqliteStore>, inner: Arc<RwLock<Inner>>) -> io::Result<Self> {
         let shared = Arc::new(WriterShared {
-            path,
-            activity_path,
+            store,
             inner,
             state: Mutex::new(WriterState::default()),
             cv: Condvar::new(),
@@ -276,7 +257,9 @@ impl DeferredWriter {
             // 与同步保存共用 inner 的写锁互斥：写盘期间不阻塞其他读请求，
             // 同时保证不会把旧快照覆盖到更新的同步保存之上。
             let inner = shared.inner.read().unwrap_or_else(|e| e.into_inner());
-            Db::save_locked(&shared.path, &shared.activity_path, &inner.data);
+            if let Err(e) = shared.store.save(&inner.data) {
+                tracing::error!("[db] SQLite 后台写入失败: {e}");
+            }
         }
     }
 }
@@ -299,139 +282,150 @@ impl Drop for DeferredWriter {
     }
 }
 
-impl Db {
-    /// 打开数据目录。文件不存在按空库启动；解析失败先把原文另存，再尝试 `.bak`。
-    pub fn open(dir: impl AsRef<Path>) -> io::Result<Self> {
-        let dir = dir.as_ref();
-        fs::create_dir_all(dir)?;
-        let path = dir.join(DB_FILE);
-        let activity_path = dir.join(ACTIVITY_FILE);
-
-        let mut data = Persisted::default();
-        match fs::read(&path) {
-            Ok(bytes) if !bytes.is_empty() => match serde_json::from_slice::<Persisted>(&bytes) {
-                Ok(d) => data = d,
-                Err(err) => {
-                    let stamp = chrono_like_stamp();
-                    let broken = dir.join(format!("{DB_FILE}.broken-{stamp}"));
-                    let _ = fs::write(&broken, &bytes);
-                    tracing::error!(
-                        "[db] library.json 解析失败（原文已另存 {}）：{err}",
-                        broken.display()
-                    );
-                    // 上一版快照能读就用它，比空库少丢一次全量索引。
-                    if let Ok(rb) = fs::read(dir.join(format!("{DB_FILE}.bak"))) {
-                        if let Ok(prev) = serde_json::from_slice::<Persisted>(&rb) {
-                            tracing::warn!("[db] 已从 library.json.bak 恢复上一版（{} 首）", prev.tracks.len());
-                            data = prev;
-                        }
-                    }
-                }
-            },
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                // 主文件在「旧主文件改名 .bak → 临时文件换上去」之间崩溃时会缺失，
-                // 此时 .bak 是唯一完整快照，必须恢复而不是按空库启动。
+/// 读取旧版 `library.json` 与 `activity.json`（含坏文件/`.bak` 回退）。
+fn load_legacy(dir: &Path) -> io::Result<Persisted> {
+    let path = dir.join(DB_FILE);
+    let activity_path = dir.join(ACTIVITY_FILE);
+    let mut data = Persisted::default();
+    match fs::read(&path) {
+        Ok(bytes) if !bytes.is_empty() => match serde_json::from_slice::<Persisted>(&bytes) {
+            Ok(d) => data = d,
+            Err(err) => {
+                let stamp = chrono_like_stamp();
+                let broken = dir.join(format!("{DB_FILE}.broken-{stamp}"));
+                let _ = fs::write(&broken, &bytes);
+                tracing::error!(
+                    "[db] library.json 解析失败（原文已另存 {}）：{err}",
+                    broken.display()
+                );
                 if let Ok(rb) = fs::read(dir.join(format!("{DB_FILE}.bak"))) {
                     if let Ok(prev) = serde_json::from_slice::<Persisted>(&rb) {
-                        tracing::warn!(
-                            "[db] library.json 缺失，已从 library.json.bak 恢复（{} 首）",
-                            prev.tracks.len()
-                        );
+                        tracing::warn!("[db] 已从 library.json.bak 恢复上一版（{} 首）", prev.tracks.len());
                         data = prev;
                     }
                 }
             }
-            Err(e) => return Err(e),
+        },
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Ok(rb) = fs::read(dir.join(format!("{DB_FILE}.bak"))) {
+                if let Ok(prev) = serde_json::from_slice::<Persisted>(&rb) {
+                    tracing::warn!(
+                        "[db] library.json 缺失，已从 library.json.bak 恢复（{} 首）",
+                        prev.tracks.len()
+                    );
+                    data = prev;
+                }
+            }
         }
+        Err(e) => return Err(e),
+    }
 
-        // 播放活动优先读独立文件；旧库（library.json 里仍带 history/playStats/playHours）
-        // 在活动文件缺失时自动迁移，写完 activity.json 后再把主库里的旧字段清掉。
-        let mut migrate_activity = false;
-        match fs::read(&activity_path) {
-            Ok(bytes) if !bytes.is_empty() => {
-                match serde_json::from_slice::<Activity>(&bytes) {
-                    Ok(a) => {
-                        data.history = a.history;
-                        data.play_stats = a.play_stats;
-                        data.play_hours = a.play_hours;
-                    }
-                    Err(err) => {
-                        tracing::error!(
-                            "[db] activity.json 解析失败（保留旧库活动字段并尝试 .bak）：{err}"
-                        );
-                        if let Ok(rb) = fs::read(dir.join(format!("{ACTIVITY_FILE}.bak"))) {
-                            if let Ok(prev) = serde_json::from_slice::<Activity>(&rb) {
-                                tracing::warn!("[db] 已从 activity.json.bak 恢复播放活动");
-                                data.history = prev.history;
-                                data.play_stats = prev.play_stats;
-                                data.play_hours = prev.play_hours;
-                            }
-                        }
-                        // 无论是否从 .bak 恢复，只要手里还有活动数据就重写一份干净的
-                        // activity.json，避免下次启动继续读到坏文件。
-                        migrate_activity = !data.history.is_empty()
-                            || !data.play_stats.is_empty()
-                            || !data.play_hours.is_empty();
+    match fs::read(&activity_path) {
+        Ok(bytes) if !bytes.is_empty() => match serde_json::from_slice::<Activity>(&bytes) {
+            Ok(a) => {
+                data.history = a.history;
+                data.play_stats = a.play_stats;
+                data.play_hours = a.play_hours;
+            }
+            Err(err) => {
+                tracing::error!("[db] activity.json 解析失败（保留旧库活动字段并尝试 .bak）：{err}");
+                if let Ok(rb) = fs::read(dir.join(format!("{ACTIVITY_FILE}.bak"))) {
+                    if let Ok(prev) = serde_json::from_slice::<Activity>(&rb) {
+                        tracing::warn!("[db] 已从 activity.json.bak 恢复播放活动");
+                        data.history = prev.history;
+                        data.play_stats = prev.play_stats;
+                        data.play_hours = prev.play_hours;
                     }
                 }
             }
-            Ok(_) => {
-                migrate_activity = !data.history.is_empty()
-                    || !data.play_stats.is_empty()
-                    || !data.play_hours.is_empty();
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                migrate_activity = !data.history.is_empty()
-                    || !data.play_stats.is_empty()
-                    || !data.play_hours.is_empty();
-            }
-            Err(e) => return Err(e),
-        }
+        },
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(data)
+}
 
-        // 老库补默认值：Dedupe 默认 true，但 bool 零值是 false，只能靠「这是老库」还原。
-        if data.settings.transcode_bitrate.is_empty() {
-            data.settings.dedupe = true;
+fn normalize_data(data: &mut Persisted) {
+    if data.settings.transcode_bitrate.is_empty() {
+        data.settings.dedupe = true;
+    }
+    for (key, user) in data.users.iter_mut() {
+        if user.name.trim().is_empty() {
+            user.name = key.clone();
         }
-
-        // `User.name` 与 `users` 的键理应一致；手写/老库可能只有键，缺 `name`
-        // 会让这个用户在列表里显示成空名，用键补回来（只归一内存态，落盘再写）。
-        for (key, user) in data.users.iter_mut() {
-            if user.name.trim().is_empty() {
-                user.name = key.clone();
-            }
+    }
+    // SQLite 主键是 id：旧 JSON 若含重复曲目/歌单，保留最后一次出现的版本，
+    // 避免迁移时数量悄悄变少或不同字段被拆到两条记录里。
+    fn keep_last_by_id<T>(items: &mut Vec<T>, id: impl Fn(&T) -> &str) {
+        let mut seen = std::collections::HashSet::new();
+        let mut keep = vec![false; items.len()];
+        for (i, item) in items.iter().enumerate().rev() {
+            keep[i] = seen.insert(id(item).to_string());
         }
+        let mut idx = 0;
+        items.retain(|_| {
+            let k = keep[idx];
+            idx += 1;
+            k
+        });
+    }
+    keep_last_by_id(&mut data.tracks, |t| t.id.as_str());
+    keep_last_by_id(&mut data.playlists, |p| p.id.as_str());
+    if data.play_hours.len() > 1 {
+        let mut merged: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
+        for (hour, count) in data.play_hours.drain(..) {
+            *merged.entry(hour).or_insert(0) += count;
+        }
+        data.play_hours = merged.into_iter().collect();
+    }
+}
 
+impl Db {
+    /// 打开数据目录。优先使用 SQLite；首次启动自动从旧 `library.json` / `activity.json`
+    /// 迁移。旧文件保留不删，方便回滚；之后所有热路径只读写 SQLite。
+    pub fn open(dir: impl AsRef<Path>) -> io::Result<Self> {
+        let dir = dir.as_ref();
+        fs::create_dir_all(dir)?;
+        let db_path = dir.join(SQLITE_FILE);
+        let (store, loaded) = SqliteStore::open(&db_path)?;
+        let store = Arc::new(store);
+        let migrated = loaded.is_none();
+        let mut data = match loaded {
+            Some(d) => d,
+            None => load_legacy(dir)?,
+        };
+        normalize_data(&mut data);
         let inner = Arc::new(RwLock::new(Inner {
             data,
             ..Default::default()
         }));
-        let writer = DeferredWriter::start(
-            path.clone(),
-            activity_path.clone(),
-            Arc::clone(&inner),
-        )?;
+        let writer = DeferredWriter::start(Arc::clone(&store), Arc::clone(&inner))?;
         let db = Self {
-            path,
-            activity_path,
+            store,
             inner,
             writer,
         };
         db.reindex();
-        if migrate_activity {
-            // 旧库首次升级：立即落一份 activity.json，并让 library.json 只保留曲库主体。
-            db.save();
-            tracing::info!("[db] 已将播放历史/统计迁移到 {}", ACTIVITY_FILE);
+        if migrated {
+            // 迁移必须落盘成功才允许服务启动，否则运行期改动会在重启时丢失。
+            db.try_save()?;
+            tracing::info!("[db] 已迁移旧 JSON 到 SQLite：{}", db_path.display());
         }
         Ok(db)
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        self.store.path()
     }
 
     pub fn data_dir(&self) -> PathBuf {
-        self.path.parent().unwrap_or(Path::new(".")).to_path_buf()
+        self.store
+            .path()
+            .parent()
+            .unwrap_or(Path::new("."))
+            .to_path_buf()
     }
 
     pub fn read(&self) -> RwLockReadGuard<'_, Inner> {
@@ -442,69 +436,78 @@ impl Db {
         self.inner.write().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 序列化 + 原子替换。失败只记日志，不把进程带走（与 Go 版一致）。
+    /// 把当前内存状态写入 SQLite。常规热路径失败只记日志，不把进程带走。
     pub fn save(&self) {
-        let inner = self.write();
-        Self::save_locked(&self.path, &self.activity_path, &inner.data);
+        if let Err(e) = self.try_save() {
+            tracing::error!("[db] SQLite 保存失败: {e}");
+        }
     }
 
-    /// 立即把当前内存状态落盘，并等待后台写者已开始的写盘完成。
+    /// 与 [`Db::save`] 相同，但把错误返回给需要保证落盘的调用方（迁移/恢复/导入）。
+    pub fn try_save(&self) -> io::Result<()> {
+        let inner = self.read();
+        self.store.save(&inner.data)
+    }
+
+    /// 立即把当前内存状态落盘（SQLite 单写者，天然串行）。
     pub fn flush(&self) {
         self.save();
     }
 
+    /// 导出旧版 JSON 形状的快照，仅用于备份/导出，不参与热路径落盘。
+    pub fn export_json_bytes(&self) -> io::Result<Vec<u8>> {
+        let inner = self.read();
+        serde_json::to_vec(&inner.data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    /// 用一份完整状态替换内存与 SQLite（备份恢复/导入替换使用）。
+    /// SQLite 提交失败时回滚内存，保证进程内状态与磁盘一致。
+    pub fn replace_all(&self, mut data: Persisted) -> io::Result<()> {
+        normalize_data(&mut data);
+        self.install_replacement(data)
+    }
+
+    /// 从备份 JSON 恢复。旧版备份（JSON 中缺少 history/playStats/playHours 键）不得
+    /// 用空数组覆盖当前播放活动，否则一次恢复就会永久清空历史与统计。
+    pub fn replace_all_from_backup(&self, mut data: Persisted, raw_json: &[u8]) -> io::Result<()> {
+        let raw: serde_json::Value = serde_json::from_slice(raw_json)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let obj = raw
+            .as_object()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "备份快照不是 JSON 对象"))?;
+        let has_history = obj.contains_key("history");
+        let has_stats = obj.contains_key("playStats");
+        let has_hours = obj.contains_key("playHours");
+        {
+            let inner = self.read();
+            if !has_history {
+                data.history = inner.data.history.clone();
+            }
+            if !has_stats {
+                data.play_stats = inner.data.play_stats.clone();
+            }
+            if !has_hours {
+                data.play_hours = inner.data.play_hours.clone();
+            }
+        }
+        normalize_data(&mut data);
+        self.install_replacement(data)
+    }
+
+    fn install_replacement(&self, data: Persisted) -> io::Result<()> {
+        let mut inner = self.write();
+        let old = std::mem::replace(&mut inner.data, data);
+        reindex_locked(&mut inner);
+        if let Err(e) = self.store.save(&inner.data) {
+            inner.data = old;
+            reindex_locked(&mut inner);
+            return Err(e);
+        }
+        Ok(())
+    }
+
     fn schedule_save(&self) {
         self.writer.schedule();
-    }
-
-    fn save_locked(path: &Path, activity_path: &Path, data: &Persisted) {
-        let bytes = match serde_json::to_vec(data) {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::error!("[db] 序列化失败: {e}");
-                return;
-            }
-        };
-        let activity = ActivityView {
-            version: 1,
-            history: &data.history,
-            play_stats: &data.play_stats,
-            play_hours: &data.play_hours,
-        };
-        match serde_json::to_vec(&activity) {
-            Ok(activity_bytes) => {
-                Self::write_json_atomic(activity_path, &activity_bytes);
-            }
-            Err(e) => tracing::error!("[db] 活动序列化失败: {e}"),
-        }
-        Self::write_json_atomic(path, &bytes);
-    }
-
-    /// 写临时文件 → 给旧主文件留 `.bak` → 原子 rename，任何一步被杀都不留下半截主文件。
-    fn write_json_atomic(path: &Path, bytes: &[u8]) -> bool {
-        let tmp = path.with_extension("json.tmp");
-        if let Err(e) = write_synced(&tmp, bytes) {
-            tracing::error!("[db] 写临时文件失败: {e}");
-            return false;
-        }
-        let bak = path.with_extension("json.bak");
-        if path.exists() {
-            // 先给旧主文件留一份快照，再原子 rename 新文件覆盖主文件：
-            // 主文件路径在任何时刻都至少指向一个完整版本，不会出现「主文件缺失」窗口。
-            let _ = fs::remove_file(&bak);
-            if let Err(e) = fs::hard_link(path, &bak) {
-                if let Err(e2) = fs::copy(path, &bak) {
-                    tracing::warn!("[db] 旧库另存 .bak 失败（继续替换）: hard_link={e}; copy={e2}");
-                }
-            }
-        }
-        if let Err(e) = fs::rename(&tmp, path) {
-            tracing::error!("[db] 替换库文件失败: {e}");
-            false
-        } else {
-            sync_parent(path);
-            true
-        }
     }
 
     /// 重建专辑 / 艺术家索引与去重标记。
@@ -516,7 +519,9 @@ impl Db {
     pub fn reindex_and_save(&self) {
         let mut inner = self.write();
         reindex_locked(&mut inner);
-        Self::save_locked(&self.path, &self.activity_path, &inner.data);
+        if let Err(e) = self.store.save(&inner.data) {
+            tracing::error!("[db] SQLite 保存失败: {e}");
+        }
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -817,7 +822,9 @@ impl Db {
         if dedupe_changed {
             reindex_locked(&mut inner);
         }
-        Self::save_locked(&self.path, &self.activity_path, &inner.data);
+        if let Err(e) = self.store.save(&inner.data) {
+            tracing::error!("[db] SQLite 保存失败: {e}");
+        }
     }
 
     // ---- 用户 ----
@@ -836,14 +843,18 @@ impl Db {
     pub fn put_user(&self, u: User) {
         let mut inner = self.write();
         inner.data.users.insert(u.name.clone(), u);
-        Self::save_locked(&self.path, &self.activity_path, &inner.data);
+        if let Err(e) = self.store.save(&inner.data) {
+            tracing::error!("[db] SQLite 保存失败: {e}");
+        }
     }
 
     pub fn remove_user(&self, name: &str) -> bool {
         let mut inner = self.write();
         let ok = inner.data.users.remove(name).is_some();
         if ok {
-            Self::save_locked(&self.path, &self.activity_path, &inner.data);
+            if let Err(e) = self.store.save(&inner.data) {
+            tracing::error!("[db] SQLite 保存失败: {e}");
+        }
         }
         ok
     }
@@ -873,7 +884,9 @@ impl Db {
             map.insert(track_id.to_string(), now);
             true
         };
-        Self::save_locked(&self.path, &self.activity_path, &inner.data);
+        if let Err(e) = self.store.save(&inner.data) {
+            tracing::error!("[db] SQLite 保存失败: {e}");
+        }
         added
     }
 
@@ -1015,7 +1028,7 @@ impl Db {
 
     /// 删曲目时连带删掉统计行，**不落盘**。
     ///
-    /// 批量删除（删专辑）会一次删几十首，逐首 `save_locked` 等于把整个
+    /// 批量删除（删专辑）会一次删几十首，逐首落盘等于把整个
     /// `library.json` 重写几十遍；调用方在那个循环之后本来就会
     /// `reindex_and_save()`，一次落盘就够。单曲入口用 [`Db::remove_play_stat`]。
     pub fn forget_play_stat(&self, id: &str) -> bool {
@@ -1028,7 +1041,9 @@ impl Db {
         if inner.data.play_stats.remove(id).is_none() {
             return false;
         }
-        Self::save_locked(&self.path, &self.activity_path, &inner.data);
+        if let Err(e) = self.store.save(&inner.data) {
+            tracing::error!("[db] SQLite 保存失败: {e}");
+        }
         true
     }
 
@@ -1043,7 +1058,9 @@ impl Db {
             return false;
         }
         inner.data.online_refs.insert(key, path.to_string());
-        Self::save_locked(&self.path, &self.activity_path, &inner.data);
+        if let Err(e) = self.store.save(&inner.data) {
+            tracing::error!("[db] SQLite 保存失败: {e}");
+        }
         true
     }
 
@@ -1141,7 +1158,9 @@ impl Db {
             }
         }
         if added > 0 {
-            Self::save_locked(&self.path, &self.activity_path, &inner.data);
+            if let Err(e) = self.store.save(&inner.data) {
+            tracing::error!("[db] SQLite 保存失败: {e}");
+        }
         }
         added
     }
@@ -1261,21 +1280,6 @@ pub fn now_unix() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-}
-
-fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut f = fs::File::create(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    Ok(())
-}
-
-/// rename 后同步父目录项，避免掉电后目录项仍指向旧 inode。
-fn sync_parent(path: &Path) {
-    let Some(dir) = path.parent() else { return };
-    if let Ok(f) = fs::File::open(dir) {
-        let _ = f.sync_all();
-    }
 }
 
 fn chrono_like_stamp() -> String {
@@ -1622,7 +1626,7 @@ mod tests {
         let db = Db::open(&dir).unwrap();
         db.upsert_track(track("a", "艺人", "专辑", "歌", 200));
         db.reindex_and_save();
-        assert!(dir.join(DB_FILE).exists());
+        assert!(dir.join(SQLITE_FILE).exists());
 
         let db2 = Db::open(&dir).unwrap();
         let s = db2.snapshot();
@@ -1631,6 +1635,82 @@ mod tests {
         assert_eq!(s.artists.len(), 1);
         assert_eq!(s.albums[0].track_count, 1);
         assert_eq!(s.tracks[0].album_id, s.albums[0].id);
+    }
+
+    #[test]
+    fn sqlite_roundtrip_keeps_edits_deletes_and_order() {
+        let dir = tmpdir("sqlite-diff");
+        {
+            let db = Db::open(&dir).unwrap();
+            for id in ["a", "b", "c"] {
+                db.upsert_track(track(id, "X", "A", id, 100));
+            }
+            db.reindex_and_save();
+            db.remove_tracks_deferred(&["b".into()]);
+            db.reindex_and_save();
+            let mut moved = db.track("c").unwrap();
+            moved.title = "C2".into();
+            db.upsert_track(moved);
+            db.reindex_and_save();
+            assert!(db.set_online_ref("netease", "1", "/music/a.flac"));
+            db.toggle_favorite("admin", "a");
+            db.set_settings({
+                let mut s = db.settings();
+                s.scan_interval = "30m".into();
+                s
+            });
+            db.add_history(HistoryEntry {
+                track_id: "a".into(),
+                at: 42,
+                source: "web".into(),
+                user: "admin".into(),
+                ..Default::default()
+            });
+            assert!(db.record_play("a", 1_000, 3));
+            db.flush();
+        }
+        let db = Db::open(&dir).unwrap();
+        assert_eq!(db.tracks().iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["a", "c"]);
+        assert_eq!(db.track("c").unwrap().title, "C2");
+        assert_eq!(db.online_ref("netease", "1").as_deref(), Some("/music/a.flac"));
+        assert!(db.favorites("admin").contains_key("a"));
+        assert_eq!(db.settings().scan_interval, "30m");
+        assert_eq!(db.history("admin", 10).len(), 1);
+        assert_eq!(db.play_stat("a").map(|s| s.plays), Some(1));
+    }
+
+    #[test]
+    fn sqlite_handles_ten_thousand_tracks_and_large_playlists() {
+        let dir = tmpdir("sqlite-10k");
+        let tracks: Vec<Track> = (0..10_000)
+            .map(|i| track(&format!("t{i}"), "艺人", "专辑", &format!("歌{i}"), 200))
+            .collect();
+        let playlists: Vec<Playlist> = (0..5)
+            .map(|p| Playlist {
+                id: format!("p{p}"),
+                name: format!("歌单{p}"),
+                track_ids: (0..10_000).filter(|i| i % 5 == p).map(|i| format!("t{i}")).collect(),
+                ..Default::default()
+            })
+            .collect();
+        {
+            let db = Db::open(&dir).unwrap();
+            db.replace_all(Persisted {
+                version: 1,
+                tracks,
+                playlists,
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(db.record_play("t5000", 1_000, 3));
+            db.flush();
+        }
+        let db = Db::open(&dir).unwrap();
+        assert_eq!(db.tracks().len(), 10_000);
+        assert_eq!(db.playlists().len(), 5);
+        assert_eq!(db.playlist("p3").unwrap().track_ids.len(), 2_000);
+        assert_eq!(db.play_stat("t5000").map(|s| s.plays), Some(1));
+        assert!(db.track("t9999").is_some());
     }
 
     /// 按 id 批量取：保序、丢缺失、重复 id 保留，且只 clone 命中项。
@@ -1792,32 +1872,32 @@ mod tests {
     }
 
     #[test]
-    fn broken_json_falls_back_to_bak() {
+    fn broken_legacy_json_falls_back_to_bak_before_migration() {
         let dir = tmpdir("broken");
-        let db = Db::open(&dir).unwrap();
-        db.upsert_track(track("a", "X", "A", "One", 100));
-        db.reindex_and_save();
-        db.upsert_track(track("b", "X", "A", "Two", 100));
-        db.reindex_and_save(); // 这次把上一版留成 .bak
+        let backup = Persisted {
+            tracks: vec![track("a", "X", "A", "One", 100)],
+            ..Default::default()
+        };
+        fs::write(dir.join(format!("{DB_FILE}.bak")), serde_json::to_vec(&backup).unwrap()).unwrap();
         fs::write(dir.join(DB_FILE), b"{ not json").unwrap();
-        let db2 = Db::open(&dir).unwrap();
-        assert!(db2.tracks().len() >= 1, "应从 .bak 恢复");
+        let db = Db::open(&dir).unwrap();
+        assert_eq!(db.tracks().len(), 1, "首次迁移应从旧 .bak 恢复");
+        assert!(db.track("a").is_some());
+        assert!(dir.join(SQLITE_FILE).is_file(), "迁移后应生成 SQLite 主库");
     }
 
     #[test]
-    fn missing_main_file_recovers_from_bak() {
+    fn missing_legacy_main_recovers_from_bak_before_migration() {
         let dir = tmpdir("missing-main");
-        let db = Db::open(&dir).unwrap();
-        db.upsert_track(track("a", "X", "A", "One", 100));
-        db.reindex_and_save();
-        db.upsert_track(track("b", "X", "A", "Two", 100));
-        db.reindex_and_save();
-        assert!(dir.join(format!("{DB_FILE}.bak")).is_file(), "第二次保存应留下 .bak");
-
-        fs::remove_file(dir.join(DB_FILE)).unwrap();
-        let db2 = Db::open(&dir).expect("主文件缺失时应从 .bak 恢复");
-        assert_eq!(db2.tracks().len(), 1, "恢复的是上一版完整快照");
-        assert!(db2.track("a").is_some());
+        let backup = Persisted {
+            tracks: vec![track("a", "X", "A", "One", 100)],
+            ..Default::default()
+        };
+        fs::write(dir.join(format!("{DB_FILE}.bak")), serde_json::to_vec(&backup).unwrap()).unwrap();
+        let db = Db::open(&dir).expect("旧主文件缺失时应从 .bak 迁移");
+        assert_eq!(db.tracks().len(), 1, "恢复的是旧 .bak 完整快照");
+        assert!(db.track("a").is_some());
+        assert!(dir.join(SQLITE_FILE).is_file());
     }
 
     #[test]
@@ -1896,7 +1976,7 @@ mod tests {
 
         // 落盘后字段被补全（客户端下次读到的就是完整形状）。
         db.reindex_and_save();
-        let saved = fs::read_to_string(dir.join(DB_FILE)).unwrap();
+        let saved = String::from_utf8(db.export_json_bytes().unwrap()).unwrap();
         assert!(saved.contains("\"albumId\""), "落盘要补全 albumId：{saved}");
         assert!(saved.contains("\"artistId\""), "落盘要补全 artistId：{saved}");
         assert!(saved.contains("\"genre\""), "落盘要补全 genre：{saved}");
@@ -2069,7 +2149,7 @@ mod tests {
             db.upsert_track(local.clone());
             db.reindex_and_save();
             assert!(db.set_online_ref("netease", "1001", &local.path));
-            assert!(dir.join(DB_FILE).exists());
+            assert!(dir.join(SQLITE_FILE).exists());
         }
         // 同一临时库 reopen：映射与曲目都还在（落盘靠 set_online_ref 里那次 save）。
         let db2 = Db::open(&dir).unwrap();
@@ -2218,10 +2298,10 @@ mod tests {
         assert_eq!(db2.play_stat("a").map(|s| s.plays), Some(2));
     }
 
-    /// 高频播放活动拆到 activity.json：主库不再重复携带历史/统计，活动可独立恢复。
+    /// 播放活动与曲库一起持久化到 SQLite，重启后仍在。
     #[test]
-    fn activity_is_split_from_library_and_survives_reload() {
-        let dir = tmpdir("activity-split");
+    fn activity_survives_sqlite_reload() {
+        let dir = tmpdir("activity-sqlite");
         {
             let db = Db::open(&dir).unwrap();
             db.upsert_track(track("a", "艺人", "专辑", "歌", 200));
@@ -2236,23 +2316,14 @@ mod tests {
             assert!(db.record_play("a", 1_000, 3));
             db.flush();
         }
-        let library = fs::read_to_string(dir.join(DB_FILE)).unwrap();
-        assert!(!library.contains("\"history\""), "主库不应再写 history");
-        assert!(!library.contains("\"playStats\""), "主库不应再写 playStats");
-        assert!(!library.contains("\"playHours\""), "主库不应再写 playHours");
-        assert!(dir.join(ACTIVITY_FILE).exists(), "应生成 activity.json");
-        let activity: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(dir.join(ACTIVITY_FILE)).unwrap()).unwrap();
-        assert_eq!(activity["history"].as_array().unwrap().len(), 1);
-        assert_eq!(activity["playStats"]["a"]["plays"], 1);
-
+        assert!(dir.join(SQLITE_FILE).is_file(), "应生成 SQLite 主库");
         let db2 = Db::open(&dir).unwrap();
         assert_eq!(db2.history("admin", 10).len(), 1);
         assert_eq!(db2.play_stat("a").map(|s| s.plays), Some(1));
         assert_eq!(db2.snapshot().tracks.len(), 1);
     }
 
-    /// 旧库把活动字段放在 library.json：首次打开自动迁移，并把主库里的旧字段清掉。
+    /// 旧库把活动字段放在 library.json：首次打开迁移进 SQLite，旧文件原样保留便于回滚。
     #[test]
     fn legacy_activity_is_migrated_on_open() {
         let dir = tmpdir("activity-migrate");
@@ -2274,19 +2345,13 @@ mod tests {
         assert_eq!(db.play_stat("a").map(|s| s.plays), Some(3));
         drop(db);
 
-        assert!(dir.join(ACTIVITY_FILE).exists(), "迁移后应写 activity.json");
-        let library = fs::read_to_string(dir.join(DB_FILE)).unwrap();
-        assert!(!library.contains("\"history\""), "迁移后主库应清理 history");
-        assert!(!library.contains("\"playStats\""), "迁移后主库应清理 playStats");
-        let activity: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(dir.join(ACTIVITY_FILE)).unwrap()).unwrap();
-        assert_eq!(activity["history"].as_array().unwrap().len(), 1);
-        assert_eq!(activity["playStats"]["a"]["plays"], 3);
-        assert_eq!(activity["playHours"][0][0], 123);
-
+        assert!(dir.join(SQLITE_FILE).is_file(), "迁移后应生成 SQLite 主库");
+        assert!(dir.join(DB_FILE).is_file(), "旧 JSON 保留用于回滚");
         let db2 = Db::open(&dir).unwrap();
         assert_eq!(db2.history("admin", 10).len(), 1);
         assert_eq!(db2.play_stat("a").map(|s| s.plays), Some(3));
+        let exported: serde_json::Value = serde_json::from_slice(&db2.export_json_bytes().unwrap()).unwrap();
+        assert_eq!(exported["playHours"][0][0], 123);
     }
 
     /// 在线虚拟曲目只在歌单/收藏里出现：不能把它的专辑/歌手塞进资料库索引，
@@ -2376,5 +2441,63 @@ mod tests {
             db.online_origin_for_path(&local.path),
             Some(("qq".to_string(), "0039MnYb0qxYhV".to_string()))
         );
+    }
+
+    #[test]
+    fn sqlite_backup_restore_preserves_activity_when_old_snapshot_lacks_fields() {
+        let dir = tmpdir("sqlite-old-backup-activity");
+        let db = Db::open(&dir).unwrap();
+        db.upsert_track(track("a", "艺人", "专辑", "歌", 200));
+        db.reindex_and_save();
+        db.add_history(HistoryEntry {
+            track_id: "a".into(),
+            at: 42,
+            source: "web".into(),
+            user: "admin".into(),
+            ..Default::default()
+        });
+        assert!(db.record_play("a", 1_000, 3));
+        db.flush();
+
+        // 旧版备份的 library.json 不含 history/playStats/playHours。
+        let mut restored = db.tracks()[0].clone();
+        restored.title = "恢复后的标题".into();
+        let raw = serde_json::json!({
+            "version": 1,
+            "tracks": [restored],
+            "playlists": [],
+        });
+        let raw_bytes = serde_json::to_vec(&raw).unwrap();
+        let data: Persisted = serde_json::from_slice(&raw_bytes).unwrap();
+        db.replace_all_from_backup(data, &raw_bytes).unwrap();
+
+        assert_eq!(db.track("a").unwrap().title, "恢复后的标题");
+        assert_eq!(db.history("admin", 10).len(), 1, "旧备份不得清空历史");
+        assert_eq!(db.play_stat("a").map(|s| s.plays), Some(1), "旧备份不得清空统计");
+        let exported: serde_json::Value =
+            serde_json::from_slice(&db.export_json_bytes().unwrap()).unwrap();
+        assert!(!exported["playHours"].as_array().unwrap().is_empty(), "旧备份不得清空时段桶");
+    }
+
+    #[test]
+    fn normalize_dedupes_tracks_and_merges_duplicate_hour_buckets() {
+        let dir = tmpdir("sqlite-normalize-duplicates");
+        let db = Db::open(&dir).unwrap();
+        let mut old = track("dup", "X", "A", "旧标题", 100);
+        old.title = "旧标题".into();
+        let mut new = track("dup", "X", "A", "新标题", 100);
+        new.title = "新标题".into();
+        db.replace_all(Persisted {
+            version: 1,
+            tracks: vec![old, new],
+            play_hours: vec![(1, 2), (1, 3), (2, 4)],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(db.tracks().len(), 1, "重复 id 必须折叠，不能静默丢最后一条");
+        assert_eq!(db.track("dup").unwrap().title, "新标题");
+        let exported: serde_json::Value =
+            serde_json::from_slice(&db.export_json_bytes().unwrap()).unwrap();
+        assert_eq!(exported["playHours"], serde_json::json!([[1, 5], [2, 4]]));
     }
 }

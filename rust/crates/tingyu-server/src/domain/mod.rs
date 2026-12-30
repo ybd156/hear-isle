@@ -19,6 +19,7 @@ pub mod online;
 pub mod ops;
 pub mod pinyin;
 pub mod playback;
+pub mod playlist_health;
 pub mod sharing;
 
 use serde::Serialize;

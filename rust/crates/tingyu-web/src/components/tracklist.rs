@@ -116,8 +116,12 @@ fn TrackRow(
     #[prop(into, default = String::new())] playlist_id: String,
     #[prop(into, default = String::new())] remove_label: String,
     #[prop(default = None)] pick: Option<PickCtl>,
+    /// 歌单体检标记：track id → 简短原因（如「本地缺失」），用于在曲目行内提示。
+    #[prop(default = None)] health: Option<RwSignal<std::collections::HashMap<String, String>>>,
 ) -> impl IntoView {
     let s = store();
+    // 窄屏下每行只露出「封面/曲名 + 更多」，操作按钮收进可展开的操作区。
+    let more_open = RwSignal::new(false);
     let id = track.id.clone();
     let id_row = id.clone();
     let id_rem = StoredValue::new(id.clone());
@@ -125,10 +129,10 @@ fn TrackRow(
     let id_fav = id.clone();
     let id_fav2a = id.clone();
     let id_fav2b = id.clone();
-    let id_share = id.clone();
     let id_pick = id.clone();
     let id_sel = id.clone();
-    let shareable = !track.is_virtual();
+    // 「更多」菜单打开时要带上整首曲目（下一首播放 / 加入播放队列都按它入队）
+    let t_menu = track.clone();
     // 下载入口：只有带在线身份（online_source/online_id）的曲目才有可下载的源；
     // 纯本地曲目本来就在磁盘上，给下载按钮只会误导。
     let dl = if crate::util::is_local_track(&track)
@@ -148,6 +152,12 @@ fn TrackRow(
     };
     let dl_sv = StoredValue::new(dl);
     let id_playing = id.clone();
+    let id_badge = StoredValue::new(id.clone());
+    let health_text = move || {
+        health
+            .map(|m| m.get().get(&id_badge.get_value()).cloned().unwrap_or_default())
+            .unwrap_or_default()
+    };
     let cover = track_cover(&track);
     let cover_empty = cover.is_empty();
     let title = track_title(&track);
@@ -239,6 +249,7 @@ fn TrackRow(
         <tr
             class="track-row"
             class:playing=playing
+            class:more-open=move || more_open.get()
             data-row-id=id_row
         >
             <td class="idx">
@@ -273,8 +284,28 @@ fn TrackRow(
                         >
                             {title.clone()}
                         </button>
+                        <span
+                            class="pl-health-badge"
+                            class:hidden=move || health_text().is_empty()
+                            title=move || health_text()
+                        >
+                            {move || health_text()}
+                        </span>
                     </span>
                 </div>
+                <button
+                    class="icon-btn row-more"
+                    type="button"
+                    title="更多操作"
+                    aria-label="更多操作"
+                    aria-expanded=move || if more_open.get() { "true" } else { "false" }
+                    on:click=move |ev| {
+                        ev.stop_propagation();
+                        more_open.update(|v| *v = !*v);
+                    }
+                >
+                    <Icon name="i-chevron-down" />
+                </button>
             </td>
             <td class="col-artist">
                 <span class="dim-2" title=artist>{artist_show}</span>
@@ -289,16 +320,6 @@ fn TrackRow(
                 </span>
             </td>
             <td class="act">
-                <button
-                    class="icon-btn"
-                    type="button"
-                    title="分享"
-                    aria-label="分享"
-                    class:hidden=move || !shareable
-                    on:click=move |_| share_and_copy("track", &id_share)
-                >
-                    <Icon name="i-share" />
-                </button>
                 <button
                     class="icon-btn"
                     type="button"
@@ -369,6 +390,20 @@ fn TrackRow(
                         <Icon name="i-trash" />
                     </button>
                 </Show>
+                // 「更多」菜单：下一首播放 / 加入播放队列 / 分享。
+                // 原先单独的「分享」按钮收进这里，act 列按钮数量不增加，窄屏不会挤爆。
+                <button
+                    class="icon-btn q-more"
+                    type="button"
+                    title="更多操作"
+                    aria-label="更多操作"
+                    aria-haspopup="menu"
+                    on:click=move |ev| {
+                        crate::components::track_menu::open_from_event(s, t_menu.clone(), &ev);
+                    }
+                >
+                    <Icon name="i-more" />
+                </button>
             </td>
         </tr>
     }
@@ -384,6 +419,8 @@ pub fn TrackTable(
     #[prop(into, default = String::new())] playlist_id: String,
     #[prop(into, default = String::new())] remove_label: String,
     #[prop(default = None)] pick: Option<PickCtl>,
+    /// 歌单体检标记：track id → 简短原因；不传时不影响任何现有列表。
+    #[prop(default = None)] health: Option<RwSignal<std::collections::HashMap<String, String>>>,
     /// 空列表时的指路文案（曲库页传「去设置里添加曲库目录」，其他地方留空）
     #[prop(into, default = String::new())] empty_hint: String,
 ) -> impl IntoView {
@@ -421,6 +458,7 @@ pub fn TrackTable(
                         playlist_id=playlist_id.clone()
                         remove_label=remove_label.clone()
                         pick=pick
+                        health=health
                     />
                 }
             })

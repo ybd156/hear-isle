@@ -10,6 +10,7 @@ pub mod lyrics;
 pub mod motion;
 pub mod online_info;
 pub mod perf;
+pub mod play_status;
 pub mod player;
 pub mod persist;
 pub mod prefs;

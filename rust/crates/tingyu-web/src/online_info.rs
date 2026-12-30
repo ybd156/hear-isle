@@ -128,6 +128,7 @@ pub fn load(s: Store, t: &Track) {
         return;
     }
     s.now_info.set(Some(NowInfo::pending_for(t)));
+    crate::play_status::begin_resolve(t);
     let track = t.clone();
     leptos::task::spawn_local(async move {
         let quality = s.settings.get_untracked().preview_quality.clone();
@@ -138,6 +139,7 @@ pub fn load(s: Store, t: &Track) {
         } else {
             track.online_id.trim().to_string()
         };
+        let started_ms = js_sys::Date::now();
         let res = api::online_resolve(
             &src,
             &oid,
@@ -149,6 +151,7 @@ pub fn load(s: Store, t: &Track) {
             &token,
         )
         .await;
+        let elapsed_ms = (js_sys::Date::now() - started_ms).max(0.0);
         let mut info = match res {
             Ok(v) => info_from_payload(&track, &v),
             Err(e) => NowInfo {
@@ -160,6 +163,8 @@ pub fn load(s: Store, t: &Track) {
                 ..Default::default()
             },
         };
+        // 取链往返耗时只算 online_resolve 本身；补脚本版本号可能再发一次请求，不计入。
+        crate::play_status::finish_resolve(&track.id, elapsed_ms, info.error.clone());
         if !info.script.is_empty() {
             if let Ok(list) = api::lx_scripts().await {
                 fill_script_version(&mut info, &list);

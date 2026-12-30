@@ -250,6 +250,41 @@ fn swap_manual_prepare(c: SwapCtl) {
     }
 }
 
+/// 在线视图播放状态条的「换源」：针对当前在线曲目打开换源面板并立即搜其他版本。
+/// 不走失败提示的按版本去重（用户主动点击，每次都应响应）。
+pub fn open_swap_for_current(banner: &str) {
+    let s = store();
+    let Some(t) = s.current() else {
+        s.toast("当前没有正在播放的歌曲");
+        return;
+    };
+    if !crate::util::is_online_track(&t) {
+        s.toast("当前是本地曲目，没有在线源可换");
+        return;
+    }
+    let c = swap_ctl();
+    c.embedded.set(false);
+    crate::components::inspector::notify_insp_swap_closed();
+    c.last_id.set(t.id.clone());
+    c.banner.set(banner.to_string());
+    sim_reset_filters_for(c);
+    c.q.set(
+        format!("{} {}", t.title.trim(), t.artist.trim())
+            .trim()
+            .to_string(),
+    );
+    c.page.set(1);
+    c.items.set(Vec::new());
+    c.err.set(String::new());
+    c.done.set(false);
+    c.gen.set(c.gen.get_untracked().wrapping_add(1));
+    c.loading.set(false);
+    c.open.set(true);
+    if !c.q.get_untracked().trim().is_empty() {
+        sim_run();
+    }
+}
+
 /// 在右侧检查器里打开换源页：复用同一份状态与初始化逻辑，避免嵌进去是空面板。
 pub fn open_swap_embedded() {
     let c = swap_ctl();

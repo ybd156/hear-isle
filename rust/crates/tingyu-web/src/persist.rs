@@ -3,6 +3,8 @@
 //! 设计要点：
 //! - 只存 **trackId 列表**，不存整份 `Track`（服务端才是真相源）。恢复时按 id 逐个
 //!   `GET /api/track/:id` 取回，已经被删除的曲目自然拿不到 → 过滤掉、`index` 重新对齐。
+//!   例外是在线虚拟曲目（`online:平台:平台id`）：服务端曲库里没有它们，`/api/track/:id`
+//!   必然查不到，所以额外落一份精简快照到 `virtuals`，恢复时直接按快照还原、不发请求。
 //! - 写入是**节流**的：进度每 5 秒最多写一次，另外在暂停 / 切歌 / 页面隐藏时强制写。
 //!   每帧写 localStorage 会拖慢主线程，而且没有必要（用户不会在乎 1 秒的精度）。
 //! - 恢复**不自动播放**：只把界面状态（当前曲、进度条、队列）复位，`<audio>` 停在
@@ -51,6 +53,9 @@ struct Saved {
     /// 与 `repeat` 冗余，方便外部工具读；恢复时以 `repeat` 为准
     #[serde(default)]
     shuffle: bool,
+    /// 在线虚拟曲目的落盘快照（`queue` 里的虚拟 id 靠它还原，否则刷新就丢）
+    #[serde(default)]
+    virtuals: Vec<Track>,
 }
 
 /// `GET /api/track/:id` 的 `data` 是 `{ track, lyric }`，不是裸 `Track`。
@@ -66,17 +71,32 @@ pub fn save(s: Store) {
     let q = s.queue.get_untracked();
     if q.is_empty() {
         ls_del(KEY);
+        LAST_SAVED_POS.with(|c| c.set(-1e9));
+        LAST_SHAPE.with(|c| c.set((usize::MAX, i32::MIN)));
         return;
     }
     let mode = s.mode.get_untracked();
+    let queue: Vec<String> = q.iter().take(MAX_IDS).map(|t| t.id.clone()).collect();
+    let virtuals: Vec<Track> = q
+        .iter()
+        .take(MAX_IDS)
+        .filter(|t| crate::util::is_online_track(t))
+        .cloned()
+        .collect();
+    // 当前索引不能超过实际落盘的队列长度（超长队列截断后仍指向最后一首）
+    let index = s
+        .qindex
+        .get_untracked()
+        .clamp(-1, queue.len() as i32 - 1);
     let saved = Saved {
-        queue: q.iter().take(MAX_IDS).map(|t| t.id.clone()).collect(),
-        index: s.qindex.get_untracked(),
+        queue,
+        index,
         position: s.pos.get_untracked().max(0.0).floor(),
         volume: s.volume.get_untracked(),
         muted: s.muted.get_untracked(),
         repeat: mode.as_str().to_string(),
         shuffle: mode == PlayMode::Shuffle,
+        virtuals,
     };
     match serde_json::to_string(&saved) {
         Ok(txt) => {
@@ -113,7 +133,14 @@ pub fn clear() {
 pub fn saved_ids(limit: usize) -> Vec<String> {
     let Some(txt) = ls_get(KEY) else { return Vec::new() };
     let Ok(v) = serde_json::from_str::<Saved>(&txt) else { return Vec::new() };
-    v.queue.into_iter().filter(|id| !id.is_empty()).take(limit).collect()
+    // 虚拟在线曲目走不了 `/api/track/:id`，别让首页「继续听」为它们白发请求
+    let virtuals: std::collections::HashSet<String> =
+        v.virtuals.iter().map(|t| t.id.clone()).collect();
+    v.queue
+        .into_iter()
+        .filter(|id| !id.is_empty() && !virtuals.contains(id))
+        .take(limit)
+        .collect()
 }
 
 /// 首页「继续听」：把上次队列的前 `limit` 首取回来（已删除的自动跳过）。
@@ -150,8 +177,19 @@ pub fn restore(s: Store) {
         let mut tracks: Vec<Track> = Vec::new();
         let mut index = v.index;
         let ids: Vec<String> = v.queue.into_iter().take(MAX_IDS).collect();
+        // 虚拟在线曲目的快照：按 id 索引，恢复时优先命中，不发网络请求
+        let virtuals: std::collections::HashMap<String, Track> = v
+            .virtuals
+            .into_iter()
+            .filter(|t| !t.id.is_empty() && crate::util::is_online_track(t))
+            .map(|t| (t.id.clone(), t))
+            .collect();
         for (i, id) in ids.iter().enumerate() {
             if id.is_empty() {
+                continue;
+            }
+            if let Some(t) = virtuals.get(id) {
+                tracks.push(t.clone());
                 continue;
             }
             match api::get_json::<TrackResp>(&format!("/api/track/{}", enc(id))).await {
@@ -166,6 +204,10 @@ pub fn restore(s: Store) {
         }
         if tracks.is_empty() {
             clear();
+            return;
+        }
+        // 等待网络期间用户已经自己点播了别的歌：不要用旧会话把新队列冲掉
+        if !s.queue.get_untracked().is_empty() {
             return;
         }
         let i = if index < 0 {

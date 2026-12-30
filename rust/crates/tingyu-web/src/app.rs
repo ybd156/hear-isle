@@ -27,6 +27,7 @@ use crate::components::icons::{BrandDot, Icon};
 use crate::components::inspector::Inspector;
 use crate::components::player_bar::PlayerBar;
 use crate::components::toast::Toast;
+use crate::components::track_menu::TrackMenuHost;
 use crate::router::{admin_only, nav_key, Route};
 use crate::state::{store, Auth, Store};
 use crate::theme;
@@ -272,6 +273,11 @@ pub fn App() -> impl IntoView {
 
             // ---- 1. 单一左侧栏：品牌 + 分组导航（带计数）+ 专辑分节 ---------
             <Browse s=s counts=counts />
+            <div
+                class="ty-side-scrim"
+                aria-hidden="true"
+                on:click=move |_| s.sidebar.set(false)
+            ></div>
 
             // ---- 3. top：44px 面包屑 + 搜索 + 用户区 -----------------------
             <header class="ty-top" class:scrolled=move || scrolled.get()>
@@ -290,6 +296,14 @@ pub fn App() -> impl IntoView {
                 </div>
                 <SearchBox />
                 <div class="ty-top-right">
+                    <a
+                        class="icon-btn ty-m-search"
+                        href="#/search/"
+                        title="搜索"
+                        aria-label="搜索曲库"
+                    >
+                        <Icon name="i-search" />
+                    </a>
                     <crate::components::top_tools::TopTools />
                     <UserMenu />
                 </div>
@@ -325,6 +339,7 @@ pub fn App() -> impl IntoView {
             <crate::audio_fx::FxPanel />
             <crate::components::update_modal::UpdateModalHost />
             <DialogHost />
+            <TrackMenuHost />
         </div>
         </Show>
         </Show>
@@ -865,6 +880,8 @@ fn SearchBox() -> impl IntoView {
 #[component]
 fn UserMenu() -> impl IntoView {
     let s = store();
+    // 窄屏隐藏了用户名和文字「退出」按钮，头像本身就是账号菜单的入口。
+    let menu = RwSignal::new(false);
     // 判定中（乐观 LoggedIn、me 还没回来）先给一个占位名，避免右上角
     // 在「登录」链接与用户名之间跳一下。
     let name = move || s.user.get().unwrap_or_else(|| "…".to_string());
@@ -873,11 +890,21 @@ fn UserMenu() -> impl IntoView {
             when=move || s.auth.get() == Auth::LoggedIn
             fallback=|| view! { <a class="ty-btn ghost" href="#/login">"登录"</a> }
         >
-            <div class="ty-user">
-                <span class="ty-avatar">{move || first_char(&name())}</span>
+            <div class="ty-user" class:menu-open=move || menu.get()>
+                <button
+                    class="ty-avatar ty-avatar-btn"
+                    type="button"
+                    title="账号"
+                    aria-label="账号菜单"
+                    aria-haspopup="menu"
+                    aria-expanded=move || if menu.get() { "true" } else { "false" }
+                    on:click=move |_| menu.update(|v| *v = !*v)
+                >
+                    {move || first_char(&name())}
+                </button>
                 <span class="ty-user-name">{name}</span>
                 <button
-                    class="ty-btn ghost"
+                    class="ty-btn ghost ty-user-logout"
                     on:click=move |_| {
                         s.confirm("退出登录", "确定要退出当前账号吗？", "退出", false, move || {
                             crate::logic::account::logout(s);
@@ -886,6 +913,26 @@ fn UserMenu() -> impl IntoView {
                 >
                     "退出"
                 </button>
+                <Show when=move || menu.get() fallback=|| ()>
+                    <div class="ty-user-pop" role="menu" aria-label="账号">
+                        <div class="ty-user-pop-head">
+                            <span class="ty-avatar">{move || first_char(&name())}</span>
+                            <span class="ty-user-pop-name">{name}</span>
+                        </div>
+                        <button
+                            class="ty-btn ghost ty-user-pop-logout"
+                            role="menuitem"
+                            on:click=move |_| {
+                                menu.set(false);
+                                s.confirm("退出登录", "确定要退出当前账号吗？", "退出", false, move || {
+                                    crate::logic::account::logout(s);
+                                });
+                            }
+                        >
+                            "退出登录"
+                        </button>
+                    </div>
+                </Show>
             </div>
         </Show>
     }

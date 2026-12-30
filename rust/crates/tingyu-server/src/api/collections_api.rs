@@ -126,6 +126,45 @@ pub async fn playlist(
     }
 }
 
+/// `GET /api/playlist/:id/health`：歌单缺歌体检。
+///
+/// 查询参数：
+/// * `online=0`：只检查本地文件，不向在线源取链（即时返回）；
+/// * `limit=N`：本次最多在线检查多少首（默认 60，范围 1–200）。
+pub async fn playlist_health(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let ctx = auth(&st, &headers, &method, &q)?;
+    let detail = match st.coll.detail(id.trim(), &ctx.user, ctx.admin) {
+        Ok(d) => d,
+        Err(ViewError::NotFound) => return Err(ApiError::not_found("歌单不存在")),
+        Err(ViewError::Forbidden) => return Err(ApiError::forbidden("无权访问该歌单")),
+    };
+    let online = q
+        .get("online")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+        .unwrap_or(true);
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(crate::domain::playlist_health::DEFAULT_ONLINE_LIMIT)
+        .clamp(1, crate::domain::playlist_health::MAX_ONLINE_LIMIT);
+    let opts = crate::domain::playlist_health::HealthOptions { online, limit };
+    let health = crate::domain::playlist_health::check(
+        &st,
+        &detail.playlist.id,
+        &detail.playlist.track_ids,
+        &detail.tracks,
+        opts,
+    )
+    .await;
+    Ok(ok(health))
+}
+
 pub async fn update_playlist(
     State(st): State<St>,
     headers: HeaderMap,
@@ -711,8 +750,12 @@ pub async fn create_backup(
 ) -> Result<Response, ApiError> {
     admin(&st, &headers, &method, &q)?;
     let st2 = st.clone();
-    // 打包可能很久，后台跑，立刻回执。
-    let handle = tokio::spawn(async move { st2.backup.create(&st2.cfg.data_dir) });
+    let snapshot = st2
+        .db
+        .export_json_bytes()
+        .map_err(|e| ApiError::internal(format!("导出曲库失败: {e}")))?;
+    // 打包可能很久，后台跑，立刻回执。快照从 SQLite 当前内存态导出，不读旧 JSON 文件。
+    let handle = tokio::spawn(async move { st2.backup.create(&st2.cfg.data_dir, &snapshot) });
     match tokio::time::timeout(std::time::Duration::from_secs(120), handle).await {
         Ok(Ok(Ok(path))) => {
             let name = path
@@ -1213,7 +1256,11 @@ pub async fn backup_run(
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     admin(&st, &headers, &method, &q)?;
-    let path = st.backup.create(st.data_dir()).map_err(ApiError::internal)?;
+    let snapshot = st
+        .db
+        .export_json_bytes()
+        .map_err(|e| ApiError::internal(format!("导出曲库失败: {e}")))?;
+    let path = st.backup.create(st.data_dir(), &snapshot).map_err(ApiError::internal)?;
     let size = std::fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(0);
     let name = crate::util::file_name_of(&path.to_string_lossy());
     Ok(ok(json!({
@@ -1262,25 +1309,23 @@ pub async fn backup_restore(
         .backup
         .restore(&target_name, st.data_dir())
         .map_err(ApiError::bad_request)?;
-    // 恢复的是磁盘状态，内存里的库必须重读，否则会拿旧索引继续服务。
-    match reload_library(&st) {
-        Ok(()) => Ok(ok(json!({"restored": restored, "reloaded": true}))),
-        Err(e) => Ok(ok(json!({"restored": restored, "reloadError": e}))),
-    }
-}
-
-/// 把 `library.json` 重新读进内存索引（备份恢复后用）。
-fn reload_library(st: &crate::state::AppState) -> Result<(), String> {
-    let path = st.data_dir().join("library.json");
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-    let data: tingyu_core::store::Persisted =
-        serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    // 先事务性替换 SQLite（唯一真源）；成功后再写旧格式 library.json 供兼容/回滚。
+    // 旧版备份若缺少活动字段，Db 会保留当前历史/统计，不会用空值覆盖。
+    let data: tingyu_core::store::Persisted = serde_json::from_slice(&restored.library_json)
+        .map_err(|e| ApiError::bad_request(format!("备份快照无法解析: {e}")))?;
+    st.db
+        .replace_all_from_backup(data, &restored.library_json)
+        .map_err(|e| ApiError::internal(format!("写入 SQLite 失败: {e}")))?;
+    let legacy_path = st.data_dir().join("library.json");
+    let tmp = st.data_dir().join("library.json.restore-tmp");
+    if let Err(e) = std::fs::write(&tmp, &restored.library_json)
+        .and_then(|_| std::fs::rename(&tmp, &legacy_path))
     {
-        let mut g = st.db.write();
-        g.data = data;
+        // SQLite 已恢复成功，旧格式副本只用于兼容；写失败不把恢复判为失败。
+        tracing::warn!("[backup] 写旧格式 library.json 失败: {e}");
+        let _ = std::fs::remove_file(&tmp);
     }
-    st.db.reindex();
-    Ok(())
+    Ok(ok(json!({"restored": restored.files, "reloaded": true})))
 }
 
 #[cfg(test)]

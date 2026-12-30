@@ -1,6 +1,7 @@
 //! `<audio>` 封装：播放/暂停、进度、音量、Media Session、下一首、历史记录。
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 
 use leptos::prelude::*;
 use wasm_bindgen::closure::Closure;
@@ -394,6 +395,9 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
                 return;
             }
             s.end_loading();
+            if let Some(t) = s.current() {
+                crate::play_status::note_playing(&t.id);
+            }
             // 兜底：个别浏览器 play 事件与 playing 事件顺序不同，这里再确保 rAF 已启动。
             start_lyric_raf(s);
         });
@@ -468,6 +472,7 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
             let _ = a2.pause();
             me.playing.set(false);
             if let Some(t) = cur.as_ref().filter(|t| crate::util::is_online_track(t)) {
+                crate::play_status::note_play_error(&t.id, "音频直链不可播（浏览器 audio error）");
                 crate::views::now::prompt_swap_failure(
                     t,
                     "当前音源的直链不可播，已暂停播放；请选择其他版本或来源",
@@ -476,11 +481,13 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
                     me,
                     format!("{src} 直链不可用，已暂停并保留当前歌曲，可在换源面板选择其他版本"),
                     online_url,
+                    Some(t.id.clone()),
                 );
             } else {
                 fail_toast(
                     me,
                     format!("{src} 音频无法播放，已暂停并保留当前歌曲（歌曲仍在队列中）"),
+                    None,
                     None,
                 );
             }
@@ -490,7 +497,12 @@ fn bind_events(a: &HtmlAudioElement, s: Store) {
 
 /// 播放失败时的提示：本地曲目直接给通用文案；在线曲目再探测一次 URL，
 /// 把服务端返回的 `message` 拼到文案后面（读不到就退回通用文案）。
-fn fail_toast(s: Store, base: String, online_url: Option<String>) {
+fn fail_toast(
+    s: Store,
+    base: String,
+    online_url: Option<String>,
+    track_id: Option<String>,
+) {
     let Some(url) = online_url else {
         s.toast(base);
         return;
@@ -506,6 +518,9 @@ fn fail_toast(s: Store, base: String, online_url: Option<String>) {
         if useless {
             s.toast(base);
         } else {
+            if let Some(tid) = track_id.as_deref() {
+                crate::play_status::note_play_error(tid, detail.clone());
+            }
             s.toast(format!("{base}：{detail}"));
         }
     });
@@ -1208,6 +1223,7 @@ pub fn install_media_session(s: Store) {
 /// 载入队列当前位置并开始播放
 pub fn load_current(s: Store) {
     let Some(t) = s.current() else { return };
+    crate::play_status::begin_track(&t);
     // 手动换歌：丢弃上一次会话恢复的待定位（哪怕它还没等到 loadedmetadata）。
     let pending_seek = RESTORE_SEEK.with(|c| c.borrow().clone());
     RESTORE_SEEK.with(|c| *c.borrow_mut() = None);
@@ -1523,6 +1539,318 @@ pub fn play_at(s: Store, idx: usize) {
     }
 }
 
+/// 队列内曲目的身份键：用于去重 / 「已在队列」判断。
+///
+/// - 本地曲目（磁盘上有文件）：用数据库 id；
+/// - 在线虚拟曲目：用规范化后的 `online:{平台短码}:{平台 id}`，同一首歌从不同入口
+///   进来时平台别名（netease / wy）或随机 id 不同也不会重复入队。
+pub fn queue_key(t: &Track) -> String {
+    if crate::util::is_online_track(t)
+        && !t.online_source.trim().is_empty()
+        && !t.online_id.trim().is_empty()
+    {
+        format!(
+            "online:{}:{}",
+            crate::source::canonical_key(&t.online_source),
+            t.online_id.trim()
+        )
+    } else {
+        t.id.clone()
+    }
+}
+
+/// `insert_next_pure` 的结果（纯数据，方便单测）。
+struct InsertNextOutcome {
+    queue: Vec<Track>,
+    current: usize,
+    /// 实际插到当前曲之后的数量（含从队列别处挪过来的）
+    added: usize,
+    /// 其中原本已在队列、这次被挪到下一首的
+    moved: usize,
+    /// 被跳过的数量（与当前曲相同 / 同一批里重复）
+    skipped: usize,
+    /// 因「就是当前正在播放的这首」而跳过的数量
+    skipped_current: usize,
+}
+
+/// 把 `list` 插到 `current` 之后（保持批内顺序）：
+/// - 与当前曲相同的条目跳过（正在播放，无需再插一份）；
+/// - 队列别处已有的曲目先摘下来再挪到下一首（不产生重复项）；
+/// - 批内重复只保留第一份。
+fn insert_next_pure(queue: Vec<Track>, current: usize, list: Vec<Track>) -> InsertNextOutcome {
+    let total = list.len();
+    let Some(cur_track) = queue.get(current) else {
+        return InsertNextOutcome {
+            queue,
+            current,
+            added: 0,
+            moved: 0,
+            skipped: total,
+            skipped_current: 0,
+        };
+    };
+    let cur_key = queue_key(cur_track);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut incoming: Vec<Track> = Vec::new();
+    let mut skipped_current = 0usize;
+    for t in list {
+        let k = queue_key(&t);
+        if k == cur_key {
+            skipped_current += 1;
+            continue;
+        }
+        if seen.insert(k) {
+            incoming.push(t);
+        }
+    }
+    if incoming.is_empty() {
+        return InsertNextOutcome {
+            queue,
+            current,
+            added: 0,
+            moved: 0,
+            skipped: total,
+            skipped_current,
+        };
+    }
+    // 先把队列里「已在 incoming 中」的非当前项摘掉，并修正当前索引
+    let mut kept: Vec<Track> = Vec::with_capacity(queue.len() + incoming.len());
+    let mut new_cur = current;
+    let mut moved = 0usize;
+    for (i, t) in queue.into_iter().enumerate() {
+        let k = queue_key(&t);
+        if k != cur_key && seen.contains(&k) {
+            moved += 1;
+            if i < current {
+                new_cur -= 1;
+            }
+            continue;
+        }
+        kept.push(t);
+    }
+    let added = incoming.len();
+    let at = new_cur + 1;
+    kept.splice(at..at, incoming);
+    InsertNextOutcome {
+        queue: kept,
+        current: new_cur,
+        added,
+        moved,
+        skipped: total - added,
+        skipped_current,
+    }
+}
+
+/// `append_pure` 的结果。
+struct AppendOutcome {
+    queue: Vec<Track>,
+    added: usize,
+    skipped: usize,
+}
+
+/// 追加到队尾，按 `queue_key` 去重（已在队列里的跳过，不产生重复项）。
+fn append_pure(mut queue: Vec<Track>, list: Vec<Track>) -> AppendOutcome {
+    let total = list.len();
+    let mut keys: HashSet<String> = queue.iter().map(queue_key).collect();
+    let mut added = 0usize;
+    for t in list {
+        if keys.insert(queue_key(&t)) {
+            queue.push(t);
+            added += 1;
+        }
+    }
+    AppendOutcome {
+        queue,
+        added,
+        skipped: total - added,
+    }
+}
+
+/// 「下一首播放」：把 `list` 插到当前曲之后（保持批内顺序），不打断正在播放的曲目。
+///
+/// - 队列为空 / 没有当前曲：直接开始播放这批里的第一首；
+/// - 已在队列里的曲目：不重复添加，而是挪到当前曲之后（与当前曲相同则跳过并提示）；
+/// - 队列里的当前曲、其余曲目及其顺序不受影响。
+pub fn queue_play_next(s: Store, list: Vec<Track>) {
+    let list: Vec<Track> = list.into_iter().filter(|t| !t.id.is_empty()).collect();
+    if list.is_empty() {
+        return;
+    }
+    let q = s.queue.get_untracked();
+    let cur = s.qindex.get_untracked();
+    if q.is_empty() || cur < 0 || (cur as usize) >= q.len() {
+        s.play_list(list, 0);
+        s.toast("队列为空，已开始播放");
+        return;
+    }
+    let out = insert_next_pure(q, cur as usize, list);
+    if out.added == 0 {
+        if out.skipped_current > 0 {
+            s.toast("正在播放这首歌，无需重复加入");
+        } else {
+            s.toast("已在队列中");
+        }
+        return;
+    }
+    s.queue.set(out.queue);
+    s.qindex.set(out.current as i32);
+    // 下一首变了：旧的预取计划 / 已下载的备用 Blob 作废，按新顺序重排
+    clear_prefetch();
+    crate::persist::save(s);
+    let fresh = out.added - out.moved;
+    let msg = if fresh == 0 {
+        if out.added == 1 {
+            "已在队列中，已移到下一首播放".to_string()
+        } else {
+            format!("{} 首已在队列中，已移到下一首播放", out.moved)
+        }
+    } else if out.moved > 0 {
+        format!(
+            "已插入 {} 首到下一首播放（其中 {} 首原已在队列）",
+            out.added, out.moved
+        )
+    } else if out.skipped > 0 {
+        format!("已设为下一首播放 {} 首（{} 首重复已跳过）", out.added, out.skipped)
+    } else if out.added == 1 {
+        "已设为下一首播放".to_string()
+    } else {
+        format!("已插入 {} 首到下一首播放", out.added)
+    };
+    s.toast(msg);
+}
+
+/// 「加入播放队列」：追加到队尾，自动去重；已在队列里的曲目跳过并提示。
+///
+/// 队列为空时只把曲目挂到队列里（不自动出声），等用户点播放。
+pub fn queue_append(s: Store, list: Vec<Track>) {
+    let list: Vec<Track> = list.into_iter().filter(|t| !t.id.is_empty()).collect();
+    if list.is_empty() {
+        return;
+    }
+    let q = s.queue.get_untracked();
+    let cur = s.qindex.get_untracked();
+    if q.is_empty() {
+        let out = append_pure(Vec::new(), list);
+        if out.added == 0 {
+            return;
+        }
+        let n = out.added;
+        s.queue.set(out.queue);
+        s.qindex.set(0);
+        s.pos.set(0.0);
+        restore_current(s, 0.0);
+        crate::persist::save(s);
+        s.toast(if n == 1 {
+            "已加入播放队列".to_string()
+        } else {
+            format!("已加入播放队列 {n} 首")
+        });
+        return;
+    }
+    if cur < 0 {
+        // 队列里有曲目但还没有「当前曲」（例如恢复失败后的残留）：只追加，不擅自开播
+        let out = append_pure(q, list);
+        if out.added == 0 {
+            s.toast("已在队列中");
+            return;
+        }
+        let msg = if out.skipped > 0 {
+            format!("已加入 {} 首，{} 首已在队列中", out.added, out.skipped)
+        } else if out.added == 1 {
+            "已加入播放队列".to_string()
+        } else {
+            format!("已加入播放队列 {} 首", out.added)
+        };
+        s.queue.set(out.queue);
+        crate::persist::save(s);
+        s.toast(msg);
+        return;
+    }
+    let old_len = q.len();
+    let out = append_pure(q, list);
+    if out.added == 0 {
+        s.toast("已在队列中");
+        return;
+    }
+    s.queue.set(out.queue);
+    // 追加在当前曲之后时「下一首」会变（例如队列原本只有当前这一首），预取要重排
+    if (cur as usize) + 1 >= old_len {
+        clear_prefetch();
+    }
+    crate::persist::save(s);
+    let msg = if out.skipped > 0 {
+        format!("已加入 {} 首，{} 首已在队列中", out.added, out.skipped)
+    } else if out.added == 1 {
+        "已加入播放队列".to_string()
+    } else {
+        format!("已加入播放队列 {} 首", out.added)
+    };
+    s.toast(msg);
+}
+
+/// 调整队列顺序：把 `from` 位置的曲目移到 `to` 位置，当前曲身份不变
+/// （若移动的正是当前曲，当前索引跟着走；跨过当前曲时当前索引相应平移）。
+pub fn move_at(s: Store, from: usize, to: usize) {
+    if from == to {
+        return;
+    }
+    let mut q = s.queue.get_untracked();
+    if from >= q.len() || to >= q.len() {
+        return;
+    }
+    let cur = s.qindex.get_untracked();
+    let item = q.remove(from);
+    q.insert(to, item);
+    let new_cur = if cur < 0 {
+        cur
+    } else {
+        let c = cur as usize;
+        let nc = if c == from {
+            to
+        } else if from < c && to >= c {
+            c - 1
+        } else if from > c && to <= c {
+            c + 1
+        } else {
+            c
+        };
+        nc as i32
+    };
+    s.queue.set(q);
+    if new_cur != cur {
+        s.qindex.set(new_cur);
+    }
+    clear_prefetch();
+    crate::persist::save(s);
+}
+
+/// 「清空未播放」：保留当前曲及它之前的已播放曲目，丢掉当前曲之后的所有曲目。
+/// 当前曲继续播放不受影响；没有当前曲时整条队列都算未播放。
+pub fn clear_upcoming(s: Store) {
+    let mut q = s.queue.get_untracked();
+    if q.is_empty() {
+        return;
+    }
+    let cur = s.qindex.get_untracked();
+    if cur < 0 {
+        let n = q.len();
+        clear_queue(s);
+        s.toast(format!("已清空 {n} 首未播放"));
+        return;
+    }
+    let keep = (cur as usize + 1).min(q.len());
+    let removed = q.len() - keep;
+    if removed == 0 {
+        s.toast("没有未播放的曲目");
+        return;
+    }
+    q.truncate(keep);
+    s.queue.set(q);
+    clear_prefetch();
+    crate::persist::save(s);
+    s.toast(format!("已清空 {removed} 首未播放"));
+}
+
 pub fn remove_at(s: Store, idx: usize) {
     let mut q = s.queue.get_untracked();
     if idx >= q.len() {
@@ -1552,7 +1880,12 @@ pub fn remove_at(s: Store, idx: usize) {
     } else if idx as i32 == cur {
         s.qindex.set(cur.min(len - 1));
         load_current(s);
+        return;
+    } else {
+        // 删掉的是当前曲之后的曲目：下一首可能变了，预取计划作废
+        clear_prefetch();
     }
+    crate::persist::save(s);
 }
 
 pub fn clear_queue(s: Store) {
@@ -1572,6 +1905,8 @@ pub fn clear_queue(s: Store) {
             revoke_object_url(&u);
         }
     }
+    crate::persist::save(s);
+    s.toast("已清空播放队列");
 }
 
 pub fn shuffle_all(s: Store) {
@@ -1606,4 +1941,109 @@ pub fn progress_text(s: Store) -> String {
         fmt_dur(s.pos.get()),
         fmt_dur(s.dur.get().max(0.0))
     )
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    fn t(id: &str) -> Track {
+        Track {
+            id: id.to_string(),
+            title: id.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn vt(src: &str, oid: &str) -> Track {
+        Track {
+            id: format!("online:{src}:{oid}"),
+            online_source: src.to_string(),
+            online_id: oid.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn ids(q: &[Track]) -> Vec<&str> {
+        q.iter().map(|x| x.id.as_str()).collect()
+    }
+
+    #[test]
+    fn queue_key_canonicalizes_virtual_tracks() {
+        assert_eq!(queue_key(&vt("netease", "123")), "online:wy:123");
+        assert_eq!(queue_key(&vt("wy", "123")), "online:wy:123");
+        assert_eq!(queue_key(&vt("kugou", "9")), "online:kg:9");
+        // 本地曲目（磁盘上有文件）用数据库 id，不按在线身份合并
+        let mut local = t("local-1");
+        local.path = "/music/a.flac".into();
+        local.online_source = "netease".into();
+        local.online_id = "123".into();
+        assert_eq!(queue_key(&local), "local-1");
+    }
+
+    #[test]
+    fn insert_next_puts_tracks_right_after_current() {
+        let q = vec![t("a"), t("b"), t("c")];
+        let out = insert_next_pure(q, 0, vec![t("x"), t("y")]);
+        assert_eq!(ids(&out.queue), ["a", "x", "y", "b", "c"]);
+        assert_eq!(out.current, 0);
+        assert_eq!((out.added, out.moved, out.skipped), (2, 0, 0));
+    }
+
+    #[test]
+    fn insert_next_moves_existing_instead_of_duplicating() {
+        // c 已在队列尾部：不重复，直接挪到当前 a 之后
+        let q = vec![t("a"), t("b"), t("c"), t("d")];
+        let out = insert_next_pure(q, 0, vec![t("c")]);
+        assert_eq!(ids(&out.queue), ["a", "c", "b", "d"]);
+        assert_eq!(out.current, 0);
+        assert_eq!((out.added, out.moved, out.skipped), (1, 1, 0));
+    }
+
+    #[test]
+    fn insert_next_moves_existing_from_before_current_and_fixes_index() {
+        // 当前是 c(2)，把前面的 a 挪到 c 之后：a 摘掉后当前索引左移一位
+        let q = vec![t("a"), t("b"), t("c"), t("d")];
+        let out = insert_next_pure(q, 2, vec![t("a")]);
+        assert_eq!(ids(&out.queue), ["b", "c", "a", "d"]);
+        assert_eq!(out.current, 1);
+        assert_eq!(out.queue[out.current].id, "c");
+    }
+
+    #[test]
+    fn insert_next_skips_current_and_batch_duplicates() {
+        let q = vec![t("a"), t("b")];
+        let out = insert_next_pure(q.clone(), 0, vec![t("a")]);
+        assert_eq!(ids(&out.queue), ["a", "b"]);
+        assert_eq!(out.added, 0);
+        assert_eq!(out.skipped_current, 1);
+        // 同一批里重复的只留一份
+        let out = insert_next_pure(q, 1, vec![t("x"), t("x"), t("y")]);
+        assert_eq!(ids(&out.queue), ["a", "b", "x", "y"]);
+        assert_eq!(out.added, 2);
+        assert_eq!(out.skipped, 1);
+    }
+
+    #[test]
+    fn insert_next_dedups_virtual_tracks_across_source_aliases() {
+        let q = vec![t("a"), vt("netease", "123")];
+        let out = insert_next_pure(q, 0, vec![vt("wy", "123")]);
+        assert_eq!(out.queue.len(), 2);
+        assert_eq!(out.moved, 1);
+        // 去重按规范化后的平台身份，但队列里留下的是这次明确要播的那一条
+        assert_eq!(out.queue[1].id, "online:wy:123");
+    }
+
+    #[test]
+    fn append_skips_tracks_already_in_queue() {
+        let q = vec![t("a"), t("b")];
+        let out = append_pure(q, vec![t("b"), t("c"), t("c"), t("d")]);
+        assert_eq!(ids(&out.queue), ["a", "b", "c", "d"]);
+        assert_eq!((out.added, out.skipped), (2, 2));
+        // 全部已在队列：不变
+        let q = vec![t("a"), t("b")];
+        let out = append_pure(q.clone(), vec![t("a"), t("b")]);
+        assert_eq!(ids(&out.queue), ["a", "b"]);
+        assert_eq!((out.added, out.skipped), (0, 2));
+    }
 }
