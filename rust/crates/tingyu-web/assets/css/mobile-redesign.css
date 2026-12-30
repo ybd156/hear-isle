@@ -18,6 +18,8 @@
         --mr-shadow: 0 18px 44px -28px rgba(72, 58, 160, 0.45);
         --mr-grad: linear-gradient(145deg, #6f6cff 0%, #5754f2 55%, #4a45e0 100%);
         --mr-grad-soft: linear-gradient(135deg, rgba(111, 108, 255, 0.16), rgba(255, 158, 206, 0.16));
+        --mr-tab-bg: #faf9ff;
+        --mr-player-bg: #fcfbff;
     }
 
     /* ---------- 全局背景与页面骨架 ---------- */
@@ -93,7 +95,7 @@
         border: 1px solid rgba(255, 255, 255, 0.78);
         border-bottom: 0;
         border-radius: 26px 26px 0 0;
-        background: rgba(250, 248, 255, 0.8);
+        background: var(--mr-tab-bg);
         -webkit-backdrop-filter: blur(28px) saturate(180%);
         backdrop-filter: blur(28px) saturate(180%);
         box-shadow: 0 -16px 40px -26px rgba(64, 52, 150, 0.55);
@@ -133,7 +135,7 @@
         padding: 0 12px 0 11px;
         border-radius: 22px;
         border: 1px solid rgba(255, 255, 255, 0.9);
-        background: rgba(255, 255, 255, 0.74);
+        background: var(--mr-player-bg);
         -webkit-backdrop-filter: blur(26px) saturate(180%);
         backdrop-filter: blur(26px) saturate(180%);
         box-shadow: 0 20px 44px -22px rgba(64, 52, 150, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.8);
@@ -2372,4 +2374,712 @@
         border: 0 !important;
         background: transparent !important;
     }
+}
+
+/* ==========================================================================
+   手机端 2.1 · 深色主题、首页新结构与播放页整屏适配
+   ========================================================================== */
+.wb-m-home-extra { display: none; }
+
+@media (max-width: 760px) {
+    /* ---------- 主题变量：深色不再复用浅色墨色 ---------- */
+    html.dark,
+    html[data-theme="dark"] {
+        --mr-ink: #f4f6ff;
+        --mr-sub: #9aa4cc;
+        --mr-accent: #9b9cff;
+        --mr-accent-2: #c4a4ff;
+        --mr-card: rgba(20, 27, 62, 0.72);
+        --mr-card-strong: rgba(22, 30, 70, 0.9);
+        --mr-border: rgba(255, 255, 255, 0.1);
+        --mr-line: rgba(255, 255, 255, 0.08);
+        --mr-shadow: 0 22px 48px -30px rgba(0, 0, 0, 0.85);
+        --mr-grad: linear-gradient(145deg, #7d7eff 0%, #6265f5 55%, #4f46e5 100%);
+        --mr-hero-bg: linear-gradient(140deg, rgba(38, 50, 108, 0.94), rgba(19, 26, 66, 0.92));
+        --mr-hero-border: rgba(255, 255, 255, 0.11);
+        --mr-glass: rgba(20, 27, 62, 0.72);
+        --mr-glass-border: rgba(255, 255, 255, 0.1);
+        --mr-top-bg: rgba(7, 11, 30, 0.72);
+        --mr-tab-bg: #0b1028;
+        --mr-player-bg: #111838;
+        --mr-input-bg: rgba(18, 25, 58, 0.82);
+    }
+    html[data-theme="light"] {
+        --mr-hero-bg: linear-gradient(145deg, rgba(255, 255, 255, 0.9), rgba(235, 232, 255, 0.78));
+        --mr-hero-border: rgba(255, 255, 255, 0.92);
+        --mr-glass: rgba(255, 255, 255, 0.62);
+        --mr-glass-border: rgba(255, 255, 255, 0.86);
+        --mr-top-bg: rgba(247, 245, 255, 0.72);
+        --mr-input-bg: rgba(255, 255, 255, 0.72);
+    }
+
+    /* 深色背景：用设计稿的海军蓝 + 左上蓝紫光晕，隐藏盖住它的全局环境光层 */
+    html.dark body,
+    html[data-theme="dark"] body { background: #070b1e !important; }
+    .ty-shell .ty-ambient { display: none !important; }
+    html.dark .ty-shell,
+    html[data-theme="dark"] .ty-shell {
+        color: var(--mr-ink);
+        background:
+            radial-gradient(ellipse 95% 44% at 6% 0%, rgba(60, 92, 255, 0.46), transparent 62%),
+            radial-gradient(ellipse 72% 38% at 98% 16%, rgba(130, 86, 255, 0.3), transparent 60%),
+            radial-gradient(ellipse 90% 40% at 50% 100%, rgba(54, 76, 220, 0.22), transparent 66%),
+            linear-gradient(180deg, #070b1e 0%, #0a1130 46%, #0e153b 100%) !important;
+    }
+    html[data-theme="light"] .ty-shell {
+        background:
+            radial-gradient(ellipse 95% 44% at 6% 0%, rgba(155, 145, 255, 0.34), transparent 62%),
+            radial-gradient(ellipse 72% 38% at 98% 16%, rgba(255, 176, 214, 0.28), transparent 60%),
+            linear-gradient(180deg, #f8f6ff 0%, #f1eeff 48%, #ece9ff 100%) !important;
+    }
+
+    /* ---------- 顶栏 ---------- */
+    html.dark .ty-shell .ty-top,
+    html[data-theme="dark"] .ty-shell .ty-top {
+        background: var(--mr-top-bg) !important;
+        border-bottom: 1px solid var(--mr-border) !important;
+        box-shadow: none !important;
+        color: var(--mr-ink) !important;
+        -webkit-backdrop-filter: blur(22px) saturate(160%);
+        backdrop-filter: blur(22px) saturate(160%);
+    }
+    html.dark .ty-shell .ty-top .ico,
+    html.dark .ty-shell .ty-top .ty-btn,
+    html[data-theme="dark"] .ty-shell .ty-top .ico,
+    html[data-theme="dark"] .ty-shell .ty-top .ty-btn { color: var(--mr-ink) !important; }
+    html.dark .ty-shell .ty-top .ty-btn,
+    html[data-theme="dark"] .ty-shell .ty-top .ty-btn {
+        background: rgba(255, 255, 255, 0.06) !important;
+        border-color: rgba(255, 255, 255, 0.1) !important;
+    }
+
+    /* ---------- 底栏与迷你播放器 ---------- */
+    html.dark .ty-shell .ty-tabbar,
+    html[data-theme="dark"] .ty-shell .ty-tabbar {
+        background: var(--mr-tab-bg) !important;
+        border-color: rgba(255, 255, 255, 0.09) !important;
+        box-shadow: 0 -18px 42px -24px rgba(0, 0, 0, 0.8) !important;
+    }
+    html.dark .ty-shell .ty-tabbar .ty-tab,
+    html[data-theme="dark"] .ty-shell .ty-tabbar .ty-tab { color: var(--mr-sub) !important; }
+    html.dark .ty-shell .ty-tabbar .ty-tab.on,
+    html[data-theme="dark"] .ty-shell .ty-tabbar .ty-tab.on { color: #b0b1ff !important; }
+    html.dark .ty-shell .ty-tabbar .ty-tab.on::before,
+    html[data-theme="dark"] .ty-shell .ty-tabbar .ty-tab.on::before {
+        background: linear-gradient(180deg, rgba(124, 124, 255, 0.24), rgba(124, 124, 255, 0.04));
+    }
+    html.dark .ty-shell .player,
+    html[data-theme="dark"] .ty-shell .player {
+        background: var(--mr-player-bg) !important;
+        border-color: rgba(255, 255, 255, 0.1) !important;
+        box-shadow: 0 22px 46px -24px rgba(0, 0, 0, 0.9), inset 0 1px 0 rgba(255, 255, 255, 0.06) !important;
+    }
+    html.dark .ty-shell .player .pl-title,
+    html[data-theme="dark"] .ty-shell .player .pl-title { color: var(--mr-ink) !important; }
+    html.dark .ty-shell .player .pl-sub,
+    html[data-theme="dark"] .ty-shell .player .pl-sub { color: var(--mr-sub) !important; }
+    html.dark .ty-shell .player .pl-left .fav,
+    html[data-theme="dark"] .ty-shell .player .pl-left .fav { color: var(--mr-sub) !important; }
+    html.dark .ty-shell .player .pl-btns .icon-btn:not(.play),
+    html[data-theme="dark"] .ty-shell .player .pl-btns .icon-btn:not(.play) { color: var(--mr-ink) !important; }
+    html.dark .ty-shell .player .pl-seek,
+    html[data-theme="dark"] .ty-shell .player .pl-seek { background: transparent !important; }
+    /* 确认稿迷你播放器只保留收藏与播放/暂停，下一首放到播放页 */
+    .ty-shell .player .pl-btns .icon-btn:nth-child(4) { display: none !important; }
+
+    /* ---------- 首页：隐藏旧桌面卡片，显示按确认稿重排的移动主体 ---------- */
+    .ty-shell .wb-home .wb-h-stats,
+    .ty-shell .wb-home > .wb-h-card { display: none !important; }
+    .ty-shell .wb-m-home-extra { display: block; }
+    .ty-shell .wb-home .wb-m-greet { color: var(--mr-accent); }
+    .ty-shell .wb-home .ty-page-head h1 { color: var(--mr-ink); }
+    .ty-shell .wb-m-search-form {
+        background: var(--mr-input-bg) !important;
+        border: 1px solid var(--mr-glass-border) !important;
+        box-shadow: 0 12px 28px -22px rgba(24, 28, 80, 0.45) !important;
+    }
+    .ty-shell .wb-m-search-form input { color: var(--mr-ink) !important; }
+    .ty-shell .wb-m-search-form input::placeholder { color: var(--mr-sub) !important; }
+    .ty-shell .wb-m-search-form .ico { color: var(--mr-sub) !important; }
+    .ty-shell .wb-m-q-ico {
+        background: var(--mr-glass) !important;
+        border: 1px solid var(--mr-glass-border) !important;
+        box-shadow: 0 12px 24px -20px rgba(30, 34, 100, 0.55) !important;
+    }
+    html.dark .ty-shell .wb-m-q-ico,
+    html[data-theme="dark"] .ty-shell .wb-m-q-ico { color: #b9c2ff; }
+    .ty-shell .wb-m-quick em { color: var(--mr-sub) !important; }
+    .ty-shell .wb-m-quick a:nth-child(1) .wb-m-q-ico { color: #6f6cf5; }
+    .ty-shell .wb-m-quick a:nth-child(2) .wb-m-q-ico { color: #2b9ee6; }
+    .ty-shell .wb-m-quick a:nth-child(3) .wb-m-q-ico { color: #e0569b; }
+    .ty-shell .wb-m-quick .wb-m-qbtn .wb-m-q-ico { color: #8b6cf8; }
+
+    .ty-shell .wb-m-hero {
+        position: relative;
+        display: grid;
+        grid-template-columns: 64px minmax(0, 1fr) 48px;
+        align-items: center;
+        gap: 12px;
+        margin: 2px 0 20px;
+        padding: 14px;
+        border-radius: 24px;
+        border: 1px solid var(--mr-hero-border);
+        background: var(--mr-hero-bg);
+        box-shadow: 0 22px 46px -28px rgba(38, 36, 130, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+        overflow: hidden;
+    }
+    html.dark .ty-shell .wb-m-hero,
+    html[data-theme="dark"] .ty-shell .wb-m-hero {
+        box-shadow: 0 26px 50px -28px rgba(0, 0, 0, 0.85), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    }
+    .ty-shell .wb-m-hero::before {
+        content: "";
+        position: absolute;
+        right: -30px;
+        top: -50px;
+        width: 150px;
+        height: 150px;
+        border-radius: 50%;
+        background: radial-gradient(circle, rgba(124, 124, 255, 0.32), transparent 68%);
+        pointer-events: none;
+    }
+    .ty-shell .wb-m-hero-art {
+        width: 64px;
+        height: 64px;
+        border-radius: 18px;
+        overflow: hidden;
+        box-shadow: 0 14px 26px -14px rgba(40, 34, 130, 0.65);
+    }
+    .ty-shell .wb-m-hero-art img,
+    .ty-shell .wb-m-album-art img,
+    .ty-shell .wb-m-recent-art img {
+        display: block;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+    }
+    .ty-shell .wb-m-hero.is-empty .wb-m-hero-art {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: rgba(255, 255, 255, 0.86);
+    }
+    .ty-shell .wb-m-hero.is-empty .wb-m-hero-art .ico { width: 26px; height: 26px; }
+    .ty-shell .wb-m-hero-main { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+    .ty-shell .wb-m-hero-kicker {
+        color: var(--mr-accent);
+        font-size: 10.5px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+    }
+    .ty-shell .wb-m-hero-main strong {
+        color: var(--mr-ink);
+        font-size: 17px;
+        font-weight: 800;
+        line-height: 1.3;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .ty-shell .wb-m-hero-sub {
+        color: var(--mr-sub);
+        font-size: 11px;
+        line-height: 1.35;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .ty-shell .wb-m-hero-progress {
+        height: 4px;
+        margin-top: 6px;
+        border-radius: 999px;
+        background: rgba(140, 146, 210, 0.28);
+        overflow: hidden;
+    }
+    .ty-shell .wb-m-hero-progress i {
+        display: block;
+        height: 100%;
+        border-radius: inherit;
+        background: var(--mr-grad);
+    }
+    .ty-shell .wb-m-hero-times {
+        display: flex;
+        justify-content: space-between;
+        margin-top: 3px;
+        color: var(--mr-sub);
+        font-size: 9.5px;
+        font-variant-numeric: tabular-nums;
+    }
+    .ty-shell .wb-m-hero-play {
+        position: relative;
+        z-index: 1;
+        width: 46px;
+        height: 46px;
+        min-width: 46px;
+        min-height: 46px;
+        padding: 0;
+        border: 0;
+        border-radius: 50%;
+        background: var(--mr-grad);
+        color: #fff;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        box-shadow: 0 14px 26px -10px rgba(79, 70, 229, 0.75), inset 0 1px 0 rgba(255, 255, 255, 0.3);
+    }
+    .ty-shell .wb-m-hero-play .ico { width: 19px; height: 19px; }
+
+    .ty-shell .wb-m-sec { margin: 0 0 20px; }
+    .ty-shell .wb-m-sec-head {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 10px;
+        margin-bottom: 12px;
+    }
+    .ty-shell .wb-m-sec-head h2 {
+        margin: 0;
+        color: var(--mr-ink);
+        font-size: 18px;
+        font-weight: 800;
+        letter-spacing: -0.02em;
+    }
+    .ty-shell .wb-m-sec-head a {
+        color: var(--mr-accent);
+        font-size: 11.5px;
+        font-weight: 650;
+        text-decoration: none;
+    }
+    .ty-shell .wb-m-albums {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 14px 12px;
+    }
+    .ty-shell .wb-m-album {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        gap: 2px;
+        color: inherit;
+        text-decoration: none;
+    }
+    .ty-shell .wb-m-album-art {
+        display: block;
+        width: 100%;
+        aspect-ratio: 1 / 1;
+        margin-bottom: 6px;
+        border-radius: 20px;
+        overflow: hidden;
+        box-shadow: 0 18px 30px -20px rgba(48, 40, 140, 0.55);
+    }
+    .ty-shell .wb-m-album strong {
+        color: var(--mr-ink);
+        font-size: 13px;
+        font-weight: 750;
+        line-height: 1.3;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .ty-shell .wb-m-album > span:last-child {
+        color: var(--mr-sub);
+        font-size: 10.5px;
+        line-height: 1.35;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .ty-shell .wb-m-recent { display: flex; flex-direction: column; gap: 12px; }
+    .ty-shell .wb-m-recent-row {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        width: 100%;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        color: inherit;
+        text-align: left;
+    }
+    .ty-shell .wb-m-recent-art {
+        width: 44px;
+        height: 44px;
+        flex: 0 0 44px;
+        border-radius: 14px;
+        overflow: hidden;
+        box-shadow: 0 12px 22px -16px rgba(40, 34, 130, 0.6);
+    }
+    .ty-shell .wb-m-recent-txt { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+    .ty-shell .wb-m-recent-txt strong {
+        color: var(--mr-ink);
+        font-size: 13px;
+        font-weight: 700;
+        line-height: 1.3;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .ty-shell .wb-m-recent-txt span {
+        color: var(--mr-sub);
+        font-size: 11px;
+        line-height: 1.35;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .ty-shell .wb-m-hero-art.g1, .ty-shell .wb-m-album-art.g1, .ty-shell .wb-m-recent-art.g1 { background: linear-gradient(135deg, #7d8cff, #b18cff); }
+    .ty-shell .wb-m-hero-art.g2, .ty-shell .wb-m-album-art.g2, .ty-shell .wb-m-recent-art.g2 { background: linear-gradient(135deg, #ffc15c, #ff7a8a); }
+    .ty-shell .wb-m-hero-art.g3, .ty-shell .wb-m-album-art.g3, .ty-shell .wb-m-recent-art.g3 { background: linear-gradient(135deg, #55c8ff, #7a6cff); }
+    .ty-shell .wb-m-hero-art.g4, .ty-shell .wb-m-album-art.g4, .ty-shell .wb-m-recent-art.g4 { background: linear-gradient(135deg, #ff9a5c, #ff5c9a); }
+
+    /* ---------- 深色通用控件 ---------- */
+    html.dark .ty-shell .ty-btn,
+    html[data-theme="dark"] .ty-shell .ty-btn {
+        background: rgba(255, 255, 255, 0.06);
+        border-color: rgba(255, 255, 255, 0.1);
+        color: var(--mr-ink);
+    }
+    html.dark .ty-shell .ty-btn.primary,
+    html[data-theme="dark"] .ty-shell .ty-btn.primary,
+    html.dark .ty-shell .ty-btn.ghost,
+    html[data-theme="dark"] .ty-shell .ty-btn.ghost { color: #fff; }
+    html.dark .ty-shell select,
+    html.dark .ty-shell input:not([type="range"]):not([type="checkbox"]):not([type="radio"]),
+    html[data-theme="dark"] .ty-shell select,
+    html[data-theme="dark"] .ty-shell input:not([type="range"]):not([type="checkbox"]):not([type="radio"]) {
+        background-color: var(--mr-input-bg) !important;
+        border-color: var(--mr-border) !important;
+        color: var(--mr-ink) !important;
+    }
+    html.dark .ty-shell .wb-l-toolbar,
+    html[data-theme="dark"] .ty-shell .wb-l-toolbar {
+        background: transparent !important;
+        border-color: transparent !important;
+        box-shadow: none !important;
+    }
+    html.dark .ty-shell .wb-l-toolbar .wb-l-select,
+    html.dark .ty-shell .wb-l-toolbar .wb-l-count,
+    html[data-theme="dark"] .ty-shell .wb-l-toolbar .wb-l-select,
+    html[data-theme="dark"] .ty-shell .wb-l-toolbar .wb-l-count {
+        background: rgba(20, 27, 62, 0.72) !important;
+        border-color: rgba(255, 255, 255, 0.1) !important;
+        color: var(--mr-ink) !important;
+    }
+    html.dark .ty-shell .tracks-wrap,
+    html.dark .ty-shell .tracks,
+    html.dark .ty-shell .tracks tr.track-row,
+    html[data-theme="dark"] .ty-shell .tracks-wrap,
+    html[data-theme="dark"] .ty-shell .tracks,
+    html[data-theme="dark"] .ty-shell .tracks tr.track-row {
+        background-color: transparent !important;
+        border-color: rgba(255, 255, 255, 0.07) !important;
+        color: var(--mr-ink) !important;
+    }
+    html.dark .ty-shell .tracks tr.track-row .tt-txt .t,
+    html.dark .ty-shell .tracks tr.track-row .tt-txt .s,
+    html[data-theme="dark"] .ty-shell .tracks tr.track-row .tt-txt .t,
+    html[data-theme="dark"] .ty-shell .tracks tr.track-row .tt-txt .s { color: var(--mr-ink) !important; }
+    html.dark .ty-shell .tracks tr.track-row .tt-txt .s,
+    html[data-theme="dark"] .ty-shell .tracks tr.track-row .tt-txt .s { color: var(--mr-sub) !important; }
+    html.dark .ty-shell .row-more,
+    html[data-theme="dark"] .ty-shell .row-more { color: var(--mr-sub) !important; background: transparent !important; }
+
+    /* 在线页深色 */
+    html.dark .ty-shell .oas .oas-health,
+    html.dark .ty-shell .oas .oas-src,
+    html.dark .ty-shell .oas .oas-tabs,
+    html.dark .ty-shell .oas .oas-block,
+    html.dark .ty-shell .oas .oas-row,
+    html.dark .ty-shell .oas .oas-rhead,
+    html[data-theme="dark"] .ty-shell .oas .oas-health,
+    html[data-theme="dark"] .ty-shell .oas .oas-src,
+    html[data-theme="dark"] .ty-shell .oas .oas-tabs,
+    html[data-theme="dark"] .ty-shell .oas .oas-block,
+    html[data-theme="dark"] .ty-shell .oas .oas-row,
+    html[data-theme="dark"] .ty-shell .oas .oas-rhead {
+        background: rgba(20, 27, 62, 0.66) !important;
+        border-color: rgba(255, 255, 255, 0.1) !important;
+        color: var(--mr-ink) !important;
+    }
+    html.dark .ty-shell .oas .oas-inputwrap,
+    html[data-theme="dark"] .ty-shell .oas .oas-inputwrap {
+        background: rgba(18, 25, 58, 0.82) !important;
+        border-color: rgba(255, 255, 255, 0.1) !important;
+    }
+    html.dark .ty-shell .oas .oas-row-main .t,
+    html.dark .ty-shell .oas .oas-block-head,
+    html.dark .ty-shell .oas h1,
+    html.dark .ty-shell .oas h2,
+    html[data-theme="dark"] .ty-shell .oas .oas-row-main .t,
+    html[data-theme="dark"] .ty-shell .oas .oas-block-head,
+    html[data-theme="dark"] .ty-shell .oas h1,
+    html[data-theme="dark"] .ty-shell .oas h2 { color: var(--mr-ink) !important; }
+    html.dark .ty-shell .oas .oas-row-main .s,
+    html.dark .ty-shell .oas .oas-row-dur,
+    html.dark .ty-shell .oas .oas-srcs .hint,
+    html[data-theme="dark"] .ty-shell .oas .oas-row-main .s,
+    html[data-theme="dark"] .ty-shell .oas .oas-row-dur,
+    html[data-theme="dark"] .ty-shell .oas .oas-srcs .hint { color: var(--mr-sub) !important; }
+    html.dark .ty-shell .oas .oas-tab,
+    html[data-theme="dark"] .ty-shell .oas .oas-tab {
+        background: rgba(255, 255, 255, 0.06) !important;
+        border-color: rgba(255, 255, 255, 0.1) !important;
+        color: var(--mr-sub) !important;
+    }
+    html.dark .ty-shell .oas .oas-tab.on,
+    html[data-theme="dark"] .ty-shell .oas .oas-tab.on {
+        background: var(--mr-grad) !important;
+        border-color: transparent !important;
+        color: #fff !important;
+        box-shadow: 0 12px 24px -14px rgba(79, 70, 229, 0.8) !important;
+    }
+    html.dark .ty-shell .oas .oas-tabs .ty-tab,
+    html[data-theme="dark"] .ty-shell .oas .oas-tabs .ty-tab {
+        background: rgba(255, 255, 255, 0.06) !important;
+        border-color: rgba(255, 255, 255, 0.1) !important;
+        color: var(--mr-sub) !important;
+        box-shadow: none !important;
+    }
+    html.dark .ty-shell .oas .oas-tabs .ty-tab.active,
+    html[data-theme="dark"] .ty-shell .oas .oas-tabs .ty-tab.active {
+        background: var(--mr-grad) !important;
+        border-color: transparent !important;
+        color: #fff !important;
+        box-shadow: 0 12px 24px -14px rgba(79, 70, 229, 0.8) !important;
+    }
+    html.dark .ty-shell .oas .oas-idle,
+    html[data-theme="dark"] .ty-shell .oas .oas-idle {
+        background: rgba(20, 27, 62, 0.7) !important;
+        border: 1px solid rgba(255, 255, 255, 0.1) !important;
+        box-shadow: var(--mr-shadow) !important;
+        color: var(--mr-ink) !important;
+    }
+    html.dark .ty-shell .oas .oas-idle h3,
+    html.dark .ty-shell .oas .oas-idle strong,
+    html[data-theme="dark"] .ty-shell .oas .oas-idle h3,
+    html[data-theme="dark"] .ty-shell .oas .oas-idle strong { color: var(--mr-ink) !important; }
+    html.dark .ty-shell .oas .oas-idle-tt,
+    html[data-theme="dark"] .ty-shell .oas .oas-idle-tt { color: var(--mr-ink) !important; }
+    html.dark .ty-shell .oas .oas-idle-sub,
+    html[data-theme="dark"] .ty-shell .oas .oas-idle-sub { color: var(--mr-sub) !important; }
+    html.dark .ty-shell .oas .oas-hot,
+    html[data-theme="dark"] .ty-shell .oas .oas-hot {
+        background: rgba(255, 255, 255, 0.06) !important;
+        border-color: rgba(255, 255, 255, 0.1) !important;
+        color: var(--mr-ink) !important;
+    }
+
+    /* 下载页 / 设置页 / 歌单页深色 */
+    html.dark .ty-shell .wb-m-dl-ctl,
+    html.dark .ty-shell .wb-m-dl-stats > *,
+    html.dark .ty-shell .wb-m-set-group,
+    html.dark .ty-shell .wb-m-set-body .ty-card,
+    html.dark .ty-shell .wb-m-set-body .ty-field,
+    html[data-theme="dark"] .ty-shell .wb-m-dl-ctl,
+    html[data-theme="dark"] .ty-shell .wb-m-dl-stats > *,
+    html[data-theme="dark"] .ty-shell .wb-m-set-group,
+    html[data-theme="dark"] .ty-shell .wb-m-set-body .ty-card,
+    html[data-theme="dark"] .ty-shell .wb-m-set-body .ty-field {
+        background: rgba(20, 27, 62, 0.7) !important;
+        border-color: rgba(255, 255, 255, 0.1) !important;
+        color: var(--mr-ink) !important;
+    }
+    html.dark .ty-shell .wb-m-set-item,
+    html.dark .ty-shell .wb-m-set-body .ty-field label,
+    html.dark .ty-shell .wb-m-set-body .ty-field .label,
+    html[data-theme="dark"] .ty-shell .wb-m-set-item,
+    html[data-theme="dark"] .ty-shell .wb-m-set-body .ty-field label,
+    html[data-theme="dark"] .ty-shell .wb-m-set-body .ty-field .label { color: var(--mr-ink) !important; }
+    html.dark .ty-shell .wb-m-set .wb-m-set-item,
+    html[data-theme="dark"] .ty-shell .wb-m-set .wb-m-set-item {
+        background: rgba(255, 255, 255, 0.06) !important;
+        color: var(--mr-sub) !important;
+        border: 1px solid rgba(255, 255, 255, 0.08) !important;
+    }
+    html.dark .ty-shell .wb-m-set .wb-m-set-item.on,
+    html.dark .ty-shell .wb-m-set .wb-m-set-item.active,
+    html[data-theme="dark"] .ty-shell .wb-m-set .wb-m-set-item.on,
+    html[data-theme="dark"] .ty-shell .wb-m-set .wb-m-set-item.active {
+        background: var(--mr-grad) !important;
+        color: #fff !important;
+        border-color: transparent !important;
+        box-shadow: 0 12px 22px -12px rgba(79, 70, 229, 0.8) !important;
+    }
+    html.dark .ty-shell .wb-m-set .wb-m-set-item.on .ico,
+    html[data-theme="dark"] .ty-shell .wb-m-set .wb-m-set-item.on .ico { color: #fff !important; }
+    html.dark .ty-shell .wb-m-set .ty-settings .ty-card h2,
+    html.dark .ty-shell .wb-m-set .ty-settings .ty-card h3,
+    html[data-theme="dark"] .ty-shell .wb-m-set .ty-settings .ty-card h2,
+    html[data-theme="dark"] .ty-shell .wb-m-set .ty-settings .ty-card h3 {
+        background: transparent !important;
+        color: var(--mr-ink) !important;
+        border-bottom: 1px solid var(--mr-line) !important;
+        padding-bottom: 8px !important;
+    }
+    html.dark .ty-shell .wb-m-set-body .ty-field .hint,
+    html[data-theme="dark"] .ty-shell .wb-m-set-body .ty-field .hint { color: var(--mr-sub) !important; }
+    html.dark .ty-shell .wb-m-set .ty-settings input[type="checkbox"],
+    html[data-theme="dark"] .ty-shell .wb-m-set .ty-settings input[type="checkbox"] {
+        background: #2a3260 !important;
+        box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.35) !important;
+    }
+    html.dark .ty-shell .wb-m-set .ty-settings input[type="checkbox"]:checked,
+    html[data-theme="dark"] .ty-shell .wb-m-set .ty-settings input[type="checkbox"]:checked {
+        background: var(--mr-grad) !important;
+    }
+    html.dark .ty-shell .grid-cards > .card,
+    html[data-theme="dark"] .ty-shell .grid-cards > .card {
+        background: rgba(20, 27, 62, 0.66) !important;
+        border-color: rgba(255, 255, 255, 0.1) !important;
+    }
+
+    /* ---------- 播放页：整屏深色玻璃 + 不裁切控制区 ---------- */
+    .ty-shell.now-open .wb-m-now {
+        height: 100% !important;
+        overflow-y: auto !important;
+        padding: calc(env(safe-area-inset-top) + 8px) 16px calc(env(safe-area-inset-bottom) + 26px) !important;
+        background: transparent !important;
+        scrollbar-width: none;
+    }
+    .ty-shell.now-open .wb-m-now::-webkit-scrollbar { width: 0; height: 0; }
+    .ty-shell.now-open .wb-m-now-bg { display: none !important; }
+    html.dark .ty-shell.now-open .wb-m-now,
+    html[data-theme="dark"] .ty-shell.now-open .wb-m-now {
+        background:
+            radial-gradient(ellipse 100% 42% at 12% 0%, rgba(64, 92, 255, 0.4), transparent 62%),
+            radial-gradient(ellipse 80% 36% at 94% 18%, rgba(132, 86, 255, 0.28), transparent 62%),
+            linear-gradient(180deg, #070b1e 0%, #0a1130 48%, #0e153b 100%) !important;
+    }
+    .ty-shell.now-open .wb-m-now-top { min-height: 42px; }
+    html.dark .ty-shell.now-open .wb-m-now-back,
+    html.dark .ty-shell.now-open .wb-m-now-crumb,
+    html.dark .ty-shell.now-open .wb-m-now-side-fab .btn,
+    html[data-theme="dark"] .ty-shell.now-open .wb-m-now-back,
+    html[data-theme="dark"] .ty-shell.now-open .wb-m-now-crumb,
+    html[data-theme="dark"] .ty-shell.now-open .wb-m-now-side-fab .btn {
+        background: rgba(255, 255, 255, 0.07) !important;
+        border-color: rgba(255, 255, 255, 0.12) !important;
+        color: var(--mr-ink) !important;
+    }
+    .ty-shell.now-open .wb-m-now-body { gap: 12px !important; margin-top: 2px !important; }
+    .ty-shell.now-open .wb-m-now-left {
+        background: transparent !important;
+        border: 0 !important;
+        box-shadow: none !important;
+        padding: 0 !important;
+    }
+    .ty-shell.now-open .wb-m-now-cover {
+        width: min(56vw, 224px) !important;
+        max-width: 224px !important;
+        border-radius: 30px !important;
+        border: 1px solid rgba(255, 255, 255, 0.16) !important;
+        background:
+            radial-gradient(circle at 24% 20%, rgba(255, 255, 255, 0.45), transparent 34%),
+            linear-gradient(145deg, #7d8cff 0%, #9b7cff 45%, #ff9dcb 100%) !important;
+        box-shadow: 0 34px 60px -28px rgba(40, 36, 140, 0.85), 0 16px 32px -18px rgba(255, 118, 180, 0.35) !important;
+    }
+    html.dark .ty-shell.now-open .wb-m-now-title,
+    html[data-theme="dark"] .ty-shell.now-open .wb-m-now-title { color: var(--mr-ink) !important; }
+    html.dark .ty-shell.now-open .wb-m-now-sub,
+    html[data-theme="dark"] .ty-shell.now-open .wb-m-now-sub { color: var(--mr-sub) !important; }
+    html.dark .ty-shell.now-open .wb-m-now-local-row,
+    html[data-theme="dark"] .ty-shell.now-open .wb-m-now-local-row {
+        background: rgba(255, 255, 255, 0.08) !important;
+        color: var(--mr-sub) !important;
+    }
+    html.dark .ty-shell.now-open .wb-m-now-local-row,
+    html[data-theme="dark"] .ty-shell.now-open .wb-m-now-local-row { color: var(--mr-sub) !important; }
+    .ty-shell.now-open .wb-m-now-local,
+    html.dark .ty-shell.now-open .wb-m-now-local,
+    html[data-theme="dark"] .ty-shell.now-open .wb-m-now-local {
+        color: #aeb0ff !important;
+        background: rgba(124, 124, 255, 0.14) !important;
+        border-color: rgba(124, 124, 255, 0.26) !important;
+    }
+    .ty-shell.now-open .wb-m-now-lyr-main {
+        border-radius: 24px !important;
+        background: var(--mr-card) !important;
+        border: 1px solid var(--mr-border) !important;
+        box-shadow: var(--mr-shadow) !important;
+    }
+    html.dark .ty-shell.now-open .wb-m-now-lyr-main,
+    html[data-theme="dark"] .ty-shell.now-open .wb-m-now-lyr-main {
+        background: rgba(18, 25, 58, 0.68) !important;
+        border-color: rgba(255, 255, 255, 0.09) !important;
+    }
+    .ty-shell.now-open .wb-m-now-lines,
+    .ty-shell.now-open .wb-m-now-plain {
+        height: clamp(150px, 23vh, 220px) !important;
+        min-height: 150px !important;
+        padding: 12px 14px 18px !important;
+    }
+    html.dark .ty-shell.now-open .wb-m-now-line,
+    html[data-theme="dark"] .ty-shell.now-open .wb-m-now-line { color: rgba(222, 228, 255, 0.46) !important; }
+    html.dark .ty-shell.now-open .wb-m-now-line.next,
+    html[data-theme="dark"] .ty-shell.now-open .wb-m-now-line.next { color: rgba(244, 246, 255, 0.78) !important; }
+    html.dark .ty-shell.now-open .wb-m-now-line.on,
+    html[data-theme="dark"] .ty-shell.now-open .wb-m-now-line.on {
+        background: linear-gradient(90deg, rgba(124, 124, 255, 0.22), rgba(124, 124, 255, 0.04)) !important;
+        color: #b4b5ff !important;
+        text-shadow: 0 2px 14px rgba(110, 112, 255, 0.35) !important;
+    }
+    .ty-shell.now-open .wb-m-now-line,
+    .ty-shell.now-open .wb-m-now-line-main {
+        white-space: normal !important;
+        overflow: visible !important;
+        text-overflow: clip !important;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+    }
+    html.dark .ty-shell.now-open .wb-m-now-nolyr,
+    html[data-theme="dark"] .ty-shell.now-open .wb-m-now-nolyr {
+        background: rgba(255, 255, 255, 0.04) !important;
+        color: var(--mr-sub) !important;
+    }
+    html.dark .ty-shell.now-open .wb-m-now-lxfoot .btn,
+    html.dark .ty-shell.now-open .wb-m-now-lxfoot button,
+    html[data-theme="dark"] .ty-shell.now-open .wb-m-now-lxfoot .btn,
+    html[data-theme="dark"] .ty-shell.now-open .wb-m-now-lxfoot button {
+        background: rgba(255, 255, 255, 0.06) !important;
+        border-color: rgba(255, 255, 255, 0.1) !important;
+        color: var(--mr-sub) !important;
+    }
+    .ty-shell.now-open .wb-m-now-ctl {
+        margin-top: 2px !important;
+        padding: 12px 14px 14px !important;
+        border-radius: 24px !important;
+        background: var(--mr-player-bg) !important;
+        border: 1px solid var(--mr-glass-border) !important;
+        box-shadow: 0 24px 50px -26px rgba(32, 30, 110, 0.7) !important;
+    }
+    html.dark .ty-shell.now-open .wb-m-now-ctl,
+    html[data-theme="dark"] .ty-shell.now-open .wb-m-now-ctl {
+        background: #111838 !important;
+        border-color: rgba(255, 255, 255, 0.1) !important;
+        box-shadow: 0 26px 52px -26px rgba(0, 0, 0, 0.9), inset 0 1px 0 rgba(255, 255, 255, 0.06) !important;
+    }
+    html.dark .ty-shell.now-open .wb-m-now-btns > .icon-btn,
+    html[data-theme="dark"] .ty-shell.now-open .wb-m-now-btns > .icon-btn {
+        background: rgba(255, 255, 255, 0.06) !important;
+        border-color: rgba(255, 255, 255, 0.1) !important;
+        color: var(--mr-ink) !important;
+    }
+    html.dark .ty-shell.now-open .wb-m-now-tail .btn,
+    html.dark .ty-shell.now-open .wb-m-now-tail button,
+    html.dark .ty-shell.now-open .wb-m-now-tail select,
+    html[data-theme="dark"] .ty-shell.now-open .wb-m-now-tail .btn,
+    html[data-theme="dark"] .ty-shell.now-open .wb-m-now-tail button,
+    html[data-theme="dark"] .ty-shell.now-open .wb-m-now-tail select {
+        background: rgba(255, 255, 255, 0.06) !important;
+        border-color: rgba(255, 255, 255, 0.1) !important;
+        color: var(--mr-sub) !important;
+    }
+    html.dark .ty-shell.now-open .wb-m-now-quality,
+    html[data-theme="dark"] .ty-shell.now-open .wb-m-now-quality {
+        background: rgba(255, 255, 255, 0.06) !important;
+        border-color: rgba(255, 255, 255, 0.1) !important;
+        color: var(--mr-sub) !important;
+    }
+    html.dark .ty-shell.now-open .wb-m-now-seek,
+    html[data-theme="dark"] .ty-shell.now-open .wb-m-now-seek { color: var(--mr-sub) !important; }
 }

@@ -21,7 +21,7 @@ use crate::components::icons::Icon;
 use crate::logic::library;
 use crate::prefs;
 use crate::state::store;
-use crate::util::navigate;
+use crate::util::{fmt_dur, img_src, navigate, track_cover};
 use crate::views::ErrLine;
 
 /// 「最近播放」「最常听」各取多少行（紧凑表格一屏能扫完的量）
@@ -389,6 +389,145 @@ pub fn Home() -> impl IntoView {
                     <span class="wb-m-q-ico"><Icon name="i-swap" /></span>
                     <em>"漫游"</em>
                 </button>
+            </div>
+
+            // ── 移动端首页主体：按确认稿重排（桌面端隐藏）──────────────────
+            <div class="wb-m-home-extra">
+                {move || {
+                    let _ = (s.queue.get(), s.qindex.get(), cont.get());
+                    let t = s.current().or_else(|| cont.get().first().cloned());
+                    let Some(t) = t else {
+                        return view! {
+                            <section class="wb-m-hero is-empty" aria-label="开始听">
+                                <div class="wb-m-hero-art g1"><Icon name="i-music" /></div>
+                                <div class="wb-m-hero-main">
+                                    <span class="wb-m-hero-kicker">"开始听"</span>
+                                    <strong>"从曲库随机漫游"</strong>
+                                    <span class="wb-m-hero-sub">"还没有播放记录，点一下就开始"</span>
+                                </div>
+                                <button
+                                    class="wb-m-hero-play"
+                                    type="button"
+                                    aria-label="随机漫游"
+                                    on:click=move |_| library::shuffle_library(s)
+                                >
+                                    <Icon name="i-play" />
+                                </button>
+                            </section>
+                        }
+                        .into_any();
+                    };
+                        let cover = track_cover(&t);
+                        let source = if crate::util::is_local_track(&t) {
+                            "本地音乐".to_string()
+                        } else {
+                            crate::source::label(&t.online_source)
+                        };
+                        let sub = if t.artist.is_empty() {
+                            source
+                        } else {
+                            format!("{} · {}", t.artist, source)
+                        };
+                        let title = if t.title.is_empty() { "未知歌曲".to_string() } else { t.title.clone() };
+                        let is_current = s.current().is_some();
+                        let pct = move || {
+                            let d = s.dur.get();
+                            if d > 0.0 { (s.pos.get() / d * 100.0).clamp(0.0, 100.0) } else { 0.0 }
+                        };
+                        let pos_txt = move || fmt_dur(s.pos.get());
+                        let dur_txt = move || fmt_dur(s.dur.get());
+                        let playing = move || s.playing.get() && is_current;
+                        view! {
+                            <section class="wb-m-hero" aria-label="继续听">
+                                <div class="wb-m-hero-art g1">
+                                    {(!cover.is_empty()).then(|| view! { <img src=img_src(&cover) alt="" loading="lazy" /> })}
+                                </div>
+                                <div class="wb-m-hero-main">
+                                    <span class="wb-m-hero-kicker">"继续听"</span>
+                                    <strong>{title}</strong>
+                                    <span class="wb-m-hero-sub">{sub}</span>
+                                    <div class="wb-m-hero-progress"><i style=move || format!("width:{:.1}%", pct())></i></div>
+                                    <div class="wb-m-hero-times"><span>{pos_txt}</span><span>{dur_txt}</span></div>
+                                </div>
+                                <button
+                                    class="wb-m-hero-play"
+                                    type="button"
+                                    aria-label=move || if playing() { "暂停" } else { "播放" }
+                                    on:click=move |_| {
+                                        if s.current().is_some() {
+                                            crate::player::toggle(s);
+                                        } else {
+                                            let list = cont.get();
+                                            if !list.is_empty() {
+                                                library::play(s, list, 0);
+                                            }
+                                        }
+                                    }
+                                >
+                                    {move || if playing() {
+                                        view! { <Icon name="i-pause" /> }.into_any()
+                                    } else {
+                                        view! { <Icon name="i-play" /> }.into_any()
+                                    }}
+                                </button>
+                            </section>
+                        }
+                        .into_any()
+                }}
+
+                <Show when=move || !albums.get().is_empty()>
+                    <section class="wb-m-sec">
+                        <div class="wb-m-sec-head">
+                            <h2>"最近添加"</h2>
+                            <a href="#/albums">"全部"</a>
+                        </div>
+                        <div class="wb-m-albums">
+                            {move || albums.get().into_iter().take(6).enumerate().map(|(i, a)| {
+                                let cover = if a.cover.is_empty() { String::new() } else { img_src(&a.cover) };
+                                let name = if a.name.is_empty() { "未知专辑".to_string() } else { a.name.clone() };
+                                let sub = if a.artist.is_empty() { "未知艺术家".to_string() } else { a.artist.clone() };
+                                let href = format!("#/album/{}", a.id);
+                                view! {
+                                    <a class="wb-m-album" href=href>
+                                        <span class=format!("wb-m-album-art g{}", (i % 4) + 1)>
+                                            {(!cover.is_empty()).then(|| view! { <img src=cover alt="" loading="lazy" /> })}
+                                        </span>
+                                        <strong>{name}</strong>
+                                        <span>{sub}</span>
+                                    </a>
+                                }
+                            }).collect_view()}
+                        </div>
+                    </section>
+                </Show>
+
+                <Show when=move || !recents.get().is_empty()>
+                    <section class="wb-m-sec">
+                        <div class="wb-m-sec-head">
+                            <h2>"最近播放"</h2>
+                            <a href="#/history">"历史"</a>
+                        </div>
+                        <div class="wb-m-recent">
+                            {move || recents.get().into_iter().take(5).enumerate().map(|(i, it)| {
+                                let cover = if it.cover.is_empty() { String::new() } else { img_src(&it.cover) };
+                                let title = if it.title.is_empty() { "未知歌曲".to_string() } else { it.title.clone() };
+                                let artist = if it.artist.is_empty() { "未知歌手".to_string() } else { it.artist.clone() };
+                                let it_click = it.clone();
+                                view! {
+                                    <button class="wb-m-recent-row" type="button" on:click=move |_| crate::components::compact_table::play_stat(it_click.clone(), s)>
+                                        <span class=format!("wb-m-recent-art g{}", (i % 4) + 1)>
+                                            {(!cover.is_empty()).then(|| view! { <img src=cover alt="" loading="lazy" /> })}
+                                        </span>
+                                        <span class="wb-m-recent-txt">
+                                            <strong>{title}</strong>
+                                            <span>{artist}</span>
+                                        </span>
+                                    </button>
+                                }
+                            }).collect_view()}
+                        </div>
+                    </section>
+                </Show>
             </div>
 
             // 曲库规模：紧凑一行（继续听数量由下方「继续听」区块表达，不再重复）

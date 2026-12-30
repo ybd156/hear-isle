@@ -188,7 +188,7 @@ pub fn CompactTrackTable(
 }
 
 /// 点一行统计曲目：按 id 取完整曲目后开播（沿用原统计卡的点击逻辑）。
-fn play_stat(it: StatItem, s: Store) {
+pub(crate) fn play_stat(it: StatItem, s: Store) {
     let id = it.id.clone();
     leptos::task::spawn_local(async move {
         if let Ok(t) = crate::api::track(&id).await {
