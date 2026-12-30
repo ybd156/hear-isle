@@ -755,9 +755,16 @@ pub fn NowPage() -> impl IntoView {
 
     // 当前行滚到容器中部（抽屉那套 `el("ty-lyrics")` 在开关页里不存在，
     // 这里用自己的容器 NodeRef 做同样的几何计算）。
+    // 用户手动触摸/滚轮浏览歌词时暂停自动跟随；点某一句跳转或切歌后恢复。
     let lines_ref = NodeRef::<leptos::html::Div>::new();
+    let manual_hold = RwSignal::new(false);
     Effect::new(move |_| {
-        if s.lyric_idx.get() < 0 {
+        // 切歌后恢复自动跟随。
+        let _ = s.current().map(|t| t.id);
+        manual_hold.set(false);
+    });
+    Effect::new(move |_| {
+        if manual_hold.get() || s.lyric_idx.get() < 0 {
             return;
         }
         let Some(box_el) = lines_ref.get() else {
@@ -790,7 +797,10 @@ pub fn NowPage() -> impl IntoView {
                         class:on=move || s.lyric_idx.get() == idx
                         class:next=move || s.lyric_idx.get() + 1 == idx
                         title="点击跳到这一句"
-                        on:click=move |_| lyrics::seek_line(s, t)
+                        on:click=move |_| {
+                            manual_hold.set(false);
+                            lyrics::seek_line(s, t);
+                        }
                     >
                         <span class="wb-m-now-line-main">{text}</span>
                         {tr.map(|tr| view! { <span class="wb-m-now-line-trans">{tr}</span> })}
@@ -1157,6 +1167,9 @@ pub fn NowPage() -> impl IntoView {
                             class="wb-m-now-lines"
                             class:hidden=move || s.lyric_lines.get().is_empty()
                             node_ref=lines_ref
+                            on:touchstart=move |_| manual_hold.set(true)
+                            on:pointerdown=move |_| manual_hold.set(true)
+                            on:wheel=move |_| manual_hold.set(true)
                         >
                             {lines}
                         </div>

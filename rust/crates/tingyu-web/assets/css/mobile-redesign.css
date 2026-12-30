@@ -1,0 +1,2097 @@
+/* ==========================================================================
+   听屿手机端 2.0 · 按 design/mobile-app-redesign 落地
+   仅在 ≤760px 生效，桌面端保持原样。
+   ========================================================================== */
+@media (max-width: 760px) {
+    :root,
+    html[data-theme="light"],
+    html.dark,
+    html[data-theme="dark"] {
+        --mr-ink: #1c1848;
+        --mr-sub: #726e98;
+        --mr-accent: #5856f2;
+        --mr-accent-2: #7b6cff;
+        --mr-card: rgba(255, 255, 255, 0.62);
+        --mr-card-strong: rgba(255, 255, 255, 0.82);
+        --mr-border: rgba(255, 255, 255, 0.86);
+        --mr-line: rgba(86, 78, 160, 0.09);
+        --mr-shadow: 0 18px 44px -28px rgba(72, 58, 160, 0.45);
+        --mr-grad: linear-gradient(145deg, #6f6cff 0%, #5754f2 55%, #4a45e0 100%);
+        --mr-grad-soft: linear-gradient(135deg, rgba(111, 108, 255, 0.16), rgba(255, 158, 206, 0.16));
+    }
+
+    /* ---------- 全局背景与页面骨架 ---------- */
+    .ty-shell {
+        color: var(--mr-ink);
+        background:
+            radial-gradient(120% 60% at 8% 0%, rgba(122, 143, 255, 0.42) 0%, rgba(122, 143, 255, 0) 55%),
+            radial-gradient(100% 55% at 100% 16%, rgba(255, 163, 214, 0.38) 0%, rgba(255, 163, 214, 0) 58%),
+            radial-gradient(90% 50% at 50% 100%, rgba(255, 196, 150, 0.26) 0%, rgba(255, 196, 150, 0) 60%),
+            linear-gradient(180deg, #eef0ff 0%, #f6f1ff 48%, #fff5fb 100%);
+        background-attachment: fixed;
+    }
+
+    .ty-shell .ty-main {
+        background: transparent;
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-bottom: calc(var(--player-h) + var(--tabbar-h) + 42px + env(safe-area-inset-bottom));
+    }
+
+    .ty-shell .ty-page { padding-top: 6px; }
+
+    .ty-shell .ty-page > .ty-page-head {
+        margin: 2px 0 14px;
+        padding: 0;
+    }
+
+    .ty-shell .ty-page > .ty-page-head h1 {
+        margin: 0;
+        font-size: 30px;
+        line-height: 1.15;
+        font-weight: 800;
+        letter-spacing: -0.035em;
+        color: var(--mr-ink);
+    }
+
+    .ty-shell .ty-page > .ty-page-head .dim {
+        margin-top: 5px;
+        font-size: 12px;
+        color: var(--mr-sub);
+    }
+
+    /* ---------- 顶栏 ---------- */
+    .ty-shell .ty-topbar {
+        background: color-mix(in srgb, #f4f2ff 62%, transparent);
+        border-bottom: 1px solid rgba(255, 255, 255, 0.5);
+        -webkit-backdrop-filter: blur(24px) saturate(160%);
+        backdrop-filter: blur(24px) saturate(160%);
+        box-shadow: none;
+    }
+
+    .ty-shell .ty-topbar .ty-brand,
+    .ty-shell .ty-topbar .ty-title {
+        color: var(--mr-ink);
+        font-weight: 750;
+    }
+
+    .ty-shell .ty-topbar .icon-btn {
+        border-radius: 50%;
+        background: rgba(255, 255, 255, 0.55);
+        border: 1px solid rgba(255, 255, 255, 0.82);
+        color: var(--mr-ink);
+        box-shadow: 0 8px 18px -14px rgba(72, 58, 160, 0.5);
+    }
+
+    /* ---------- 底部导航 ---------- */
+    .ty-shell .ty-tabbar {
+        left: 8px;
+        right: 8px;
+        bottom: 0;
+        height: calc(var(--tabbar-h) + env(safe-area-inset-bottom) + 4px);
+        padding: 6px 8px calc(4px + env(safe-area-inset-bottom));
+        border: 1px solid rgba(255, 255, 255, 0.78);
+        border-bottom: 0;
+        border-radius: 26px 26px 0 0;
+        background: rgba(250, 248, 255, 0.8);
+        -webkit-backdrop-filter: blur(28px) saturate(180%);
+        backdrop-filter: blur(28px) saturate(180%);
+        box-shadow: 0 -16px 40px -26px rgba(64, 52, 150, 0.55);
+    }
+
+    .ty-shell .ty-tabbar .ty-tab {
+        gap: 2px;
+        color: var(--mr-sub);
+        font-size: 10.5px;
+        font-weight: 600;
+    }
+
+    .ty-shell .ty-tabbar .ty-tab .ico { width: 22px; height: 22px; }
+
+    .ty-shell .ty-tabbar .ty-tab.on {
+        color: var(--mr-accent);
+        font-weight: 750;
+    }
+
+    .ty-shell .ty-tabbar .ty-tab.on::before {
+        top: 1px;
+        width: 28px;
+        height: 30px;
+        margin-left: -14px;
+        border-radius: 12px;
+        background: linear-gradient(180deg, rgba(111, 108, 255, 0.18), rgba(111, 108, 255, 0.04));
+    }
+
+    .ty-shell .ty-tabbar .ty-tab.on .ico { transform: translateY(-1px); }
+
+    /* ---------- 迷你播放器 ---------- */
+    .ty-shell .player {
+        left: 14px;
+        right: 14px;
+        bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom) + 10px);
+        height: 66px;
+        padding: 0 12px 0 11px;
+        border-radius: 22px;
+        border: 1px solid rgba(255, 255, 255, 0.9);
+        background: rgba(255, 255, 255, 0.74);
+        -webkit-backdrop-filter: blur(26px) saturate(180%);
+        backdrop-filter: blur(26px) saturate(180%);
+        box-shadow: 0 20px 44px -22px rgba(64, 52, 150, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.8);
+    }
+
+    .ty-shell .player .pl-cover {
+        width: 46px;
+        height: 46px;
+        flex: 0 0 46px;
+        border-radius: 15px;
+        overflow: hidden;
+        background: linear-gradient(145deg, #8a7cff, #ff92c8);
+        box-shadow: 0 8px 18px -10px rgba(78, 62, 180, 0.6);
+    }
+
+    .ty-shell .player .pl-cover-ph { display: none; }
+    .ty-shell .player .pl-cover img[src^="data:image/svg"],
+    .ty-shell .player .pl-cover img[src=""] { display: none; }
+    .ty-shell .player .pl-cover img:not(.hidden) {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        border-radius: inherit;
+    }
+
+    .ty-shell .player .pl-title {
+        font-size: 14px;
+        font-weight: 750;
+        color: var(--mr-ink);
+    }
+
+    .ty-shell .player .pl-sub { font-size: 11px; color: var(--mr-sub); }
+    .ty-shell .player .pl-left { min-width: 0; gap: 10px; }
+    .ty-shell .player .pl-left .fav {
+        display: inline-flex;
+        width: 34px;
+        height: 34px;
+        min-width: 34px;
+        min-height: 34px;
+        color: var(--mr-ink);
+    }
+
+    .ty-shell .player .pl-btns {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 4px;
+        height: auto;
+        min-height: 0;
+        padding: 0;
+        align-self: center;
+    }
+
+    .ty-shell .player .pl-btns .icon-btn {
+        display: none;
+        align-items: center;
+        justify-content: center;
+        width: 38px;
+        height: 38px;
+        min-width: 38px;
+        min-height: 38px;
+        padding: 0;
+        color: var(--mr-ink);
+    }
+
+    .ty-shell .player .pl-btns .icon-btn.play,
+    .ty-shell .player .pl-btns .icon-btn:nth-child(4) { display: inline-flex; }
+
+    .ty-shell .player .pl-btns .icon-btn.play {
+        width: 46px;
+        height: 46px;
+        min-width: 46px;
+        min-height: 46px;
+        border-radius: 50%;
+        background: var(--mr-grad);
+        color: #fff;
+        box-shadow: 0 12px 22px -10px rgba(79, 70, 229, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+    }
+
+    .ty-shell .player .pl-btns .icon-btn.play > .ico {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 20px;
+        height: 20px;
+        margin: 0;
+        line-height: 0;
+    }
+
+    .ty-shell .player .pl-btns .icon-btn.play svg.ico {
+        width: 19px;
+        height: 19px;
+        transform: translateX(1px);
+    }
+
+    .ty-shell .player .pl-seek { left: 14px; right: 14px; bottom: 0; }
+
+    /* ---------- 通用玻璃卡、工具条 ---------- */
+    .ty-shell .ty-toolbar.wb-l-toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 12px;
+        padding: 0;
+        background: transparent;
+        border: 0;
+        box-shadow: none;
+    }
+
+    .ty-shell .ty-search.inline.wb-l-search {
+        flex: 1 1 100%;
+        height: 48px;
+        padding: 0 14px;
+        gap: 10px;
+        border-radius: 18px;
+        border: 1px solid var(--mr-border);
+        background: var(--mr-card-strong);
+        box-shadow: var(--mr-shadow);
+    }
+
+    .ty-shell .ty-search.inline.wb-l-search .ico { color: var(--mr-accent); width: 18px; height: 18px; }
+    .ty-shell .ty-search.inline.wb-l-search input { font-size: 15px; color: var(--mr-ink); }
+
+    .ty-shell .ty-toolbar.wb-l-toolbar > .ty-btn,
+    .ty-shell .ty-toolbar.wb-l-toolbar > .wb-l-count {
+        height: 34px;
+        min-height: 34px;
+        padding: 0 13px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.5);
+        border: 1px solid rgba(255, 255, 255, 0.8);
+        color: var(--mr-sub);
+        font-size: 12px;
+        display: inline-flex;
+        align-items: center;
+    }
+
+    .ty-shell .ty-select {
+        height: 38px;
+        min-height: 38px;
+        padding: 0 32px 0 14px;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.85);
+        background-color: rgba(255, 255, 255, 0.58);
+        color: var(--mr-ink);
+        font-size: 12.5px;
+        font-weight: 600;
+    }
+
+    .ty-shell .ty-sec { margin-top: 18px; }
+    .ty-shell .ty-sec-head { margin-bottom: 10px; }
+    .ty-shell .ty-sec-head h2 { font-size: 16px; font-weight: 750; color: var(--mr-ink); }
+
+    .ty-shell .empty {
+        padding: 24px 16px;
+        border-radius: 22px;
+        border: 1px solid var(--mr-border);
+        background: var(--mr-card);
+        color: var(--mr-sub);
+        box-shadow: var(--mr-shadow);
+    }
+
+    /* ---------- 曲目表（歌曲 / 歌单详情 / 搜索 / 首页嵌入） ---------- */
+    .ty-shell .tracks-wrap,
+    .ty-shell .tracks-wrap.wb-l-tracks {
+        margin: 0 -4px;
+        padding: 4px;
+        border-radius: 24px;
+        background: var(--mr-card);
+        border: 1px solid var(--mr-border);
+        box-shadow: var(--mr-shadow);
+        -webkit-backdrop-filter: blur(18px) saturate(160%);
+        backdrop-filter: blur(18px) saturate(160%);
+    }
+
+    .ty-shell .tracks { display: block; width: 100%; border-collapse: collapse; background: transparent; }
+    .ty-shell .tracks thead { display: none; }
+    .ty-shell .tracks tbody { display: flex; flex-direction: column; }
+
+    .ty-shell .tracks tr.track-row {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        grid-template-areas:
+            "title title"
+            "artist dur"
+            "act act";
+        align-items: center;
+        gap: 2px 8px;
+        min-height: 0;
+        margin: 0;
+        padding: 10px 10px 9px;
+        border: 0;
+        border-bottom: 1px solid var(--mr-line);
+        border-radius: 0;
+        background: transparent;
+        box-shadow: none;
+        cursor: pointer;
+    }
+
+    .ty-shell .tracks tr.track-row:last-child { border-bottom: 0; }
+    .ty-shell .tracks tr.track-row:hover,
+    .ty-shell .tracks tr.track-row.playing { background: rgba(111, 108, 255, 0.06); }
+
+    .ty-shell .tracks tr.track-row td {
+        display: none;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        text-align: left;
+        min-width: 0;
+    }
+
+    .ty-shell .tracks tr.track-row td.col-title,
+    .ty-shell .tracks tr.track-row td.col-artist,
+    .ty-shell .tracks tr.track-row td.col-dur { display: block; }
+
+    .ty-shell .tracks tr.track-row td.col-title {
+        grid-area: title;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+    }
+
+    .ty-shell .tracks tr.track-row td.col-title .tt {
+        flex: 1 1 auto;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+        padding: 0;
+        border: 0;
+        background: transparent;
+    }
+
+    .ty-shell .tracks tr.track-row .row-cover {
+        flex: 0 0 46px;
+        width: 46px;
+        height: 46px;
+        border-radius: 14px;
+        overflow: hidden;
+        background: linear-gradient(145deg, #8d86ff, #ff9bcf);
+        box-shadow: 0 8px 16px -10px rgba(74, 60, 170, 0.55);
+    }
+
+    .ty-shell .tracks tr.track-row .row-cover img[src^="data:image/svg"] { display: none; }
+    .ty-shell .tracks tr.track-row .row-cover img:not(.hidden) {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        border-radius: inherit;
+    }
+
+    .ty-shell .tracks tr.track-row .tt-txt {
+        flex: 1 1 auto;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 2px;
+    }
+
+    .ty-shell .tracks tr.track-row .tt-name,
+    .ty-shell .tracks tr.track-row .tt-play {
+        display: block;
+        max-width: 100%;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        color: var(--mr-ink);
+        font-size: 15px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: -0.01em;
+        text-align: left;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    .ty-shell .tracks tr.track-row .tt-sub,
+    .ty-shell .tracks tr.track-row .tt-artist {
+        display: block;
+        max-width: 100%;
+        color: var(--mr-sub);
+        font-size: 11.5px;
+        line-height: 1.35;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    .ty-shell .tracks tr.track-row td.col-artist {
+        grid-area: artist;
+        padding-left: 56px;
+        color: var(--mr-sub);
+        font-size: 11.5px;
+        line-height: 1.4;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    .ty-shell .tracks tr.track-row td.col-artist .dim-2,
+    .ty-shell .tracks tr.track-row td.col-artist .dim { color: var(--mr-sub); font-size: 11.5px; }
+
+    .ty-shell .tracks tr.track-row td.col-dur {
+        grid-area: dur;
+        justify-self: end;
+        padding-right: 6px;
+        color: var(--mr-sub);
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+    }
+
+    .ty-shell .tracks tr.track-row .row-more {
+        flex: 0 0 34px;
+        width: 34px;
+        height: 34px;
+        min-width: 34px;
+        min-height: 34px;
+        padding: 0;
+        border-radius: 50%;
+        color: var(--mr-sub);
+        background: transparent;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+    }
+
+    .ty-shell .tracks tr.track-row .row-more .ico { display: none; }
+    .ty-shell .tracks tr.track-row .row-more::before {
+        content: "⋯";
+        font-size: 22px;
+        line-height: 1;
+        letter-spacing: 1px;
+        transform: translateY(-2px);
+    }
+
+    .ty-shell .tracks tr.track-row.more-open .row-more {
+        background: rgba(111, 108, 255, 0.12);
+        color: var(--mr-accent);
+    }
+
+    .ty-shell .tracks tr.track-row td.act {
+        grid-area: act;
+        display: none;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        margin-top: 8px;
+        padding: 8px 6px 2px 56px;
+        border-top: 1px dashed var(--mr-line);
+    }
+
+    .ty-shell .tracks tr.track-row.more-open td.act { display: flex; }
+    .ty-shell .tracks tr.track-row td.act .icon-btn {
+        width: 34px;
+        height: 34px;
+        min-width: 34px;
+        min-height: 34px;
+        border-radius: 50%;
+        background: rgba(255, 255, 255, 0.62);
+        border: 1px solid rgba(255, 255, 255, 0.9);
+        color: var(--mr-ink);
+    }
+
+    .ty-shell .tracks tr.track-row:nth-child(4n + 1) .row-cover { background: linear-gradient(145deg, #7d8cff, #ff9dcb); }
+    .ty-shell .tracks tr.track-row:nth-child(4n + 2) .row-cover { background: linear-gradient(145deg, #5ed7c6, #7e8cff); }
+    .ty-shell .tracks tr.track-row:nth-child(4n + 3) .row-cover { background: linear-gradient(145deg, #ffb36b, #ff7e9f); }
+    .ty-shell .tracks tr.track-row:nth-child(4n + 4) .row-cover { background: linear-gradient(145deg, #b18cff, #ffb0e0); }
+
+    /* ---------- 歌单 / 专辑网格卡片 ---------- */
+    .ty-shell .grid-cards {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 18px 14px;
+    }
+
+    .ty-shell .wb-l-card,
+    .ty-shell .wb-l-plcard {
+        padding: 0;
+        border: 0;
+        border-radius: 22px;
+        background: transparent;
+        box-shadow: none;
+        text-decoration: none;
+    }
+
+    .ty-shell .wb-l-card .wb-l-card-cover,
+    .ty-shell .wb-l-plcard .wb-l-card-cover {
+        display: block;
+        width: 100%;
+        aspect-ratio: 1 / 1;
+        height: auto;
+        border-radius: 22px;
+        overflow: hidden;
+        border: 1px solid rgba(255, 255, 255, 0.75);
+        box-shadow: 0 20px 34px -22px rgba(68, 54, 160, 0.55);
+        background:
+            linear-gradient(90deg, transparent 48.5%, rgba(255, 255, 255, 0.72) 48.5% 51.5%, transparent 51.5%),
+            linear-gradient(0deg, transparent 48.5%, rgba(255, 255, 255, 0.72) 48.5% 51.5%, transparent 51.5%),
+            conic-gradient(from 0deg at 50% 50%, #8b8cff, #7d6cff 25%, #ff9dcb 25% 50%, #ffb56b 50% 75%, #64d9c4 75%);
+    }
+
+    .ty-shell .grid-cards > .wb-l-card:nth-child(4n + 2) .wb-l-card-cover {
+        background:
+            linear-gradient(90deg, transparent 48.5%, rgba(255, 255, 255, 0.72) 48.5% 51.5%, transparent 51.5%),
+            linear-gradient(0deg, transparent 48.5%, rgba(255, 255, 255, 0.72) 48.5% 51.5%, transparent 51.5%),
+            conic-gradient(from 0deg at 50% 50%, #ffb56b, #ff8c7a 25%, #9b8cff 25% 50%, #6c8cff 50% 75%, #64d9c4 75%);
+    }
+
+    .ty-shell .grid-cards > .wb-l-card:nth-child(4n + 3) .wb-l-card-cover {
+        background:
+            linear-gradient(90deg, transparent 48.5%, rgba(255, 255, 255, 0.72) 48.5% 51.5%, transparent 51.5%),
+            linear-gradient(0deg, transparent 48.5%, rgba(255, 255, 255, 0.72) 48.5% 51.5%, transparent 51.5%),
+            conic-gradient(from 0deg at 50% 50%, #ff7e9f, #ff9dcb 25%, #ffb56b 25% 50%, #9b8cff 50% 75%, #6c8cff 75%);
+    }
+
+    .ty-shell .grid-cards > .wb-l-card:nth-child(4n + 4) .wb-l-card-cover {
+        background:
+            linear-gradient(90deg, transparent 48.5%, rgba(255, 255, 255, 0.72) 48.5% 51.5%, transparent 51.5%),
+            linear-gradient(0deg, transparent 48.5%, rgba(255, 255, 255, 0.72) 48.5% 51.5%, transparent 51.5%),
+            conic-gradient(from 0deg at 50% 50%, #64d9c4, #6c8cff 25%, #8b8cff 25% 50%, #ff9dcb 50% 75%, #ffb56b 75%);
+    }
+
+    .ty-shell .wb-l-card .wb-l-card-cover img { display: none; }
+    .ty-shell .wb-l-card .wb-l-card-cover img:not([src^="data:image/svg"]) {
+        display: block;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        border-radius: inherit;
+    }
+
+    .ty-shell .wb-l-card .wb-l-card-name {
+        margin-top: 9px;
+        padding: 0 2px;
+        color: var(--mr-ink);
+        font-size: 15px;
+        font-weight: 750;
+        line-height: 1.3;
+    }
+
+    .ty-shell .wb-l-card .wb-l-card-sub {
+        margin-top: 2px;
+        padding: 0 2px;
+        color: var(--mr-sub);
+        font-size: 11.5px;
+    }
+
+    /* ---------- 首页 ---------- */
+    .ty-shell .wb-home .wb-m-greet {
+        margin-top: 0;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--mr-accent);
+    }
+
+    .ty-shell .wb-home .ty-page-head h1 {
+        font-size: 30px;
+        font-weight: 800;
+        letter-spacing: -0.035em;
+    }
+
+    .ty-shell .wb-home .wb-h-stats { gap: 8px; margin: 10px 0 14px; }
+    .ty-shell .wb-home .wb-h-stats > * {
+        padding: 10px 6px;
+        border-radius: 16px;
+        background: rgba(255, 255, 255, 0.46);
+        border: 1px solid rgba(255, 255, 255, 0.8);
+        text-align: center;
+    }
+
+    .ty-shell .wb-home .wb-h-card {
+        border-radius: 24px;
+        border: 1px solid var(--mr-border);
+        background: var(--mr-card);
+        box-shadow: var(--mr-shadow);
+        -webkit-backdrop-filter: blur(18px) saturate(160%);
+        backdrop-filter: blur(18px) saturate(160%);
+        overflow: hidden;
+    }
+
+    .ty-shell .wb-home .wb-h-card > .ty-sec-head { padding: 14px 16px 0; }
+    .ty-shell .wb-home .wb-h-card .tracks-wrap {
+        margin: 0;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        box-shadow: none;
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+    }
+
+    .ty-shell .wb-home .wb-h-grid { gap: 14px 12px; }
+    .ty-shell .wb-home .wb-h-grid .album-card {
+        padding: 0;
+        border-radius: 18px;
+        background: transparent;
+        border: 0;
+        box-shadow: none;
+    }
+
+    .ty-shell .wb-home .wb-h-grid .rail-cover {
+        border-radius: 18px;
+        overflow: hidden;
+        aspect-ratio: 1 / 1;
+        box-shadow: 0 16px 28px -20px rgba(68, 54, 160, 0.55);
+    }
+
+    /* ---------- 在线页 ---------- */
+    .ty-shell .oas .ty-page-head h1::after {
+        content: "全网搜索 · 多源聚合";
+        display: block;
+        margin-top: 4px;
+        color: var(--mr-sub);
+        font-size: 12px;
+        font-weight: 500;
+        letter-spacing: 0;
+    }
+
+    .ty-shell .oas .ty-page-head .dim { display: none; }
+
+    .ty-shell .oas .oas-health {
+        margin: 0 0 10px;
+        border: 0;
+        border-radius: 999px;
+        background: transparent;
+        box-shadow: none;
+        overflow: hidden;
+    }
+
+    .ty-shell .oas .oas-health > summary {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-height: 32px;
+        padding: 4px 12px;
+        border: 1px solid rgba(255, 255, 255, 0.78);
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.48);
+        color: var(--mr-sub);
+        font-size: 10.5px;
+        line-height: 1.3;
+        list-style: none;
+    }
+
+    .ty-shell .oas .oas-health > summary::-webkit-details-marker { display: none; }
+    .ty-shell .oas .oas-health-title { display: none; }
+    .ty-shell .oas .oas-health-warm {
+        flex: 1 1 auto;
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        font-size: 10.5px;
+    }
+
+    .ty-shell .oas .oas-health-body {
+        margin-top: 8px;
+        border-radius: 18px;
+        background: var(--mr-card-strong);
+        border: 1px solid var(--mr-border);
+        box-shadow: var(--mr-shadow);
+    }
+
+    .ty-shell .oas .oas-search {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        align-items: center;
+        gap: 8px;
+        margin: 0 0 10px;
+        padding: 0;
+        border: 0;
+        border-radius: 0;
+        background: transparent;
+        box-shadow: none;
+    }
+
+    .ty-shell .oas .oas-inputwrap {
+        grid-column: 1;
+        height: 48px;
+        min-height: 48px;
+        padding: 0 14px;
+        gap: 9px;
+        border-radius: 18px;
+        border: 1px solid var(--mr-border);
+        background: var(--mr-card-strong);
+        box-shadow: var(--mr-shadow);
+    }
+
+    .ty-shell .oas .oas-inputwrap input { font-size: 15px; color: var(--mr-ink); }
+
+    .ty-shell .oas .oas-go {
+        grid-column: 2;
+        width: auto;
+        min-width: 70px;
+        height: 48px;
+        min-height: 48px;
+        padding: 0 15px;
+        border: 0;
+        border-radius: 18px;
+        background: var(--mr-grad);
+        color: #fff;
+        font-size: 13px;
+        font-weight: 750;
+        box-shadow: 0 12px 22px -12px rgba(79, 70, 229, 0.7);
+    }
+
+    .ty-shell .oas .oas-go .ico { display: none; }
+    .ty-shell .oas .oas-live { display: none; }
+
+    .ty-shell .oas .oas-tabbar {
+        display: flex;
+        flex-wrap: nowrap;
+        align-items: center;
+        gap: 8px;
+        margin: 0 0 10px;
+        padding: 0;
+        background: transparent;
+        border: 0;
+    }
+
+    .ty-shell .oas .oas-tabs {
+        flex: 1 1 auto;
+        display: flex;
+        gap: 8px;
+        min-width: 0;
+        overflow-x: auto;
+        scrollbar-width: none;
+        background: transparent;
+        border: 0;
+        padding: 0;
+    }
+
+    .ty-shell .oas .oas-tabs::-webkit-scrollbar { display: none; }
+    .ty-shell .oas .oas-tabs .ty-tab {
+        flex: 0 0 auto;
+        height: 34px;
+        min-height: 34px;
+        padding: 0 15px;
+        border: 1px solid rgba(255, 255, 255, 0.78);
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.46);
+        color: var(--mr-sub);
+        font-size: 12.5px;
+        font-weight: 650;
+        box-shadow: none;
+    }
+
+    .ty-shell .oas .oas-tabs .ty-tab.on,
+    .ty-shell .oas .oas-tabs .ty-tab.active {
+        background: var(--mr-grad);
+        color: #fff;
+        border-color: transparent;
+        box-shadow: 0 10px 18px -12px rgba(79, 70, 229, 0.75);
+    }
+
+    .ty-shell .oas .oas-pref {
+        flex: 0 0 auto;
+        margin: 0;
+        height: 34px;
+        padding: 0 11px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.46);
+        border: 1px solid rgba(255, 255, 255, 0.78);
+        color: var(--mr-sub);
+        font-size: 11.5px;
+        display: inline-flex;
+        align-items: center;
+    }
+
+    .ty-shell .oas .oas-strip {
+        display: block;
+        margin: 0 0 12px;
+        padding: 0;
+        background: transparent;
+        border: 0;
+    }
+
+    .ty-shell .oas .oas-strip-label,
+    .ty-shell .oas .oas-strip-hint { display: none; }
+
+    .ty-shell .oas .oas-srcs {
+        display: flex;
+        flex-wrap: nowrap;
+        gap: 8px;
+        overflow-x: auto;
+        scrollbar-width: none;
+        padding: 1px 0;
+    }
+
+    .ty-shell .oas .oas-srcs::-webkit-scrollbar { display: none; }
+    .ty-shell .oas .oas-src {
+        flex: 0 0 auto;
+        height: 34px;
+        min-height: 34px;
+        padding: 0 14px;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.78);
+        background: rgba(255, 255, 255, 0.46);
+        color: var(--mr-sub);
+        font-size: 12px;
+        font-weight: 650;
+    }
+
+    .ty-shell .oas .oas-src.on {
+        background: rgba(111, 108, 255, 0.16);
+        color: var(--mr-accent);
+        border-color: rgba(111, 108, 255, 0.28);
+    }
+
+    .ty-shell .oas .oas-stage { margin-top: 0; }
+    .ty-shell .oas .oas-idle {
+        padding: 20px 18px;
+        border-radius: 24px;
+        border: 1px solid var(--mr-border);
+        background:
+            radial-gradient(120% 120% at 100% 0%, rgba(255, 157, 203, 0.28), transparent 55%),
+            linear-gradient(145deg, rgba(255, 255, 255, 0.76), rgba(244, 241, 255, 0.62));
+        box-shadow: var(--mr-shadow);
+    }
+
+    .ty-shell .oas .oas-idle-tt { font-size: 15px; font-weight: 750; color: var(--mr-ink); }
+    .ty-shell .oas .oas-hot-chips { gap: 8px; margin-top: 12px; }
+    .ty-shell .oas .oas-hot {
+        height: 34px;
+        padding: 0 14px;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.85);
+        background: rgba(255, 255, 255, 0.6);
+        color: var(--mr-ink);
+        font-size: 12px;
+        font-weight: 600;
+    }
+
+    .ty-shell .oas .oas-rhead { margin: 2px 0 10px; gap: 8px; min-height: 34px; }
+    .ty-shell .oas .oas-rhead-title,
+    .ty-shell .oas .oas-rhead strong {
+        font-size: 22px;
+        font-weight: 800;
+        letter-spacing: -0.025em;
+        color: var(--mr-ink);
+    }
+
+    .ty-shell .oas .oas-rhead-r { gap: 6px; }
+    .ty-shell .oas .oas-rhead .ty-btn,
+    .ty-shell .oas .oas-rhead .ty-select {
+        height: 32px;
+        min-height: 32px;
+        padding: 0 11px;
+        border-radius: 999px;
+        font-size: 11.5px;
+    }
+
+    .ty-shell .oas .oas-src-tabs {
+        gap: 8px;
+        margin: 0 0 12px;
+        padding: 0 0 2px;
+        background: transparent;
+        border: 0;
+    }
+
+    .ty-shell .oas .oas-src-tabs .oas-src-tab,
+    .ty-shell .oas .oas-src-tabs button {
+        flex: 0 0 auto;
+        height: 32px;
+        min-height: 32px;
+        padding: 0 13px;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.8);
+        background: rgba(255, 255, 255, 0.5);
+        color: var(--mr-sub);
+        font-size: 11.5px;
+        font-weight: 650;
+    }
+
+    .ty-shell .oas .oas-src-tabs .oas-src-tab.on,
+    .ty-shell .oas .oas-src-tabs .oas-src-tab.active,
+    .ty-shell .oas .oas-src-tabs button.on,
+    .ty-shell .oas .oas-src-tabs button.active {
+        background: var(--mr-grad);
+        color: #fff;
+        border-color: transparent;
+        box-shadow: 0 8px 16px -12px rgba(79, 70, 229, 0.75);
+    }
+
+    .ty-shell .oas .oas-groups { display: flex; flex-direction: column; gap: 12px; }
+    .ty-shell .oas .oas-block {
+        border-radius: 24px;
+        border: 1px solid var(--mr-border);
+        background: var(--mr-card);
+        box-shadow: var(--mr-shadow);
+        overflow: hidden;
+        -webkit-backdrop-filter: blur(18px) saturate(160%);
+        backdrop-filter: blur(18px) saturate(160%);
+    }
+
+    .ty-shell .oas .oas-block-head {
+        padding: 12px 14px 8px;
+        border-bottom: 1px dashed var(--mr-line);
+        background: transparent;
+    }
+
+    .ty-shell .oas .oas-block .oas-thead { display: none; }
+    .ty-shell .oas .oas-block .oas-list { padding: 2px 2px 4px; }
+
+    .ty-shell .oas .oas-row {
+        grid-template-columns: 46px minmax(0, 1fr) auto auto;
+        column-gap: 10px;
+        min-height: 64px;
+        padding: 9px 10px;
+        border-bottom: 1px solid var(--mr-line);
+        border-radius: 0;
+        background: transparent;
+    }
+
+    .ty-shell .oas .oas-row:last-child { border-bottom: 0; }
+    .ty-shell .oas .oas-row:hover { background: rgba(111, 108, 255, 0.06); }
+    .ty-shell .oas .oas-row-no,
+    .ty-shell .oas .oas-row-album,
+    .ty-shell .oas .oas-row-src { display: none; }
+
+    .ty-shell .oas .oas-row-play,
+    .ty-shell .oas .oas-row-cover {
+        width: 46px;
+        height: 46px;
+        border-radius: 14px;
+        border: 1px solid rgba(255, 255, 255, 0.8);
+        background: linear-gradient(145deg, #8d86ff, #ff9bcf);
+        box-shadow: 0 8px 16px -10px rgba(74, 60, 170, 0.55);
+        overflow: hidden;
+    }
+
+    .ty-shell .oas .oas-row-cover img[src^="data:image/svg"] { display: none; }
+    .ty-shell .oas .oas-row-play img { width: 100%; height: 100%; object-fit: cover; }
+    .ty-shell .oas .oas-row-play-ico { background: rgba(38, 32, 92, 0.35); }
+
+    .ty-shell .oas .oas-row:nth-child(4n + 2) .oas-row-play,
+    .ty-shell .oas .oas-row:nth-child(4n + 2) .oas-row-cover { background: linear-gradient(145deg, #5ed7c6, #7e8cff); }
+    .ty-shell .oas .oas-row:nth-child(4n + 3) .oas-row-play,
+    .ty-shell .oas .oas-row:nth-child(4n + 3) .oas-row-cover { background: linear-gradient(145deg, #ffb36b, #ff7e9f); }
+    .ty-shell .oas .oas-row:nth-child(4n + 4) .oas-row-play,
+    .ty-shell .oas .oas-row:nth-child(4n + 4) .oas-row-cover { background: linear-gradient(145deg, #b18cff, #ffb0e0); }
+
+    .ty-shell .oas .oas-row-main { min-width: 0; gap: 2px; }
+    .ty-shell .oas .oas-row-title {
+        color: var(--mr-ink);
+        font-size: 15px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: -0.01em;
+    }
+
+    .ty-shell .oas .oas-row-sub { color: var(--mr-sub); font-size: 11.5px; line-height: 1.35; }
+
+    .ty-shell .oas .oas-row-dur {
+        display: flex;
+        flex-direction: column-reverse;
+        align-items: flex-end;
+        gap: 3px;
+        min-width: 0;
+        color: var(--mr-sub);
+        font-size: 11px;
+        white-space: nowrap;
+    }
+
+    .ty-shell .oas .oas-q {
+        height: 18px;
+        padding: 0 7px;
+        border-radius: 999px;
+        background: rgba(111, 108, 255, 0.14);
+        color: var(--mr-accent);
+        font-size: 9.5px;
+        font-weight: 700;
+        line-height: 18px;
+    }
+
+    .ty-shell .oas .oas-row-acts { display: flex; align-items: center; gap: 0; }
+    .ty-shell .oas .oas-row-acts .oas-act {
+        display: none;
+        width: 30px;
+        height: 30px;
+        min-width: 30px;
+        min-height: 30px;
+        border-radius: 50%;
+        color: var(--mr-sub);
+    }
+
+    .ty-shell .oas .oas-row-acts .oas-act--fav,
+    .ty-shell .oas .oas-row-acts .oas-act--dl,
+    .ty-shell .oas .oas-row-acts .oas-act--add { display: inline-flex; }
+
+    /* ---------- 歌单页 ---------- */
+    .ty-shell .wb-l-toolbar .wb-l-count { margin-left: auto; }
+
+    /* ---------- 下载页 ---------- */
+    .ty-shell .wb-m-dl-bar {
+        padding: 14px;
+        border-radius: 24px;
+        border: 1px solid var(--mr-border);
+        background: var(--mr-card);
+        box-shadow: var(--mr-shadow);
+        -webkit-backdrop-filter: blur(18px) saturate(160%);
+        backdrop-filter: blur(18px) saturate(160%);
+    }
+
+    .ty-shell .wb-m-dl-stats {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 8px;
+    }
+
+    .ty-shell .wb-m-dl-stat {
+        padding: 10px 8px;
+        border-radius: 16px;
+        background: rgba(255, 255, 255, 0.5);
+        border: 1px solid rgba(255, 255, 255, 0.82);
+        text-align: center;
+    }
+
+    .ty-shell .wb-m-dl-stat .num {
+        display: block;
+        color: var(--mr-ink);
+        font-size: 22px;
+        font-weight: 800;
+        line-height: 1.1;
+    }
+
+    .ty-shell .wb-m-dl-stat .lbl { margin-top: 3px; color: var(--mr-sub); font-size: 10.5px; }
+
+    .ty-shell .wb-m-dl-ctl {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-top: 12px;
+        padding-top: 12px;
+        border-top: 1px dashed var(--mr-line);
+    }
+
+    .ty-shell .wb-m-dl-ctl .ty-btn,
+    .ty-shell .wb-m-dl-ctl .dl-opt {
+        height: 36px;
+        min-height: 36px;
+        padding: 0 12px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.55);
+        border: 1px solid rgba(255, 255, 255, 0.82);
+        color: var(--mr-sub);
+        font-size: 11.5px;
+    }
+
+    .ty-shell .wb-m-dl-ctl .ty-select,
+    .ty-shell .wb-m-dl-ctl .ty-input {
+        height: 28px;
+        min-height: 28px;
+        padding: 0 8px;
+        border-radius: 10px;
+        font-size: 12px;
+    }
+
+    .ty-shell .wb-m-dl .ty-sec {
+        padding: 14px;
+        border-radius: 22px;
+        border: 1px solid var(--mr-border);
+        background: var(--mr-card);
+        box-shadow: var(--mr-shadow);
+    }
+
+    .ty-shell .wb-m-dl .ty-sec .empty {
+        padding: 8px 0 2px;
+        border: 0;
+        background: transparent;
+        box-shadow: none;
+    }
+
+    /* ---------- 设置页 ---------- */
+    .ty-shell .wb-m-set .ty-page-head { margin-bottom: 12px; }
+    .ty-shell .wb-m-set .wb-m-set-shell {
+        display: block;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        box-shadow: none;
+    }
+
+    .ty-shell .wb-m-set .wb-m-set-nav {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 7px;
+        width: 100%;
+        margin: 0 0 14px;
+        padding: 7px;
+        border-radius: 24px;
+        border: 1px solid var(--mr-border);
+        background: var(--mr-card);
+        box-shadow: var(--mr-shadow);
+        overflow: visible;
+        -webkit-backdrop-filter: blur(18px) saturate(160%);
+        backdrop-filter: blur(18px) saturate(160%);
+    }
+
+    .ty-shell .wb-m-set .wb-m-set-group { display: contents; }
+    .ty-shell .wb-m-set .wb-m-set-group-t { display: none; }
+
+    .ty-shell .wb-m-set .wb-m-set-item {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+        min-height: 56px;
+        padding: 6px 2px;
+        border: 0;
+        border-radius: 16px;
+        background: rgba(255, 255, 255, 0.46);
+        color: var(--mr-sub);
+        font-size: 10.5px;
+        font-weight: 650;
+        line-height: 1.15;
+        white-space: nowrap;
+        text-align: center;
+    }
+
+    .ty-shell .wb-m-set .wb-m-set-item .ico,
+    .ty-shell .wb-m-set .wb-m-set-item svg {
+        width: 20px;
+        height: 20px;
+        margin: 0;
+    }
+
+    .ty-shell .wb-m-set .wb-m-set-item.on,
+    .ty-shell .wb-m-set .wb-m-set-item.active {
+        background: var(--mr-grad);
+        color: #fff;
+        box-shadow: 0 10px 18px -12px rgba(79, 70, 229, 0.75);
+    }
+
+    .ty-shell .wb-m-set .wb-m-set-main {
+        margin: 0;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        box-shadow: none;
+    }
+
+    .ty-shell .wb-m-set .wb-m-set-note { margin: 0 0 10px; font-size: 11px; color: var(--mr-sub); }
+
+    .ty-shell .wb-m-set .ty-settings .ty-card {
+        margin: 0 0 12px;
+        padding: 16px 14px;
+        border-radius: 22px;
+        border: 1px solid var(--mr-border);
+        background: var(--mr-card);
+        box-shadow: var(--mr-shadow);
+        -webkit-backdrop-filter: blur(18px) saturate(160%);
+        backdrop-filter: blur(18px) saturate(160%);
+    }
+
+    .ty-shell .wb-m-set .ty-settings .ty-card h2,
+    .ty-shell .wb-m-set .ty-settings .ty-card h3 {
+        margin: 0 0 10px;
+        color: var(--mr-ink);
+        font-size: 15px;
+        font-weight: 750;
+    }
+
+    .ty-shell .wb-m-set .ty-settings .ty-field {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        margin: 0 0 12px;
+        padding: 0;
+        border: 0;
+        background: transparent;
+    }
+
+    .ty-shell .wb-m-set .ty-settings .ty-field:last-child { margin-bottom: 0; }
+
+    .ty-shell .wb-m-set .ty-settings .ty-field > label,
+    .ty-shell .wb-m-set .ty-settings .ty-field > .lbl {
+        color: var(--mr-sub);
+        font-size: 12px;
+        font-weight: 600;
+        line-height: 1.35;
+    }
+
+    .ty-shell .wb-m-set .ty-settings .ty-field > select,
+    .ty-shell .wb-m-set .ty-settings .ty-field > input[type="text"],
+    .ty-shell .wb-m-set .ty-settings .ty-field > input[type="number"],
+    .ty-shell .wb-m-set .ty-settings .ty-field > input[type="password"] {
+        width: 100%;
+        height: 44px;
+        min-height: 44px;
+        padding: 0 13px;
+        border-radius: 14px;
+        border: 1px solid rgba(255, 255, 255, 0.9);
+        background: rgba(255, 255, 255, 0.62);
+        color: var(--mr-ink);
+        font-size: 13px;
+        box-shadow: none;
+    }
+
+    .ty-shell .wb-m-set .ty-settings .ty-field:has(> input[type="checkbox"]) {
+        flex-direction: row;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 4px 0;
+    }
+
+    .ty-shell .wb-m-set .ty-settings .ty-field:has(> input[type="checkbox"]) > label {
+        flex: 1 1 auto;
+        color: var(--mr-ink);
+        font-size: 13px;
+        font-weight: 600;
+    }
+
+    .ty-shell .wb-m-set .ty-settings input[type="checkbox"] {
+        -webkit-appearance: none;
+        appearance: none;
+        flex: 0 0 46px;
+        width: 46px;
+        height: 28px;
+        min-width: 46px;
+        min-height: 28px;
+        margin: 0;
+        padding: 0;
+        border: 0;
+        border-radius: 999px;
+        background: #d8d5ea;
+        position: relative;
+        cursor: pointer;
+        transition: background 0.18s ease;
+        box-shadow: inset 0 1px 3px rgba(40, 32, 100, 0.14);
+    }
+
+    .ty-shell .wb-m-set .ty-settings input[type="checkbox"]::after {
+        content: "";
+        position: absolute;
+        top: 3px;
+        left: 3px;
+        width: 22px;
+        height: 22px;
+        border-radius: 50%;
+        background: #fff;
+        box-shadow: 0 2px 6px rgba(30, 24, 80, 0.25);
+        transition: transform 0.18s ease;
+    }
+
+    .ty-shell .wb-m-set .ty-settings input[type="checkbox"]:checked { background: var(--mr-grad); }
+    .ty-shell .wb-m-set .ty-settings input[type="checkbox"]:checked::after { transform: translateX(18px); }
+
+    .ty-shell .wb-m-set .ty-settings .ty-btn {
+        height: 40px;
+        min-height: 40px;
+        padding: 0 16px;
+        border-radius: 999px;
+        font-size: 12.5px;
+        font-weight: 650;
+    }
+
+    /* ---------- 正在播放页 ---------- */
+    .ty-shell.now-open .wb-m-now {
+        height: 100dvh;
+        min-height: 0;
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
+        padding: calc(env(safe-area-inset-top) + 10px) 18px calc(22px + env(safe-area-inset-bottom));
+        background:
+            radial-gradient(120% 45% at 12% 0%, rgba(128, 145, 255, 0.48) 0%, rgba(128, 145, 255, 0) 58%),
+            radial-gradient(100% 40% at 100% 18%, rgba(255, 160, 214, 0.42) 0%, rgba(255, 160, 214, 0) 60%),
+            radial-gradient(90% 50% at 50% 100%, rgba(255, 196, 150, 0.3) 0%, rgba(255, 196, 150, 0) 62%),
+            linear-gradient(180deg, #eceeff 0%, #f5f0ff 45%, #fff4fb 100%);
+    }
+
+    .ty-shell.now-open .wb-m-now-bg { display: none; }
+    .ty-shell.now-open .wb-m-now-top {
+        position: relative;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        height: 44px;
+        min-height: 44px;
+        margin-bottom: 8px;
+        padding: 0;
+    }
+
+    .ty-shell.now-open .wb-m-now-back {
+        position: absolute;
+        left: 0;
+        top: 2px;
+        width: 40px;
+        height: 40px;
+        min-width: 40px;
+        min-height: 40px;
+        padding: 0;
+        border-radius: 50%;
+        border: 1px solid rgba(255, 255, 255, 0.86);
+        background: rgba(255, 255, 255, 0.56);
+        color: var(--mr-ink);
+        box-shadow: 0 8px 18px -14px rgba(64, 52, 150, 0.55);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+    }
+
+    .ty-shell.now-open .wb-m-now-back span { display: none; }
+    .ty-shell.now-open .wb-m-now-crumb {
+        height: 30px;
+        padding: 0 14px;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.7);
+        background: rgba(255, 255, 255, 0.46);
+        color: var(--mr-sub);
+        font-size: 10.5px;
+        font-weight: 650;
+        letter-spacing: 0.08em;
+    }
+
+    .ty-shell.now-open .wb-m-now-side-fab {
+        position: absolute;
+        top: calc(env(safe-area-inset-top) + 13px);
+        right: 18px;
+        z-index: 6;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+    }
+
+    .ty-shell.now-open .wb-m-now-side-fab .btn {
+        height: 34px;
+        min-height: 34px;
+        padding: 0 11px;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.86);
+        background: rgba(255, 255, 255, 0.56);
+        color: var(--mr-ink);
+        font-size: 11px;
+        font-weight: 650;
+        box-shadow: 0 8px 18px -14px rgba(64, 52, 150, 0.55);
+    }
+
+    .ty-shell.now-open .wb-m-now-side-fab .ico { display: none; }
+    .ty-shell.now-open .wb-m-now-body {
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+        width: 100%;
+        max-width: none;
+        margin-top: 4px;
+    }
+
+    .ty-shell.now-open .wb-m-now-left {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 10px;
+        padding: 0;
+        border: 0;
+        border-radius: 0;
+        background: transparent;
+        box-shadow: none;
+        text-align: center;
+    }
+
+    .ty-shell.now-open .wb-m-now-cover {
+        width: min(68vw, 270px);
+        max-width: 270px;
+        aspect-ratio: 1 / 1;
+        height: auto;
+        margin: 0 auto;
+        border-radius: 28px;
+        overflow: hidden;
+        border: 1px solid rgba(255, 255, 255, 0.72);
+        background:
+            radial-gradient(circle at 24% 20%, rgba(255, 255, 255, 0.55), transparent 34%),
+            linear-gradient(145deg, #7d8cff 0%, #9b7cff 45%, #ff9dcb 100%);
+        box-shadow: 0 32px 54px -26px rgba(70, 54, 170, 0.62), 0 14px 28px -16px rgba(255, 118, 180, 0.42);
+    }
+
+    .ty-shell.now-open .wb-m-now-cover img[src^="data:image/svg"],
+    .ty-shell.now-open .wb-m-now-cover img[src=""] { display: none; }
+
+    .ty-shell.now-open .wb-m-now-cover img:not(.hidden) {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+    }
+
+    .ty-shell.now-open .wb-m-now-cover .pl-cover-ph { display: none; }
+    .ty-shell.now-open .wb-m-now-meta {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 2px;
+        width: 100%;
+        margin-top: 2px;
+        text-align: center;
+    }
+
+    .ty-shell.now-open .wb-m-now-title {
+        color: var(--mr-ink);
+        font-size: 24px;
+        font-weight: 800;
+        line-height: 1.2;
+        letter-spacing: -0.03em;
+    }
+
+    .ty-shell.now-open .wb-m-now-sub { color: var(--mr-sub); font-size: 13px; line-height: 1.4; }
+    .ty-shell.now-open .wb-m-now-local-row {
+        margin-top: 4px;
+        padding: 3px 10px;
+        border-radius: 999px;
+        border: 0;
+        background: rgba(255, 255, 255, 0.5);
+        color: var(--mr-sub);
+        font-size: 10.5px;
+    }
+
+    .ty-shell.now-open .wb-m-now-left .now-info,
+    .ty-shell.now-open .wb-m-now-left .wb-m-ni { display: none; }
+
+    .ty-shell.now-open .wb-m-now-lyr {
+        display: block;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        box-shadow: none;
+    }
+
+    .ty-shell.now-open .wb-m-now-lyr-main {
+        border-radius: 26px;
+        border: 1px solid rgba(255, 255, 255, 0.7);
+        background: rgba(255, 255, 255, 0.38);
+        box-shadow: 0 18px 38px -28px rgba(64, 52, 150, 0.45);
+        -webkit-backdrop-filter: blur(20px) saturate(160%);
+        backdrop-filter: blur(20px) saturate(160%);
+        overflow: hidden;
+    }
+
+    .ty-shell.now-open .wb-m-now-lyr-head {
+        padding: 12px 16px 6px;
+        border: 0;
+        background: transparent;
+    }
+
+    .ty-shell.now-open .wb-m-now-lyr-head h2 {
+        color: var(--mr-sub);
+        font-size: 12.5px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+    }
+
+    .ty-shell.now-open .wb-m-now-lyr-head h2::before {
+        width: 4px;
+        height: 13px;
+        background: var(--mr-grad);
+    }
+
+    .ty-shell.now-open .wb-m-now-lyr-head .hint { display: none; }
+
+    .ty-shell.now-open .wb-m-now-lines,
+    .ty-shell.now-open .wb-m-now-plain {
+        height: clamp(190px, 31vh, 300px);
+        min-height: 190px;
+        padding: 14px 16px 20px;
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
+        overscroll-behavior: contain;
+        touch-action: pan-y;
+        text-align: center;
+        scrollbar-width: none;
+        -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 22px, #000 calc(100% - 26px), transparent 100%);
+        mask-image: linear-gradient(to bottom, transparent 0, #000 22px, #000 calc(100% - 26px), transparent 100%);
+    }
+
+    .ty-shell.now-open .wb-m-now-lines::-webkit-scrollbar,
+    .ty-shell.now-open .wb-m-now-plain::-webkit-scrollbar { width: 0; height: 0; }
+
+    .ty-shell.now-open .wb-m-now-line {
+        padding: 7px 6px;
+        border-radius: 12px;
+        background: transparent;
+        color: rgba(58, 52, 108, 0.52);
+        font-size: 14.5px;
+        font-weight: 550;
+        line-height: 1.5;
+        text-align: center;
+    }
+
+    .ty-shell.now-open .wb-m-now-line:hover { color: var(--mr-ink); background: transparent; }
+    .ty-shell.now-open .wb-m-now-line.next {
+        color: rgba(44, 38, 96, 0.82);
+        font-weight: 650;
+        opacity: 1;
+    }
+
+    .ty-shell.now-open .wb-m-now-line.on {
+        padding: 8px 6px;
+        border-radius: 14px;
+        background: linear-gradient(90deg, rgba(111, 108, 255, 0.12), rgba(111, 108, 255, 0.02));
+        box-shadow: none;
+        color: var(--mr-accent);
+        font-size: 16.5px;
+        font-weight: 800;
+        letter-spacing: -0.01em;
+        text-shadow: 0 2px 12px rgba(91, 92, 240, 0.2);
+    }
+
+    .ty-shell.now-open .wb-m-now-line.on::before { display: none; }
+    .ty-shell.now-open .wb-m-now-line-trans { margin-top: 2px; font-size: 0.8em; font-weight: 500; opacity: 0.72; }
+
+    .ty-shell.now-open .wb-m-now-nolyr {
+        margin: 0 16px 14px;
+        padding: 28px 12px;
+        border-radius: 18px;
+        background: rgba(255, 255, 255, 0.4);
+        color: var(--mr-sub);
+    }
+
+    .ty-shell.now-open .wb-m-now-lxfoot {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 6px 10px;
+        padding: 10px 14px 12px;
+        border-top: 1px dashed var(--mr-line);
+        background: transparent;
+    }
+
+    .ty-shell.now-open .wb-m-now-lxcalc { display: none; }
+    .ty-shell.now-open .wb-m-now-lxrow { width: 100%; flex-wrap: wrap; justify-content: center; gap: 6px; }
+    .ty-shell.now-open .wb-m-now-lxfoot .btn,
+    .ty-shell.now-open .wb-m-now-lxfoot button {
+        height: 30px;
+        min-height: 30px;
+        padding: 0 10px;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.82);
+        background: rgba(255, 255, 255, 0.52);
+        color: var(--mr-sub);
+        font-size: 11px;
+    }
+
+    .ty-shell.now-open .wb-m-now-side { display: none; }
+    .ty-shell.now-open .wb-m-now-ctl {
+        margin: 0;
+        padding: 14px 14px 16px;
+        border-radius: 26px;
+        border: 1px solid rgba(255, 255, 255, 0.8);
+        background: rgba(255, 255, 255, 0.58);
+        box-shadow: 0 20px 44px -28px rgba(64, 52, 150, 0.55);
+        -webkit-backdrop-filter: blur(22px) saturate(160%);
+        backdrop-filter: blur(22px) saturate(160%);
+    }
+
+    .ty-shell.now-open .wb-m-now-seek {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin: 0 0 10px;
+        color: var(--mr-sub);
+        font-size: 10.5px;
+        font-variant-numeric: tabular-nums;
+    }
+
+    .ty-shell.now-open .wb-m-now-seek input[type="range"] { flex: 1 1 auto; min-width: 0; accent-color: var(--mr-accent); }
+    .ty-shell.now-open .wb-m-now-btns {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+        margin: 0;
+    }
+
+    .ty-shell.now-open .wb-m-now-btns > .icon-btn {
+        width: 40px;
+        height: 40px;
+        min-width: 40px;
+        min-height: 40px;
+        border-radius: 50%;
+        background: rgba(255, 255, 255, 0.55);
+        border: 1px solid rgba(255, 255, 255, 0.86);
+        color: var(--mr-ink);
+    }
+
+    .ty-shell.now-open .wb-m-now-play {
+        width: 58px;
+        height: 58px;
+        min-width: 58px;
+        min-height: 58px;
+        border-radius: 50%;
+        border: 0;
+        background: var(--mr-grad);
+        color: #fff;
+        box-shadow: 0 16px 28px -12px rgba(79, 70, 229, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+    }
+
+    .ty-shell.now-open .wb-m-now-tail {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        margin-top: 12px;
+        padding-top: 10px;
+        border-top: 1px dashed var(--mr-line);
+    }
+
+    .ty-shell.now-open .wb-m-now-tail .btn,
+    .ty-shell.now-open .wb-m-now-tail button,
+    .ty-shell.now-open .wb-m-now-tail select {
+        height: 32px;
+        min-height: 32px;
+        padding: 0 11px;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.82);
+        background: rgba(255, 255, 255, 0.52);
+        color: var(--mr-sub);
+        font-size: 11px;
+    }
+}
+
+/* ---------- 校正：覆盖旧移动端更高优先级规则 ---------- */
+@media (max-width: 760px) {
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks tr.track-row td.idx,
+    .ty-shell .tracks tr.track-row td.idx {
+        display: none !important;
+    }
+
+    .ty-shell .tracks-wrap.wb-l-tracks .tracks tr.track-row td.col-title {
+        display: flex !important;
+    }
+
+    .ty-shell .wb-l-toolbar,
+    .ty-shell .ty-toolbar.wb-l-toolbar {
+        gap: 6px;
+        margin-bottom: 10px;
+    }
+
+    .ty-shell .wb-l-toolbar > .wb-l-select {
+        flex: 1 1 110px;
+        max-width: none;
+        height: 36px;
+        min-height: 36px;
+        padding: 0 26px 0 10px;
+        border-radius: 999px;
+        font-size: 12px;
+    }
+
+    .ty-shell .wb-l-toolbar > .ty-btn {
+        flex: 0 0 auto;
+        height: 36px;
+        min-height: 36px;
+        padding: 0 9px;
+        border-radius: 999px;
+        font-size: 11.5px;
+    }
+
+    .ty-shell .wb-l-toolbar > .wb-l-count {
+        order: 4;
+        flex: 0 0 auto;
+        height: 36px;
+        padding: 0 9px;
+        font-size: 11px;
+    }
+
+    .ty-shell .wb-l-toolbar > .ty-actions {
+        order: 5;
+        flex: 0 0 auto;
+        margin-left: 0;
+    }
+
+    .ty-shell .wb-l-toolbar > .ty-actions .ty-btn {
+        height: 36px;
+        min-height: 36px;
+        padding: 0 9px;
+        border-radius: 999px;
+        font-size: 11.5px;
+    }
+}
+
+/* ---------- 细节打磨：根据本地实机截图校正 ---------- */
+@media (max-width: 760px) {
+    /* 歌曲页：把“多选”压成 36px 图标，和排序/重扫/计数同一行 */
+    .ty-shell .wb-l-toolbar > .ty-actions .ty-btn {
+        width: 36px;
+        min-width: 36px;
+        height: 36px;
+        min-height: 36px;
+        padding: 0;
+        font-size: 0;
+        justify-content: center;
+        gap: 0;
+        background: rgba(255, 255, 255, 0.55);
+        border: 1px solid rgba(255, 255, 255, 0.82);
+        color: var(--mr-ink);
+    }
+
+    .ty-shell .wb-l-toolbar > .ty-actions .ty-btn .ico {
+        width: 18px;
+        height: 18px;
+        margin: 0;
+    }
+
+    .ty-shell .wb-l-toolbar > .wb-l-count { padding: 0 8px; }
+
+    /* 首页：恢复大标题，隐藏长说明 */
+    .ty-shell .wb-home .ty-page-head h1 { display: block !important; }
+    .ty-shell .wb-home .ty-page-head .sub { display: none !important; }
+    .ty-shell .wb-home .ty-page-head { margin-bottom: 12px; }
+    .ty-shell .wb-home .wb-m-greet { display: block; margin-bottom: 2px; }
+
+    /* 歌单卡：不要裁掉圆角卡片左侧文字 */
+    .ty-shell .wb-l-card,
+    .ty-shell .wb-l-plcard {
+        overflow: visible !important;
+    }
+
+    .ty-shell .wb-l-card .wb-l-card-sub,
+    .ty-shell .wb-l-card .wb-l-card-name {
+        padding-left: 3px;
+        padding-right: 3px;
+        text-align: left;
+    }
+
+    /* 在线页：模式标签不换行，健康条更紧凑 */
+    .ty-shell .oas .oas-tabs {
+        flex-wrap: nowrap !important;
+        white-space: nowrap;
+    }
+
+    .ty-shell .oas .oas-tabs .ty-tab { flex: 0 0 auto; }
+
+    .ty-shell .oas .oas-health > summary {
+        min-height: 30px;
+        padding: 4px 8px 4px 12px;
+        gap: 6px;
+    }
+
+    .ty-shell .oas .oas-health > summary::before,
+    .ty-shell .oas .oas-health > summary::marker { display: none !important; content: none !important; }
+
+    .ty-shell .oas .oas-health > summary .oas-health-refresh {
+        flex: 0 0 auto;
+        height: 24px;
+        min-height: 24px;
+        width: auto;
+        padding: 0 9px;
+        margin-left: auto;
+        border: 0;
+        border-radius: 999px;
+        background: rgba(111, 108, 255, 0.12);
+        color: var(--mr-accent);
+        font-size: 10px;
+        font-weight: 700;
+        box-shadow: none;
+    }
+
+    .ty-shell .oas .oas-health-warm { font-size: 10px; }
+
+    /* 在线页：空闲态不显示无意义的 0 结果来源标签 */
+    .ty-shell .oas .oas-stage:has(.oas-idle) .oas-src-tabs { display: none !important; }
+
+    /* 下载页：控件改成规整两列 */
+    .ty-shell .wb-m-dl-ctl {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        align-items: center;
+        gap: 8px;
+        margin-top: 12px;
+        padding-top: 12px;
+    }
+
+    .ty-shell .wb-m-dl-ctl > .ty-btn {
+        flex: none;
+        width: 100%;
+        height: 36px;
+        min-height: 36px;
+        padding: 0 10px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.55);
+        border: 1px solid rgba(255, 255, 255, 0.82);
+        color: var(--mr-sub);
+        font-size: 11.5px;
+        justify-content: center;
+    }
+
+    .ty-shell .wb-m-dl-ctl > .ty-btn:first-child { grid-column: 1 / -1; }
+
+    .ty-shell .wb-m-dl-ctl > .dl-opt {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        width: 100%;
+        height: 36px;
+        margin: 0;
+        padding: 0;
+        border: 0;
+        border-radius: 0;
+        background: transparent;
+        color: var(--mr-sub);
+        font-size: 10.5px;
+    }
+
+    .ty-shell .wb-m-dl-ctl > .dl-opt > .dim,
+    .ty-shell .wb-m-dl-ctl > .dl-opt > span:first-child {
+        flex: 0 0 auto;
+        color: var(--mr-sub);
+        font-size: 10.5px;
+        white-space: nowrap;
+    }
+
+    .ty-shell .wb-m-dl-ctl > .dl-opt > .ty-select,
+    .ty-shell .wb-m-dl-ctl > .dl-opt > .ty-input {
+        flex: 1 1 auto;
+        width: auto;
+        min-width: 0;
+        height: 32px;
+        min-height: 32px;
+        padding: 0 9px;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.82);
+        background: rgba(255, 255, 255, 0.55);
+        color: var(--mr-ink);
+        font-size: 12px;
+        text-align: center;
+    }
+
+    /* 设置页：说明文字不再像输入框 */
+    .ty-shell .wb-m-set .wb-m-set-note {
+        padding: 0 4px;
+        border: 0;
+        border-radius: 0;
+        background: transparent;
+        box-shadow: none;
+        font-size: 11.5px;
+    }
+}
+
+/* ---------- 在线页结果态：向设计稿靠拢（去掉重复信息，保留结果） ---------- */
+@media (max-width: 760px) {
+    .ty-shell .oas .oas-health { display: none !important; }
+
+    .ty-shell .oas .oas-strip:has(.oas-hchips),
+    .ty-shell .oas .oas-strip:has(.oas-srcs) { display: none !important; }
+
+    .ty-shell .oas .oas-tabbar { flex-wrap: nowrap !important; gap: 6px; }
+    .ty-shell .oas .oas-tabs { flex: 1 1 auto; gap: 6px; }
+    .ty-shell .oas .oas-tabs .ty-tab { height: 32px; min-height: 32px; padding: 0 11px; font-size: 12px; }
+
+    .ty-shell .oas .oas-pref {
+        flex: 0 0 34px;
+        width: 34px;
+        height: 34px;
+        min-height: 34px;
+        padding: 0;
+        font-size: 0;
+        gap: 0;
+        justify-content: center;
+        color: var(--mr-ink);
+    }
+
+    .ty-shell .oas .oas-pref .ico { width: 17px; height: 17px; margin: 0; }
+
+    .ty-shell .oas .oas-rhead { margin-top: 0; }
+    .ty-shell .oas .oas-rtime { display: none !important; }
+    .ty-shell .oas .oas-rhead .oas-btn { height: 32px; min-height: 32px; padding: 0 10px; font-size: 11px; }
+
+    .ty-shell .oas .oas-block-head { padding: 9px 12px 4px; }
+    .ty-shell .oas .oas-block-meta { font-size: 10px; }
+
+    .ty-shell .oas .oas-row {
+        grid-template-columns: 46px minmax(0, 1fr) auto 30px;
+        column-gap: 9px;
+        min-height: 64px;
+        padding: 9px 8px 9px 10px;
+    }
+
+    .ty-shell .oas .oas-row-acts { justify-content: flex-end; }
+    .ty-shell .oas .oas-row-acts .oas-act { display: none !important; }
+    .ty-shell .oas .oas-row-acts .oas-act--dl { display: inline-flex !important; align-items: center; justify-content: center; }
+
+    .ty-shell .oas .oas-row-title { font-size: 15px; }
+    .ty-shell .oas .oas-row-sub { font-size: 11px; }
+    .ty-shell .oas .oas-row-dur { gap: 2px; font-size: 10.5px; }
+    .ty-shell .oas .oas-q { font-size: 9px; padding: 0 6px; height: 17px; line-height: 17px; }
+
+    /* 分页压缩成一行 */
+    .ty-shell .oas .pgbar {
+        display: flex;
+        flex-wrap: nowrap;
+        align-items: center;
+        gap: 6px;
+        padding: 10px 0 2px;
+        overflow-x: auto;
+    }
+
+    .ty-shell .oas .pgbar .pg-total,
+    .ty-shell .oas .pgbar .pg-size,
+    .ty-shell .oas .pgbar .pg-jump,
+    .ty-shell .oas .pgbar .pg-pos { display: none !important; }
+
+    .ty-shell .oas .pgbar .pg-btns { flex-wrap: nowrap; width: auto; gap: 5px; }
+
+    /* 下载页限速输入也做成胶囊 */
+    .ty-shell .wb-m-dl-ctl > .dl-opt > .ty-input {
+        border-radius: 999px !important;
+        height: 32px !important;
+        min-height: 32px !important;
+        padding: 0 9px !important;
+        background: rgba(255, 255, 255, 0.55) !important;
+    }
+}
+
+/* ---------- 正在播放页：比例、歌词头与底部控制区校正 ---------- */
+@media (max-width: 760px) {
+    .ty-shell.now-open .wb-m-now-cover {
+        flex: 0 0 auto !important;
+        width: min(58vw, 220px) !important;
+        height: auto !important;
+        aspect-ratio: 1 / 1 !important;
+        margin: 0 auto !important;
+    }
+
+    .ty-shell.now-open .wb-m-now-left { gap: 8px; }
+    .ty-shell.now-open .wb-m-now-title { font-size: 23px; }
+
+    .ty-shell.now-open .wb-m-now-ls-wrap,
+    .ty-shell.now-open .wb-ls-wrap { display: none !important; }
+
+    .ty-shell.now-open .wb-m-now-lxfoot { display: none !important; }
+
+    .ty-shell.now-open .wb-m-now-side-fab {
+        top: 10px !important;
+        right: 12px !important;
+        gap: 5px !important;
+    }
+
+    .ty-shell.now-open .wb-m-now-side-fab .btn {
+        height: 28px !important;
+        min-height: 28px !important;
+        padding: 0 9px !important;
+        border-radius: 999px !important;
+        background: rgba(255, 255, 255, 0.52) !important;
+        border: 1px solid rgba(255, 255, 255, 0.86) !important;
+        color: var(--mr-sub) !important;
+        font-size: 10px !important;
+        font-weight: 650 !important;
+        box-shadow: none !important;
+    }
+
+    .ty-shell.now-open .wb-m-now-side-fab .btn .ico { width: 13px; height: 13px; margin-right: 2px; }
+
+    .ty-shell.now-open .wb-m-now-lyr {
+        flex: 0 0 auto !important;
+        overflow: visible !important;
+    }
+    .ty-shell.now-open .wb-m-now-lyr-main { position: relative; }
+
+    .ty-shell.now-open .wb-m-now-lyr-head {
+        min-height: 38px;
+        padding: 10px 12px 4px 16px !important;
+    }
+
+    .ty-shell.now-open .wb-m-now-lines,
+    .ty-shell.now-open .wb-m-now-plain {
+        flex: 0 0 auto !important;
+        height: 150px !important;
+        min-height: 150px !important;
+        padding-top: 12px !important;
+    }
+
+    .ty-shell.now-open .wb-m-now-ctl { padding: 12px 12px 14px !important; }
+    .ty-shell.now-open .wb-m-now-btns {
+        flex-wrap: wrap !important;
+        row-gap: 0 !important;
+        gap: 12px !important;
+    }
+
+    .ty-shell.now-open .wb-m-now-tail {
+        flex: 1 1 100% !important;
+        width: 100% !important;
+        height: auto !important;
+        display: flex !important;
+        flex-wrap: wrap !important;
+        align-items: center !important;
+        justify-content: center !important;
+        gap: 6px !important;
+        margin-top: 10px !important;
+        padding-top: 10px !important;
+    }
+
+    .ty-shell.now-open .wb-m-now-tail > * {
+        flex: 0 0 auto !important;
+        width: auto !important;
+        min-width: 0 !important;
+        height: 32px !important;
+        min-height: 32px !important;
+    }
+
+    .ty-shell.now-open .wb-m-now-tail .wb-m-now-vol,
+    .ty-shell.now-open .wb-m-now-tail .wb-m-now-ctl-sep { display: none !important; }
+
+    .ty-shell.now-open .wb-m-now-tail .wb-m-now-quality {
+        display: inline-flex !important;
+        align-items: center !important;
+        gap: 4px !important;
+        height: 32px !important;
+        padding: 0 10px !important;
+        border-radius: 999px !important;
+        border: 1px solid rgba(255, 255, 255, 0.82) !important;
+        background: rgba(255, 255, 255, 0.5) !important;
+        color: var(--mr-sub) !important;
+        font-size: 10.5px !important;
+    }
+
+    .ty-shell.now-open .wb-m-now-tail .wb-m-now-q-label { font-size: 10px !important; color: var(--mr-sub) !important; }
+
+    .ty-shell.now-open .wb-m-now-tail .wb-m-now-q-sel {
+        width: auto !important;
+        height: 28px !important;
+        min-height: 28px !important;
+        padding: 0 2px !important;
+        border: 0 !important;
+        border-radius: 0 !important;
+        background: transparent !important;
+        color: var(--mr-ink) !important;
+        font-size: 11px !important;
+        font-weight: 650 !important;
+    }
+
+    .ty-shell.now-open .wb-m-now-tail .wb-m-now-fxbtn,
+    .ty-shell.now-open .wb-m-now-tail .wb-m-now-srcbtn,
+    .ty-shell.now-open .wb-m-now-tail .wb-m-now-queuebtn {
+        display: inline-flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        gap: 0 !important;
+        width: 32px !important;
+        height: 32px !important;
+        min-height: 32px !important;
+        padding: 0 !important;
+        border-radius: 50% !important;
+        border: 1px solid rgba(255, 255, 255, 0.82) !important;
+        background: rgba(255, 255, 255, 0.5) !important;
+        color: var(--mr-sub) !important;
+        font-size: 0 !important;
+        box-shadow: none !important;
+    }
+
+    .ty-shell.now-open .wb-m-now-tail .wb-m-now-fxbtn .ico,
+    .ty-shell.now-open .wb-m-now-tail .wb-m-now-srcbtn .ico,
+    .ty-shell.now-open .wb-m-now-tail .wb-m-now-queuebtn .ico { width: 16px; height: 16px; margin: 0; }
+}
