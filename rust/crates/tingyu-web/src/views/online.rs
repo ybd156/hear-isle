@@ -972,6 +972,213 @@ fn dock_phase_label(p: DockPhase) -> &'static str {
 ///
 /// 后端未暴露取链耗时与缓存命中字段，所以这里只展示前端计时与「预热已返回」，
 /// 不会宣称服务端缓存命中。
+fn health_status_label(status: &str) -> &'static str {
+    match status {
+        "healthy" => "健康",
+        "degraded" => "不稳",
+        "dead" => "不可用",
+        "idle" => "待验证",
+        _ => "未知",
+    }
+}
+
+fn advice_action_label(action: &str) -> &'static str {
+    match action {
+        "disable" => "停用",
+        "demote" => "降权",
+        "promote" => "提权",
+        _ => "调整",
+    }
+}
+
+/// 在线页顶部的音源健康与预热指标面板。
+///
+/// 只读后端零网络统计，不发探测请求；`effectiveAhead` 是后端按命中率
+/// 自适应后的前瞻距离。默认折叠，点开才看明细，不占首屏空间。
+#[component]
+fn OnlineHealthPanel() -> impl IntoView {
+    let data = RwSignal::new(None::<serde_json::Value>);
+    let err = RwSignal::new(String::new());
+    let loading = RwSignal::new(false);
+    let load = move || {
+        if loading.get_untracked() {
+            return;
+        }
+        loading.set(true);
+        err.set(String::new());
+        spawn_local(async move {
+            match api::online_metrics().await {
+                Ok(v) => data.set(Some(v)),
+                Err(e) => err.set(e),
+            }
+            loading.set(false);
+        });
+    };
+    load();
+
+    let health_line = move || {
+        let Some(v) = data.get() else {
+            return "正在读取音源健康与预热指标…".to_string();
+        };
+        let Some(h) = v.get("health").filter(|h| !h.is_null()) else {
+            if let Some(e) = v.get("healthError").and_then(|e| e.as_str()) {
+                return format!("健康报告暂不可用：{e}");
+            }
+            return "还没有自定义源调用统计；启用并播放自定义源后这里会出现健康数据。"
+                .to_string();
+        };
+        let enabled = h.get("enabledPairs").and_then(|x| x.as_i64()).unwrap_or(0);
+        let dead = h.get("deadPairs").and_then(|x| x.as_i64()).unwrap_or(0);
+        let scripts = h
+            .get("scripts")
+            .and_then(|x| x.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        format!("启用 {enabled} 个脚本×源组合 · 判死 {dead} 个 · 共 {scripts} 个脚本有统计")
+    };
+    let warm_line = move || {
+        let Some(w) = data.get().and_then(|v| v.get("warm").cloned()) else {
+            return String::new();
+        };
+        let warmed = w.get("warmed").and_then(|x| x.as_i64()).unwrap_or(0);
+        let failed = w.get("failed").and_then(|x| x.as_i64()).unwrap_or(0);
+        let hit = w.get("hit").and_then(|x| x.as_i64()).unwrap_or(0);
+        let rate = w.get("hitRate").and_then(|x| x.as_f64()).unwrap_or(0.0) * 100.0;
+        let ahead = w.get("ahead").and_then(|x| x.as_i64()).unwrap_or(0);
+        let eff = w
+            .get("effectiveAhead")
+            .and_then(|x| x.as_i64())
+            .unwrap_or(ahead);
+        format!(
+            "预热成功 {warmed} · 失败 {failed} · 命中 {hit}（{rate:.0}%）· 前瞻 {eff}/{ahead} 首"
+        )
+    };
+    let script_rows = move || {
+        let rows = data
+            .get()
+            .and_then(|v| v.get("health").cloned())
+            .filter(|h| !h.is_null())
+            .and_then(|h| h.get("scripts").cloned())
+            .and_then(|s| s.as_array().cloned())
+            .unwrap_or_default();
+        rows.into_iter()
+            .take(8)
+            .map(|s| {
+                let name = s
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("未命名脚本")
+                    .to_string();
+                let status = s
+                    .get("status")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("idle")
+                    .to_string();
+                let ok = s.get("ok").and_then(|x| x.as_i64()).unwrap_or(0);
+                let fail = s.get("fail").and_then(|x| x.as_i64()).unwrap_or(0);
+                let dead_count = s.get("deadCount").and_then(|x| x.as_i64()).unwrap_or(0);
+                view! {
+                    <li>
+                        <span class="oas-health-name">{name}</span>
+                        <span class=format!("oas-health-tag is-{status}")>
+                            {health_status_label(&status)}
+                        </span>
+                        <span class="oas-health-num">
+                            {format!("成功 {ok} · 失败 {fail} · 判死源 {dead_count}")}
+                        </span>
+                    </li>
+                }
+            })
+            .collect_view()
+    };
+    let has_scripts = move || {
+        data.get()
+            .and_then(|v| v.get("health").cloned())
+            .filter(|h| !h.is_null())
+            .and_then(|h| h.get("scripts").cloned())
+            .and_then(|s| s.as_array().cloned())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false)
+    };
+    let advice_rows = move || {
+        let rows = data
+            .get()
+            .and_then(|v| v.get("advice").cloned())
+            .and_then(|a| a.as_array().cloned())
+            .unwrap_or_default();
+        if rows.is_empty() {
+            return view! { <li class="oas-health-empty">"暂无需要处理的调权建议"</li> }
+                .into_any();
+        }
+        rows.into_iter()
+            .take(4)
+            .map(|a| {
+                let action = a
+                    .get("action")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let script = a
+                    .get("scriptName")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("脚本")
+                    .to_string();
+                let source = a
+                    .get("source")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let reason = a
+                    .get("reason")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                view! {
+                    <li>
+                        <span class=format!("oas-health-tag is-advice-{action}")>
+                            {advice_action_label(&action)}
+                        </span>
+                        <span class="oas-health-name">{format!("{script} · {source}")}</span>
+                        <span class="oas-health-num">{reason}</span>
+                    </li>
+                }
+            })
+            .collect_view()
+            .into_any()
+    };
+
+    view! {
+        <details class="oas-health">
+            <summary>
+                <span class="oas-health-title">"音源健康与预热指标"</span>
+                <span class="oas-health-warm">{warm_line}</span>
+                <button
+                    type="button"
+                    class="oas-health-refresh"
+                    disabled=move || loading.get()
+                    on:click=move |ev| {
+                        ev.prevent_default();
+                        ev.stop_propagation();
+                        load();
+                    }
+                >
+                    {move || if loading.get() { "读取中…" } else { "刷新" }}
+                </button>
+            </summary>
+            <div class="oas-health-body">
+                <div class="oas-health-summary">{health_line}</div>
+                <ErrLine err=err />
+                <Show when=has_scripts fallback=|| ()>
+                    <div class="oas-health-sub">"脚本健康"</div>
+                    <ul class="oas-health-list">{script_rows}</ul>
+                </Show>
+                <div class="oas-health-sub">"调权建议"</div>
+                <ul class="oas-health-list">{advice_rows}</ul>
+            </div>
+        </details>
+    }
+}
+
 #[component]
 fn OnlinePlayDock() -> impl IntoView {
     let s = store();
@@ -2931,6 +3138,7 @@ pub fn Online() -> impl IntoView {
                 title="在线音乐"
                 sub="多平台同时搜索，哪个源先回来先显示；搜到即可试听、收藏、加入歌单或下载。"
             />
+            <OnlineHealthPanel />
             <OnlinePlayDock />
 
             // 一行搜索：输入 + 开搜 + 当前状态读数

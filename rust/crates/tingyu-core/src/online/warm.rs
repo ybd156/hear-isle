@@ -88,6 +88,30 @@ impl WarmPolicy {
     pub fn window(&self) -> usize {
         self.ahead + self.behind
     }
+
+    /// 按最近的真实命中率调整前瞻距离。
+    ///
+    /// 预热是为了省掉用户切歌时的等待，不是把整张歌单的直链都提前取一遍。
+    /// 样本不足时保持配置值；命中率低说明用户很少顺着队列听（或者预热结果
+    /// 很快失效），把前瞻减半能少打外部接口；命中率高则多往前看一首。
+    /// `ahead == 0` 表示关闭预热，任何情况下都不主动打开。
+    pub fn adaptive_ahead(&self, stats: &WarmStats) -> usize {
+        if self.ahead == 0 {
+            return 0;
+        }
+        // 至少攒够 4 首成功预热再调整，避免冷启动时一次失败就缩到 1。
+        if stats.warmed < 4 {
+            return self.ahead;
+        }
+        let rate = stats.hit_rate();
+        if rate < 0.25 {
+            (self.ahead / 2).max(1)
+        } else if rate > 0.75 {
+            (self.ahead + 1).min(6)
+        } else {
+            self.ahead
+        }
+    }
 }
 
 /// 已预热集合（带 TTL）。
@@ -421,6 +445,34 @@ mod tests {
         assert_eq!(s.failed, 1);
         assert_eq!(s.hit_rate(), 0.5);
         assert_eq!(WarmStats::default().hit_rate(), 0.0);
+    }
+
+    #[test]
+    fn adaptive_ahead_shrinks_on_low_hit_rate_and_grows_on_high() {
+        let policy = WarmPolicy::default().with_ahead(4);
+        // 样本不足：保持配置。
+        let mut cold = WarmStats::default();
+        cold.record_warmed();
+        assert_eq!(policy.adaptive_ahead(&cold), 4);
+
+        // 4 次预热只命中 0 次 → 前瞻减半。
+        let mut low = WarmStats::default();
+        for _ in 0..4 {
+            low.record_warmed();
+        }
+        assert_eq!(policy.adaptive_ahead(&low), 2);
+
+        // 4 次预热命中 4 次 → 多往前看一首，但不超过上限 6。
+        let mut high = WarmStats::default();
+        for _ in 0..4 {
+            high.record_warmed();
+            high.record_hit();
+        }
+        assert_eq!(policy.adaptive_ahead(&high), 5);
+        assert_eq!(WarmPolicy::default().with_ahead(6).adaptive_ahead(&high), 6);
+
+        // 关闭预热时不能被自适应重新打开。
+        assert_eq!(WarmPolicy::default().with_ahead(0).adaptive_ahead(&high), 0);
     }
 
     #[test]

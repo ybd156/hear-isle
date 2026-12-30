@@ -373,15 +373,24 @@ impl Resolver {
             .clone()
     }
 
+    /// 当前实际使用的前瞻距离（按命中率自适应，供面板与 `warm_plan` 共用）。
+    pub fn effective_warm_ahead(&self) -> usize {
+        self.warm_policy.adaptive_ahead(&self.warm_stats())
+    }
+
     /// 规划这一轮该预热哪些（跳过当前这首 / 已预热 / 空 key，绕回队首）。
     pub fn warm_plan(&self, queue: &[WarmKey], current: usize) -> Vec<WarmKey> {
         let normalized: Vec<WarmKey> = queue
             .iter()
             .map(|k| self.warm_key_of(&k.source, &k.id))
             .collect();
+        let policy = WarmPolicy {
+            ahead: self.effective_warm_ahead(),
+            ..self.warm_policy.clone()
+        };
         let out = {
             let mut w = self.warmed.lock().unwrap_or_else(|e| e.into_inner());
-            warm::plan(&normalized, current, &self.warm_policy, &mut w)
+            warm::plan(&normalized, current, &policy, &mut w)
         };
         if !out.is_empty() {
             self.warm_stats

@@ -2081,6 +2081,11 @@ pub async fn online_health() -> Result<Value, String> {
     get("/api/online/health").await
 }
 
+/// 在线音源健康度与预热命中指标（只读、零网络探测）。
+pub async fn online_metrics() -> Result<Value, String> {
+    get("/api/online/metrics").await
+}
+
 pub async fn online_setup() -> Result<OnlineSetup, String> {
     get("/api/online/setup").await
 }

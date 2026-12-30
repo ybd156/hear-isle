@@ -212,6 +212,7 @@ pub fn router() -> Router<St> {
         // 后端相关的操作统一走 `Online::call(op, req)`：路由必须先注册，
         // 否则客户端会把 404 当成「服务端版本过低」；后端没装时回 503。
         .route("/api/online/health", get(online_api::online_health))
+        .route("/api/online/metrics", get(online_api::online_metrics))
         .route("/api/online/setup", get(online_api::online_setup))
         .route("/api/online/setup/install", post(online_api::online_setup_install))
         .route("/api/online/artists", get(online_api::online_artists))

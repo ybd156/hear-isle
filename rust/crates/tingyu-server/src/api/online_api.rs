@@ -902,6 +902,53 @@ use super::admin;
 
 online_op!(online_health, "health", auth);
 
+/// `GET /api/online/metrics`：音源健康 + 预热命中指标（只读，零网络）。
+///
+/// 健康度直接复用 `lx_health::report`，与设置页和自动降权的判据一致；
+/// `effectiveAhead` 是按最近命中率调整后的实际前瞻距离。
+pub async fn online_metrics(
+    State(st): State<St>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    auth(&st, &headers, &method, &q)?;
+    let Some(core) = st.core_online.clone() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::domain::online::NOT_CONFIGURED.to_string(),
+        ));
+    };
+    let stats = core.resolver.warm_stats();
+    let policy = core.resolver.warm_policy();
+    let effective_ahead = core.resolver.effective_warm_ahead();
+    let (health, advice, health_error) =
+        match tingyu_core::online::lx_health::report(&core.lx.store) {
+            Ok(h) => {
+                let advice = tingyu_core::online::lx_health::advice(&h);
+                (Some(h), advice, None)
+            }
+            Err(e) => (None, Vec::new(), Some(e.to_string())),
+        };
+    Ok(ok(json!({
+        "warm": {
+            "planned": stats.planned,
+            "warmed": stats.warmed,
+            "failed": stats.failed,
+            "hit": stats.hit,
+            "hitRate": stats.hit_rate(),
+            "ahead": policy.ahead,
+            "effectiveAhead": effective_ahead,
+            "behind": policy.behind,
+            "maxInflight": policy.max_inflight,
+            "ttlSeconds": policy.ttl.as_secs(),
+        },
+        "health": health,
+        "advice": advice,
+        "healthError": health_error,
+    })))
+}
+
 /// `GET /api/online/setup`：环境自检。
 ///
 /// 与 `online_op!` 生成的直通不同，这里对 `host.canStart` 做一次**语义收正**：
