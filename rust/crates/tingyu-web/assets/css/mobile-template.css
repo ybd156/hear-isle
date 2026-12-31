@@ -1,0 +1,460 @@
+/* ==========================================================================
+   听屿 Mobile Template 01 · 生产接入层
+   把 design/mobile-template 的 tokens / 组件语言映射到现有 Leptos DOM。
+   仅在 ≤760px 生效，必须排在 mobile-redesign.css 之后加载。
+   ========================================================================== */
+
+/* 桌面端不显示手机问候副标题 */
+.wb-m-greet-sub { display: none; }
+
+@media (max-width: 760px) {
+    /* ---------- 模板 tokens ---------- */
+    .ty-shell {
+        --mt-bg: #f5f3fc;
+        --mt-glow-1: rgba(125, 124, 255, .34);
+        --mt-glow-2: rgba(255, 164, 214, .30);
+        --mt-glow-3: rgba(255, 196, 150, .22);
+        --mr-ink: #1c1848;
+        --mr-sub: #736f98;
+        --mr-accent: #5a57f4;
+        --mr-accent-2: #866cff;
+        --mr-accent-soft: rgba(90, 87, 244, .12);
+        --mr-card: rgba(255, 255, 255, .68);
+        --mr-card-strong: rgba(255, 255, 255, .88);
+        --mr-border: rgba(255, 255, 255, .92);
+        --mr-line: rgba(64, 54, 138, .09);
+        --mr-shadow: 0 18px 42px -28px rgba(72, 58, 160, .46);
+        --mr-shadow-strong: 0 24px 50px -26px rgba(72, 58, 160, .56);
+        --mr-inset: inset 0 1px 0 rgba(255, 255, 255, .72);
+        --mr-grad: linear-gradient(135deg, #7a78ff 0%, #5b57f5 55%, #4a45e0 100%);
+        --mr-grad-soft: linear-gradient(135deg, rgba(122, 120, 255, .18), rgba(255, 158, 206, .18));
+        --mr-hero-bg: linear-gradient(145deg, rgba(255, 255, 255, .92), rgba(235, 232, 255, .78));
+        --mr-hero-border: rgba(255, 255, 255, .92);
+        --mr-input-bg: rgba(255, 255, 255, .74);
+        --mr-chip-bg: rgba(255, 255, 255, .68);
+        --mr-tab-bg: #fbfaff;
+        --mr-player-bg: #ffffff;
+    }
+    html.dark .ty-shell,
+    html[data-theme="dark"] .ty-shell {
+        --mt-bg: #070b1e;
+        --mt-glow-1: rgba(60, 92, 255, .46);
+        --mt-glow-2: rgba(130, 86, 255, .30);
+        --mt-glow-3: rgba(54, 76, 220, .22);
+        --mr-ink: #f1f0ff;
+        --mr-sub: #9a9bc4;
+        --mr-accent: #9293ff;
+        --mr-accent-2: #c2a8ff;
+        --mr-accent-soft: rgba(124, 124, 255, .16);
+        --mr-card: rgba(20, 27, 62, .72);
+        --mr-card-strong: rgba(22, 30, 70, .90);
+        --mr-border: rgba(255, 255, 255, .10);
+        --mr-line: rgba(255, 255, 255, .075);
+        --mr-shadow: 0 22px 48px -30px rgba(0, 0, 0, .85);
+        --mr-shadow-strong: 0 26px 54px -28px rgba(0, 0, 0, .92);
+        --mr-inset: inset 0 1px 0 rgba(255, 255, 255, .06);
+        --mr-grad: linear-gradient(135deg, #8b8cff 0%, #6d6eff 55%, #5b57f5 100%);
+        --mr-grad-soft: linear-gradient(135deg, rgba(124, 124, 255, .20), rgba(180, 140, 255, .12));
+        --mr-hero-bg: linear-gradient(145deg, rgba(38, 50, 108, .94), rgba(19, 26, 66, .92));
+        --mr-hero-border: rgba(255, 255, 255, .10);
+        --mr-input-bg: rgba(18, 25, 58, .82);
+        --mr-chip-bg: rgba(255, 255, 255, .06);
+        --mr-tab-bg: #0b1028;
+        --mr-player-bg: #111838;
+    }
+
+    /* ---------- 页面底色：模板的三段柔光 + 纯色底 ---------- */
+    .ty-shell {
+        background:
+            radial-gradient(120% 52% at 6% 0%, var(--mt-glow-1), transparent 62%),
+            radial-gradient(90% 44% at 100% 16%, var(--mt-glow-2), transparent 60%),
+            radial-gradient(90% 42% at 50% 100%, var(--mt-glow-3), transparent 66%),
+            linear-gradient(180deg, var(--mt-bg) 0%, var(--mt-bg) 100%) !important;
+        background-attachment: fixed !important;
+    }
+    .ty-shell .ty-main {
+        padding-left: 18px !important;
+        padding-right: 18px !important;
+    }
+    .ty-shell .ty-page { padding-top: 4px; }
+
+    /* ---------- 顶栏：左侧品牌字标，右侧只保留头像 ---------- */
+    .ty-shell .ty-top {
+        height: 50px !important;
+        min-height: 50px !important;
+        padding: env(safe-area-inset-top) 16px 0 18px !important;
+        background: transparent !important;
+        border: 0 !important;
+        box-shadow: none !important;
+        -webkit-backdrop-filter: none !important;
+        backdrop-filter: none !important;
+        color: var(--mr-ink) !important;
+    }
+    .ty-shell .ty-top::before {
+        content: "听屿";
+        flex: 1;
+        min-width: 0;
+        color: var(--mr-ink);
+        font-size: 18px;
+        font-weight: 850;
+        letter-spacing: -.03em;
+        line-height: 1;
+    }
+    .ty-shell .ty-top .ty-burger,
+    .ty-shell .ty-top .ty-crumbs,
+    .ty-shell .ty-top .ty-search,
+    .ty-shell .ty-top .ty-m-search,
+    .ty-shell .ty-top .wb-top-tools,
+    .ty-shell .ty-top .ty-user-name,
+    .ty-shell .ty-top .ty-user-logout { display: none !important; }
+    .ty-shell .ty-top .ty-top-right { margin-left: 0 !important; }
+    .ty-shell .ty-top .ty-user { gap: 0 !important; }
+    .ty-shell .ty-top .ty-avatar {
+        width: 38px !important;
+        height: 38px !important;
+        min-width: 38px !important;
+        border-radius: 50% !important;
+        display: grid !important;
+        place-items: center;
+        color: #fff !important;
+        font-size: 12px !important;
+        font-weight: 800 !important;
+        background: var(--mr-grad) !important;
+        border: 2px solid var(--mr-border) !important;
+        box-shadow: 0 12px 20px -12px rgba(79, 70, 229, .8) !important;
+    }
+
+    /* ---------- 首页：问候、搜索、快捷入口 ---------- */
+    .ty-shell .wb-home > .ty-page-head > h1,
+    .ty-shell .wb-home > .ty-page-head > .sub,
+    .ty-shell .wb-home > .ty-page-head > .ty-actions { display: none !important; }
+    .ty-shell .wb-home .wb-m-greet {
+        display: block !important;
+        margin: 4px 2px 0 !important;
+        color: var(--mr-ink) !important;
+        font-size: 30px !important;
+        line-height: 1.14 !important;
+        letter-spacing: -.04em !important;
+        font-weight: 850 !important;
+    }
+    .ty-shell .wb-home .wb-m-greet-sub {
+        display: block !important;
+        margin: 6px 2px 8px !important;
+        color: var(--mr-sub) !important;
+        font-size: 12.5px !important;
+        line-height: 1.4 !important;
+    }
+    .ty-shell .wb-m-searchbar {
+        margin: 0 0 14px !important;
+        padding: 0 !important;
+    }
+    .ty-shell .wb-m-searchbar .wb-m-search-form {
+        height: 46px !important;
+        padding: 0 14px !important;
+        gap: 10px !important;
+        border-radius: 16px !important;
+        border: 1px solid var(--mr-border) !important;
+        background: var(--mr-input-bg) !important;
+        box-shadow: var(--mr-inset), var(--mr-shadow) !important;
+        -webkit-backdrop-filter: blur(18px) saturate(150%) !important;
+        backdrop-filter: blur(18px) saturate(150%) !important;
+    }
+    .ty-shell .wb-m-searchbar .wb-m-search-form .ico { color: var(--mr-accent) !important; }
+    .ty-shell .wb-m-searchbar .wb-m-search-form input {
+        color: var(--mr-ink) !important;
+        font-size: 13px !important;
+        background: transparent !important;
+    }
+    .ty-shell .wb-m-searchbar .wb-m-search-form input::placeholder { color: var(--mr-sub) !important; }
+
+    .ty-shell .wb-m-quick {
+        display: grid !important;
+        grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+        gap: 10px !important;
+        margin: 2px 0 8px !important;
+    }
+    .ty-shell .wb-m-quick a,
+    .ty-shell .wb-m-quick .wb-m-qbtn {
+        display: flex !important;
+        flex-direction: column !important;
+        align-items: center !important;
+        gap: 0 !important;
+        padding: 0 !important;
+        border: 0 !important;
+        border-radius: 0 !important;
+        background: transparent !important;
+        box-shadow: none !important;
+        color: var(--mr-sub) !important;
+        text-align: center !important;
+    }
+    .ty-shell .wb-m-quick .wb-m-q-ico {
+        width: 44px !important;
+        height: 44px !important;
+        min-width: 44px !important;
+        margin: 0 auto 4px !important;
+        border-radius: 17px !important;
+        display: grid !important;
+        place-items: center !important;
+        color: var(--mr-accent) !important;
+        background: var(--mr-card) !important;
+        border: 1px solid var(--mr-border) !important;
+        box-shadow: var(--mr-shadow), var(--mr-inset) !important;
+        -webkit-backdrop-filter: blur(18px) !important;
+        backdrop-filter: blur(18px) !important;
+    }
+    .ty-shell .wb-m-quick .wb-m-q-ico .ico { width: 20px !important; height: 20px !important; }
+    .ty-shell .wb-m-quick em {
+        color: var(--mr-sub) !important;
+        font-size: 11px !important;
+        font-style: normal !important;
+        font-weight: 650 !important;
+        line-height: 1.35 !important;
+    }
+
+    /* ---------- 首页：继续听大卡 ---------- */
+    .ty-shell .wb-m-hero {
+        display: grid !important;
+        grid-template-columns: 78px minmax(0, 1fr) 46px !important;
+        align-items: center !important;
+        gap: 14px !important;
+        margin: 2px 0 18px !important;
+        padding: 10px !important;
+        border-radius: 26px !important;
+        background: var(--mr-hero-bg) !important;
+        border: 1px solid var(--mr-border) !important;
+        box-shadow: var(--mr-shadow-strong), var(--mr-inset) !important;
+        -webkit-backdrop-filter: blur(22px) !important;
+        backdrop-filter: blur(22px) !important;
+    }
+    .ty-shell .wb-m-hero::before {
+        width: 180px !important;
+        height: 180px !important;
+        right: -70px !important;
+        top: -90px !important;
+        background: radial-gradient(circle, rgba(129, 126, 255, .30), transparent 68%) !important;
+    }
+    .ty-shell .wb-m-hero-art {
+        width: 78px !important;
+        height: 78px !important;
+        border-radius: 20px !important;
+        box-shadow: var(--mr-inset), 0 12px 22px -16px rgba(26, 20, 90, .55) !important;
+    }
+    .ty-shell .wb-m-hero-kicker {
+        color: var(--mr-accent) !important;
+        font-size: 10.5px !important;
+        font-weight: 800 !important;
+        letter-spacing: .14em !important;
+        line-height: 1.3 !important;
+    }
+    .ty-shell .wb-m-hero-main { gap: 0 !important; }
+    .ty-shell .wb-m-hero-main strong {
+        margin: 4px 0 3px !important;
+        color: var(--mr-ink) !important;
+        font-size: 19px !important;
+        font-weight: 850 !important;
+        letter-spacing: -.025em !important;
+        line-height: 1.25 !important;
+    }
+    .ty-shell .wb-m-hero-sub {
+        color: var(--mr-sub) !important;
+        font-size: 11.5px !important;
+        line-height: 1.35 !important;
+    }
+    .ty-shell .wb-m-hero-progress {
+        height: 4px !important;
+        margin-top: 10px !important;
+        background: var(--mr-line) !important;
+    }
+    .ty-shell .wb-m-hero-times {
+        margin-top: 5px !important;
+        color: var(--mr-sub) !important;
+        font-size: 10px !important;
+    }
+    .ty-shell .wb-m-hero-play {
+        width: 46px !important;
+        height: 46px !important;
+        min-width: 46px !important;
+        min-height: 46px !important;
+        border-radius: 50% !important;
+        color: #fff !important;
+        background: var(--mr-grad) !important;
+        box-shadow: 0 14px 24px -12px rgba(79, 70, 229, .9) !important;
+    }
+
+    /* ---------- 首页：最近添加 2 列、最近播放卡片行 ---------- */
+    .ty-shell .wb-m-sec { margin-bottom: 18px !important; }
+    .ty-shell .wb-m-sec-head {
+        align-items: center !important;
+        margin: 10px 2px 8px !important;
+    }
+    .ty-shell .wb-m-sec-head h2 {
+        color: var(--mr-ink) !important;
+        font-size: 17px !important;
+        font-weight: 800 !important;
+        letter-spacing: -.02em !important;
+    }
+    .ty-shell .wb-m-sec-head a {
+        color: var(--mr-accent) !important;
+        font-size: 12px !important;
+        font-weight: 700 !important;
+    }
+    .ty-shell .wb-m-albums {
+        display: grid !important;
+        grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+        justify-content: space-between !important;
+        gap: 12px 14px !important;
+    }
+    .ty-shell .wb-m-album-art {
+        border-radius: 22px !important;
+        margin-bottom: 8px !important;
+        box-shadow: var(--mr-inset), 0 12px 22px -16px rgba(26, 20, 90, .55) !important;
+    }
+    .ty-shell .wb-m-album strong {
+        color: var(--mr-ink) !important;
+        font-size: 13px !important;
+        font-weight: 750 !important;
+    }
+    .ty-shell .wb-m-album > span:last-child {
+        color: var(--mr-sub) !important;
+        font-size: 11px !important;
+    }
+    .ty-shell .wb-m-recent { gap: 8px !important; }
+    .ty-shell .wb-m-recent-row {
+        min-height: 62px !important;
+        padding: 7px 8px !important;
+        gap: 12px !important;
+        border-radius: 18px !important;
+        background: var(--mr-card) !important;
+        border: 1px solid var(--mr-border) !important;
+        box-shadow: var(--mr-shadow), var(--mr-inset) !important;
+        -webkit-backdrop-filter: blur(18px) !important;
+        backdrop-filter: blur(18px) !important;
+    }
+    .ty-shell .wb-m-recent-art {
+        width: 48px !important;
+        height: 48px !important;
+        flex: 0 0 48px !important;
+        border-radius: 14px !important;
+        box-shadow: var(--mr-inset), 0 12px 22px -16px rgba(26, 20, 90, .55) !important;
+    }
+    .ty-shell .wb-m-recent-txt { gap: 3px !important; }
+    .ty-shell .wb-m-recent-txt strong {
+        color: var(--mr-ink) !important;
+        font-size: 13.5px !important;
+        font-weight: 750 !important;
+    }
+    .ty-shell .wb-m-recent-txt span {
+        color: var(--mr-sub) !important;
+        font-size: 11.5px !important;
+    }
+
+    /* ---------- 底栏：四入口（首页 / 曲库 / 在线 / 我的） ---------- */
+    .ty-shell .ty-tabbar {
+        left: 8px !important;
+        right: 8px !important;
+        bottom: 0 !important;
+        height: calc(72px + env(safe-area-inset-bottom)) !important;
+        padding: 6px 8px calc(4px + env(safe-area-inset-bottom)) !important;
+        border-radius: 26px 26px 0 0 !important;
+        background: var(--mr-tab-bg) !important;
+        border: 1px solid var(--mr-border) !important;
+        border-bottom: 0 !important;
+        box-shadow: 0 -16px 40px -26px rgba(50, 40, 130, .45) !important;
+        grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+        -webkit-backdrop-filter: none !important;
+        backdrop-filter: none !important;
+    }
+    .ty-shell .ty-tabbar .ty-tab {
+        gap: 3px !important;
+        color: var(--mr-sub) !important;
+        font-size: 10px !important;
+        font-weight: 650 !important;
+    }
+    .ty-shell .ty-tabbar .ty-tab .ico { width: 20px !important; height: 20px !important; }
+    .ty-shell .ty-tabbar .ty-tab.on {
+        color: var(--mr-accent) !important;
+        font-weight: 800 !important;
+    }
+    .ty-shell .ty-tabbar .ty-tab.on::before {
+        top: 2px !important;
+        width: 40px !important;
+        height: 28px !important;
+        margin-left: -20px !important;
+        border-radius: 12px !important;
+        background: var(--mr-accent-soft) !important;
+        box-shadow: none !important;
+    }
+    .ty-shell .ty-tabbar .ty-tab.on .ico { transform: none !important; }
+    .ty-shell .ty-tabbar .ty-tab-txt { font-size: 10px !important; line-height: 1.2 !important; }
+
+    /* ---------- 迷你播放器 ---------- */
+    .ty-shell .player {
+        left: 14px !important;
+        right: 14px !important;
+        bottom: calc(72px + env(safe-area-inset-bottom)) !important;
+        height: 64px !important;
+        padding: 0 12px 0 10px !important;
+        border-radius: 22px !important;
+        background: var(--mr-player-bg) !important;
+        border: 1px solid var(--mr-border) !important;
+        box-shadow: var(--mr-shadow-strong), var(--mr-inset) !important;
+        -webkit-backdrop-filter: blur(22px) saturate(160%) !important;
+        backdrop-filter: blur(22px) saturate(160%) !important;
+    }
+    .ty-shell .player .pl-cover {
+        width: 44px !important;
+        height: 44px !important;
+        border-radius: 14px !important;
+    }
+    .ty-shell .player .pl-title {
+        color: var(--mr-ink) !important;
+        font-size: 12.5px !important;
+        font-weight: 750 !important;
+    }
+    .ty-shell .player .pl-sub {
+        margin-top: 2px !important;
+        color: var(--mr-sub) !important;
+        font-size: 10.5px !important;
+    }
+    .ty-shell .player .pl-btns .icon-btn.play {
+        width: 38px !important;
+        height: 38px !important;
+        min-width: 38px !important;
+        min-height: 38px !important;
+        border-radius: 50% !important;
+        color: #fff !important;
+        background: var(--mr-grad) !important;
+        box-shadow: 0 12px 20px -12px rgba(79, 70, 229, .85) !important;
+    }
+
+    /* ---------- 其它页面共用模板语言 ---------- */
+    .ty-shell .ty-page > .ty-page-head h1 {
+        color: var(--mr-ink) !important;
+        font-size: 30px !important;
+        line-height: 1.12 !important;
+        letter-spacing: -.04em !important;
+        font-weight: 850 !important;
+    }
+    .ty-shell .ty-page > .ty-page-head .dim,
+    .ty-shell .ty-page > .ty-page-head .sub { color: var(--mr-sub) !important; font-size: 12px !important; }
+    .ty-shell .ty-btn,
+    .ty-shell .btn {
+        border-radius: 14px !important;
+    }
+    .ty-shell .ty-btn.primary,
+    .ty-shell .btn.primary,
+    .ty-shell .wb-l-play {
+        color: #fff !important;
+        background: var(--mr-grad) !important;
+        border-color: transparent !important;
+        box-shadow: 0 14px 24px -16px rgba(79, 70, 229, .85) !important;
+    }
+    .ty-shell .ty-card,
+    .ty-shell .wb-h-card,
+    .ty-shell .panel {
+        border-radius: 22px !important;
+        background: var(--mr-card) !important;
+        border-color: var(--mr-border) !important;
+        box-shadow: var(--mr-shadow), var(--mr-inset) !important;
+    }
+}

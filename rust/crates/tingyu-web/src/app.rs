@@ -659,7 +659,8 @@ fn nav_item(href: &'static str, icon: &'static str, label: &'static str, s: Stor
     }
 }
 
-/// 手机端底部标签栏：只在窄屏显示，四个常用入口 + 管理员「下载」。
+/// 手机端底部标签栏：只在窄屏显示，按 Mobile Template 01 收口为
+/// 首页 / 曲库 / 在线 / 我的 四个入口；下载管理收进「我的」。
 /// 桌面端有完整侧栏，这一栏 display:none，不占布局。
 #[component]
 fn MobileTabBar(s: Store, counts: NavCounts) -> impl IntoView {
@@ -687,8 +688,7 @@ fn MobileTabBar(s: Store, counts: NavCounts) -> impl IntoView {
                 r,
                 Route::Online | Route::Charts | Route::OnlinePlaylist { .. }
             ),
-            "#/downloads" => matches!(r, Route::Downloads),
-            "#/settings" => matches!(r, Route::Settings(_)),
+            "#/settings" => matches!(r, Route::Settings(_) | Route::Downloads),
             _ => nav_key(&r) == href,
         }
     };
@@ -709,14 +709,9 @@ fn MobileTabBar(s: Store, counts: NavCounts) -> impl IntoView {
     view! {
         <nav class="ty-tabbar" aria-label="底部导航">
             {item("#/home", "i-home", "首页")}
-            {item("#/tracks", "i-music", "歌曲")}
+            {item("#/tracks", "i-library", "曲库")}
             {item("#/online", "i-cloud", "在线")}
-            {move || {
-                s.admin
-                    .get()
-                    .then(|| item("#/downloads", "i-download", "下载"))
-            }}
-            {item("#/settings", "i-settings", "设置")}
+            {item("#/settings", "i-artist", "我的")}
         </nav>
     }
 }

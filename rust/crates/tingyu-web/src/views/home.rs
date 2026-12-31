@@ -322,6 +322,7 @@ pub fn Home() -> impl IntoView {
         <div class="ty-page ty-home wb-home">
             <header class="ty-page-head">
                 <span class="wb-m-greet">{greeting}</span>
+                <span class="wb-m-greet-sub">"今晚想听点什么？曲库和在线音乐都在这里。"</span>
                 <h1>"资料库"</h1>
                 <p class="sub">"歌曲、专辑与播放统计的本地总览"</p>
                 <div class="ty-actions">
@@ -369,26 +370,36 @@ pub fn Home() -> impl IntoView {
             </div>
 
             <div class="wb-m-quick" aria-label="快捷入口">
-                <a href="#/tracks">
-                    <span class="wb-m-q-ico"><Icon name="i-music" /></span>
-                    <em>"歌曲"</em>
-                </a>
-                <a href="#/online">
-                    <span class="wb-m-q-ico"><Icon name="i-cloud" /></span>
-                    <em>"在线"</em>
-                </a>
-                <a href="#/playlists">
-                    <span class="wb-m-q-ico"><Icon name="i-library" /></span>
-                    <em>"歌单"</em>
-                </a>
                 <button
                     class="wb-m-qbtn"
                     type="button"
                     on:click=move |_| library::shuffle_library(s)
                 >
                     <span class="wb-m-q-ico"><Icon name="i-swap" /></span>
-                    <em>"漫游"</em>
+                    <em>"随机漫游"</em>
                 </button>
+                <a href="#/tracks">
+                    <span class="wb-m-q-ico"><Icon name="i-music" /></span>
+                    <em>"本地曲库"</em>
+                </a>
+                <a href="#/online">
+                    <span class="wb-m-q-ico"><Icon name="i-cloud" /></span>
+                    <em>"在线音乐"</em>
+                </a>
+                <Show
+                    when=move || s.admin.get()
+                    fallback=move || view! {
+                        <a href="#/playlists">
+                            <span class="wb-m-q-ico"><Icon name="i-library" /></span>
+                            <em>"歌单"</em>
+                        </a>
+                    }
+                >
+                    <a href="#/downloads">
+                        <span class="wb-m-q-ico"><Icon name="i-download" /></span>
+                        <em>"下载管理"</em>
+                    </a>
+                </Show>
             </div>
 
             // ── 移动端首页主体：按确认稿重排（桌面端隐藏）──────────────────

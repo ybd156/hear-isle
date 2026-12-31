@@ -77,6 +77,8 @@
 <!-- 手机浏览界面重构：移动优先的窄屏覆盖层，须在 uplift.css 之后 -->
 <link rel="stylesheet" href="/css/mobile.css" />
 <link rel="stylesheet" href="/css/mobile-redesign.css" />
+<!-- 手机模板 01：把 design/mobile-template 的视觉语言接入生产界面，须在 mobile-redesign.css 之后 -->
+<link rel="stylesheet" href="/css/mobile-template.css" />
 <!-- 浏览器端解码入口（仅对浏览器不能直接播放的本地格式按需加载 ffmpeg.wasm） -->
 <!-- 仅注册全局解码入口，延后到 DOM 解析后执行，避免阻塞首屏解析；真正 Worker 仍按需加载。 -->
 <script defer src="/ffmpeg/decode-main.js"></script>
