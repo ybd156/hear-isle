@@ -3,14 +3,15 @@
 //! Python sidecar 里咪咕走的是 musicdl 的 `MiguMusicClient`（`_search_other_sources`），
 //! 这里换成直连，语义对齐 musicdl 的三件事：搜索、换链（tone 降级）、歌词。
 //!
-//! 端点：
-//! - 搜索：`https://m.music.migu.cn/migu/remoting/scr_search_tag`
-//!   （`keyword`,`type=2`,`rows`,`pgc=1`），`musics[]` 里带 `id`/`copyrightId`/
-//!   `songName`/`singerName`/`albumName`/`mp3`/`cover`/`duration`。
-//! - 换链：`https://app.c.nf.migu.cn/MIGUM2.0/v1.0/content/sub/listenSong.do`
-//!   （`toneFlag` 取 `SQ`/`HQ`/`PQ`，`resourceType=2`），成功时 **302** 到真实音频，
-//!   所以要手动跟 `Location`。
-//! - 歌词：`https://music.migu.cn/v3/api/music/audioPlayer/getLyric?copyrightId=`
+//! 端点（2026-12 实测）：
+//! - 搜索：`https://c.musicapp.migu.cn/v1.0/content/search_all.do`
+//!   （`text`,`pageNo`,`pageSize`,`isCopyright=1`,`sort=1`,`searchSwitch`），
+//!   结果在 `songResultData.result[]`，带 `contentId`/`copyrightId`/`name`/
+//!   `singers`/`albums`/`imgItems`/`lyricUrl`。每页最多 20 条。
+//! - 换链：`https://c.musicapp.migu.cn/strategy/listen-url/h5/v2.4`
+//!   （`contentId`,`copyrightId`,`resourceType`,`toneFlag`），响应可能按
+//!   `MAGIC + seed + cipher` 混淆，`data.url` 才是音频地址。
+//! - 歌词：直接 GET 搜索行里的 `lyricUrl`（纯 LRC 文本）。
 //!
 //! 歌单：Python 版 `do_playlist` 只有酷我/酷狗/网易云三个分支，咪咕会落到网易云
 //! 兜底，所以这里明确返回 `Unsupported`，由 playlist 调度层决定是否兜底。
@@ -25,17 +26,25 @@ use crate::{
     SourceError, PREVIEW_UA,
 };
 
-pub const SEARCH_API: &str = "https://m.music.migu.cn/migu/remoting/scr_search_tag";
+pub const SEARCH_API: &str = "https://c.musicapp.migu.cn/v1.0/content/search_all.do";
 /// 歌曲搜索单页上限。
 pub const SEARCH_MAX_LIMIT: usize = 100;
-pub const LISTEN_API: &str = "https://app.c.nf.migu.cn/MIGUM2.0/v1.0/content/sub/listenSong.do";
-pub const LYRIC_API: &str = "https://music.migu.cn/v3/api/music/audioPlayer/getLyric";
-pub const REFERER: &str = "https://m.music.migu.cn/";
+/// 新搜索接口实际每页最多返回 20 条（pageSize 传更大也无效）。
+const SEARCH_PAGE_SIZE: usize = 20;
+pub const LISTEN_API: &str = "https://c.musicapp.migu.cn/strategy/listen-url/h5/v2.4";
+pub const REFERER: &str = "https://h5.nf.migu.cn/";
+/// v2.4 换链响应体的异或混淆密钥。
+const LISTEN_KEY: &[u8] = b"Jk8qzuePiJ1qE3mDYhLQ3T73DtDoAhLP";
+const LISTEN_MAGIC: [u8; 3] = [0xab, 0xcd, 0x01];
+const SEARCH_SWITCH: &str =
+    r#"{"song":1,"album":0,"singer":0,"tagSong":1,"mvSong":0,"bestShow":1}"#;
 
 /// 咪咕搜索行。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MiguRow {
+    /// 对前端公开的复合 id：`contentId:copyrightId`。
     pub id: String,
+    pub content_id: String,
     pub copyright_id: String,
     pub name: String,
     pub singer: String,
@@ -43,6 +52,7 @@ pub struct MiguRow {
     pub duration_s: u32,
     pub cover: String,
     pub mp3: String,
+    pub lyric_url: String,
 }
 
 fn str_of(v: Option<&Value>) -> String {
@@ -72,49 +82,156 @@ pub fn duration_secs(raw: u64) -> u32 {
     }
 }
 
-/// 解析 `scr_search_tag` 响应。
-pub fn search_rows(data: &Value) -> Vec<MiguRow> {
-    let musics = data
-        .get("musics")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let mut out = Vec::new();
-    for m in musics {
-        let id = {
-            let a = str_of(m.get("id"));
-            if a.is_empty() {
-                str_of(m.get("copyrightId"))
+/// 前端只需传一个 id；把 contentId 与 copyrightId 一起编码进去，换链时再拆开。
+pub fn encode_id(content_id: &str, copyright_id: &str) -> String {
+    let c = content_id.trim();
+    let r = copyright_id.trim();
+    match (c.is_empty(), r.is_empty()) {
+        (false, true) => c.to_string(),
+        (true, false) => r.to_string(),
+        (false, false) if c == r => c.to_string(),
+        (false, false) => format!("{c}:{r}"),
+        (true, true) => String::new(),
+    }
+}
+
+/// 解析 `contentId:copyrightId`；没有冒号的旧 id 两边都当同一个值。
+pub fn decode_id(raw: &str) -> (String, String) {
+    let s = raw.trim();
+    if let Some((c, r)) = s.split_once(':') {
+        let c = c.trim();
+        let r = r.trim();
+        if c.is_empty() {
+            (r.to_string(), r.to_string())
+        } else if r.is_empty() {
+            (c.to_string(), c.to_string())
+        } else {
+            (c.to_string(), r.to_string())
+        }
+    } else {
+        (s.to_string(), s.to_string())
+    }
+}
+
+fn joined_names(value: Option<&Value>) -> String {
+    let Some(list) = value.and_then(Value::as_array) else {
+        return String::new();
+    };
+    list.iter()
+        .filter_map(|item| {
+            let name = str_of(item.get("name"));
+            let name = if name.is_empty() {
+                str_of(Some(item))
             } else {
-                a
+                name
+            };
+            (!name.is_empty()).then_some(name)
+        })
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+fn pick_cover(m: &Value) -> String {
+    if let Some(items) = m.get("imgItems").and_then(Value::as_array) {
+        for size in ["03", "02", "01"] {
+            if let Some(url) = items
+                .iter()
+                .find(|item| str_of(item.get("imgSizeType")) == size)
+                .map(|item| str_of(item.get("img")))
+                .filter(|url| !url.is_empty())
+            {
+                return url;
             }
-        };
+        }
+        if let Some(url) = items
+            .iter()
+            .map(|item| str_of(item.get("img")))
+            .find(|url| !url.is_empty())
+        {
+            return url;
+        }
+    }
+    str_of(m.get("cover"))
+}
+
+/// 解析新 `search_all.do` 的 `songResultData.result[]`；兼容老 `musics[]` 形状。
+pub fn search_rows(data: &Value) -> Vec<MiguRow> {
+    let list = data
+        .pointer("/songResultData/result")
+        .and_then(Value::as_array)
+        .or_else(|| data.get("musics").and_then(Value::as_array));
+    let Some(list) = list else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for m in list {
+        let mut content_id = str_of(m.get("contentId"));
+        let mut copyright_id = str_of(m.get("copyrightId"));
+        if content_id.is_empty() && copyright_id.is_empty() {
+            let old_id = str_of(m.get("id"));
+            if content_id.is_empty() {
+                content_id = old_id.clone();
+            }
+            if copyright_id.is_empty() {
+                copyright_id = old_id;
+            }
+        }
+        if content_id.is_empty() {
+            content_id = copyright_id.clone();
+        }
+        if copyright_id.is_empty() {
+            copyright_id = content_id.clone();
+        }
+        let id = encode_id(&content_id, &copyright_id);
         if id.is_empty() {
             continue;
         }
-        out.push(MiguRow {
-            id,
-            copyright_id: {
-                let c = str_of(m.get("copyrightId"));
-                if c.is_empty() {
-                    str_of(m.get("id"))
-                } else {
-                    c
-                }
-            },
-            name: str_of(m.get("songName")),
-            singer: {
+        let name = {
+            let n = str_of(m.get("name"));
+            if n.is_empty() {
+                str_of(m.get("songName"))
+            } else {
+                n
+            }
+        };
+        let singer = {
+            let s = joined_names(m.get("singers"));
+            if s.is_empty() {
                 let s = str_of(m.get("singerName"));
                 if s.is_empty() {
                     str_of(m.get("singer"))
                 } else {
                     s
                 }
-            },
-            album: str_of(m.get("albumName")),
+            } else {
+                s
+            }
+        };
+        let album = m
+            .get("albums")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .map(|a| str_of(a.get("name")))
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| {
+                let a = str_of(m.get("albumName"));
+                if a.is_empty() {
+                    str_of(m.get("album"))
+                } else {
+                    a
+                }
+            });
+        out.push(MiguRow {
+            id,
+            content_id,
+            copyright_id,
+            name,
+            singer,
+            album,
             duration_s: duration_secs(num_of(m.get("duration"))),
-            cover: str_of(m.get("cover")),
+            cover: pick_cover(m),
             mp3: str_of(m.get("mp3")),
+            lyric_url: str_of(m.get("lyricUrl")),
         });
     }
     out
@@ -139,7 +256,25 @@ pub fn tone_ext(tone: &str) -> &'static str {
     }
 }
 
-/// 从 listenSong 的 302 `Location` 或 JSON 体里抠音频地址。
+/// 解密 v2.4 换链响应体；未混淆的响应原样返回。
+pub fn decrypt_listen_body(raw: &[u8]) -> String {
+    if raw.len() >= 4 && raw[..3] == LISTEN_MAGIC {
+        let seed = raw[3];
+        let plain: Vec<u8> = raw[4..]
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                b.wrapping_add(seed)
+                    .wrapping_sub(LISTEN_KEY[i % LISTEN_KEY.len()])
+            })
+            .collect();
+        String::from_utf8_lossy(&plain).into_owned()
+    } else {
+        String::from_utf8_lossy(raw).into_owned()
+    }
+}
+
+/// 从 302 `Location` 或换链 JSON（`/data/url`，兼容根 `url`）里抠音频地址。
 pub fn listen_url(location: Option<&str>, body: &Value) -> String {
     if let Some(loc) = location {
         let loc = loc.trim();
@@ -147,7 +282,14 @@ pub fn listen_url(location: Option<&str>, body: &Value) -> String {
             return loc.to_string();
         }
     }
-    let from_json = str_of(body.get("url"));
+    let from_json = {
+        let u = str_of(body.get("url"));
+        if u.is_empty() {
+            str_of(body.pointer("/data/url"))
+        } else {
+            u
+        }
+    };
     if from_json.starts_with("http") {
         return from_json;
     }
@@ -196,10 +338,8 @@ impl TapDirect for Song {
 }
 
 pub struct Migu {
-    /// 跟随重定向的客户端（取歌词/搜索）。
+    /// 搜索、换链、歌词共用的客户端。
     client: reqwest::Client,
-    /// 不跟随重定向的客户端（listenSong 靠 302 拿直链）。
-    no_redirect: reqwest::Client,
 }
 
 impl Default for Migu {
@@ -213,16 +353,11 @@ impl Migu {
         Self::with_policy(crate::http::ProxyMode::Env, "", true)
     }
 
-    /// 按代理策略构造。两个 client（普通 / 不跟随重定向）共用同一策略。
+    /// 按代理策略构造。
     pub fn with_policy(mode: crate::http::ProxyMode, url: &str, allow: bool) -> Self {
         let client = crate::http::build(mode, url, PREVIEW_UA, allow)
             .unwrap_or_else(|_| reqwest::Client::new());
-        let no_redirect = crate::http::build_with(mode, url, PREVIEW_UA, allow, true)
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Migu {
-            client,
-            no_redirect,
-        }
+        Migu { client }
     }
 
     fn headers(&self) -> reqwest::header::HeaderMap {
@@ -235,6 +370,21 @@ impl Migu {
             reqwest::header::REFERER,
             reqwest::header::HeaderValue::from_static(REFERER),
         );
+        for (name, value) in [
+            ("Origin", "https://h5.nf.migu.cn"),
+            ("ua", "Android_migu"),
+            ("version", "6.8.8"),
+            ("channel", "014021I"),
+            ("subchannel", "014021I"),
+            ("Content-Type", "application/json;charset=UTF-8"),
+            ("birth", "h5page"),
+            ("signature", "1"),
+        ] {
+            map.insert(
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                reqwest::header::HeaderValue::from_static(value),
+            );
+        }
         map
     }
 
@@ -243,60 +393,108 @@ impl Migu {
         crate::source_timeout(ctx)
     }
 
+    async fn search_first(&self, ctx: &Ctx, keyword: &str) -> Vec<MiguRow> {
+        let resp = self
+            .client
+            .get(SEARCH_API)
+            .query(&[
+                ("text", keyword.to_string()),
+                ("pageNo", "1".to_string()),
+                ("pageSize", SEARCH_PAGE_SIZE.to_string()),
+                ("isCopyright", "1".to_string()),
+                ("sort", "1".to_string()),
+                ("searchSwitch", SEARCH_SWITCH.to_string()),
+            ])
+            .headers(self.headers())
+            .timeout(self.timeout(ctx))
+            .send()
+            .await;
+        let Ok(resp) = resp else { return Vec::new() };
+        let data: Value = resp.json().await.unwrap_or(Value::Null);
+        search_rows(&data)
+    }
+
     /// 换链（tone 降级）。全部失败返回 `Ok(None)`。
-    pub async fn direct(&self, ctx: &Ctx, copyright_id: &str, quality: Quality) -> Result<Option<Song>> {
-        let cid = copyright_id.trim();
+    pub async fn direct(
+        &self,
+        ctx: &Ctx,
+        content_id: &str,
+        copyright_id: &str,
+        quality: Quality,
+    ) -> Result<Option<Song>> {
+        let cid = content_id.trim();
         if cid.is_empty() {
             return Ok(None);
         }
+        let rid = {
+            let r = copyright_id.trim();
+            if r.is_empty() {
+                cid
+            } else {
+                r
+            }
+        };
+        let id = encode_id(cid, rid);
         for tone in tone_chain(quality) {
+            let resource_type = if tone.eq_ignore_ascii_case("SQ") {
+                "E"
+            } else {
+                "2"
+            };
             let resp = self
-                .no_redirect
+                .client
                 .get(LISTEN_API)
                 .query(&[
-                    ("toneFlag", tone.to_string()),
-                    ("netType", "00".to_string()),
-                    ("userId", "0".to_string()),
-                    ("ua", "Android_migu".to_string()),
-                    ("channel", "0".to_string()),
-                    ("copyrightId", cid.to_string()),
                     ("contentId", cid.to_string()),
-                    ("resourceType", "2".to_string()),
+                    ("copyrightId", rid.to_string()),
+                    ("resourceType", resource_type.to_string()),
+                    ("netType", "01".to_string()),
+                    ("toneFlag", tone.to_string()),
+                    ("scene", String::new()),
+                    ("lowerQualityContentId", cid.to_string()),
                 ])
                 .headers(self.headers())
-                .timeout(Duration::from_secs(8))
+                .timeout(self.timeout(ctx))
                 .send()
                 .await;
             let Ok(resp) = resp else { continue };
-            let location = resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string());
-            let body: Value = if location.is_some() {
-                Value::Null
-            } else {
-                resp.json().await.unwrap_or(Value::Null)
-            };
-            let url = listen_url(location.as_deref(), &body);
+            if !resp.status().is_success() {
+                continue;
+            }
+            let raw = resp.bytes().await.unwrap_or_default();
+            let text = decrypt_listen_body(&raw);
+            let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let mut url = str_of(body.pointer("/data/url"));
             if url.is_empty() {
                 continue;
             }
+            // 匿名 v2.4 的 SQ/HQ 常返回 128k 路径；同一文件名的 320k 路径通常可直接取。
+            if !tone.eq_ignore_ascii_case("PQ") && url.contains("MP3_128_16_Stero") {
+                url = url.replace("MP3_128_16_Stero", "MP3_320_16_Stero");
+            }
+            let ext = if url.contains(".flac") || url.contains("FLAC") {
+                "flac"
+            } else {
+                "mp3"
+            };
+            let bitrate = if ext == "flac" {
+                999_000
+            } else if url.contains("MP3_320") {
+                320_000
+            } else {
+                128_000
+            };
             return Ok(Some(Song {
                 source: crate::KEY_MG.to_string(),
-                id: cid.to_string(),
+                id: id.clone(),
                 name: String::new(),
                 singer: String::new(),
                 album: String::new(),
-                ext: tone_ext(tone).to_string(),
+                ext: ext.to_string(),
                 duration_s: None,
                 cover: String::new(),
                 download_url: url,
-                bitrate: match tone {
-                    "SQ" => 999_000,
-                    "HQ" => 320_000,
-                    _ => 128_000,
-                },
+                bitrate,
                 size: None,
                 lyric: String::new(),
                 headers: vec![
@@ -305,7 +503,6 @@ impl Migu {
                 ],
             }));
         }
-        let _ = ctx;
         Ok(None)
     }
 }
@@ -341,26 +538,36 @@ impl Source for Migu {
                 return Ok(Vec::new());
             }
             let want = limit.clamp(1, SEARCH_MAX_LIMIT);
-            // 分页接口的 `pageNo` 从 1 开始，`pageSize` 与本地页大小对齐；
-            // 页内偏移在本地切掉，保证任意 offset 都正确。
-            let (page, skip) = crate::page_and_skip(want, offset);
-            let resp = self
-                .client
-                .get(SEARCH_API)
-                .query(&[
-                    ("keyword", kw.to_string()),
-                    ("type", "2".to_string()),
-                    ("rows", want.to_string()),
-                    ("pgc", "1".to_string()),
-                    ("pageNo", page.to_string()),
-                    ("pageSize", want.to_string()),
-                ])
-                .headers(self.headers())
-                .timeout(self.timeout(ctx))
-                .send()
-                .await?;
-            let data: Value = resp.json().await.unwrap_or(Value::Null);
-            let mut rows = search_rows(&data);
+            // 新接口固定每页最多 20 条（pageSize 传更大也无效）；pageNo 从 1 开始。
+            // 按 20 条对齐页号，再在本地切掉页内偏移，want > 20 时继续翻页。
+            let mut page = offset / SEARCH_PAGE_SIZE + 1;
+            let skip = offset % SEARCH_PAGE_SIZE;
+            let mut rows: Vec<MiguRow> = Vec::new();
+            loop {
+                let resp = self
+                    .client
+                    .get(SEARCH_API)
+                    .query(&[
+                        ("text", kw.to_string()),
+                        ("pageNo", page.to_string()),
+                        ("pageSize", SEARCH_PAGE_SIZE.to_string()),
+                        ("isCopyright", "1".to_string()),
+                        ("sort", "1".to_string()),
+                        ("searchSwitch", SEARCH_SWITCH.to_string()),
+                    ])
+                    .headers(self.headers())
+                    .timeout(self.timeout(ctx))
+                    .send()
+                    .await?;
+                let data: Value = resp.json().await.unwrap_or(Value::Null);
+                let got = search_rows(&data);
+                let got_len = got.len();
+                rows.extend(got);
+                if rows.len() >= skip + want || got_len < SEARCH_PAGE_SIZE {
+                    break;
+                }
+                page += 1;
+            }
             if skip > 0 {
                 if skip >= rows.len() {
                     return Ok(Vec::new());
@@ -378,9 +585,16 @@ impl Source for Migu {
     ) -> crate::BoxFut<'a, Result<Song>> {
         Box::pin(async move {
             if req.id.trim().is_empty() {
-                return Err(SourceError::api(400, "migu: missing copyrightId"));
+                return Err(SourceError::api(400, "migu: missing id"));
             }
-            let Some(mut song) = self.direct(ctx, req.id, req.quality).await? else {
+            let (content_id, copyright_id) = decode_id(req.id);
+            if content_id.is_empty() {
+                return Err(SourceError::api(400, "migu: missing contentId"));
+            }
+            let Some(mut song) = self
+                .direct(ctx, &content_id, &copyright_id, req.quality)
+                .await?
+            else {
                 return Err(SourceError::not_found(format!(
                     "migu: no playable url for {}",
                     req.id
@@ -417,36 +631,23 @@ impl Source for Migu {
             if kw.is_empty() {
                 return Ok(String::new());
             }
-            // 先搜出 copyrightId，再取词。
-            let resp = self
-                .client
-                .get(SEARCH_API)
-                .query(&[
-                    ("keyword", kw),
-                    ("type", "2".to_string()),
-                    ("rows", "3".to_string()),
-                    ("pgc", "1".to_string()),
-                ])
-                .headers(self.headers())
-                .timeout(self.timeout(ctx))
-                .send()
-                .await;
-            let Ok(resp) = resp else { return Ok(String::new()) };
-            let data: Value = resp.json().await.unwrap_or(Value::Null);
-            let Some(row) = search_rows(&data).into_iter().next() else {
+            let Some(row) = self
+                .search_first(ctx, &kw)
+                .await
+                .into_iter()
+                .find(|r| !r.lyric_url.is_empty())
+            else {
                 return Ok(String::new());
             };
             let resp = self
                 .client
-                .get(LYRIC_API)
-                .query(&[("copyrightId", row.copyright_id)])
+                .get(&row.lyric_url)
                 .headers(self.headers())
                 .timeout(Duration::from_secs(8))
                 .send()
                 .await;
             let Ok(resp) = resp else { return Ok(String::new()) };
-            let data: Value = resp.json().await.unwrap_or(Value::Null);
-            Ok(str_of(data.get("lyric")))
+            Ok(resp.text().await.unwrap_or_default())
         })
     }
 
@@ -465,22 +666,9 @@ impl Source for Migu {
             if kw.is_empty() {
                 return Ok(String::new());
             }
-            let resp = self
-                .client
-                .get(SEARCH_API)
-                .query(&[
-                    ("keyword", kw),
-                    ("type", "2".to_string()),
-                    ("rows", "3".to_string()),
-                    ("pgc", "1".to_string()),
-                ])
-                .headers(self.headers())
-                .timeout(self.timeout(ctx))
-                .send()
-                .await;
-            let Ok(resp) = resp else { return Ok(String::new()) };
-            let data: Value = resp.json().await.unwrap_or(Value::Null);
-            Ok(search_rows(&data)
+            Ok(self
+                .search_first(ctx, &kw)
+                .await
                 .into_iter()
                 .map(|r| r.cover)
                 .find(|c| !c.is_empty())
@@ -516,23 +704,31 @@ mod tests {
 
     #[test]
     fn search_rows_maps_fields() {
-        let data = serde_json::json!({"musics": [{
-            "id": "60054701923",
+        let data = serde_json::json!({"songResultData": {"result": [{
+            "contentId": "600902000006889366",
             "copyrightId": "60054701923",
-            "songName": "晴天",
-            "singerName": "周杰伦",
-            "albumName": "叶惠美",
-            "duration": 269,
-            "cover": "http://c/1.jpg",
+            "name": "晴天",
+            "singers": [{"name": "周杰伦"}],
+            "albums": [{"name": "叶惠美"}],
+            "duration": 269000,
+            "imgItems": [
+                {"imgSizeType": "01", "img": "http://c/small.jpg"},
+                {"imgSizeType": "03", "img": "http://c/big.jpg"}
+            ],
+            "lyricUrl": "https://c.migu.cn/lyric/1.lrc",
             "mp3": "http://m/1.mp3"
-        }]});
+        }]}});
         let rows = search_rows(&data);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].id, "60054701923");
+        assert_eq!(rows[0].id, "600902000006889366:60054701923");
+        assert_eq!(rows[0].content_id, "600902000006889366");
+        assert_eq!(rows[0].copyright_id, "60054701923");
         assert_eq!(rows[0].name, "晴天");
         assert_eq!(rows[0].singer, "周杰伦");
+        assert_eq!(rows[0].album, "叶惠美");
         assert_eq!(rows[0].duration_s, 269);
-        assert_eq!(rows[0].cover, "http://c/1.jpg");
+        assert_eq!(rows[0].cover, "http://c/big.jpg");
+        assert_eq!(rows[0].lyric_url, "https://c.migu.cn/lyric/1.lrc");
         assert_eq!(rows[0].mp3, "http://m/1.mp3");
     }
 
@@ -543,9 +739,19 @@ mod tests {
         }]});
         let rows = search_rows(&data);
         assert_eq!(rows[0].id, "C1");
+        assert_eq!(rows[0].content_id, "C1");
         assert_eq!(rows[0].copyright_id, "C1");
         assert_eq!(rows[0].singer, "A", "singerName 缺失退 singer");
         assert_eq!(rows[0].duration_s, 269, "毫秒归一成秒");
+    }
+
+    #[test]
+    fn encode_decode_id_roundtrip() {
+        assert_eq!(encode_id("C1", "R1"), "C1:R1");
+        assert_eq!(encode_id("same", "same"), "same");
+        assert_eq!(decode_id("C1:R1"), ("C1".to_string(), "R1".to_string()));
+        assert_eq!(decode_id("legacy"), ("legacy".to_string(), "legacy".to_string()));
+        assert_eq!(encode_id("C1", ""), "C1");
     }
 
     #[test]
@@ -579,17 +785,36 @@ mod tests {
             "http://fs/1.flac"
         );
         assert_eq!(
-            listen_url(None, &serde_json::json!({"url": "http://fs/2.mp3"})),
+            listen_url(None, &serde_json::json!({"data": {"url": "http://fs/2.mp3"}})),
             "http://fs/2.mp3"
+        );
+        assert_eq!(
+            listen_url(None, &serde_json::json!({"url": "http://fs/3.mp3"})),
+            "http://fs/3.mp3"
         );
         assert_eq!(listen_url(Some("/relative"), &Value::Null), "");
         assert_eq!(listen_url(None, &Value::Null), "");
     }
 
     #[test]
+    fn decrypt_listen_body_roundtrip() {
+        let plain = r#"{"code":"000000","data":{"url":"http://x/1.mp3"}}"#;
+        let seed = 0x5au8;
+        let mut raw = LISTEN_MAGIC.to_vec();
+        raw.push(seed);
+        raw.extend(plain.as_bytes().iter().enumerate().map(|(i, b)| {
+            b.wrapping_sub(seed)
+                .wrapping_add(LISTEN_KEY[i % LISTEN_KEY.len()])
+        }));
+        assert_eq!(decrypt_listen_body(&raw), plain);
+        assert_eq!(decrypt_listen_body(plain.as_bytes()), plain);
+    }
+
+    #[test]
     fn song_from_row_sets_direct_flag() {
         let row = MiguRow {
             id: "1".into(),
+            content_id: "1".into(),
             copyright_id: "1".into(),
             name: "n".into(),
             singer: "s".into(),
@@ -597,6 +822,7 @@ mod tests {
             duration_s: 200,
             cover: "c".into(),
             mp3: "http://m/1.mp3".into(),
+            lyric_url: String::new(),
         };
         let song = song_from_row(&row);
         assert_eq!(song.download_url, "http://m/1.mp3");

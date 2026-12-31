@@ -1155,8 +1155,8 @@ async fn fetch_migu(ctx: &Ctx, id: &str) -> ChartData {
 }
 
 /// 解析咪咕 `bmw/rank/rank-info`（多页合并、按 id 去重）。
-/// `songData` 是内嵌 JSON 字符串；`id` 用 `copyrightId`（与 `migu::direct`
-/// 播放解析的 id 口径一致），缺失时回退 `contentId`/`resId`/`songId`。
+/// `songData` 是内嵌 JSON 字符串；`id` 与搜索一致，编码为 `contentId:copyrightId`
+/// （两者相同或缺失一侧时退化为单值），保证换链时能同时带上两个参数。
 pub fn parse_migu(pages: &[Value], id: &str) -> ChartData {
     let mut out = ChartData::new("mg", id);
     let (mut rank, mut seen) = (0i64, HashSet::new());
@@ -1193,13 +1193,17 @@ pub fn parse_migu(pages: &[Value], id: &str) -> ChartData {
             let Some(sd) = parsed.as_ref() else {
                 continue;
             };
-            let sid = first_nonempty(&[
-                json_id(sd.get("copyrightId")),
-                json_id(row.get("copyrightId")),
+            let content_id = first_nonempty(&[
                 json_id(sd.get("contentId")),
+                json_id(row.get("contentId")),
                 json_id(row.get("resId")),
                 json_id(sd.get("songId")),
             ]);
+            let copyright_id = first_nonempty(&[
+                json_id(sd.get("copyrightId")),
+                json_id(row.get("copyrightId")),
+            ]);
+            let sid = crate::migu::encode_id(&content_id, &copyright_id);
             let name = sd
                 .get("songName")
                 .and_then(Value::as_str)
@@ -1595,7 +1599,7 @@ mod tests {
         assert_eq!(d.cover, "https://d.musicapp.migu.cn/data/oss/column/cover.webp");
         assert_eq!(d.items.len(), 2);
         let first = &d.items[0];
-        assert_eq!(first.id, "60054701923");
+        assert_eq!(first.id, "600902000006889366:60054701923");
         assert_eq!(first.name, "晴天");
         assert_eq!(first.singer, "周杰伦/方文山");
         assert_eq!(first.album, "叶惠美");

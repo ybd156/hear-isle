@@ -28,6 +28,8 @@ pub const SEARCH_OLD: &str = "http://search.kuwo.cn/r.s";
 pub const SEARCH_WWW: &str = "https://www.kuwo.cn/api/www/search/searchMusicBykeyWord";
 pub const ANTI: &str = "http://antiserver.kuwo.cn/anti.s";
 pub const COVER_BASE: &str = "http://img3.kuwo.cn/star/albumcover/";
+/// 部分 KTV/翻唱/单曲行没有专辑封面，但旧搜索仍会给出歌手图。
+pub const ARTIST_COVER_BASE: &str = "http://img3.kuwo.cn/star/starheads/";
 pub const PLAYLIST_SEARCH: &str = "http://search.kuwo.cn/r.s";
 pub const PLAYLIST_DETAIL: &str = "http://nplserver.kuwo.cn/pl.svc";
 pub const HOME: &str = "http://www.kuwo.cn/";
@@ -471,9 +473,10 @@ fn get_int(item: &serde_json::Map<String, Value>, keys: &[&str]) -> u32 {
     0
 }
 
-/// `_kuwo_cover_of`：优先绝对地址，`web_albumpic_short` 是相对路径。
+/// `_kuwo_cover_of`：优先绝对地址，`web_albumpic_short` / `web_artistpic_short`
+/// 是相对路径；没有专辑封面时退回歌手图，避免整行落到统一的占位图。
 pub fn cover_of(item: &serde_json::Map<String, Value>) -> String {
-    for key in ["albumpic", "pic", "web_albumpic_short"] {
+    for key in ["albumpic", "pic", "web_albumpic_short", "web_artistpic_short"] {
         let value = item
             .get(key)
             .map(clean_text)
@@ -484,8 +487,13 @@ pub fn cover_of(item: &serde_json::Map<String, Value>) -> String {
         if value.starts_with("http") {
             return value;
         }
-        if key == "web_albumpic_short" {
-            return format!("{COVER_BASE}{}", value.trim_start_matches('/'));
+        if key == "web_albumpic_short" || key == "web_artistpic_short" {
+            let base = if key == "web_artistpic_short" {
+                ARTIST_COVER_BASE
+            } else {
+                COVER_BASE
+            };
+            return format!("{base}{}", value.trim_start_matches('/'));
         }
     }
     String::new()
@@ -1440,6 +1448,21 @@ mod tests {
         obj.insert("albumpic".into(), Value::String("http://x/y.jpg".into()));
         assert_eq!(cover_of(&obj), "http://x/y.jpg");
         assert_eq!(cover_of(&serde_json::Map::new()), "");
+    }
+
+    #[test]
+    fn cover_of_falls_back_to_artist_pic() {
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "web_artistpic_short".into(),
+            Value::String("120/s4s56/58/291211030.jpg".into()),
+        );
+        assert_eq!(
+            cover_of(&obj),
+            format!("{ARTIST_COVER_BASE}120/s4s56/58/291211030.jpg")
+        );
+        obj.insert("web_albumpic_short".into(), Value::String("120/a.jpg".into()));
+        assert_eq!(cover_of(&obj), format!("{COVER_BASE}120/a.jpg"));
     }
 
     #[test]
