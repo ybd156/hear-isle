@@ -4,10 +4,11 @@
 //! 这里换成直连，语义对齐 musicdl 的三件事：搜索、换链（tone 降级）、歌词。
 //!
 //! 端点（2026-12 实测）：
-//! - 搜索：`https://c.musicapp.migu.cn/v1.0/content/search_all.do`
-//!   （`text`,`pageNo`,`pageSize`,`isCopyright=1`,`sort=1`,`searchSwitch`），
-//!   结果在 `songResultData.result[]`，带 `contentId`/`copyrightId`/`name`/
-//!   `singers`/`albums`/`imgItems`/`lyricUrl`。每页最多 20 条。
+//! - 搜索：`https://app.u.nf.migu.cn/pc/resource/song/item/search/v1.0`
+//!   （`text`,`pageNo`,`pageSize=20`），返回根数组，带 `contentId`/`copyrightId`/
+//!   `songName`/`singerList`/`album`/`img1..3`/`lrcUrl`。旧 `search_all.do`
+//!   在部分出口（如 NAS）会返回空的 `{"code":"000000","info":"success"}`，
+//!   所以优先用 PC 搜索；解析层仍兼容 `songResultData.result[]` 与 `musics[]`。
 //! - 换链：`https://c.musicapp.migu.cn/strategy/listen-url/h5/v2.4`
 //!   （`contentId`,`copyrightId`,`resourceType`,`toneFlag`），响应可能按
 //!   `MAGIC + seed + cipher` 混淆，`data.url` 才是音频地址。
@@ -26,18 +27,20 @@ use crate::{
     SourceError, PREVIEW_UA,
 };
 
-pub const SEARCH_API: &str = "https://c.musicapp.migu.cn/v1.0/content/search_all.do";
+pub const SEARCH_API: &str = "https://app.u.nf.migu.cn/pc/resource/song/item/search/v1.0";
 /// 歌曲搜索单页上限。
 pub const SEARCH_MAX_LIMIT: usize = 100;
 /// 新搜索接口实际每页最多返回 20 条（pageSize 传更大也无效）。
 const SEARCH_PAGE_SIZE: usize = 20;
 pub const LISTEN_API: &str = "https://c.musicapp.migu.cn/strategy/listen-url/h5/v2.4";
 pub const REFERER: &str = "https://h5.nf.migu.cn/";
+/// PC 搜索接口要求的站点来源（与 v2.4 换链的 H5 来源不同）。
+pub const SEARCH_REFERER: &str = "https://music.migu.cn/";
+/// PC 搜索返回的封面是 `/data/oss/...` 相对路径，实际图片在 d 域名。
+pub const COVER_BASE: &str = "https://d.musicapp.migu.cn";
 /// v2.4 换链响应体的异或混淆密钥。
 const LISTEN_KEY: &[u8] = b"Jk8qzuePiJ1qE3mDYhLQ3T73DtDoAhLP";
 const LISTEN_MAGIC: [u8; 3] = [0xab, 0xcd, 0x01];
-const SEARCH_SWITCH: &str =
-    r#"{"song":1,"album":0,"singer":0,"tagSong":1,"mvSong":0,"bestShow":1}"#;
 
 /// 咪咕搜索行。
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -151,15 +154,27 @@ fn pick_cover(m: &Value) -> String {
             return url;
         }
     }
-    str_of(m.get("cover"))
+    // PC 搜索行把封面拆成 img1/2/3（img3 最大）；旧形状用 cover。
+    for key in ["img3", "img2", "img1", "cover"] {
+        let url = str_of(m.get(key));
+        if !url.is_empty() {
+            return if url.starts_with('/') {
+                format!("{COVER_BASE}{url}")
+            } else {
+                url
+            };
+        }
+    }
+    String::new()
 }
 
-/// 解析新 `search_all.do` 的 `songResultData.result[]`；兼容老 `musics[]` 形状。
+/// 解析咪咕搜索结果；兼容 PC 根数组、`songResultData.result[]` 与老 `musics[]`。
 pub fn search_rows(data: &Value) -> Vec<MiguRow> {
     let list = data
         .pointer("/songResultData/result")
         .and_then(Value::as_array)
-        .or_else(|| data.get("musics").and_then(Value::as_array));
+        .or_else(|| data.get("musics").and_then(Value::as_array))
+        .or_else(|| data.as_array());
     let Some(list) = list else {
         return Vec::new();
     };
@@ -197,9 +212,14 @@ pub fn search_rows(data: &Value) -> Vec<MiguRow> {
         let singer = {
             let s = joined_names(m.get("singers"));
             if s.is_empty() {
-                let s = str_of(m.get("singerName"));
+                let s = joined_names(m.get("singerList"));
                 if s.is_empty() {
-                    str_of(m.get("singer"))
+                    let s = str_of(m.get("singerName"));
+                    if s.is_empty() {
+                        str_of(m.get("singer"))
+                    } else {
+                        s
+                    }
                 } else {
                     s
                 }
@@ -231,7 +251,14 @@ pub fn search_rows(data: &Value) -> Vec<MiguRow> {
             duration_s: duration_secs(num_of(m.get("duration"))),
             cover: pick_cover(m),
             mp3: str_of(m.get("mp3")),
-            lyric_url: str_of(m.get("lyricUrl")),
+            lyric_url: {
+                let url = str_of(m.get("lyricUrl"));
+                if url.is_empty() {
+                    str_of(m.get("lrcUrl"))
+                } else {
+                    url
+                }
+            },
         });
     }
     out
@@ -388,6 +415,20 @@ impl Migu {
         map
     }
 
+    /// PC 搜索接口的请求头：在公共头基础上把来源换成 PC 站点。
+    fn search_headers(&self) -> reqwest::header::HeaderMap {
+        let mut map = self.headers();
+        map.insert(
+            reqwest::header::REFERER,
+            reqwest::header::HeaderValue::from_static(SEARCH_REFERER),
+        );
+        map.insert(
+            reqwest::header::HeaderName::from_static("origin"),
+            reqwest::header::HeaderValue::from_static("https://music.migu.cn"),
+        );
+        map
+    }
+
     fn timeout(&self, ctx: &Ctx) -> Duration {
         // 单次上游请求硬上限 8s。
         crate::source_timeout(ctx)
@@ -401,11 +442,8 @@ impl Migu {
                 ("text", keyword.to_string()),
                 ("pageNo", "1".to_string()),
                 ("pageSize", SEARCH_PAGE_SIZE.to_string()),
-                ("isCopyright", "1".to_string()),
-                ("sort", "1".to_string()),
-                ("searchSwitch", SEARCH_SWITCH.to_string()),
             ])
-            .headers(self.headers())
+            .headers(self.search_headers())
             .timeout(self.timeout(ctx))
             .send()
             .await;
@@ -541,24 +579,28 @@ impl Source for Migu {
             // 新接口固定每页最多 20 条（pageSize 传更大也无效）；pageNo 从 1 开始。
             // 按 20 条对齐页号，再在本地切掉页内偏移，want > 20 时继续翻页。
             let mut page = offset / SEARCH_PAGE_SIZE + 1;
+            let first_page = page;
             let skip = offset % SEARCH_PAGE_SIZE;
             let mut rows: Vec<MiguRow> = Vec::new();
             loop {
-                let resp = self
+                let sent = self
                     .client
                     .get(SEARCH_API)
                     .query(&[
                         ("text", kw.to_string()),
                         ("pageNo", page.to_string()),
                         ("pageSize", SEARCH_PAGE_SIZE.to_string()),
-                        ("isCopyright", "1".to_string()),
-                        ("sort", "1".to_string()),
-                        ("searchSwitch", SEARCH_SWITCH.to_string()),
                     ])
-                    .headers(self.headers())
+                    .headers(self.search_headers())
                     .timeout(self.timeout(ctx))
                     .send()
-                    .await?;
+                    .await;
+                let resp = match sent {
+                    Ok(resp) => resp,
+                    // 首页失败照常上报；后续页失败时保留已拿到的结果。
+                    Err(err) if page == first_page => return Err(err.into()),
+                    Err(_) => break,
+                };
                 let data: Value = resp.json().await.unwrap_or(Value::Null);
                 let got = search_rows(&data);
                 let got_len = got.len();
@@ -730,6 +772,34 @@ mod tests {
         assert_eq!(rows[0].cover, "http://c/big.jpg");
         assert_eq!(rows[0].lyric_url, "https://c.migu.cn/lyric/1.lrc");
         assert_eq!(rows[0].mp3, "http://m/1.mp3");
+    }
+
+    #[test]
+    fn search_rows_parses_pc_root_array() {
+        // 咪咕 PC 搜索接口直接返回数组，字段名也与 H5 search_all.do 不同。
+        let data = serde_json::json!([{
+            "contentId": "600902000006889366",
+            "copyrightId": "60054701923",
+            "songName": "晴天",
+            "singerList": [{"name": "周杰伦"}],
+            "album": "叶惠美",
+            "duration": "270",
+            "img1": "/data/oss/1.jpg",
+            "img3": "/data/oss/3.jpg",
+            "lrcUrl": "https://d.migu.cn/lrc/1.lrc"
+        }]);
+        let rows = search_rows(&data);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "600902000006889366:60054701923");
+        assert_eq!(rows[0].name, "晴天");
+        assert_eq!(rows[0].singer, "周杰伦");
+        assert_eq!(rows[0].album, "叶惠美");
+        assert_eq!(rows[0].duration_s, 270);
+        assert_eq!(
+            rows[0].cover, "https://d.musicapp.migu.cn/data/oss/3.jpg",
+            "img3 优先，相对路径补全到 d 域名"
+        );
+        assert_eq!(rows[0].lyric_url, "https://d.migu.cn/lrc/1.lrc");
     }
 
     #[test]
