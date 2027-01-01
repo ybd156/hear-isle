@@ -219,9 +219,35 @@ async fn main() {
     if let Some(sock) = cfg.gateway_socket.clone() {
         // 飞牛统一网关已接管登录校验，首次安装不再展示听屿自己的引导页。
         let _ = state.finish_setup("fnos");
+        // 网关模式同时保留 TCP 兼容监听：听屿页面走 Unix Socket 的飞牛 SSO，
+        // 飞牛音乐 App 等直连客户端仍可用 http://<NAS>:52100 登录。
+        let addr = cfg.listen_addr();
+        let tcp_state = state.clone();
+        let tcp_task = tokio::spawn(async move {
+            match tokio::net::TcpListener::bind(&addr).await {
+                Ok(listener) => {
+                    tracing::info!(
+                        "听屿 {} 兼容 TCP 已启动：http://{}（供飞牛音乐 App 直连，根路径 /music/api/v1）",
+                        crate::config::VERSION,
+                        addr
+                    );
+                    let serve = axum::serve(
+                        listener,
+                        build_tcp_router(tcp_state.clone())
+                            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                    )
+                    .with_graceful_shutdown(shutdown_signal(tcp_state));
+                    if let Err(e) = serve.await {
+                        tracing::error!("兼容 TCP 服务异常退出：{e}");
+                    }
+                }
+                Err(e) => tracing::error!("兼容 TCP 监听 {addr} 失败：{e}"),
+            }
+        });
         if let Err(e) = serve_gateway_unix(state.clone(), sock).await {
             tracing::error!("飞牛网关 Socket 服务异常退出：{e}");
         }
+        tcp_task.abort();
         if state.restart_requested() {
             tracing::info!("收到重启请求，进程退出后由外部守护拉起");
         }
@@ -323,7 +349,13 @@ async fn serve_gateway_unix(
                     let service = hyper::service::service_fn(
                         move |req: hyper::Request<hyper::body::Incoming>| {
                             let app = app.clone();
-                            async move { app.oneshot(req.map(Body::new)).await }
+                            async move {
+                                let mut req = req.map(Body::new);
+                                if let Ok(v) = axum::http::HeaderValue::from_str(crate::state::gateway_marker()) {
+                                    req.headers_mut().insert(crate::state::GATEWAY_MARKER_HEADER, v);
+                                }
+                                app.oneshot(req).await
+                            }
                         },
                     );
                     if let Err(e) = hyper::server::conn::http1::Builder::new()
@@ -449,6 +481,19 @@ fn build_router(state: Arc<AppState>) -> Router {
         .fallback(web::not_found)
         // 反代子路径部署时，redirect_root 与外层 fallback 在 nest 之外，单独再包一层。
         .layer(axum::middleware::from_fn(api::security_headers::nosniff))
+        .with_state(state)
+}
+
+/// 网关模式下额外保留的 TCP 兼容入口：根路径直接挂原生 API 与飞牛兼容 API，
+/// 不套 `/app/tingyu` 前缀，因为飞牛音乐 App 的 baseUrl 是 `http://NAS:52100`，
+/// 请求 `/music/api/v1/...`。听屿页面仍走 Unix Socket 的网关前缀。
+fn build_tcp_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .merge(api::router())
+        .merge(compat::router(state.clone()))
+        .layer(axum::middleware::from_fn(api::security_headers::nosniff))
+        .layer(http_trace_layer!())
+        .layer(axum::middleware::from_fn(crate::metrics::record_http))
         .with_state(state)
 }
 

@@ -363,6 +363,8 @@ pub async fn create_user(
         perms,
         created_at: crate::util::now_unix(),
     });
+    // 新建本地账号时顺手登记 sha256(明文)，让飞牛音乐客户端也能用同一账号登录。
+    crate::compat::fnos::remember_credential(st.data_dir(), &name, b.pw.trim());
     st.db.save();
     Ok(ok(json!({"ok": true, "user": name})))
 }
@@ -440,6 +442,7 @@ pub async fn reset_user_password(
     u.enc = enc;
     u.weak_password = weak;
     st.db.put_user(u);
+    crate::compat::fnos::remember_credential(st.data_dir(), &name, pw.trim());
     st.clear_tokens_for(&name);
     st.db.save();
     Ok(ok(json!({"ok": true})))

@@ -75,7 +75,7 @@ Content-Type: application/json
 - 密码**不是明文**传输，客户端先做 SHA-256 再提交。
 - 业务码 **120001** = 账号或密码错误（服务端 `msg` 为英文，客户端会替换成中文提示）。
 - 登录请求本身不携带有效 token；中继模式下需带 `Cookie: mode=relay`。
-- 经飞牛统一网关访问时，网关已注入可信的 `X-Trim-Userid` / `X-Trim-Username` / `X-Trim-Isadmin`；听屿兼容层会直接采用这份 NAS 身份，映射为 `fnos:<uid>` 并签发 `music-token`，不再校验本地口令（普通 TCP 直连或没有网关头时仍走本地账号密码校验）。
+- 经飞牛统一网关访问时，网关已注入可信的 `X-Trim-Userid` / `X-Trim-Username` / `X-Trim-Isadmin`；听屿兼容层会直接采用这份 NAS 身份，映射为 `fnos:<uid>` 并签发 `music-token`，不再校验本地口令。网关模式下仍会监听 52100 作为飞牛音乐 App 的直连兼容端口；直连请求没有内部网关标记，一律走本地账号密码校验（可用与 NAS 同名的本地账号）。
 
 ### 1.5 会话失效
 

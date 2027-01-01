@@ -6,7 +6,7 @@
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use axum::http::{HeaderMap, Method};
 use tingyu_core::infra::password;
@@ -29,6 +29,23 @@ use crate::domain::sharing::{Backup, Downloads, ShareStore, Trash, Uploader};
 use crate::envelope::ApiError;
 use crate::guard::LoginGuard;
 use std::collections::HashMap;
+
+/// 飞牛网关 Unix Socket 的内部标记头。只有 `serve_gateway_unix` 会注入这个头，
+/// 每次启动随机生成，防止同机的 TCP 客户端伪造 `X-Trim-*` 网关头冒充管理员。
+pub const GATEWAY_MARKER_HEADER: &str = "x-tingyu-gateway-marker";
+
+/// 本次进程的网关内部标记（32 字节随机数的十六进制）。
+pub fn gateway_marker() -> &'static str {
+    static MARKER: OnceLock<String> = OnceLock::new();
+    MARKER.get_or_init(|| {
+        use std::io::Read;
+        let mut buf = [0u8; 32];
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            let _ = f.read_exact(&mut buf);
+        }
+        buf.iter().map(|b| format!("{b:02x}")).collect()
+    })
+}
 
 pub struct AppState {
     pub cfg: Config,
@@ -604,6 +621,15 @@ impl AppState {
         if self.cfg.gateway_socket.is_none() {
             return None;
         }
+        // 只有经 Unix Socket 转发、且带有本次进程随机标记的请求才采信网关头；
+        // 即使同时监听 TCP，普通客户端也无法伪造 X-Trim-* 提权。
+        if headers
+            .get(GATEWAY_MARKER_HEADER)
+            .and_then(|v| v.to_str().ok())
+            != Some(gateway_marker())
+        {
+            return None;
+        }
         let raw_uid = headers.get("x-trim-userid")?.to_str().ok()?.trim();
         let uid: String = raw_uid
             .chars()
@@ -1147,6 +1173,12 @@ mod tests {
         // 网关头是 HTTP 头，中文用户名会以 URL 编码形式传入。
         h.insert("x-trim-username", "%E5%BC%A0%E4%B8%89".parse().unwrap());
         h.insert("x-trim-isadmin", "true".parse().unwrap());
+        // 没有 Unix Socket 转发标记时，即使处于网关模式也不能采信网关头。
+        assert!(st.gateway_identity(&h).is_none());
+        h.insert(
+            GATEWAY_MARKER_HEADER,
+            gateway_marker().parse().unwrap(),
+        );
         assert_eq!(
             st.gateway_identity(&h),
             Some(("1001".to_string(), "张三".to_string(), true))
