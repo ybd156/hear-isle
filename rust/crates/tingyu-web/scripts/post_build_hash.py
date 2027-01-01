@@ -195,7 +195,8 @@ def main() -> int:
             raise SystemExit(
                 f"[post_build_hash] index.html missing placeholder {token}"
             )
-    html = html.replace("__TY_WASM__", f"/{wasm}").replace("__TY_JS__", f"/{js}")
+    # 相对路径：独立部署解析到站点根，飞牛网关下由服务端注入的 <base href="/app/tingyu/"> 解析到子路径。
+    html = html.replace("__TY_WASM__", f"./{wasm}").replace("__TY_JS__", f"./{js}")
     if re.search(r"__TY_[A-Z]+__", html):
         raise SystemExit("[post_build_hash] unreplaced __TY_*__ placeholder remains")
     html, css_rel = bundle_css(dist, html)

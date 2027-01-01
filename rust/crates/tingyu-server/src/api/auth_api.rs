@@ -224,11 +224,16 @@ pub async fn me(
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     let ctx = auth(&st, &headers, &method, &q)?;
+    let (display, gateway) = match st.gateway_identity(&headers) {
+        Some((_uid, display, _admin)) => (display, true),
+        None => (ctx.user.clone(), false),
+    };
     Ok(ok(json!({
-        "user": ctx.user,
+        "user": display,
         "name": ctx.user,
         "admin": ctx.admin,
         "perms": ctx.perms,
+        "gateway": gateway,
     })))
 }
 

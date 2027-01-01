@@ -10,7 +10,7 @@ LOG_FILE="${VAR}/app.log"
 PID_FILE="${VAR}/app.pid"
 LAUNCH_LOG="${LOG_DIR}/launcher.log"
 PASSWORD_FILE="${VAR}/initial-admin-password"
-PORT=52100
+GATEWAY_SOCKET="${TRIM_APPDEST}/app.sock"
 
 log_msg() {
     echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$LOG_FILE"
@@ -60,14 +60,15 @@ start_app() {
         mkdir -p "$music_dirs" || return 1
     fi
 
-    log_msg "Starting 听屿 on 0.0.0.0:${PORT} (music=${music_dirs})"
+    log_msg "Starting 听屿 via fnOS gateway socket ${GATEWAY_SOCKET} (music=${music_dirs})"
     cd "${TRIM_APPDEST}" || return 1
     SY_ADMIN_USER="${SY_ADMIN_USER:-admin}" \
     SY_ADMIN_PASS="$SY_ADMIN_PASS" \
     TINGYU_LX_BACKEND="${TINGYU_LX_BACKEND:-embedded}" \
     nohup "$BIN" \
         -data "$DATA_DIR" \
-        -addr "0.0.0.0:${PORT}" \
+        -gateway-socket "$GATEWAY_SOCKET" \
+        -base-path /app/tingyu \
         -log "$LOG_DIR/tingyu.log" \
         -music "$music_dirs" \
         >> "$LAUNCH_LOG" 2>&1 &
@@ -81,7 +82,7 @@ start_app() {
             rm -f "$PID_FILE"
             return 1
         fi
-        if curl -fsS -m 1 "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
+        if curl --unix-socket "$GATEWAY_SOCKET" -fsS -m 1 "http://localhost/app/tingyu/healthz" >/dev/null 2>&1; then
             log_msg "started pid=${pid}"
             return 0
         fi

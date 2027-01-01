@@ -44,15 +44,15 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 http-body-util = "0.1"
 tokio-util = { version = "0.7", features = ["io"] }
 futures = "0.3"
+# 飞牛统一网关：监听 Unix Socket，复用 axum Router 作为 Tower 服务。
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "service"] }
+tower = { workspace = true, features = ["util"] }
 
 [features]
 # 进程内 JS 引擎（rquickjs）透传。默认开启；关闭后在线取链不可用。
 default = ["lx-rquickjs"]
 lx-rquickjs = ["tingyu-core/lx-rquickjs"]
-
-[dev-dependencies]
-# 兼容层单测要直接用 `tower::ServiceExt::oneshot` 打 axum Router（不是手调 handler）。
-tower = { workspace = true, features = ["util"] }
 
 [build-dependencies]
 # build.rs 在构建期为 dist 里的文本资源生成 .br / .gz 变体（写入 OUT_DIR，

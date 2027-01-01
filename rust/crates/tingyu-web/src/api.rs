@@ -434,6 +434,9 @@ pub struct Me {
     pub admin: bool,
     #[serde(default)]
     pub perms: Vec<String>,
+    /// 当前是否由飞牛统一网关注入身份（无需本地密码/token）。
+    #[serde(default)]
+    pub gateway: bool,
 }
 
 /// 初次运行引导状态（`GET /api/setup/state`）。

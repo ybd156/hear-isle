@@ -17,6 +17,8 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub addr: String,
     pub base_path: String,
+    /// 飞牛统一网关的 Unix Socket 路径；设置后只监听该 Socket，不暴露 TCP 端口。
+    pub gateway_socket: Option<PathBuf>,
     pub admin_name: String,
     pub admin_pass: String,
     pub reset_admin: bool,
@@ -53,6 +55,7 @@ impl Default for Config {
             data_dir: PathBuf::from("data"),
             addr: format!("0.0.0.0:{DEFAULT_PORT}"),
             base_path: String::new(),
+            gateway_socket: None,
             admin_name: "admin".to_string(),
             admin_pass: String::new(),
             reset_admin: false,
@@ -213,6 +216,11 @@ pub fn load() -> Config {
     cfg.admin_name = env_or("SY_ADMIN_USER", "admin");
     cfg.admin_pass = env_or("SY_ADMIN_PASS", "");
     cfg.base_path = env_or("SY_BASE_PATH", "");
+    cfg.gateway_socket = std::env::var("SY_GATEWAY_SOCKET")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     // 日志文件：Rust 叫 `SY_LOG`，Go 叫 `SY_LOG_FILE`（旧名继续生效，见 env_renamed）。
     let env_log = env_renamed("SY_LOG", "SY_LOG_FILE", &mut cfg.boot_warnings);
     if let Some(v) = env_log.clone() {
@@ -358,6 +366,13 @@ pub fn load() -> Config {
     }
     if let Some(v) = flags.get("base-path") {
         cfg.base_path = v.clone();
+    }
+    if let Some(v) = flags.get("gateway-socket") {
+        cfg.gateway_socket = if v.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(v.trim()))
+        };
     }
     if let Some(v) = flags.get("music") {
         cfg.music_dirs = v
@@ -532,6 +547,10 @@ pub fn load() -> Config {
     cfg.trust_proxy = enforce_trust_policy(cfg.trust_proxy, &cfg.trusted_cidrs, &mut cfg.boot_warnings);
 
     cfg.base_path = tingyu_core::infra::basepath::normalize_prefix(&cfg.base_path);
+    // 飞牛统一网关入口固定为 /app/tingyu；启动脚本未显式给 -base-path 时自动补齐。
+    if cfg.gateway_socket.is_some() && cfg.base_path.is_empty() {
+        cfg.base_path = "/app/tingyu".to_string();
+    }
     cfg
 }
 

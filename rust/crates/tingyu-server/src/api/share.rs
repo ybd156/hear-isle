@@ -63,6 +63,10 @@ pub fn access_allowed(
 ) -> bool {
     match s.access_mode() {
         "account" => {
+            if let Some((uid, _display, admin)) = st.gateway_identity(headers) {
+                let name = format!("fnos:{uid}");
+                return admin || (!s.owner.is_empty() && name == s.owner);
+            }
             let token = crate::auth::token_from(headers, q);
             if token.is_empty() {
                 return false;

@@ -1,5 +1,5 @@
 appname=tingyu
-version=2027.102.1
+version=2027.102.2
 display_name=听屿
 desc=自托管音乐服务：本地曲库、在线搜索、歌词、歌单与多端播放。
 platform=x86
@@ -9,8 +9,8 @@ distributor=听屿
 os_min_version=1.1.3100
 ctl_stop=true
 service_port=52100
-checkport=true
+checkport=false
 desktop_uidir=ui
 desktop_applaunchname=tingyu.main
 disable_authorization_path=false
-changelog=听屿飞牛原生应用首发：内嵌 Web 前端与在线音乐引擎，支持飞牛授权目录作为曲库。
+changelog=接入飞牛统一网关与 NAS 账号体系，支持授权目录曲库与内嵌 Web 前端。

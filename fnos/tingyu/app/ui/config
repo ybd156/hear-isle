@@ -4,9 +4,10 @@
       "title": "听屿",
       "icon": "images/icon_{0}.png",
       "type": "iframe",
-      "protocol": "http",
-      "port": "52100",
-      "url": "/",
+      "protocol": "",
+      "gatewayPrefix": "/app/tingyu",
+      "gatewaySocket": "app.sock",
+      "url": "/app/tingyu",
       "allUsers": true
     }
   }

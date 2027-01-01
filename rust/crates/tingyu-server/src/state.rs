@@ -582,6 +582,9 @@ impl AppState {
         q: &HashMap<String, String>,
     ) -> Result<Ctx, ApiError> {
         auth::guard(headers, method)?;
+        if let Some((uid, _display, admin)) = self.gateway_identity(headers) {
+            return Ok(self.gateway_ctx(&uid, admin));
+        }
         let token = auth::token_from(headers, q);
         if token.is_empty() {
             return Err(auth::unauthorized());
@@ -593,6 +596,88 @@ impl AppState {
             user: user.name,
             token,
         })
+    }
+
+    /// 仅在飞牛统一网关 Socket 模式下采信网关注入的身份头。
+    /// TCP 模式即使客户端伪造 `X-Trim-*` 也一律忽略。
+    pub fn gateway_identity(&self, headers: &HeaderMap) -> Option<(String, String, bool)> {
+        if self.cfg.gateway_socket.is_none() {
+            return None;
+        }
+        let raw_uid = headers.get("x-trim-userid")?.to_str().ok()?.trim();
+        let uid: String = raw_uid
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            .take(64)
+            .collect();
+        if uid.is_empty() {
+            return None;
+        }
+        fn percent_decode_text(raw: &[u8]) -> String {
+            let mut out = Vec::with_capacity(raw.len());
+            let mut i = 0;
+            while i < raw.len() {
+                if raw[i] == b'%' && i + 2 < raw.len() {
+                    let hex = |b: u8| -> Option<u8> {
+                        match b {
+                            b'0'..=b'9' => Some(b - b'0'),
+                            b'a'..=b'f' => Some(b - b'a' + 10),
+                            b'A'..=b'F' => Some(b - b'A' + 10),
+                            _ => None,
+                        }
+                    };
+                    if let (Some(h), Some(l)) = (hex(raw[i + 1]), hex(raw[i + 2])) {
+                        out.push((h << 4) | l);
+                        i += 3;
+                        continue;
+                    }
+                }
+                out.push(raw[i]);
+                i += 1;
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        }
+        let display = headers
+            .get("x-trim-username")
+            .map(|v| percent_decode_text(v.as_bytes()))
+            .map(|s| s.trim().chars().filter(|c| !c.is_control()).take(64).collect::<String>())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("飞牛用户 {uid}"));
+        let admin = headers
+            .get("x-trim-isadmin")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+            .unwrap_or(false);
+        Some((uid, display, admin))
+    }
+
+    /// 把飞牛 UID 映射为听屿内部用户 `fnos:<uid>`；首次访问自动建号，
+    /// 管理员标记每次跟随网关头同步。歌单/收藏/历史按该稳定内部名归属。
+    fn gateway_ctx(&self, uid: &str, admin: bool) -> Ctx {
+        let internal = format!("fnos:{uid}");
+        let existing = self.db.user(&internal);
+        let is_new = existing.is_none();
+        let mut user = existing.clone().unwrap_or_else(|| User {
+            name: internal.clone(),
+            salt: String::new(),
+            hash: String::new(),
+            enc: String::new(),
+            weak_password: false,
+            admin,
+            perms: Vec::new(),
+            created_at: crate::util::now_unix(),
+        });
+        if is_new || user.admin != admin || user.weak_password {
+            user.admin = admin;
+            user.weak_password = false;
+            self.db.put_user(user.clone());
+        }
+        Ctx {
+            user: internal,
+            token: String::new(),
+            admin,
+            perms: user.perms,
+        }
     }
 
     /// 只校验 token（音频流、封面这类非 JSON 接口用）。
@@ -1048,5 +1133,39 @@ mod tests {
         assert!(!st3.setup_pending(), "已有用户的老库不应进入引导");
         assert!(dir3.join("setup.json").is_file(), "老库应被补写标记");
         let _ = std::fs::remove_dir_all(&dir3);
+    }
+
+    #[tokio::test]
+    async fn gateway_identity_trusts_trim_headers_only_with_socket() {
+        let mut cfg = tmp_cfg("gateway-identity");
+        cfg.gateway_socket = Some(cfg.data_dir.join("app.sock"));
+        cfg.base_path = "/app/tingyu".into();
+        let dir = cfg.data_dir.clone();
+        let st = AppState::boot(cfg).await.expect("boot 应成功");
+        let mut h = HeaderMap::new();
+        h.insert("x-trim-userid", "1001".parse().unwrap());
+        // 网关头是 HTTP 头，中文用户名会以 URL 编码形式传入。
+        h.insert("x-trim-username", "%E5%BC%A0%E4%B8%89".parse().unwrap());
+        h.insert("x-trim-isadmin", "true".parse().unwrap());
+        assert_eq!(
+            st.gateway_identity(&h),
+            Some(("1001".to_string(), "张三".to_string(), true))
+        );
+        let ctx = st
+            .auth(&h, &Method::POST, &HashMap::new())
+            .expect("网关身份应免密通过");
+        assert_eq!(ctx.user, "fnos:1001");
+        assert!(ctx.admin && ctx.token.is_empty());
+        let u = st.db.user("fnos:1001").expect("应自动建映射账号");
+        assert!(u.admin && !u.weak_password);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 普通 TCP 模式绝不能采信客户端伪造的 X-Trim-* 头。
+        let cfg2 = tmp_cfg("gateway-untrusted");
+        let dir2 = cfg2.data_dir.clone();
+        let st2 = AppState::boot(cfg2).await.expect("boot 应成功");
+        assert!(st2.gateway_identity(&h).is_none());
+        assert!(st2.auth(&h, &Method::POST, &HashMap::new()).is_err());
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

@@ -586,6 +586,11 @@ fn missing_assets_response() -> Response {
 }
 
 async fn index_response(cfg: &Config, inm: Option<&str>, accept: Option<&str>) -> Response {
+    if !cfg.base_path.is_empty() {
+        if let Some(asset) = base_index_prepared(cfg, &cfg.base_path).await {
+            return prepared_response(&asset, accept, inm);
+        }
+    }
     if let Some(root) = web_root(cfg) {
         if let Some(r) = file_response(&root.join("index.html"), "index.html", inm, accept).await {
             return r;
@@ -595,6 +600,128 @@ async fn index_response(cfg: &Config, inm: Option<&str>, accept: Option<&str>) -
         return prepared_response(asset, accept, inm);
     }
     missing_assets_response()
+}
+
+/// 网关子路径下的 index.html 缓存（按 base + 文件 mtime/长度失效）。
+static BASE_INDEX_CACHE: OnceLock<Mutex<HashMap<String, Arc<Prepared>>>> = OnceLock::new();
+
+fn base_index_cache() -> &'static Mutex<HashMap<String, Arc<Prepared>>> {
+    BASE_INDEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 把入口 HTML 的根绝对资源改成相对路径，并注入 `<base>` 与运行时 URL 前缀垫片。
+/// 这样同一个 dist 同时支持独立根部署和飞牛网关 `/app/tingyu/` 子路径。
+fn rewrite_index_html(html: &str, base: &str) -> String {
+    let prefix = format!("/{}/", base.trim_matches('/'));
+    let mut out = html
+        .replace("href=\"/", "href=\"")
+        .replace("src=\"/", "src=\"")
+        // 动态 import() 与内联 module 的 from '...' 必须是 ./ 或 / 开头；子路径下用 ./
+        .replace("'/tingyu-web-", "'./tingyu-web-")
+        .replace("\"/tingyu-web-", "\"./tingyu-web-");
+    let shim = format!(
+        r##"<base href="{prefix}">
+<script>
+(function(){{
+  var b=document.querySelector('base[href]');
+  if(!b) return;
+  var baseUrl=new URL(b.href, location.href);
+  var prefix=baseUrl.pathname.replace(/\/$/,'');
+  window.__tyBase=prefix;
+  function rw(u){{
+    if(typeof u==='string'){{
+      if(u.charAt(0)==='/' && u.charAt(1)!=='/' && u.charAt(1)!=='\\') return prefix+u;
+      try {{
+        var x=new URL(u, document.baseURI);
+        if(x.origin===location.origin && x.pathname.indexOf(prefix+'/')!==0 &&
+           (x.pathname.indexOf('/api/')===0 || x.pathname.indexOf('/music/')===0 ||
+            x.pathname.indexOf('/tingyu-web-')===0 || x.pathname.indexOf('/ffmpeg/')===0)){{
+          x.pathname=prefix+x.pathname; return x.href;
+        }}
+      }} catch(e){{}}
+      return u;
+    }}
+    if(u instanceof URL) return new URL(rw(u.href));
+    if(typeof Request!=='undefined' && u instanceof Request){{
+      var nu=rw(u.url); if(nu!==u.url) return new Request(nu,u);
+    }}
+    return u;
+  }}
+  window.__tyUrl=rw;
+  var of=window.fetch;
+  if(of) window.fetch=function(i,init){{ return of.call(this,rw(i),init); }};
+  var xo=XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open=function(m,u){{ var a=Array.prototype.slice.call(arguments); a[1]=rw(u); return xo.apply(this,a); }};
+  function patchSrc(p){{ try {{ var d=Object.getOwnPropertyDescriptor(p,'src'); if(d&&d.set) Object.defineProperty(p,'src',{{get:d.get,set:function(v){{ return d.set.call(this,rw(v)); }},configurable:true}}); }} catch(e){{}} }}
+  if(typeof HTMLImageElement!=='undefined') patchSrc(HTMLImageElement.prototype);
+  if(typeof HTMLMediaElement!=='undefined') patchSrc(HTMLMediaElement.prototype);
+  if(typeof HTMLSourceElement!=='undefined') patchSrc(HTMLSourceElement.prototype);
+  var sa=Element.prototype.setAttribute;
+  Element.prototype.setAttribute=function(n,v){{ if((n==='src'||n==='poster') && typeof v==='string') v=rw(v); return sa.call(this,n,v); }};
+}})();
+</script>"##
+    );
+    if let Some(pos) = out.find("<head>") {
+        out.insert_str(pos + "<head>".len(), &format!("\n{shim}"));
+    } else {
+        out.insert_str(0, &format!("{shim}\n"));
+    }
+    out
+}
+
+async fn base_index_prepared(cfg: &Config, base: &str) -> Option<Arc<Prepared>> {
+    let mut raw: Option<Vec<u8>> = None;
+    let mut stamp = String::new();
+    if let Some(root) = web_root(cfg) {
+        let path = root.join("index.html");
+        if let Ok(meta) = tokio::fs::metadata(&path).await {
+            if meta.is_file() {
+                let mt = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                stamp = format!("{}:{}", meta.len(), mt);
+                raw = tokio::fs::read(&path).await.ok();
+            }
+        }
+    }
+    if raw.is_none() {
+        if let Some(b) = embedded::get("index.html") {
+            raw = Some(b.to_vec());
+            stamp = "embedded".into();
+        }
+    }
+    let raw = raw?;
+    let key = format!("{base}|{stamp}");
+    if let Some(p) = base_index_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Some(p);
+    }
+    let base_owned = base.to_string();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let text = String::from_utf8_lossy(&raw);
+        let html = rewrite_index_html(&text, &base_owned);
+        let (br, gz) = compress_variants("index.html", html.as_bytes());
+        Arc::new(make_prepared(
+            "index.html",
+            Bytes::from(html.into_bytes()),
+            br.map(Bytes::from),
+            gz.map(Bytes::from),
+        ))
+    })
+    .await
+    .ok()?;
+    base_index_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, prepared.clone());
+    Some(prepared)
 }
 
 /// 从请求头里取 `If-None-Match`。
@@ -1104,5 +1231,17 @@ mod tests {
                 .unwrap();
             assert_eq!(body.len(), 1024, "字节数必须原样");
         });
+    }
+
+    #[test]
+    fn rewrite_index_html_makes_assets_relative_for_gateway() {
+        let src = r#"<head><link href="/css/a.css"><script src="/ffmpeg/x.js"></script><script>fetch('/tingyu-web-abc.js')</script></head>"#;
+        let out = rewrite_index_html(src, "/app/tingyu");
+        assert!(out.contains(r#"<base href="/app/tingyu/">"#), "必须注入 base");
+        assert!(out.contains(r#"href="css/a.css""#), "CSS 应改相对路径");
+        assert!(out.contains(r#"src="ffmpeg/x.js""#), "脚本应改相对路径");
+        assert!(out.contains("fetch('./tingyu-web-abc.js')"), "WASM/JS 占位符应改相对 ./ 路径");
+        assert!(!out.contains(r#"href="/css"#), "不应残留根绝对 CSS");
+        assert!(out.contains("window.__tyBase"), "应注入运行时前缀垫片");
     }
 }

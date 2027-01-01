@@ -216,6 +216,24 @@ async fn main() {
     crate::compat::fnos::warm_charts(&state);
 
     let app = build_router(state.clone());
+    if let Some(sock) = cfg.gateway_socket.clone() {
+        // 飞牛统一网关已接管登录校验，首次安装不再展示听屿自己的引导页。
+        let _ = state.finish_setup("fnos");
+        if let Err(e) = serve_gateway_unix(state.clone(), sock).await {
+            tracing::error!("飞牛网关 Socket 服务异常退出：{e}");
+        }
+        if state.restart_requested() {
+            tracing::info!("收到重启请求，进程退出后由外部守护拉起");
+        }
+        tracing::info!(
+            "[exit] 进程正常收尾退出 pid={} restart={}",
+            std::process::id(),
+            state.restart_requested()
+        );
+        state.db.save();
+        crate::instlock::release_current();
+        return;
+    }
     let addr = cfg.listen_addr();
     let listener = match tokio::net::TcpListener::bind(&addr).await {
         Ok(l) => l,
@@ -258,6 +276,79 @@ async fn main() {
     state.db.save();
     // 正常收尾：先放锁再退出，让下一个进程能立刻起来。
     crate::instlock::release_current();
+}
+
+#[cfg(unix)]
+async fn serve_gateway_unix(
+    state: Arc<AppState>,
+    path: std::path::PathBuf,
+) -> std::io::Result<()> {
+    use axum::body::Body;
+    use std::os::unix::fs::PermissionsExt;
+    use tower::ServiceExt;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let listener = tokio::net::UnixListener::bind(&path)?;
+    // 仅允许属主/同组访问；飞牛网关与套件进程以同一套件身份运行。
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660));
+    let app = build_router(state.clone());
+    tracing::info!(
+        "听屿 {} 已启动：飞牛统一网关 unix://{} base={}",
+        crate::config::VERSION,
+        path.display(),
+        state.cfg.base_path
+    );
+    let shutdown = shutdown_signal(state.clone());
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            accepted = listener.accept() => {
+                let (stream, _) = match accepted {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::warn!("飞牛网关 Socket accept 失败：{e}");
+                        continue;
+                    }
+                };
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(
+                        move |req: hyper::Request<hyper::body::Incoming>| {
+                            let app = app.clone();
+                            async move { app.oneshot(req.map(Body::new)).await }
+                        },
+                    );
+                    if let Err(e) = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                        .await
+                    {
+                        tracing::debug!("飞牛网关连接结束：{e}");
+                    }
+                });
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn serve_gateway_unix(
+    _state: Arc<AppState>,
+    _path: std::path::PathBuf,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "飞牛网关 Unix Socket 仅支持 Unix 系统",
+    ))
 }
 
 /// 生产与单测**共用**的 `TraceLayer` 配置。
@@ -342,16 +433,18 @@ fn build_router(state: Arc<AppState>) -> Router {
     if state.cfg.base_path.is_empty() {
         return app.with_state(state);
     }
-    let prefix = state.cfg.base_path.clone();
+    // cfg.base_path 的规范形式不带斜杠（如 `app/tingyu`），而 axum 的 nest 要求 `/...`。
+    let prefix = format!("/{}", state.cfg.base_path.trim_matches('/'));
+    let redirect_to = prefix.clone();
     let redirect_root: Router<Arc<AppState>> = Router::new().route(
         "/",
         get(move || {
-            let p = prefix.clone();
+            let p = redirect_to.clone();
             async move { axum::response::Redirect::temporary(&p) }
         }),
     );
     Router::new()
-        .nest(&state.cfg.base_path, app)
+        .nest(&prefix, app)
         .merge(redirect_root)
         .fallback(web::not_found)
         // 反代子路径部署时，redirect_root 与外层 fallback 在 nest 之外，单独再包一层。

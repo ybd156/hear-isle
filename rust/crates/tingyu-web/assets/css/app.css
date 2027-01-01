@@ -2249,3 +2249,11 @@ textarea[aria-invalid="true"] {
   flex: none;
   white-space: nowrap;
 }
+
+/* 飞牛统一网关模式：账号由 NAS 管理，菜单只展示提示不提供退出 */
+.ty-shell .ty-user-pop-note {
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted, #6b7280);
+}

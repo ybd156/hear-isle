@@ -898,34 +898,40 @@ fn UserMenu() -> impl IntoView {
                     {move || first_char(&name())}
                 </button>
                 <span class="ty-user-name">{name}</span>
-                <button
-                    class="ty-btn ghost ty-user-logout"
-                    on:click=move |_| {
-                        s.confirm("退出登录", "确定要退出当前账号吗？", "退出", false, move || {
-                            crate::logic::account::logout(s);
-                        });
-                    }
-                >
-                    "退出"
-                </button>
+                <Show when=move || !s.gateway.get() fallback=|| ()>
+                    <button
+                        class="ty-btn ghost ty-user-logout"
+                        on:click=move |_| {
+                            s.confirm("退出登录", "确定要退出当前账号吗？", "退出", false, move || {
+                                crate::logic::account::logout(s);
+                            });
+                        }
+                    >
+                        "退出"
+                    </button>
+                </Show>
                 <Show when=move || menu.get() fallback=|| ()>
                     <div class="ty-user-pop" role="menu" aria-label="账号">
                         <div class="ty-user-pop-head">
                             <span class="ty-avatar">{move || first_char(&name())}</span>
                             <span class="ty-user-pop-name">{name}</span>
                         </div>
-                        <button
-                            class="ty-btn ghost ty-user-pop-logout"
-                            role="menuitem"
-                            on:click=move |_| {
-                                menu.set(false);
-                                s.confirm("退出登录", "确定要退出当前账号吗？", "退出", false, move || {
-                                    crate::logic::account::logout(s);
-                                });
-                            }
-                        >
-                            "退出登录"
-                        </button>
+                        <Show when=move || !s.gateway.get() fallback=|| view! {
+                            <div class="ty-user-pop-note">"账号由飞牛 NAS 统一管理"</div>
+                        }>
+                            <button
+                                class="ty-btn ghost ty-user-pop-logout"
+                                role="menuitem"
+                                on:click=move |_| {
+                                    menu.set(false);
+                                    s.confirm("退出登录", "确定要退出当前账号吗？", "退出", false, move || {
+                                        crate::logic::account::logout(s);
+                                    });
+                                }
+                            >
+                                "退出登录"
+                            </button>
+                        </Show>
                     </div>
                 </Show>
             </div>

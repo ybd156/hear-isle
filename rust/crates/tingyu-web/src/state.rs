@@ -154,6 +154,8 @@ impl NowInfo {
 #[derive(Clone, Copy)]
 pub struct Store {
     pub user: RwSignal<Option<String>>,
+    /// 飞牛统一网关免密登录态：账号由 NAS 管理，隐藏本地退出登录入口。
+    pub gateway: RwSignal<bool>,
     pub admin: RwSignal<bool>,
     /// 当前账号被授予的设置分组权限（管理员恒为全权限）。
     pub perms: RwSignal<Vec<String>>,
@@ -247,6 +249,7 @@ impl Store {
             .unwrap_or(true);
         Store {
             user: RwSignal::new(None),
+            gateway: RwSignal::new(false),
             admin: RwSignal::new(false),
             perms: RwSignal::new(Vec::new()),
             auth: RwSignal::new(Auth::Unknown),
@@ -635,48 +638,47 @@ pub fn bootstrap(s: Store) {
     leptos::task::spawn_local(async move {
         let st = api::setup_state().await.unwrap_or_default();
         s.setup.set(Some(st));
-        if !has_token && s.auth.get_untracked() == Auth::Unknown {
-            // 没有 token：判定完成（init 已置 LoggedOut，这里兜一次防止 token 为空串）。
-            s.auth.set(Auth::LoggedOut);
-        }
     });
-    // me / settings / favorites 互不依赖：并发发出，避免启动时串行等三次往返。
-    // 没有 token 时不拉这两个需要登录的接口：否则 401 会触发 force_logout，
-    // 把还没拉到的引导状态搅成「跳到登录页」。
-    if has_token {
-        leptos::task::spawn_local(async move {
-            if let Ok(r) = api::get_json::<api::SettingsResp>("/api/settings").await {
-                s.autosave.set(r.settings.autosave_preview);
-                s.settings.set(r.settings);
-            }
-        });
-        leptos::task::spawn_local(async move {
-            if let Ok(f) = api::get_json::<api::FavoritesResp>("/api/favorites").await {
-                let set: HashSet<String> = f.list().into_iter().map(|t| t.id).collect();
-                s.favs.set(set);
-            }
-        });
-    }
     leptos::task::spawn_local(async move {
-        if has_token {
-            match api::get_json::<api::Me>("/api/auth/me").await {
-                Ok(me) => {
-                    s.user.set(Some(me.user));
-                    s.admin.set(me.admin);
-                    s.perms.set(me.perms);
-                    s.auth.set(Auth::LoggedIn);
-                    // 登录态有效 → 把上次的队列/进度复位（不自动播放）
-                    crate::persist::restore(s);
-                }
-                Err(_) => {
-                    // token 过期 / 被服务端踢掉：乐观态收回，回登录页。
-                    api::set_token("");
+        // 始终探测 me：本地模式靠 token；飞牛网关模式由网关头免密注入身份。
+        // 用 get_any 避免本地无 token 时的 401 触发 force_logout 干扰引导。
+        match api::get_any::<api::Me>("/api/auth/me").await {
+            Ok(me) => {
+                if me.gateway {
+                    api::clear_token();
                     ls_del(TOKEN_KEY);
-                    s.user.set(None);
-                    s.admin.set(false);
-                    s.perms.set(Vec::new());
-                    s.auth.set(Auth::LoggedOut);
                 }
+                s.user.set(Some(me.user));
+                s.gateway.set(me.gateway);
+                s.admin.set(me.admin);
+                s.perms.set(me.perms);
+                s.auth.set(Auth::LoggedIn);
+                // 登录态有效 → 把上次的队列/进度复位（不自动播放）
+                crate::persist::restore(s);
+                leptos::task::spawn_local(async move {
+                    if let Ok(r) = api::get_json::<api::SettingsResp>("/api/settings").await {
+                        s.autosave.set(r.settings.autosave_preview);
+                        s.settings.set(r.settings);
+                    }
+                });
+                leptos::task::spawn_local(async move {
+                    if let Ok(f) = api::get_json::<api::FavoritesResp>("/api/favorites").await {
+                        let set: HashSet<String> = f.list().into_iter().map(|t| t.id).collect();
+                        s.favs.set(set);
+                    }
+                });
+            }
+            Err(_) => {
+                // token 过期 / 未登录：乐观态收回，回登录页。
+                if has_token {
+                    api::clear_token();
+                    ls_del(TOKEN_KEY);
+                }
+                s.user.set(None);
+                s.gateway.set(false);
+                s.admin.set(false);
+                s.perms.set(Vec::new());
+                s.auth.set(Auth::LoggedOut);
             }
         }
         if let Some(a) = crate::player::audio() {

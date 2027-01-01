@@ -2722,6 +2722,8 @@ dependencies = [
  "futures",
  "hex",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "image",
  "lofty",
  "rand 0.8.8",

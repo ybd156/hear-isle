@@ -153,7 +153,7 @@
      注册失败不影响主流程：离线能力是加分项，不是播放的前提。 -->
 <script>
 (function () {
-  if (!('serviceWorker' in navigator)) return;
+  if (!('serviceWorker' in navigator) || window.__tyBase) return;
   window.addEventListener('load', function () {
     navigator.serviceWorker.register('/sw.js').catch(function () {});
   });
