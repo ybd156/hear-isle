@@ -653,7 +653,7 @@ impl AppState {
 
     /// 把飞牛 UID 映射为听屿内部用户 `fnos:<uid>`；首次访问自动建号，
     /// 管理员标记每次跟随网关头同步。歌单/收藏/历史按该稳定内部名归属。
-    fn gateway_ctx(&self, uid: &str, admin: bool) -> Ctx {
+    pub(crate) fn gateway_ctx(&self, uid: &str, admin: bool) -> Ctx {
         let internal = format!("fnos:{uid}");
         let existing = self.db.user(&internal);
         let is_new = existing.is_none();

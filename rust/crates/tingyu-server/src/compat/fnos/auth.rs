@@ -140,6 +140,16 @@ pub fn session(st: &AppState, headers: &HeaderMap) -> Option<Who> {
     if !access_code_ok(st, headers) {
         return None;
     }
+    // 经飞牛统一网关访问时，网关已经完成 NAS 登录并注入可信身份头；
+    // 兼容层直接沿用这份身份，不再要求 App 先拿 music-token。
+    if let Some((uid, _display, admin)) = st.gateway_identity(headers) {
+        let ctx = st.gateway_ctx(&uid, admin);
+        return Some(Who {
+            admin: ctx.admin,
+            user: ctx.user,
+            token: String::new(),
+        });
+    }
     // 逐个来源试，命中即算登录 —— 与 Go `compatTokenUser` 的短路顺序一致：
     // cookie 里是过期 token、header 里是新 token 时，Go 会登录成功。
     for token in token_candidates(headers) {
@@ -224,6 +234,43 @@ fn bad_credentials() -> Response {
     envelope::fail(envelope::CODE_BAD_CREDENTIAL, "invalid username or password")
 }
 
+fn login_ok(
+    st: &AppState,
+    headers: &HeaderMap,
+    device_id: &str,
+    token_user: &str,
+    display_name: &str,
+    guid_name: &str,
+    admin: bool,
+) -> Response {
+    let token = crate::util::random_hex(32);
+    let exp = crate::util::now_unix().saturating_add(30 * 24 * 3600);
+    st.put_token(&token, token_user, exp);
+    if let Some(ip) = headers.get("x-forwarded-for").and_then(|h| h.to_str().ok()) {
+        tracing::debug!(user = %token_user, ip = %ip, device = %device_id, relay = is_relay(headers), "FNOS 登录成功");
+    } else {
+        tracing::debug!(user = %token_user, device = %device_id, "FNOS 登录成功");
+    }
+
+    let mut resp = envelope::ok(json!({
+        "userToken": token,
+        "user": {
+            "name": display_name,
+            "guid": user_guid(guid_name),
+            "role": if admin { "admin" } else { "user" },
+        }
+    }));
+    // 顺手种一份 Cookie：网页端与 App 的后续请求都能直接用。
+    let cookie = format!(
+        "music-token={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+        30 * 24 * 3600
+    );
+    if let Ok(v) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+    resp
+}
+
 pub async fn password_login(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -254,6 +301,21 @@ pub async fn password_login(
         .unwrap_or("")
         .trim()
         .to_string();
+    // 经飞牛统一网关登录时，网关已完成 NAS 身份校验；兼容层按网关身份
+    // 自动建立 fnos:<uid> 映射账号并签发 music-token，不再校验本地口令。
+    if let Some((uid, nas_name, admin)) = st.gateway_identity(&headers) {
+        let ctx = st.gateway_ctx(&uid, admin);
+        tracing::debug!(user = %ctx.user, nas_user = %nas_name, "FNOS 网关免密登录");
+        return login_ok(
+            &st,
+            &headers,
+            &device_id,
+            &ctx.user,
+            &nas_name,
+            &ctx.user,
+            ctx.admin,
+        );
+    }
     if username.is_empty() || password.is_empty() {
         tokio::time::sleep(Duration::from_millis(300)).await;
         return bad_credentials();
@@ -270,32 +332,15 @@ pub async fn password_login(
         return bad_credentials();
     }
 
-    let token = crate::util::random_hex(32);
-    let exp = crate::util::now_unix().saturating_add(30 * 24 * 3600);
-    st.put_token(&token, &user.name, exp);
-    if let Some(ip) = headers.get("x-forwarded-for").and_then(|h| h.to_str().ok()) {
-        tracing::debug!(user = %user.name, ip = %ip, device = %device_id, relay = is_relay(&headers), "FNOS 登录成功");
-    } else {
-        tracing::debug!(user = %user.name, device = %device_id, "FNOS 登录成功");
-    }
-
-    let mut resp = envelope::ok(json!({
-        "userToken": token,
-        "user": {
-            "name": user.name,
-            "guid": user_guid(&user.name),
-            "role": if user.admin { "admin" } else { "user" },
-        }
-    }));
-    // 顺手种一份 Cookie：网页端与 App 的后续请求都能直接用。
-    let cookie = format!(
-        "music-token={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
-        30 * 24 * 3600
-    );
-    if let Ok(v) = HeaderValue::from_str(&cookie) {
-        resp.headers_mut().append(header::SET_COOKIE, v);
-    }
-    resp
+    login_ok(
+        &st,
+        &headers,
+        &device_id,
+        &user.name,
+        &user.name,
+        &user.name,
+        user.admin,
+    )
 }
 
 #[cfg(test)]

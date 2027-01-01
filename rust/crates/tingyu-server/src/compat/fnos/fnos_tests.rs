@@ -165,6 +165,21 @@
         }
     }
 
+    async fn send_json(
+        app: &axum::Router,
+        req: Request<Body>,
+    ) -> (StatusCode, HeaderMap, serde_json::Value) {
+        let resp = app.clone().oneshot(req).await.expect("router 应可用");
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = resp.into_body().collect().await.expect("读 body").to_bytes();
+        (
+            status,
+            headers,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
     impl Drop for H {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
@@ -804,6 +819,96 @@
             );
             assert!(d.get("serverVersion").is_some(), "{uri}: {v}");
         }
+    }
+
+    #[tokio::test]
+    async fn gateway_identity_logs_into_compat_without_local_password() {
+        let mut cfg = tmp_cfg("gateway-compat-login");
+        cfg.gateway_socket = Some(cfg.data_dir.join("app.sock"));
+        cfg.base_path = "/app/tingyu".into();
+        let dir = cfg.data_dir.clone();
+        let st = Arc::new(crate::state::AppState::boot(cfg).await.expect("boot 应成功"));
+        let app: axum::Router = router_with_gate(st.clone()).with_state(st.clone());
+        let body = r#"{"username":"1569804232","password":"not-a-local-password","deviceId":"0123456789abcdef0123456789abcdef"}"#;
+
+        // 网关头代表 NAS 已完成登录：即使口令不是听屿本地口令，也应签发 music-token。
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/music/api/v1/user/password-login")
+            .header("Content-Type", "application/json")
+            .header("X-Trim-Userid", "1000")
+            .header("X-Trim-Username", "1569804232")
+            .header("X-Trim-Isadmin", "true")
+            .body(Body::from(body))
+            .expect("造请求");
+        let (status, headers, v) = send_json(&app, req).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(code(&v), envelope::CODE_OK, "{v}");
+        assert_eq!(data(&v)["user"]["name"], "1569804232");
+        assert_eq!(data(&v)["user"]["role"], "admin");
+        let token = data(&v)["userToken"]
+            .as_str()
+            .expect("应返回 userToken")
+            .trim();
+        let mapped = st.token_user(&token).expect("token 应可解析");
+        assert_eq!(mapped.name, "fnos:1000");
+        assert!(mapped.admin);
+        assert!(headers
+            .get_all("set-cookie")
+            .iter()
+            .any(|v| v.to_str().unwrap_or("").contains("music-token=")));
+
+        // 登录后的后续请求只带 music-token 也能通过。
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/music/api/v1/user/me")
+            .header("Cookie", format!("music-token={token}"))
+            .body(Body::empty())
+            .expect("造请求");
+        let (status, _, v) = send_json(&app, req).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(code(&v), envelope::CODE_OK, "{v}");
+
+        // 网关头本身也足够访问兼容接口，不需要先拿 token。
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/music/api/v1/user/me")
+            .header("X-Trim-Userid", "1000")
+            .header("X-Trim-Username", "1569804232")
+            .body(Body::empty())
+            .expect("造请求");
+        let (status, _, v) = send_json(&app, req).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(code(&v), envelope::CODE_OK, "{v}");
+
+        // 没有网关头时仍按本地账号校验，NAS 用户名不能靠密码直接登录。
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/music/api/v1/user/password-login")
+            .header("Content-Type", "application/json")
+            .body(Body::from(body))
+            .expect("造请求");
+        let (_, _, v) = send_json(&app, req).await;
+        assert_eq!(code(&v), envelope::CODE_BAD_CREDENTIAL, "{v}");
+
+        // 普通 TCP 模式（无 gateway_socket）不信任伪造的 X-Trim-* 头。
+        let cfg2 = tmp_cfg("gateway-compat-untrusted");
+        let dir2 = cfg2.data_dir.clone();
+        let st2 = Arc::new(crate::state::AppState::boot(cfg2).await.expect("boot 应成功"));
+        let app2: axum::Router = router_with_gate(st2.clone()).with_state(st2.clone());
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/music/api/v1/user/password-login")
+            .header("Content-Type", "application/json")
+            .header("X-Trim-Userid", "1000")
+            .header("X-Trim-Username", "1569804232")
+            .header("X-Trim-Isadmin", "true")
+            .body(Body::from(body))
+            .expect("造请求");
+        let (_, _, v) = send_json(&app2, req).await;
+        assert_eq!(code(&v), envelope::CODE_BAD_CREDENTIAL, "{v}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     #[tokio::test]

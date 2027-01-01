@@ -49,6 +49,7 @@ sudo appcenter-cli stop tingyu
 
 - 从飞牛桌面「听屿」图标打开，或经 NAS 统一网关访问 `/app/tingyu/`（例如 `https://<NAS>/app/tingyu/`）。飞牛网关会先完成 NAS 登录校验，再通过 `${TRIM_APPDEST}/app.sock` 转发并注入 `X-Trim-Userid` / `X-Trim-Username` / `X-Trim-Isadmin`。
 - **账号体系**：网关模式下无需再输入听屿密码，前端也不会显示本地登录页/退出按钮。服务端只信任 Socket 模式下的网关头（普通 TCP 模式一律忽略，防伪造），把 NAS 用户映射为内部账号 `fnos:<uid>`，显示名取 `X-Trim-Username`（支持 URL 编码中文）；管理员标记每次按 `X-Trim-Isadmin` 同步。歌单、收藏、播放历史、分享归属均按该 NAS 用户隔离。
+- **飞牛音乐 App 兼容接口**：经统一网关访问 `/music/api/v1/*` 时，`password-login` 与后续接口同样沿用网关注入的 NAS 身份，自动映射到 `fnos:<uid>` 并签发 `music-token`，不再要求听屿本地密码；没有网关身份头的直连请求仍按本地账号校验。
 - 子路径部署：服务端把入口 HTML 的根绝对资源改为相对路径并注入 `<base href="/app/tingyu/">` 与运行时 URL 前缀垫片；网关模式下自动禁用 Service Worker，避免 `/sw.js` 越过 `/app/tingyu/` 作用域。
 - 本地独立 TCP 部署仍支持原有 `admin` 账号密码登录；应用私有目录的 `initial-admin-password` 仅用于该兼容模式/内部引导，不用于网关免密登录。
 - 曲库默认是共享目录 `tingyu/music`；在飞牛「应用中心 → 听屿 → 设置」授权已有音乐目录后，重启应用即可把授权目录作为曲库。
