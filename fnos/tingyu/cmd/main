@@ -1,0 +1,136 @@
+#!/bin/bash
+# 听屿 fnOS 原生应用生命周期脚本：由飞牛以包用户身份执行。
+set -u
+
+BIN="${TRIM_APPDEST}/tingyu"
+VAR="${TRIM_PKGVAR}"
+DATA_DIR="${VAR}/data"
+LOG_DIR="${VAR}/logs"
+LOG_FILE="${VAR}/app.log"
+PID_FILE="${VAR}/app.pid"
+LAUNCH_LOG="${LOG_DIR}/launcher.log"
+PASSWORD_FILE="${VAR}/initial-admin-password"
+PORT=52100
+
+log_msg() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$LOG_FILE"
+}
+
+check_process() {
+    local pid="$1"
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+status_app() {
+    if [ -f "$PID_FILE" ]; then
+        local pid
+        pid="$(head -n 1 "$PID_FILE" | tr -d '[:space:]')"
+        if check_process "$pid"; then
+            return 0
+        fi
+        rm -f "$PID_FILE"
+    fi
+    return 1
+}
+
+start_app() {
+    if status_app; then
+        return 0
+    fi
+    if [ ! -x "$BIN" ]; then
+        log_msg "missing executable: $BIN"
+        return 1
+    fi
+
+    mkdir -p "$DATA_DIR" "$LOG_DIR" || return 1
+
+    # 首次启动生成随机管理员口令并只保存在应用私有目录；已有管理员时该变量不会覆盖库中口令。
+    if [ -z "${SY_ADMIN_PASS:-}" ]; then
+        if [ ! -s "$PASSWORD_FILE" ]; then
+            (umask 077; od -An -tx1 -N12 /dev/urandom | tr -d ' \n' > "$PASSWORD_FILE") || return 1
+        fi
+        SY_ADMIN_PASS="$(cat "$PASSWORD_FILE")"
+    fi
+
+    # 飞牛把授权目录放在 TRIM_DATA_ACCESSIBLE_PATHS；未授权时退回应用共享目录 tingyu/music。
+    local music_raw="${TRIM_DATA_ACCESSIBLE_PATHS:-${TRIM_DATA_SHARE_PATHS:-}}"
+    local music_dirs="${music_raw//:/,}"
+    if [ -z "$music_dirs" ]; then
+        music_dirs="${DATA_DIR}/music"
+        mkdir -p "$music_dirs" || return 1
+    fi
+
+    log_msg "Starting 听屿 on 0.0.0.0:${PORT} (music=${music_dirs})"
+    cd "${TRIM_APPDEST}" || return 1
+    SY_ADMIN_USER="${SY_ADMIN_USER:-admin}" \
+    SY_ADMIN_PASS="$SY_ADMIN_PASS" \
+    TINGYU_LX_BACKEND="${TINGYU_LX_BACKEND:-embedded}" \
+    nohup "$BIN" \
+        -data "$DATA_DIR" \
+        -addr "0.0.0.0:${PORT}" \
+        -log "$LOG_DIR/tingyu.log" \
+        -music "$music_dirs" \
+        >> "$LAUNCH_LOG" 2>&1 &
+    local pid=$!
+    echo "$pid" > "$PID_FILE"
+
+    local count=0
+    while [ "$count" -lt 40 ]; do
+        if ! check_process "$pid"; then
+            log_msg "process exited during startup"
+            rm -f "$PID_FILE"
+            return 1
+        fi
+        if curl -fsS -m 1 "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
+            log_msg "started pid=${pid}"
+            return 0
+        fi
+        sleep 0.25
+        count=$((count + 1))
+    done
+    log_msg "startup health check timed out (pid=${pid})"
+    return 1
+}
+
+stop_app() {
+    log_msg "Stopping 听屿"
+    if [ ! -f "$PID_FILE" ]; then
+        return 0
+    fi
+    local pid
+    pid="$(head -n 1 "$PID_FILE" | tr -d '[:space:]')"
+    if ! check_process "$pid"; then
+        rm -f "$PID_FILE"
+        return 0
+    fi
+    kill -TERM "$pid" 2>> "$LOG_FILE" || true
+    local count=0
+    while check_process "$pid" && [ "$count" -lt 15 ]; do
+        sleep 1
+        count=$((count + 1))
+    done
+    if check_process "$pid"; then
+        kill -KILL "$pid" 2>> "$LOG_FILE" || true
+    fi
+    rm -f "$PID_FILE"
+    return 0
+}
+
+case "${1:-}" in
+    start)
+        start_app
+        ;;
+    stop)
+        stop_app
+        ;;
+    status)
+        if status_app; then
+            exit 0
+        fi
+        exit 3
+        ;;
+    *)
+        echo "Unknown command: ${1:-}" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
+        exit 1
+        ;;
+esac

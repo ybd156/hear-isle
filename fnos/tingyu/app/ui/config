@@ -1,0 +1,13 @@
+{
+  ".url": {
+    "tingyu.main": {
+      "title": "听屿",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "http",
+      "port": "52100",
+      "url": "/",
+      "allUsers": true
+    }
+  }
+}
