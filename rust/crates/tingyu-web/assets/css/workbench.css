@@ -3040,7 +3040,9 @@ html[data-density="cozy"] .ty-shell .tracks tbody td {
     flex-direction: column;
     min-width: 0;
     min-height: 0;
-    height: 100dvh;
+    /* 位于 topbar 下方第二行：100dvh 会把整屏高度再塞进这一行，文档多出
+       topbar 高度导致整窗滚动；跟随网格行高即可严格贴合视口。 */
+    height: 100%;
     padding: 12px 14px 16px;
     background: var(--surface);
     border-left: 1px solid var(--line);

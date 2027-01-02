@@ -113,6 +113,9 @@ pub struct LinkQuery {
     /// 流畅优先（试听/播放链路的自动音质）：选脚本声明的最低档，拿到可用链接即收，
     /// 不再为更高档位继续等全量脚本补位。
     pub smooth: bool,
+    /// 音质优先：不按脚本序号早退，遍历本平台全部启用脚本，按实测档位/码率选最高。
+    /// 播放取源开启；搜索试听等仍保持默认的“先到先得”。
+    pub prefer_highest: bool,
 }
 
 impl LinkQuery {
@@ -149,6 +152,11 @@ impl LinkQuery {
 
     pub fn with_top_only(mut self, on: bool) -> Self {
         self.top_only = on;
+        self
+    }
+
+    pub fn with_prefer_highest(mut self, on: bool) -> Self {
+        self.prefer_highest = on;
         self
     }
 }
@@ -225,7 +233,7 @@ pub async fn link_for(
     // 失败短冷却只用于「廉价快试」阶段：连续播放时先跳过刚失败的脚本，快速出结果。
     // 全量阶段与 top_only 永远不跳过冷却中的脚本 —— 用户点重试、以及廉价阶段失败后
     // 的全量补位，都必须把每个脚本真正试一遍（廉价阶段失败的脚本在全量阶段要重试）。
-    let cheap_mode = q.cheap && !q.top_only;
+    let cheap_mode = q.cheap && !q.top_only && !q.prefer_highest;
     if cheap_mode {
         scripts.retain(|s| !s.cooling && !host.script_cooling(&s.id, &s.source));
         if scripts.is_empty() {
@@ -238,7 +246,7 @@ pub async fn link_for(
     }
     let limit = if q.top_only {
         scripts.len().min(1)
-    } else if q.cheap {
+    } else if q.cheap && !q.prefer_highest {
         cfg.cheap_top.min(scripts.len())
     } else {
         scripts.len()
@@ -246,10 +254,13 @@ pub async fn link_for(
     let pool = &scripts[..limit];
 
     let want = if q.smooth { 0 } else { wanted_tier(&q.quality) };
+    let prefer_highest = q.prefer_highest && !q.smooth;
     let mut errors: Vec<String> = skipped;
     // 实测不达标（例如要无损却只拿到 128k mp3）的结果先记着：继续在剩余预算里
     // 找达标的直链；全都没达标时再拿它兜底，避免「宁缺毋滥」变成「干脆播不了」。
     let mut best_degraded: Option<Link> = None;
+    // 音质优先模式下的全局最优（跨波保留）：不按序号早退，遍历全部启用脚本。
+    let mut overall_best: Option<Link> = None;
     let mut idx = 0usize;
     // 整个 link 阶段的墙钟截止：内嵌引擎首次装载脚本需要宽限期（host 外层
     // `timeout + 9s`），只靠 `attempt_timeout` 会让 20s 的 link_budget 实际拖到
@@ -345,6 +356,12 @@ pub async fn link_for(
             match got {
                 Ok(link) => {
                     host.record(&script.id, &script.source, true);
+                    if prefer_highest {
+                        if better_link(&link, overall_best.as_ref()) {
+                            overall_best = Some(link);
+                        }
+                        continue;
+                    }
                     let meets = actual_tier(&link.ext, link.kbps as f64)
                         .map(|t| t >= want)
                         .unwrap_or(true);
@@ -365,6 +382,10 @@ pub async fn link_for(
                     }
                     errors.push(fail.msg);
                 }
+            }
+            if prefer_highest {
+                // 最高音质优先：不因“已有成功”早退，继续等同波/后续波的全部渠道。
+                continue;
             }
             if let Some((bo, _)) = best.as_ref() {
                 if lowest_pending > *bo {
@@ -387,6 +408,22 @@ pub async fn link_for(
                     break;
                 }
             }
+        }
+        if prefer_highest {
+            if budget_hit {
+                if let Some(link) = overall_best {
+                    return Ok(link);
+                }
+                break;
+            }
+            idx = end;
+            if idx >= pool.len() {
+                if let Some(link) = overall_best {
+                    return Ok(link);
+                }
+                break;
+            }
+            continue;
         }
         if let Some((_, link)) = best {
             return Ok(link);
@@ -428,15 +465,18 @@ fn kbps_of(meta: &crate::online::stream::LinkMeta, dur: i64) -> i64 {
 /// 实测音质档位：3 无损 / 2 ≥256kbps / 1 ≥150kbps / 0 更低。
 /// 码率未知（时长未知）时返回 `None`：无法判断就不拦。
 pub fn actual_tier(ext: &str, kbps: f64) -> Option<u8> {
-    if !(kbps > 0.0) {
-        return None;
-    }
     let e = ext.trim().to_ascii_lowercase();
     if matches!(
         e.as_str(),
         "flac" | "wav" | "ape" | "alac" | "aiff" | "dsf"
-    ) || kbps >= 500.0
-    {
+    ) {
+        // 无损容器本身已足够判定档位；时长未知导致码率探测不到也不影响。
+        return Some(3);
+    }
+    if !(kbps > 0.0) {
+        return None;
+    }
+    if kbps >= 500.0 {
         Some(3)
     } else if kbps >= 256.0 {
         Some(2)
@@ -462,8 +502,21 @@ pub fn wanted_tier(quality: &str) -> u8 {
 }
 
 /// 两个「不达标」候选谁更好：先看实测档位，再看码率。
+fn link_quality_rank(l: &Link) -> (u8, i64) {
+    let tier = actual_tier(&l.ext, l.kbps as f64).unwrap_or_else(|| {
+        // 码率未知时退而参考脚本声明的 quality（脚本可能只给标签、不给可探时长）。
+        match l.quality.trim().to_ascii_lowercase().as_str() {
+            "flac24bit" | "flac" | "lossless" | "hires" | "hi-res" | "24bit" | "无损" => 3,
+            "320k" | "320" | "hq" | "high" => 2,
+            "192k" => 1,
+            _ => 0,
+        }
+    });
+    (tier, l.kbps)
+}
+
 fn better_link(cand: &Link, cur: Option<&Link>) -> bool {
-    let rank = |l: &Link| (actual_tier(&l.ext, l.kbps as f64).unwrap_or(0), l.kbps);
+    let rank = link_quality_rank;
     match cur {
         None => true,
         Some(c) => rank(cand) > rank(c),
@@ -717,6 +770,8 @@ mod tests {
         replies: BTreeMap<String, Result<String, (String, String)>>,
         decls: BTreeMap<String, ScriptSource>,
         playable: BTreeMap<String, bool>,
+        /// url → 探测元信息（不配置时返回默认 1KiB mp3，维持旧用例行为）。
+        metas: BTreeMap<String, LinkMeta>,
         records: Mutex<Vec<(String, bool)>>,
         invokes: Mutex<Vec<String>>,
         /// 失败冷却表（`source\0script_id`），与 LxEngine 的短冷却同构。
@@ -741,6 +796,7 @@ mod tests {
                 replies: BTreeMap::new(),
                 decls: BTreeMap::new(),
                 playable: BTreeMap::new(),
+                metas: BTreeMap::new(),
                 records: Mutex::new(Vec::new()),
                 invokes: Mutex::new(Vec::new()),
                 cooling: Mutex::new(Vec::new()),
@@ -764,6 +820,17 @@ mod tests {
         }
         fn playable(mut self, url: &str, ok: bool) -> Self {
             self.playable.insert(url.to_string(), ok);
+            self
+        }
+        fn meta(mut self, url: &str, ext: &str, size: i64) -> Self {
+            self.metas.insert(
+                url.to_string(),
+                LinkMeta {
+                    size,
+                    ext: ext.to_string(),
+                    ..Default::default()
+                },
+            );
             self
         }
         fn floor(mut self, kbps: f64) -> Self {
@@ -864,6 +931,9 @@ mod tests {
             _budget: &'a Budget,
         ) -> BoxFut<'a, OnlineResult<LinkMeta>> {
             Box::pin(async move {
+                if let Some(meta) = self.metas.get(url) {
+                    return Ok(meta.clone());
+                }
                 if self.playable.get(url).copied().unwrap_or(true) {
                     Ok(LinkMeta {
                         size: 1024,
@@ -931,6 +1001,49 @@ mod tests {
         // 早退语义：序号 0 的脚本成功后，后面的脚本不再调用、也不记样本
         // （内嵌引擎单线程派发，等满一波会被慢脚本拖到 60s）。
         assert_eq!(host.records(), vec![("s1".to_string(), true)]);
+    }
+
+    #[tokio::test]
+    async fn prefer_highest_tries_every_script_and_picks_best_measured_quality() {
+        // 200 秒曲目：3.2MB mp3 ≈ 128kbps；20MB flac 必为无损。
+        let host = FakeHost::new(vec![script("s1", "甲", "/a.js"), script("s2", "乙", "/b.js")])
+            .reply("s1", "https://a.test/1.mp3")
+            .meta("https://a.test/1.mp3", "mp3", 3_200_000)
+            .reply("s2", "https://a.test/2.flac")
+            .meta("https://a.test/2.flac", "flac", 20_000_000);
+        // 每波 1 个脚本：强制跨两波，验证音质优先不会在第一波成功后提前收口。
+        let mut cfg = LxConfig::default();
+        cfg.wave = 1;
+        let budget = Budget::new(Duration::from_secs(10));
+        let query = q().with_quality("auto").with_prefer_highest(true);
+        let link = link_for(&host, &cfg, &query, &budget).await.unwrap();
+        assert_eq!(link.script_id, "s2", "应选实测无损，而不是序号更小的 128k");
+        assert_eq!(link.ext, "flac");
+        assert!(link.kbps >= 500, "实测码率应保留：{}", link.kbps);
+        let invoked = host.invokes();
+        assert!(
+            invoked.iter().any(|i| i.starts_with("s1:"))
+                && invoked.iter().any(|i| i.starts_with("s2:")),
+            "音质优先必须遍历全部渠道：{invoked:?}"
+        );
+        assert_eq!(host.records().len(), 2, "两个渠道的成功都应记样本");
+    }
+
+    #[test]
+    fn better_link_prefers_measured_tier_then_bitrate() {
+        let mut low = Link::new("https://a.test/low.mp3");
+        low.ext = "mp3".into();
+        low.kbps = 128;
+        let mut high = Link::new("https://a.test/high.mp3");
+        high.ext = "mp3".into();
+        high.kbps = 320;
+        let mut lossless = Link::new("https://a.test/best.flac");
+        lossless.ext = "flac".into();
+        lossless.kbps = 0; // 时长未知也应凭无损容器判为最高档
+        assert!(better_link(&high, Some(&low)));
+        assert!(!better_link(&low, Some(&high)));
+        assert!(better_link(&lossless, Some(&high)));
+        assert!(!better_link(&high, Some(&lossless)));
     }
 
     #[tokio::test]

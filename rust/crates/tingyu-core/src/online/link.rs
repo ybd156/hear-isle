@@ -24,6 +24,9 @@ pub const DIRECT_HOSTS: &[&str] = &[
     "gtimg.cn",
     "qq.com",
     "sodaapi.com",
+    // 汽水音乐封面 CDN（`p3-luna.douyinpic.com` 等）：不在白名单时
+    // `/api/proxy/image` 会 400，播放器/正在播放/歌单里的汽水封面全裂。
+    "douyinpic.com",
     "kuwo.cn",
 ];
 
@@ -381,6 +384,10 @@ mod tests {
         );
         assert_eq!(p.check("http://kugou.com/a.mp3").unwrap(), "kugou.com");
         assert!(p.check("https://music.126.net/x.flac").is_ok());
+        // 汽水音乐封面 CDN：代理封面不能因白名单缺域名而 400。
+        assert!(p
+            .check("https://p3-luna.douyinpic.com/img/a~tplv-x-crop-center:500:500.jpg")
+            .is_ok());
     }
 
     #[test]

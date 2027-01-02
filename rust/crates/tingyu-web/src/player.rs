@@ -732,7 +732,7 @@ fn save_data() -> bool {
 fn start_blob_prefetch(track: &crate::api::Track) {
     let Some(win) = web_sys::window() else { return };
     let id = track.id.clone();
-    let url = play_src(track);
+    let url = crate::api::abs_url(&play_src(track));
     // 先停掉上一份还在路上的预取，别让两个后台下载叠加。
     if let Some(old) = PREFETCH_CTRL.with(|c| c.borrow_mut().take()) {
         old.abort();

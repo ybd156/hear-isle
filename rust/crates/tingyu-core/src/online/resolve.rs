@@ -48,9 +48,9 @@ const CROSS_SEARCH_BUDGET: Duration = Duration::from_secs(8);
 const CROSS_TRY_LIMIT: usize = 3;
 /// 跨源兜底：单条候选的取链预算上限。
 const CROSS_TRY_BUDGET: Duration = Duration::from_secs(12);
-/// 自动音质下原生只拿到低码率时，最多再花这么久用自定义源尝试升级音质。
-/// 升级失败不影响原生结果，只多等这一小段。
-const LX_QUALITY_UPGRADE_BUDGET: Duration = Duration::from_secs(8);
+/// 原生结果不够好时，最多再花这么久让自定义源遍历同平台全部渠道挑最高音质。
+/// 升级失败不影响原生结果；与 `LxConfig::link_budget` 的默认值一致。
+const LX_QUALITY_UPGRADE_BUDGET: Duration = Duration::from_secs(20);
 /// 取词：按 id 精确取词的阶段上限。整条取词链仍受调用方 `Budget` 约束，
 /// 这里只是把「按 id」阶段截短，给按歌名 + 歌手兜底留出剩余预算（两段
 /// 共用同一个预算，不会叠加超时）。
@@ -180,6 +180,9 @@ pub struct Playable {
     pub quality: String,
     #[serde(default)]
     pub ext: String,
+    /// 实测码率（kbps；0 = 未知）。用于在同平台多渠道之间比较实际音质。
+    #[serde(default)]
+    pub bitrate: u32,
     /// 文件大小，0 = 未知（源没给 Content-Length）。
     #[serde(default)]
     pub size: u64,
@@ -273,12 +276,37 @@ fn quality_tier_of_label(raw: &str) -> u8 {
 }
 
 fn playable_quality_tier(p: &Playable) -> u8 {
-    let by_label = quality_tier_of_label(&p.quality);
-    if p.ext.eq_ignore_ascii_case("flac") || p.ext.eq_ignore_ascii_case("alac") {
-        by_label.max(3)
+    let lossless = matches!(
+        p.ext.trim().to_ascii_lowercase().as_str(),
+        "flac" | "wav" | "ape" | "alac" | "aiff" | "dsf" | "dff"
+    );
+    if p.bitrate > 0 {
+        if lossless || p.bitrate >= 500 {
+            3
+        } else if p.bitrate >= 256 {
+            2
+        } else if p.bitrate >= 150 {
+            1
+        } else {
+            0
+        }
     } else {
-        by_label
+        let by_label = quality_tier_of_label(&p.quality);
+        if lossless {
+            by_label.max(3)
+        } else {
+            by_label
+        }
     }
+}
+
+/// 同平台多渠道候选的优先级：实测档位 → 码率 → 体积（同曲时长一致时更大通常更好）。
+fn playable_rank(p: &Playable) -> (u8, u32, u64) {
+    (playable_quality_tier(p), p.bitrate, p.size)
+}
+
+fn better_playable(cand: &Playable, cur: &Playable) -> bool {
+    playable_rank(cand) > playable_rank(cur)
 }
 
 fn item_quality_tier(item: &Item) -> u8 {
@@ -850,36 +878,31 @@ impl Resolver {
             .map(str::to_string)
             .unwrap_or_else(|| req.source.clone());
         // 优先自定义脚本（设置开关）：先试 LX 脚本，取不到再回退原生解析。
-        // 默认（关闭）保持旧行为：先原生，失败或超时才走 LX 兜底。
+        // 默认（关闭）保持旧行为：先原生，失败或音质不够高时再走 LX。
         if req.lx_policy.first && self.lx.is_some() {
-            match self.play_lx(req, budget).await {
-                Ok(p) => return Ok(p),
-                Err(lx_err) => {
-                    let native_ok =
-                        self.registry.is_supported(&req.source) && !self.cooling(&key);
-                    if !native_ok {
-                        return Err(lx_err);
-                    }
-                    return match self.play_native(req, budget).await {
-                        Ok(p) => Ok(p),
-                        Err(err) => {
-                            if matches!(
-                                err.kind(),
-                                ErrKind::Network
-                                    | ErrKind::Http5xx
-                                    | ErrKind::Budget
-                                    | ErrKind::Parse
-                            ) {
-                                self.cool_down(&key);
-                            }
-                            Err(err.context(format!(
-                                "自定义源也未取到（{}）",
-                                lx_err.message()
-                            )))
-                        }
-                    };
-                }
+            let lx_res = self.play_lx(req, budget).await;
+            let native_ok = self.registry.is_supported(&req.source) && !self.cooling(&key);
+            if !native_ok {
+                return lx_res;
             }
+            let native_res = self.play_native(req, budget).await;
+            return match (lx_res, native_res) {
+                (Ok(lx), Ok(native)) => Ok(if better_playable(&lx, &native) { lx } else { native }),
+                (Ok(lx), Err(_)) => Ok(lx),
+                (Err(_), Ok(native)) => Ok(native),
+                (Err(lx_err), Err(err)) => {
+                    if matches!(
+                        err.kind(),
+                        ErrKind::Network | ErrKind::Http5xx | ErrKind::Budget | ErrKind::Parse
+                    ) {
+                        self.cool_down(&key);
+                    }
+                    Err(err.context(format!(
+                        "自定义源也未取到（{}）",
+                        lx_err.message()
+                    )))
+                }
+            };
         }
         let native_ok = self.registry.is_supported(&req.source) && !self.cooling(&key);
         if !native_ok {
@@ -900,18 +923,20 @@ impl Resolver {
 
         match self.play_native(req, budget).await {
             Ok(p) => {
-                // 自动音质下原生只给了低码率（常见于跨源回退到酷我/咪咕的免费链接），
-                // 而本机又装了自定义源：再用一小段预算问一次 LX，拿到更高档位就替换。
-                // 这样不会为了「快」直接接受 128k，也不会在 LX 也失败时丢掉原生结果。
-                if is_auto_quality(&req.quality)
-                    && playable_quality_tier(&p) < 2
+                // 自动音质、或原生实际没达到请求档位时，用同一份预算问一次 LX：
+                // LX 内部会遍历同平台全部渠道并选实测音质最高的；只有确实更好才替换。
+                // 这样不会为了「快」直接接受 128k，也不会在 LX 失败时丢掉原生结果。
+                let want_tier = super::lx::resolve::wanted_tier(&req.quality);
+                let should_try_lx = is_auto_quality(&req.quality)
+                    || playable_quality_tier(&p) < want_tier;
+                if should_try_lx
                     && self.lx.is_some()
                     && budget.remaining() > MIN_WAVE_BUDGET
                 {
                     let cap = budget.remaining().min(LX_QUALITY_UPGRADE_BUDGET);
                     if cap > MIN_WAVE_BUDGET {
                         if let Ok(better) = self.play_lx(req, &Budget::new(cap)).await {
-                            if playable_quality_tier(&better) > playable_quality_tier(&p) {
+                            if better_playable(&better, &p) {
                                 return Ok(better);
                             }
                         }
@@ -977,10 +1002,20 @@ impl Resolver {
             )));
         }
         let raw_q = req.quality.trim();
-        let quality = if !raw_q.is_empty() && !raw_q.eq_ignore_ascii_case("auto") {
+        let measured = quality_label(song.bitrate);
+        let ext_lower = song.ext.trim().to_ascii_lowercase();
+        let lossless_ext = matches!(
+            ext_lower.as_str(),
+            "flac" | "wav" | "ape" | "alac" | "aiff" | "dsf"
+        );
+        let quality = if !measured.is_empty() {
+            measured
+        } else if lossless_ext {
+            "flac".to_string()
+        } else if !raw_q.is_empty() && !raw_q.eq_ignore_ascii_case("auto") {
             raw_q.to_string()
         } else {
-            quality_label(song.bitrate)
+            String::new()
         };
         Ok(Playable {
             source: if song.source.is_empty() {
@@ -1011,6 +1046,7 @@ impl Resolver {
             url: song.download_url.clone(),
             quality,
             ext: song.ext.clone(),
+            bitrate: (song.bitrate as f64 / 1000.0).round().max(0.0) as u32,
             size: song.size.unwrap_or(0),
             script: String::new(),
             direct: false,
@@ -1043,6 +1079,8 @@ impl Resolver {
         }
         q.fixed_order = req.lx_policy.fixed_order;
         q.top_only = req.lx_policy.top_only;
+        // 同平台多渠道最高音质：非 top_only 时遍历全部启用脚本，不按序号早退。
+        q.prefer_highest = !req.lx_policy.top_only;
         // 自动音质不再走「流畅优先」：统一按脚本声明的最高档请求，
         // 先拿无损，拿不到再在 link_for 里按降级候选兜底。
         let smooth = false;
@@ -1057,7 +1095,9 @@ impl Resolver {
                 return Err(OnlineError::budget("取链预算用完"));
             }
             lx.resolve_link(&q, &Budget::new(cap)).await?
-        } else if lx_cheap_eligible(&req.quality, req.lx_policy.top_only, lx.cfg.cheap_top) {
+        } else if !q.prefer_highest
+            && lx_cheap_eligible(&req.quality, req.lx_policy.top_only, lx.cfg.cheap_top)
+        {
             // 先廉价模式（前 cheap_top 个脚本）快速出结果（默认上限 10s，单脚本仍可跑满 8s）；
             // 失败再让全量脚本补位：廉价阶段失败的脚本已进短冷却，不会被重打。
             let fast_cap = lx
@@ -1136,7 +1176,11 @@ impl Resolver {
             "flac" | "wav" | "ape" | "alac" | "aiff" | "dsf"
         );
         let quality = if lossless {
-            link.quality.clone()
+            if link.quality.trim().is_empty() {
+                "flac".to_string()
+            } else {
+                link.quality.clone()
+            }
         } else if link.kbps > 0 {
             let k = link.kbps;
             if k >= 256 {
@@ -1149,7 +1193,12 @@ impl Resolver {
                 format!("{k}k")
             }
         } else {
-            link.quality.clone()
+            match link.quality.trim().to_ascii_lowercase().as_str() {
+                "320k" | "320" | "hq" | "high" => "320k".to_string(),
+                "192k" => "192k".to_string(),
+                "128k" | "128" => "128k".to_string(),
+                _ => String::new(),
+            }
         };
         Ok(Playable {
             source: req.source.clone(),
@@ -1160,6 +1209,7 @@ impl Resolver {
             url: link.url.clone(),
             quality,
             ext,
+            bitrate: link.kbps.max(0) as u32,
             size: link.size.max(0) as u64,
             script: link.script.clone(),
             direct: true,
@@ -1668,6 +1718,25 @@ mod tests {
         assert!(playable_quality_tier(&low) < 2);
         assert_eq!(playable_quality_tier(&mid), 2);
         assert_eq!(playable_quality_tier(&lossless), 3);
+        let measured_320 = Playable {
+            quality: "128k".into(), // 旧标签不可信，以实测码率为准
+            ext: "mp3".into(),
+            bitrate: 320,
+            ..Default::default()
+        };
+        let measured_low = Playable {
+            quality: "flac".into(),
+            ext: "mp3".into(),
+            bitrate: 128,
+            ..Default::default()
+        };
+        assert_eq!(playable_quality_tier(&measured_320), 2);
+        assert_eq!(playable_quality_tier(&measured_low), 0);
+        assert!(better_playable(&measured_320, &measured_low));
+        let mut higher_bitrate = measured_320.clone();
+        higher_bitrate.bitrate = 300;
+        assert!(better_playable(&measured_320, &higher_bitrate));
+        assert!(!better_playable(&higher_bitrate, &measured_320));
         let item = Item {
             quality: Some("320k".into()),
             ext: "mp3".into(),
@@ -1771,6 +1840,7 @@ mod tests {
             url: "https://m10.music.126.net/a.mp3".into(),
             quality: "320k".into(),
             ext: "mp3".into(),
+            bitrate: 320,
             size: 1024,
             script: "星海音乐源".into(),
             direct: true,

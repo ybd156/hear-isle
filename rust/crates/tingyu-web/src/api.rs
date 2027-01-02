@@ -105,17 +105,44 @@ fn build(b: RequestBuilder) -> Result<Request, String> {
     b.build().map_err(|e| format!("构造请求失败：{e}"))
 }
 
+/// 网关子路径下直接构造带前缀的绝对路径，避免把带请求体的 `Request`
+/// 交给 Safari 不兼容的 fetch 垫片重建（设置保存等 PUT/POST 会直接网络错误）。
+pub fn abs_url(path: &str) -> String {
+    if !path.starts_with('/') || path.starts_with("//") {
+        return path.to_string();
+    }
+    let base = web_sys::window()
+        .and_then(|w| {
+            js_sys::Reflect::get(&w, &wasm_bindgen::JsValue::from_str("__tyBase")).ok()
+        })
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    let base = base.trim_end_matches('/');
+    if base.is_empty()
+        || path == base
+        || path
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('/'))
+    {
+        return path.to_string();
+    }
+    format!("{base}{path}")
+}
+
 pub async fn get<T: DeserializeOwned>(path: &str) -> Result<T, String> {
-    finish(exec(build(with_auth(Request::get(path)))?, true).await?).await
+    let url = abs_url(path);
+    finish(exec(build(with_auth(Request::get(&url)))?, true).await?).await
 }
 
 /// 不因 401 触发登出的读接口（轮询扫描状态等）。
 pub async fn get_any<T: DeserializeOwned>(path: &str) -> Result<T, String> {
-    finish(exec(build(with_auth(Request::get(path)))?, false).await?).await
+    let url = abs_url(path);
+    finish(exec(build(with_auth(Request::get(&url)))?, false).await?).await
 }
 
 pub async fn get_text(path: &str) -> Result<String, String> {
-    let res = build(with_auth(Request::get(path)))?
+    let url = abs_url(path);
+    let res = build(with_auth(Request::get(&url)))?
         .send()
         .await
         .map_err(|e| format!("网络错误：{e}"))?;
@@ -127,29 +154,34 @@ pub async fn get_text(path: &str) -> Result<String, String> {
 
 pub async fn post<B: Serialize, T: DeserializeOwned>(path: &str, b: &B) -> Result<T, String> {
     let body = body_json(b)?;
-    let req = json_req(with_auth(Request::post(path)), &body)?;
+    let url = abs_url(path);
+    let req = json_req(with_auth(Request::post(&url)), &body)?;
     finish(exec(req, true).await?).await
 }
 
 pub async fn put<B: Serialize, T: DeserializeOwned>(path: &str, b: &B) -> Result<T, String> {
     let body = body_json(b)?;
-    let req = json_req(with_auth(Request::put(path)), &body)?;
+    let url = abs_url(path);
+    let req = json_req(with_auth(Request::put(&url)), &body)?;
     finish(exec(req, true).await?).await
 }
 
 pub async fn patch<B: Serialize, T: DeserializeOwned>(path: &str, b: &B) -> Result<T, String> {
     let body = body_json(b)?;
-    let b = with_auth(Request::patch(path));
+    let url = abs_url(path);
+    let b = with_auth(Request::patch(&url));
     let req = json_req(b, &body)?;
     finish(exec(req, true).await?).await
 }
 
 pub async fn del<T: DeserializeOwned>(path: &str) -> Result<T, String> {
-    finish(exec(build(with_auth(Request::delete(path)))?, true).await?).await
+    let url = abs_url(path);
+    finish(exec(build(with_auth(Request::delete(&url)))?, true).await?).await
 }
 
 pub async fn post_empty<T: DeserializeOwned>(path: &str) -> Result<T, String> {
-    let req = json_req(with_auth(Request::post(path)), "{}")?;
+    let url = abs_url(path);
+    let req = json_req(with_auth(Request::post(&url)), "{}")?;
     finish(exec(req, true).await?).await
 }
 
@@ -163,12 +195,14 @@ pub async fn get_json_any<T: DeserializeOwned>(path: &str) -> Result<T, String> 
 }
 
 pub async fn post_json<T: DeserializeOwned>(path: &str, body: &str) -> Result<T, String> {
-    let req = json_req(with_auth(Request::post(path)), body)?;
+    let url = abs_url(path);
+    let req = json_req(with_auth(Request::post(&url)), body)?;
     finish(exec(req, true).await?).await
 }
 
 pub async fn put_json<T: DeserializeOwned>(path: &str, body: &str) -> Result<T, String> {
-    let req = json_req(with_auth(Request::put(path)), body)?;
+    let url = abs_url(path);
+    let req = json_req(with_auth(Request::put(&url)), body)?;
     finish(exec(req, true).await?).await
 }
 
@@ -1408,7 +1442,8 @@ pub async fn setup_state() -> Result<SetupState, String> {
 /// 公开接口：完成（或跳过）初次运行引导。仅在待引导状态可用。
 pub async fn setup_init(username: &str, pw: &str, skip: bool) -> Result<Value, String> {
     let body = json!({ "username": username, "pw": pw, "skip": skip }).to_string();
-    let req = json_req(with_auth(Request::post("/api/setup/init")), &body)?;
+    let url = abs_url("/api/setup/init");
+    let req = json_req(with_auth(Request::post(&url)), &body)?;
     finish(exec(req, false).await?).await
 }
 
@@ -2265,11 +2300,11 @@ where
         on_event(SearchEvent::Fallback);
         return SearchStream { ctrl: None, dead };
     };
-    let url = format!(
+    let url = abs_url(&format!(
         "/api/online/search/stream?q={}&sources={}&limit={limit}",
         crate::util::enc(q),
         crate::util::enc(sources)
-    );
+    ));
     let my_dead = dead.clone();
     let my_ctrl = ctrl.clone();
     wasm_bindgen_futures::spawn_local(async move {

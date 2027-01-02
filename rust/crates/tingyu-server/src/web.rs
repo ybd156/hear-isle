@@ -630,6 +630,8 @@ fn rewrite_index_html(html: &str, base: &str) -> String {
   window.__tyBase=prefix;
   function rw(u){{
     if(typeof u==='string'){{
+      // 幂等：前端 api.rs 已按 __tyBase 拼好的地址不能被二次加前缀。
+      if(u===prefix || u.indexOf(prefix+'/')===0) return u;
       if(u.charAt(0)==='/' && u.charAt(1)!=='/' && u.charAt(1)!=='\\') return prefix+u;
       try {{
         var x=new URL(u, document.baseURI);
@@ -1259,5 +1261,9 @@ mod tests {
         assert!(out.contains("fetch('./tingyu-web-abc.js')"), "WASM/JS 占位符应改相对 ./ 路径");
         assert!(!out.contains(r#"href="/css"#), "不应残留根绝对 CSS");
         assert!(out.contains("window.__tyBase"), "应注入运行时前缀垫片");
+        assert!(
+            out.contains("u.indexOf(prefix+'/')===0"),
+            "垫片必须对已带前缀的地址幂等，避免 /app/tingyu 被拼两次"
+        );
     }
 }
