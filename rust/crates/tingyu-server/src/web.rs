@@ -642,14 +642,30 @@ fn rewrite_index_html(html: &str, base: &str) -> String {
       return u;
     }}
     if(u instanceof URL) return new URL(rw(u.href));
-    if(typeof Request!=='undefined' && u instanceof Request){{
-      var nu=rw(u.url); if(nu!==u.url) return new Request(nu,u);
-    }}
     return u;
   }}
   window.__tyUrl=rw;
   var of=window.fetch;
-  if(of) window.fetch=function(i,init){{ return of.call(this,rw(i),init); }};
+  function reqInit(u){{
+    return {{method:u.method,headers:u.headers,credentials:u.credentials,mode:u.mode,
+      cache:u.cache,redirect:u.redirect,referrer:u.referrer,referrerPolicy:u.referrerPolicy,
+      integrity:u.integrity,keepalive:u.keepalive,signal:u.signal}};
+  }}
+  if(of) window.fetch=function(i,init){{
+    if(typeof Request!=='undefined' && i instanceof Request){{
+      var nu=rw(i.url);
+      if(nu!==i.url){{
+        if(i.method==='GET'||i.method==='HEAD'||!i.body) return of.call(this,new Request(nu,i),init);
+        // Safari/WebKit 不支持用 ReadableStream 作为上传 body；把原请求体读成
+        // ArrayBuffer 后用普通 init 发送，避免 new Request(url, req) 触发该限制。
+        var self=this;
+        return i.clone().arrayBuffer().then(function(b){{
+          var o=reqInit(i); o.body=b; return of.call(self,nu,o);
+        }});
+      }}
+    }}
+    return of.call(this,rw(i),init);
+  }};
   var xo=XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open=function(m,u){{ var a=Array.prototype.slice.call(arguments); a[1]=rw(u); return xo.apply(this,a); }};
   function patchSrc(p){{ try {{ var d=Object.getOwnPropertyDescriptor(p,'src'); if(d&&d.set) Object.defineProperty(p,'src',{{get:d.get,set:function(v){{ return d.set.call(this,rw(v)); }},configurable:true}}); }} catch(e){{}} }}

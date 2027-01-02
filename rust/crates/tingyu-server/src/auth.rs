@@ -114,6 +114,16 @@ pub fn origin_ok(headers: &HeaderMap, method: &Method) -> bool {
     if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
         return true;
     }
+    // 飞牛统一网关会改写 Host（Unix Socket 上游看到的是本地地址），外部
+    // Origin 与 Host 自然不相等；只对经 Unix Socket 注入随机标记的请求放行，
+    // TCP 直连伪造该头无法通过随机值校验。
+    if headers
+        .get(crate::state::GATEWAY_MARKER_HEADER)
+        .and_then(|v| v.to_str().ok())
+        == Some(crate::state::gateway_marker())
+    {
+        return true;
+    }
     let origin = headers
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
@@ -526,5 +536,29 @@ mod tests {
             ProxyTrust::disabled().client_ip(&cf("9.9.9.9"), ip("172.64.1.2")),
             "172.64.1.2"
         );
+    }
+}
+
+#[cfg(test)]
+mod gateway_origin_tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn gateway_marker_allows_rewritten_host_origin() {
+        let mut h = HeaderMap::new();
+        h.insert("host", HeaderValue::from_static("localhost"));
+        h.insert("origin", HeaderValue::from_static("https://nas.example:5667"));
+        assert!(!origin_ok(&h, &Method::POST));
+        h.insert(
+            crate::state::GATEWAY_MARKER_HEADER,
+            HeaderValue::from_str(crate::state::gateway_marker()).unwrap(),
+        );
+        assert!(origin_ok(&h, &Method::POST));
+        h.insert(
+            crate::state::GATEWAY_MARKER_HEADER,
+            HeaderValue::from_static("forged"),
+        );
+        assert!(!origin_ok(&h, &Method::POST));
     }
 }
